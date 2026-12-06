@@ -1,0 +1,10 @@
+policy:
+  enabled: false
+  protectedNamespace:
+    name: ""
+    uid: ""
+    dedicatedConfirmed: false
+
+reader:
+  namespace: ""
+  serviceAccountName: ""

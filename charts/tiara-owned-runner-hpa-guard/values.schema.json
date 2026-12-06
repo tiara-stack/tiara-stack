@@ -1,0 +1,69 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["policy", "reader"],
+  "properties": {
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "protectedNamespace"],
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "protectedNamespace": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "uid", "dedicatedConfirmed"],
+          "properties": {
+            "name": { "type": "string", "default": "" },
+            "uid": { "type": "string", "default": "" },
+            "dedicatedConfirmed": { "type": "boolean", "default": false }
+          }
+        }
+      }
+    },
+    "reader": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["namespace", "serviceAccountName"],
+      "properties": {
+        "namespace": { "type": "string", "default": "" },
+        "serviceAccountName": { "type": "string", "default": "" }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "policy": {
+            "properties": { "enabled": { "const": true } },
+            "required": ["enabled"]
+          }
+        },
+        "required": ["policy"]
+      },
+      "then": {
+        "properties": {
+          "policy": {
+            "properties": {
+              "protectedNamespace": {
+                "properties": {
+                  "name": { "minLength": 1 },
+                  "uid": { "minLength": 1 },
+                  "dedicatedConfirmed": { "const": true }
+                }
+              }
+            }
+          },
+          "reader": {
+            "properties": {
+              "namespace": { "minLength": 1 },
+              "serviceAccountName": { "minLength": 1 }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

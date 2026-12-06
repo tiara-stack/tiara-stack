@@ -1,0 +1,7 @@
+apiVersion: v2
+name: tiara-owned-runner-hpa-guard
+description: Operator-owned, opt-in HPA admission guard for owned preview runners
+type: application
+version: 0.1.0
+appVersion: "1"
+kubeVersion: ">=1.30.0-0"

@@ -1,0 +1,94 @@
+{{- if .Values.policy.enabled -}}
+{{- $namespace := required "policy.protectedNamespace.name is required when policy.enabled=true" .Values.policy.protectedNamespace.name -}}
+{{- $namespaceUid := required "policy.protectedNamespace.uid is required when policy.enabled=true" .Values.policy.protectedNamespace.uid -}}
+{{- $readerNamespace := required "reader.namespace is required when policy.enabled=true" .Values.reader.namespace -}}
+{{- $readerServiceAccount := required "reader.serviceAccountName is required when policy.enabled=true" .Values.reader.serviceAccountName -}}
+{{- if ne $namespace "tiara-owned-preview-runners" -}}
+{{- fail "policy.protectedNamespace.name must be the dedicated tiara-owned-preview-runners namespace used by the launcher" -}}
+{{- end -}}
+{{- if not .Values.policy.protectedNamespace.dedicatedConfirmed -}}
+{{- fail "policy.protectedNamespace.dedicatedConfirmed must be true after the platform operator verifies this namespace is dedicated" -}}
+{{- end -}}
+{{- if has $namespace (list "default" "kube-system" "kube-public" "kube-node-lease" "tiara-stack-dev" "tiara-stack-prod" "monitoring") -}}
+{{- fail "the HPA guard cannot target a default, system, shared TiaraStack, or monitoring namespace" -}}
+{{- end -}}
+{{- $policyName := "tiara-owned-runner-hpa-deny" -}}
+{{- $bindingName := "tiara-owned-runner-hpa-deny-binding" -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policyName }}
+  annotations:
+    helm.sh/resource-policy: keep
+    tiara.stack.io/guard-contract: deny-hpa-v1
+    tiara.stack.io/protected-namespace-name: {{ $namespace | quote }}
+    tiara.stack.io/protected-namespace-uid: {{ $namespaceUid | quote }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Equivalent
+    resourceRules:
+      - apiGroups: ["autoscaling"]
+        apiVersions: ["v1", "v2"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["horizontalpodautoscalers"]
+        scope: Namespaced
+  validations:
+    - expression: "false"
+      message: HorizontalPodAutoscaler objects are denied in protected runner namespaces
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $bindingName }}
+  annotations:
+    helm.sh/resource-policy: keep
+    tiara.stack.io/guard-contract: deny-hpa-v1
+    tiara.stack.io/protected-namespace-name: {{ $namespace | quote }}
+    tiara.stack.io/protected-namespace-uid: {{ $namespaceUid | quote }}
+spec:
+  policyName: {{ $policyName }}
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $namespace | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: tiara-owned-runner-hpa-guard-reader
+  labels:
+    app.kubernetes.io/name: tiara-owned-runner-hpa-guard
+    app.kubernetes.io/managed-by: Helm
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: [{{ $namespace | quote }}]
+    verbs: ["get"]
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingadmissionpolicies"]
+    resourceNames: [{{ $policyName | quote }}]
+    verbs: ["get"]
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingadmissionpolicybindings"]
+    resourceNames: [{{ $bindingName | quote }}]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: tiara-owned-runner-hpa-guard-reader
+  labels:
+    app.kubernetes.io/name: tiara-owned-runner-hpa-guard
+    app.kubernetes.io/managed-by: Helm
+subjects:
+  - kind: ServiceAccount
+    name: {{ $readerServiceAccount | quote }}
+    namespace: {{ $readerNamespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: tiara-owned-runner-hpa-guard-reader
+{{- end -}}
