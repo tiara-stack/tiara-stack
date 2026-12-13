@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "@effect/vitest";
 import {
   Cause,
@@ -18,6 +19,9 @@ import {
   BotDependencyUnavailable,
   BotRequestRejected,
   DeliveryKey,
+  checkinsOpenDeliveryKeyPrefix,
+  makeCheckinsOpenDeliveryKey,
+  stableJson,
   SemanticFileIdentity,
   type DeliveryReceipt,
 } from "sheet-bot-api";
@@ -824,4 +828,497 @@ describe("BotCapabilityStore", () => {
       expect((yield* Metric.value(ambiguousOutcomes)).count - before.count).toBe(1);
     }).pipe(Effect.provide(Unstorage.memoryLayer)),
   );
+
+  it.effect("bounds Checkins.open delivery key enumeration through paginated scans", () =>
+    Effect.gen(function* () {
+      const backingStorage = yield* Unstorage;
+      const executionId = "00000000-0000-4000-8000-000000000001";
+      const query = { workflowExecutionIds: [executionId], requiredReceipts: [] };
+      let checkinsGetKeysCalls = 0;
+      const pageCalls: Array<{
+        readonly prefix: string;
+        readonly cursor: string;
+        readonly limit: number;
+      }> = [];
+      const storage = Unstorage.layer({
+        ...backingStorage,
+        getKeys: async (prefix) => {
+          if ((prefix ?? "").includes("checkins.open")) {
+            checkinsGetKeysCalls += 1;
+            throw new Error("Checkins.open must use the bounded scan API");
+          }
+          return backingStorage.getKeys(prefix);
+        },
+        scanKeys: async (prefix, cursor, limit) => {
+          if (!prefix.includes("checkins.open"))
+            return backingStorage.scanKeys(prefix, cursor, limit);
+          pageCalls.push({ prefix, cursor, limit });
+          if (cursor === "0") return { cursor: "next", keys: [] };
+          if (cursor === "next") return { cursor: "0", keys: [] };
+          throw new Error(`Unexpected Checkins.open cursor: ${cursor}`);
+        },
+      });
+      const store = yield* makeStore.pipe(Effect.provide(storage));
+      const result = yield* store.inspectCheckinsOpenCohort(query);
+      expect(result.enumerationComplete).toBe(true);
+      expect(checkinsGetKeysCalls).toBe(0);
+      expect(pageCalls.length).toBeGreaterThan(0);
+      expect(pageCalls.every(({ limit }) => limit > 0 && limit <= unresolvedInspectionLimit)).toBe(
+        true,
+      );
+      const prefixes = [...new Set(pageCalls.map(({ prefix }) => prefix))];
+      expect(prefixes.length).toBeGreaterThan(0);
+      for (const prefix of prefixes) {
+        expect(
+          pageCalls.filter((page) => page.prefix === prefix).map(({ cursor }) => cursor),
+        ).toEqual(["0", "next"]);
+      }
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+  );
+
+  it.effect(
+    "consumes SCAN over-returns within the global budget and continues to later prefixes",
+    () =>
+      Effect.gen(function* () {
+        const backingStorage = yield* Unstorage;
+        const executionId = "00000000-0000-4000-8000-000000000003";
+        const query = { workflowExecutionIds: [executionId], requiredReceipts: [] };
+        const keyPrefix = checkinsOpenDeliveryKeyPrefix(executionId, "deliver-participant-dm");
+        const firstPage = Array.from(
+          { length: unresolvedInspectionLimit + 1 },
+          (_, index) => `${"A".repeat(39)}${String(index).padStart(4, "0")}`,
+        );
+        const laterPageKey = "Z".repeat(43);
+        const pageCalls: Array<{
+          readonly prefix: string;
+          readonly cursor: string;
+          readonly limit: number;
+          readonly returnedCount: number;
+        }> = [];
+        const prefixes = new Map<string, number>();
+        const storage = Unstorage.layer({
+          ...backingStorage,
+          getKeys: async (prefix) => {
+            if ((prefix ?? "").includes("checkins.open"))
+              throw new Error("Checkins.open must use the bounded scan API");
+            return backingStorage.getKeys(prefix);
+          },
+          scanKeys: async (prefix, cursor, limit) => {
+            if (!prefix.includes("checkins.open"))
+              return backingStorage.scanKeys(prefix, cursor, limit);
+            const requestPage = prefixes.get(prefix) ?? 0;
+            prefixes.set(prefix, requestPage + 1);
+            let result: { readonly cursor: string; readonly keys: ReadonlyArray<string> };
+            if (prefix.startsWith(deliveryStoragePrefix)) {
+              result =
+                requestPage === 0
+                  ? { cursor: "next", keys: firstPage.map((suffix) => `${prefix}${suffix}`) }
+                  : { cursor: "0", keys: [] };
+            } else {
+              result = { cursor: "0", keys: [`${prefix}${laterPageKey}`] };
+            }
+            pageCalls.push({ prefix, cursor, limit, returnedCount: result.keys.length });
+            return result;
+          },
+        });
+        const store = yield* makeStore.pipe(Effect.provide(storage));
+        const result = yield* store.inspectCheckinsOpenCohort(query);
+
+        expect(result.enumerationComplete).toBe(true);
+        expect(pageCalls).toHaveLength(3);
+        expect(pageCalls[0]).toMatchObject({
+          prefix: `${deliveryStoragePrefix}${keyPrefix}:`,
+          cursor: "0",
+          limit: unresolvedInspectionLimit,
+          returnedCount: unresolvedInspectionLimit + 1,
+        });
+        expect(pageCalls[1]).toMatchObject({ cursor: "next", returnedCount: 0 });
+        expect(pageCalls[2]).toMatchObject({
+          prefix: `${unresolvedDeliveryStoragePrefix}${keyPrefix}:`,
+          cursor: "0",
+          returnedCount: 1,
+        });
+        expect(result.items.length).toBeGreaterThan(unresolvedInspectionLimit);
+      }).pipe(Effect.provide(Unstorage.memoryLayer)),
+  );
+
+  it.effect("marks Checkins.open key overflow and uncertain scans incomplete", () =>
+    Effect.gen(function* () {
+      const backingStorage = yield* Unstorage;
+      const executionId = "00000000-0000-4000-8000-000000000002";
+      const query = { workflowExecutionIds: [executionId], requiredReceipts: [] };
+      const overflowStore = yield* makeStore.pipe(
+        Effect.provide(
+          Unstorage.layer({
+            ...backingStorage,
+            getKeys: async (prefix) => {
+              if ((prefix ?? "").includes("checkins.open"))
+                throw new Error("Checkins.open must use the bounded scan API");
+              return backingStorage.getKeys(prefix);
+            },
+            scanKeys: async (prefix, cursor, limit) => {
+              if (!prefix.includes("checkins.open"))
+                return backingStorage.scanKeys(prefix, cursor, limit);
+              const keyPrefix = checkinsOpenDeliveryKeyPrefix(
+                executionId,
+                "deliver-participant-dm",
+              );
+              const storagePrefix = prefix.startsWith(deliveryStoragePrefix)
+                ? deliveryStoragePrefix
+                : unresolvedDeliveryStoragePrefix;
+              return {
+                cursor: "next",
+                keys: Array.from(
+                  { length: 5_001 },
+                  (_, index) =>
+                    `${storagePrefix}${keyPrefix}:${"B".repeat(39)}${String(index).padStart(4, "0")}`,
+                ),
+              };
+            },
+          }),
+        ),
+      );
+      const overflow = yield* overflowStore.inspectCheckinsOpenCohort(query);
+      expect(overflow.enumerationComplete).toBe(false);
+
+      const unavailableStore = yield* makeStore.pipe(
+        Effect.provide(
+          Unstorage.layer({
+            ...backingStorage,
+            getKeys: async (prefix) => {
+              if ((prefix ?? "").includes("checkins.open"))
+                throw new Error("Checkins.open must use the bounded scan API");
+              return backingStorage.getKeys(prefix);
+            },
+            scanKeys: async (prefix, cursor, limit) => {
+              if (prefix.includes("checkins.open"))
+                throw new Error("Checkins.open scan authority unavailable");
+              return backingStorage.scanKeys(prefix, cursor, limit);
+            },
+          }),
+        ),
+      );
+      const unavailable = yield* unavailableStore.inspectCheckinsOpenCohort(query);
+      expect(unavailable.enumerationComplete).toBe(false);
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+  );
 });
+
+const executionId = "00000000-0000-4000-8000-000000000004";
+const checkedKey = makeCheckinsOpenDeliveryKey(executionId, "deliver-checkin");
+const required = {
+  workflowExecutionId: executionId,
+  actionIdentity: "deliver-checkin",
+  deliveryKey: checkedKey,
+  operation: "sendMessage",
+  receiptSha256:
+    "sha256:" +
+    createHash("sha256")
+      .update(stableJson(receipt(checkedKey)))
+      .digest("hex"),
+} as const;
+const cohort = { workflowExecutionIds: [executionId], requiredReceipts: [required] };
+const suffix = (value: string) =>
+  createHash("sha256")
+    .update(JSON.stringify(["suffix", value]))
+    .digest("base64url");
+
+describe("Checkins.open read-only inspection", () => {
+  it.effect(
+    "rejects crossed keys, actions, operation variants and duplicates before scanning",
+    () =>
+      Effect.gen(function* () {
+        const backing = yield* Unstorage;
+        let scans = 0;
+        const store = yield* makeStore.pipe(
+          Effect.provide(
+            Unstorage.layer({
+              ...backing,
+              scanKeys: async () => {
+                scans++;
+                return { cursor: "0", keys: [] };
+              },
+            }),
+          ),
+        );
+        const tentative = makeCheckinsOpenDeliveryKey(executionId, "deliver-tentative-room-order");
+        const finalize = deliveryKey(tentative + ":" + suffix("finalize"));
+        const participant = makeCheckinsOpenDeliveryKey(executionId, "deliver-participant-dm");
+        const cleanup = makeCheckinsOpenDeliveryKey(executionId, "cleanup-checkin");
+        for (const changed of [
+          {
+            deliveryKey: deliveryKey(
+              "services.deliverStatus:1:" + executionId + ":deliver-service-status",
+            ),
+          },
+          { workflowExecutionId: "00000000-0000-4000-8000-000000000005" },
+          { actionIdentity: "deliver-primary" },
+          { operation: "editMessage" },
+          { deliveryKey: deliveryKey(checkedKey + ":extra") },
+          {
+            actionIdentity: "deliver-participant-dm",
+            operation: "sendDirectMessage",
+            deliveryKey: deliveryKey(participant + ":short"),
+          },
+          {
+            actionIdentity: "cleanup-checkin",
+            operation: "deleteMessage",
+            deliveryKey: deliveryKey(cleanup + ":" + suffix("wrong")),
+          },
+          { actionIdentity: "deliver-tentative-room-order", deliveryKey: finalize },
+          {
+            actionIdentity: "deliver-tentative-room-order",
+            deliveryKey: tentative,
+            operation: "editMessage",
+          },
+        ] as const) {
+          expect(
+            yield* Effect.flip(
+              store.inspectCheckinsOpenCohort({
+                ...cohort,
+                requiredReceipts: [{ ...required, ...changed }],
+              }),
+            ),
+          ).toBeInstanceOf(BotRequestRejected);
+        }
+        expect(
+          yield* Effect.flip(
+            store.inspectCheckinsOpenCohort({
+              ...cohort,
+              workflowExecutionIds: [executionId, executionId],
+            }),
+          ),
+        ).toBeInstanceOf(BotRequestRejected);
+        expect(
+          yield* Effect.flip(
+            store.inspectCheckinsOpenCohort({ ...cohort, requiredReceipts: [required, required] }),
+          ),
+        ).toBeInstanceOf(BotRequestRejected);
+        expect(scans).toBe(0);
+        const result = yield* store.inspectCheckinsOpenCohort({
+          ...cohort,
+          requiredReceipts: [
+            {
+              ...required,
+              actionIdentity: "deliver-tentative-room-order",
+              deliveryKey: finalize,
+              operation: "editMessage",
+            },
+            {
+              ...required,
+              actionIdentity: "cleanup-checkin",
+              deliveryKey: deliveryKey(cleanup + ":" + suffix("monitor")),
+              operation: "deleteMessage",
+            },
+            {
+              ...required,
+              actionIdentity: "deliver-participant-dm",
+              deliveryKey: deliveryKey(participant + ":" + suffix("participant")),
+              operation: "sendDirectMessage",
+            },
+          ],
+        });
+        expect(result.enumerationComplete).toBe(true);
+        expect(result.items.every((item) => item.outcome === "notFound")).toBe(true);
+      }).pipe(Effect.provide(Unstorage.memoryLayer)),
+  );
+
+  it.effect("keeps malformed, repeated and exhausted scan cursors incomplete", () =>
+    Effect.gen(function* () {
+      const backing = yield* Unstorage;
+      for (const [mode, expectedScans] of [
+        ["empty", 1],
+        ["repeat", 2],
+        ["foreign", 1],
+        ["exhausted", 5000],
+      ] as const) {
+        let scans = 0;
+        const store = yield* makeStore.pipe(
+          Effect.provide(
+            Unstorage.layer({
+              ...backing,
+              scanKeys: async () => {
+                scans++;
+                if (mode === "foreign") return { cursor: "0", keys: ["other:storage"] };
+                if (mode === "exhausted") return { cursor: String(scans), keys: [] };
+                return { cursor: mode === "empty" ? "" : "again", keys: [] };
+              },
+            }),
+          ),
+        );
+        expect((yield* store.inspectCheckinsOpenCohort(cohort)).enumerationComplete).toBe(false);
+        expect(scans).toBe(expectedScans);
+      }
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+  );
+
+  it.effect(
+    "compares the stored operation, receipt and binding independently without rewriting records",
+    () =>
+      Effect.gen(function* () {
+        const storage = yield* Unstorage;
+        let writes = 0;
+        const refuseWrite = async (): Promise<never> => {
+          writes++;
+          throw new Error("Unexpected inspection write");
+        };
+        const store = yield* makeStore.pipe(
+          Effect.provide(
+            Unstorage.layer({
+              ...storage,
+              setItem: refuseWrite,
+              removeItem: refuseWrite,
+              setItemIfAbsent: refuseWrite,
+              compareAndSetItem: refuseWrite,
+              compareAndRemoveItem: refuseWrite,
+            }),
+          ),
+        );
+        const key = deliveryStoragePrefix + checkedKey;
+        const record = {
+          state: "completed",
+          operation: "sendMessage",
+          inputHash: "synthetic",
+          receipt: receipt(checkedKey),
+        };
+        const bindingHash = "a".repeat(43);
+        const query = {
+          ...cohort,
+          requiredReceipts: [{ ...required, workflowReceiptBindingSha256: bindingHash }],
+        };
+        const inspect = Effect.map(store.inspectCheckinsOpenCohort(query), (r) =>
+          r.items.find((i) => i.deliveryKey === checkedKey),
+        );
+        yield* Effect.promise(() => storage.setItem(key, record));
+        expect(yield* inspect).toMatchObject({
+          outcome: "confirmed",
+          receiptMatchesKey: true,
+          workflowReceiptMatches: true,
+          workflowReceiptBindingRecorded: false,
+          workflowReceiptBindingMatches: false,
+        });
+        const bound = {
+          ...record,
+          workflowReceiptAuthorization: {
+            bindingHash,
+            authenticatedCaller: {
+              kind: "service",
+              serviceId: "local",
+              oauthClientId: "test-client",
+            },
+          },
+        };
+        yield* Effect.promise(() => storage.setItem(key, bound));
+        const first = yield* inspect;
+        expect(first).toMatchObject({
+          outcome: "confirmed",
+          workflowReceiptMatches: true,
+          workflowReceiptBindingRecorded: true,
+          workflowReceiptBindingMatches: true,
+        });
+        expect(yield* inspect).toEqual(first);
+        expect(yield* Effect.promise(() => storage.getItem(key))).toEqual(bound);
+        const bindingMismatch = yield* store.inspectCheckinsOpenCohort({
+          ...cohort,
+          requiredReceipts: [{ ...required, workflowReceiptBindingSha256: "b".repeat(43) }],
+        });
+        expect(bindingMismatch.items.find((item) => item.deliveryKey === checkedKey)).toMatchObject(
+          {
+            workflowReceiptMatches: true,
+            workflowReceiptBindingRecorded: true,
+            workflowReceiptBindingMatches: false,
+          },
+        );
+        const different = yield* store.inspectCheckinsOpenCohort({
+          ...cohort,
+          requiredReceipts: [
+            {
+              ...required,
+              receiptSha256: "sha256:" + "b".repeat(64),
+              workflowReceiptBindingSha256: "b".repeat(43),
+            },
+          ],
+        });
+        expect(different.items.find((i) => i.deliveryKey === checkedKey)).toMatchObject({
+          receiptMatchesKey: true,
+          workflowReceiptMatches: false,
+          workflowReceiptBindingMatches: false,
+        });
+        yield* Effect.promise(() =>
+          storage.setItem(key, { ...bound, receipt: receipt(deliveryKey("other")) }),
+        );
+        expect(yield* inspect).toMatchObject({
+          outcome: "receiptMismatch",
+          receiptMatchesKey: false,
+          workflowReceiptMatches: false,
+          workflowReceiptBindingMatches: true,
+        });
+        yield* Effect.promise(() => storage.setItem(key, { ...bound, operation: "editMessage" }));
+        expect(yield* inspect).toMatchObject({ outcome: "receiptMismatch" });
+        yield* Effect.promise(() =>
+          storage.setItem(unresolvedDeliveryStoragePrefix + checkedKey, {
+            deliveryKey: checkedKey,
+            operation: "sendMessage",
+          }),
+        );
+        expect(yield* inspect).toMatchObject({ outcome: "unresolved" });
+        yield* Effect.promise(() =>
+          storage.removeItem(unresolvedDeliveryStoragePrefix + checkedKey),
+        );
+        yield* Effect.promise(() =>
+          storage.setItem(key, {
+            state: "ambiguous",
+            operation: "sendMessage",
+            inputHash: "synthetic",
+            ambiguityRecordedAt: 1,
+          }),
+        );
+        expect(yield* inspect).toMatchObject({
+          outcome: "unresolved",
+          workflowReceiptMatches: false,
+        });
+        yield* Effect.promise(() =>
+          storage.setItem(key, {
+            ...bound,
+            workflowReceiptAuthorization: { bindingHash: "malformed" },
+          }),
+        );
+        expect(yield* Effect.flip(inspect)).toBeInstanceOf(BotDependencyUnavailable);
+        expect(writes).toBe(0);
+      }).pipe(Effect.provide(Unstorage.memoryLayer)),
+  );
+});
+
+it.effect("distinguishes two permitted primary operations on the same key", () =>
+  Effect.gen(function* () {
+    const storage = yield* Unstorage;
+    const store = yield* makeStore;
+    const key = makeCheckinsOpenDeliveryKey(executionId, "deliver-primary");
+    const saved = receipt(key);
+    yield* Effect.promise(() =>
+      storage.setItem(deliveryStoragePrefix + key, {
+        state: "completed",
+        operation: "sendMessage",
+        inputHash: "synthetic",
+        receipt: saved,
+      }),
+    );
+    const result = yield* store.inspectCheckinsOpenCohort({
+      ...cohort,
+      requiredReceipts: [
+        {
+          ...required,
+          actionIdentity: "deliver-primary",
+          deliveryKey: key,
+          operation: "respond",
+          receiptSha256: "sha256:" + createHash("sha256").update(stableJson(saved)).digest("hex"),
+        },
+      ],
+    });
+    expect(result.items.find((item) => item.deliveryKey === key)).toMatchObject({
+      outcome: "receiptMismatch",
+      receiptMatchesKey: true,
+      workflowReceiptMatches: true,
+    });
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);

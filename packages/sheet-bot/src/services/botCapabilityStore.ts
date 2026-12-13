@@ -2,6 +2,7 @@ import {
   Clock,
   Context,
   Effect,
+  Exit,
   Layer,
   Match,
   Metric,
@@ -12,7 +13,8 @@ import {
   Schema,
   Semaphore,
 } from "effect";
-import { Unstorage } from "dfx-discord-utils/discord/cache";
+import { Unstorage, type KeyScan } from "dfx-discord-utils/discord/cache";
+import { EffectivePrincipal } from "sheet-auth/identity";
 import {
   BotDependencyUnavailable,
   BotDeliveryOperation,
@@ -22,6 +24,13 @@ import {
   DeliveryKey,
   DeliveryReceipt,
   ResponseReference,
+  CheckinsOpenDeliveryActionIdentity,
+  CheckinsOpenCohortDeliveryOutcome,
+  checkinsOpenDeliveryOutcomeFromInspection,
+  checkinsOpenDeliveryKeyPrefix,
+  CheckinsOpenCohortInspectionRequest,
+  stableJson as stableReceiptJson,
+  WorkflowReceiptBindingSha256,
   type ClientRef as ClientRefType,
   type DeliveryReceipt as DeliveryReceiptType,
   type ResponseReference as ResponseReferenceType,
@@ -113,6 +122,12 @@ const deliveryPrefix = "capabilities:deliveries:";
 const unresolvedDeliveryPrefix = "capabilities:unresolved-deliveries:";
 const deliveryRetentionSeconds = 60 * 60 * 24 * 30;
 export const unresolvedInspectionLimit = 1_000;
+const checkinsOpenCandidateLimit = 5_000;
+const checkinsOpenScanPageLimit = 5_000;
+const CheckinsOpenKeyScanPageSchema = Schema.Struct({
+  cursor: Schema.NonEmptyString.check(Schema.isTrimmed()),
+  keys: Schema.Array(Schema.String),
+});
 const pendingSafeRetryMinimumAgeMs = 15 * 60 * 1_000;
 // Legacy reservations have no timestamp. Model them at the full retention horizon so
 // unresolved-age alerts fire without coupling this policy to the safe-retry window.
@@ -361,6 +376,22 @@ export interface BotCapabilityStoreShape {
   readonly inspectDelivery: (
     deliveryKey: DeliveryKey,
   ) => Effect.Effect<DeliveryReconciliationInspection, BotDependencyUnavailable>;
+  readonly inspectCheckinsOpenCohort: (
+    input: Pick<
+      typeof CheckinsOpenCohortInspectionRequest.Type,
+      "workflowExecutionIds" | "requiredReceipts"
+    >,
+  ) => Effect.Effect<
+    {
+      readonly requestedExecutionCount: number;
+      readonly inspectedExecutionCount: number;
+      readonly requestedReceiptCount: number;
+      readonly inspectedRecordCount: number;
+      readonly enumerationComplete: boolean;
+      readonly items: ReadonlyArray<CheckinsOpenCohortStoreInspectionItem>;
+    },
+    BotDependencyUnavailable | BotRequestRejected
+  >;
   readonly reconcileDelivery: (
     input: ReconcileDeliveryInput,
   ) => Effect.Effect<
@@ -1035,16 +1066,597 @@ export const makeBotCapabilityStore = Effect.gen(function* () {
       });
     });
 
+  const addCheckinsOpenCandidate = (
+    candidates: Map<string, CheckinsOpenInspectionCandidate>,
+    state: { complete: boolean },
+    workflowExecutionId: string,
+    actionIdentity: typeof CheckinsOpenDeliveryActionIdentity.Type,
+    rawDeliveryKey: string,
+    expectedReceiptSha256?: string,
+    expectedWorkflowReceiptBindingSha256?: string,
+  ) => {
+    if (!isCheckinsOpenDeliveryKeyForAction(workflowExecutionId, actionIdentity, rawDeliveryKey)) {
+      state.complete = false;
+      return;
+    }
+    const previous = candidates.get(rawDeliveryKey);
+    if (previous === undefined) {
+      if (candidates.size >= checkinsOpenCandidateLimit) {
+        state.complete = false;
+        return;
+      }
+      candidates.set(rawDeliveryKey, {
+        workflowExecutionId,
+        actionIdentity,
+        deliveryKey: Schema.decodeUnknownSync(DeliveryKey)(rawDeliveryKey),
+        ...(expectedReceiptSha256 === undefined ? {} : { expectedReceiptSha256 }),
+        ...(expectedWorkflowReceiptBindingSha256 === undefined
+          ? {}
+          : { expectedWorkflowReceiptBindingSha256 }),
+      });
+      return;
+    }
+    if (
+      !checkinsCandidateBindingsMatch(
+        previous,
+        workflowExecutionId,
+        actionIdentity,
+        expectedReceiptSha256,
+        expectedWorkflowReceiptBindingSha256,
+      )
+    ) {
+      state.complete = false;
+      return;
+    }
+    candidates.set(
+      rawDeliveryKey,
+      mergeCheckinsCandidateDigests(
+        previous,
+        expectedReceiptSha256,
+        expectedWorkflowReceiptBindingSha256,
+      ),
+    );
+  };
+
+  const buildCheckinsOpenPrefixRequests = (
+    executionIds: ReadonlyArray<string>,
+    addCandidate: (
+      workflowExecutionId: string,
+      actionIdentity: typeof CheckinsOpenDeliveryActionIdentity.Type,
+      rawDeliveryKey: string,
+    ) => void,
+  ) => {
+    const requests: Array<{
+      readonly workflowExecutionId: string;
+      readonly actionIdentity: typeof CheckinsOpenDeliveryActionIdentity.Type;
+      readonly prefix: string;
+    }> = [];
+    for (const workflowExecutionId of executionIds) {
+      for (const actionIdentity of checkinsOpenActions) {
+        const keyPrefix = checkinsOpenDeliveryKeyPrefix(workflowExecutionId, actionIdentity);
+        if (actionIdentity === "deliver-participant-dm") {
+          requests.push(
+            { workflowExecutionId, actionIdentity, prefix: `${deliveryPrefix}${keyPrefix}:` },
+            {
+              workflowExecutionId,
+              actionIdentity,
+              prefix: `${unresolvedDeliveryPrefix}${keyPrefix}:`,
+            },
+          );
+          continue;
+        }
+        if (actionIdentity === "cleanup-checkin")
+          addCandidate(
+            workflowExecutionId,
+            actionIdentity,
+            `${keyPrefix}:${checkinsOpenSuffixDigests.monitor}`,
+          );
+        if (actionIdentity === "deliver-tentative-room-order")
+          addCandidate(
+            workflowExecutionId,
+            actionIdentity,
+            `${keyPrefix}:${checkinsOpenSuffixDigests.finalize}`,
+          );
+        addCandidate(workflowExecutionId, actionIdentity, keyPrefix);
+      }
+    }
+    return requests;
+  };
+
+  const readCheckinsOpenScanPage = (
+    request: CheckinsOpenPrefixRequest,
+    cursor: string,
+    limit: number,
+    state: CheckinsOpenCandidateScanState,
+  ): Effect.Effect<KeyScan | undefined, never> =>
+    Effect.gen(function* () {
+      const pageExit = yield* Effect.exit(storageScanKeys(storage, request.prefix, cursor, limit));
+      state.scannedPageCount += 1;
+      if (Exit.isFailure(pageExit)) {
+        state.complete = false;
+        return undefined;
+      }
+      const decoded = yield* Effect.exit(
+        Schema.decodeUnknownEffect(CheckinsOpenKeyScanPageSchema)(pageExit.value),
+      );
+      if (Exit.isFailure(decoded)) {
+        state.complete = false;
+        return undefined;
+      }
+      return decoded.value;
+    });
+
+  const addCheckinsOpenScannedPage = (
+    request: CheckinsOpenPrefixRequest,
+    page: KeyScan,
+    remainingGlobalKeyBudget: number,
+    candidates: Map<string, CheckinsOpenInspectionCandidate>,
+    state: CheckinsOpenCandidateScanState,
+  ) => {
+    // Redis SCAN COUNT is a hint and may over-return. Consume the whole page when it fits the
+    // remaining global budget; stop with incomplete coverage only when that budget truncates it.
+    if (page.keys.length > remainingGlobalKeyBudget) state.complete = false;
+    const keys = page.keys.slice(0, remainingGlobalKeyBudget);
+    state.scannedKeyCount += keys.length;
+    const storagePrefix = request.prefix.startsWith(deliveryPrefix)
+      ? deliveryPrefix
+      : unresolvedDeliveryPrefix;
+    for (const storageKey of keys) {
+      const rawDeliveryKey = storageKey.startsWith(request.prefix)
+        ? storageKey.slice(storagePrefix.length)
+        : "";
+      addCheckinsOpenCandidate(
+        candidates,
+        state,
+        request.workflowExecutionId,
+        request.actionIdentity,
+        rawDeliveryKey,
+      );
+    }
+  };
+
+  const readCheckinsOpenPrefixRequest = (
+    request: CheckinsOpenPrefixRequest,
+    candidates: Map<string, CheckinsOpenInspectionCandidate>,
+    state: CheckinsOpenCandidateScanState,
+  ) =>
+    Effect.gen(function* () {
+      let cursor = "0";
+      const visitedCursors = new Set<string>();
+      while (state.complete) {
+        if (
+          state.scannedKeyCount >= checkinsOpenCandidateLimit ||
+          state.scannedPageCount >= checkinsOpenScanPageLimit
+        ) {
+          state.complete = false;
+          return;
+        }
+        if (visitedCursors.has(cursor)) {
+          state.complete = false;
+          return;
+        }
+        visitedCursors.add(cursor);
+        const remainingGlobalKeyBudget = checkinsOpenCandidateLimit - state.scannedKeyCount;
+        const scanHint = Math.min(unresolvedInspectionLimit, remainingGlobalKeyBudget);
+        const page = yield* readCheckinsOpenScanPage(request, cursor, scanHint, state);
+        if (page === undefined) return;
+        addCheckinsOpenScannedPage(request, page, remainingGlobalKeyBudget, candidates, state);
+        if (page.cursor === "0") return;
+        // Redis SCAN may return empty pages before the terminal cursor. Advancing empty pages
+        // are valid, but a repeated cursor or exhausted key budget leaves coverage incomplete.
+        if (
+          visitedCursors.has(page.cursor) ||
+          state.scannedKeyCount >= checkinsOpenCandidateLimit
+        ) {
+          state.complete = false;
+          return;
+        }
+        cursor = page.cursor;
+      }
+    });
+
+  const readCheckinsOpenPrefixCandidates = (
+    requests: ReadonlyArray<CheckinsOpenPrefixRequest>,
+    candidates: Map<string, CheckinsOpenInspectionCandidate>,
+    state: CheckinsOpenCandidateScanState,
+  ) =>
+    Effect.forEach(
+      requests,
+      (request) => readCheckinsOpenPrefixRequest(request, candidates, state),
+      { concurrency: 1, discard: true },
+    );
+
+  const collectCheckinsOpenCandidates = (input: CheckinsOpenReceiptInspectionInput) =>
+    Effect.gen(function* () {
+      const candidates = new Map<string, CheckinsOpenInspectionCandidate>();
+      const state = { complete: true, scannedKeyCount: 0, scannedPageCount: 0 };
+      const addCandidate = (
+        workflowExecutionId: string,
+        actionIdentity: typeof CheckinsOpenDeliveryActionIdentity.Type,
+        rawDeliveryKey: string,
+        expectedReceiptSha256?: string,
+        expectedWorkflowReceiptBindingSha256?: string,
+      ) =>
+        addCheckinsOpenCandidate(
+          candidates,
+          state,
+          workflowExecutionId,
+          actionIdentity,
+          rawDeliveryKey,
+          expectedReceiptSha256,
+          expectedWorkflowReceiptBindingSha256,
+        );
+      for (const required of input.requiredReceipts)
+        addCandidate(
+          required.workflowExecutionId,
+          required.actionIdentity,
+          required.deliveryKey,
+          required.receiptSha256,
+          required.workflowReceiptBindingSha256,
+        );
+      const prefixRequests = buildCheckinsOpenPrefixRequests(
+        input.workflowExecutionIds,
+        addCandidate,
+      );
+      yield* readCheckinsOpenPrefixCandidates(prefixRequests, candidates, state);
+      return { candidates: [...candidates.values()], enumerationComplete: state.complete };
+    });
+
+  const hasUniqueBoundedCheckinsExecutionIds = (executionIds: ReadonlyArray<string>) =>
+    executionIds.length > 0 &&
+    executionIds.length <= 250 &&
+    new Set(executionIds).size === executionIds.length;
+
+  const hasBoundedCheckinsReceiptSet = (input: CheckinsOpenReceiptInspectionInput) => {
+    const executionIds = new Set(input.workflowExecutionIds);
+    const requiredKeys = new Set<string>();
+    for (const required of input.requiredReceipts) {
+      const isBound =
+        executionIds.has(required.workflowExecutionId) &&
+        !requiredKeys.has(required.deliveryKey) &&
+        isCheckinsOpenDeliveryKeyForAction(
+          required.workflowExecutionId,
+          required.actionIdentity,
+          required.deliveryKey,
+        ) &&
+        operationMatchesCheckinsOpenAction(
+          required.actionIdentity,
+          required.deliveryKey,
+          required.operation,
+        );
+      if (!isBound) return false;
+      requiredKeys.add(required.deliveryKey);
+    }
+    return input.requiredReceipts.length <= 5_000;
+  };
+
+  const validateCheckinsOpenInspectionInput = (input: CheckinsOpenReceiptInspectionInput) => {
+    if (!hasUniqueBoundedCheckinsExecutionIds(input.workflowExecutionIds))
+      return Effect.fail(
+        new BotRequestRejected({
+          message: "Checkins.open inspection requires unique bounded workflow execution IDs",
+        }),
+      );
+    if (!hasBoundedCheckinsReceiptSet(input))
+      return Effect.fail(
+        new BotRequestRejected({
+          message: "Checkins.open receipt inspection is not bound to its workflow action",
+        }),
+      );
+    return Effect.void;
+  };
+
+  const inspectCheckinsOpenCohortCandidate = (
+    candidate: CheckinsOpenInspectionCandidate,
+    now: number,
+    expectedOperation: BotDeliveryOperation | undefined,
+  ) =>
+    Effect.gen(function* () {
+      const entry = yield* readDeliveryRecord(candidate.deliveryKey);
+      const unresolvedMarker = yield* storageGet(
+        storage,
+        unresolvedStorageKey(candidate.deliveryKey),
+      );
+      const inspection = inspectionFromRecord(candidate.deliveryKey, entry?.record ?? null, now);
+      const outcome = checkinsOpenInspectionOutcome(
+        inspection,
+        unresolvedMarker !== null,
+        candidate,
+        expectedOperation,
+      );
+      const operation = inspection.outcome === "notFound" ? undefined : inspection.operation;
+      const workflowReceiptMatches = yield* checkinsOpenWorkflowReceiptMatches(
+        candidate,
+        inspection,
+      );
+      const storedRecord =
+        entry === null
+          ? null
+          : yield* Schema.decodeUnknownEffect(inspectionEvidence)(entry.raw).pipe(
+              Effect.mapError(() => unavailable("Stored workflow receipt evidence is invalid")),
+            );
+      const workflowReceiptBindingMatches = checkinsOpenWorkflowReceiptBindingMatches(
+        candidate,
+        storedRecord,
+      );
+      return {
+        workflowExecutionId: candidate.workflowExecutionId,
+        actionIdentity: candidate.actionIdentity,
+        deliveryKey: candidate.deliveryKey,
+        outcome,
+        ...(operation === undefined ? {} : { operation }),
+        receiptMatchesKey:
+          inspection.outcome === "confirmed" &&
+          inspection.receipt.deliveryKey === candidate.deliveryKey,
+        workflowReceiptMatches,
+        workflowReceiptBindingRecorded: storedRecord?.workflowReceiptAuthorization !== undefined,
+        workflowReceiptBindingMatches,
+      } satisfies CheckinsOpenCohortStoreInspectionItem;
+    });
+
+  const inspectCheckinsOpenCohortCandidates = (
+    candidates: ReadonlyArray<CheckinsOpenInspectionCandidate>,
+    now: number,
+    required: CheckinsOpenReceiptInspectionInput["requiredReceipts"],
+  ) => {
+    const operations = new Map(required.map((item) => [item.deliveryKey, item.operation]));
+    return Effect.forEach(
+      candidates,
+      (candidate) =>
+        inspectCheckinsOpenCohortCandidate(candidate, now, operations.get(candidate.deliveryKey)),
+      {
+        concurrency: 16,
+      },
+    );
+  };
+
+  const inspectCheckinsOpenCohort = Effect.fn("BotCapabilityStore.inspectCheckinsOpenCohort")(
+    function* (request: CheckinsOpenReceiptInspectionInput) {
+      const input = yield* Schema.decodeUnknownEffect(inspectionInputSchema)(request).pipe(
+        Effect.mapError(
+          () => new BotRequestRejected({ message: "Invalid Checkins.open inspection request" }),
+        ),
+      );
+      yield* validateCheckinsOpenInspectionInput(input);
+      const collected = yield* collectCheckinsOpenCandidates(input);
+      const now = yield* Clock.currentTimeMillis;
+      const inspected = yield* inspectCheckinsOpenCohortCandidates(
+        collected.candidates,
+        now,
+        input.requiredReceipts,
+      );
+      const withinRecordLimit = inspected.length <= checkinsOpenCandidateLimit;
+      const items = inspected.slice(0, checkinsOpenCandidateLimit);
+      return {
+        requestedExecutionCount: input.workflowExecutionIds.length,
+        inspectedExecutionCount: input.workflowExecutionIds.length,
+        requestedReceiptCount: input.requiredReceipts.length,
+        inspectedRecordCount: items.length,
+        enumerationComplete: collected.enumerationComplete && withinRecordLimit,
+        items,
+      };
+    },
+  );
+
   return {
     issueResponseReference,
     resolveResponseReference,
     executeDelivery,
     inspectDelivery,
+    inspectCheckinsOpenCohort,
     reconcileDelivery,
     backfillDeliveryReservationIndex,
     refreshDeliveryReservationMetrics,
   } satisfies BotCapabilityStoreShape;
 });
+
+const inspectionInputSchema = Schema.Struct({
+  workflowExecutionIds: CheckinsOpenCohortInspectionRequest.fields.workflowExecutionIds,
+  requiredReceipts: CheckinsOpenCohortInspectionRequest.fields.requiredReceipts,
+});
+
+const inspectionEvidence = Schema.Struct({
+  workflowReceiptAuthorization: Schema.optional(
+    Schema.Struct({
+      authenticatedCaller: EffectivePrincipal,
+      bindingHash: WorkflowReceiptBindingSha256,
+    }),
+  ),
+});
+
+const deliveryReceiptSha256 = (receipt: DeliveryReceiptType) =>
+  Effect.tryPromise({
+    try: async () => {
+      const bytes = await crypto.subtle.digest(
+        "SHA-256",
+        new TextEncoder().encode(stableReceiptJson(receipt)),
+      );
+      const hex = Array.from(new Uint8Array(bytes), (byte) =>
+        byte.toString(16).padStart(2, "0"),
+      ).join("");
+      return `sha256:${hex}`;
+    },
+    catch: () => unavailable("Workflow receipt comparison hashing failed"),
+  });
+
+type CheckinsOpenReceiptInspectionInput = Pick<
+  typeof CheckinsOpenCohortInspectionRequest.Type,
+  "workflowExecutionIds" | "requiredReceipts"
+>;
+
+type CheckinsOpenCohortStoreInspectionItem = {
+  readonly workflowExecutionId: string;
+  readonly actionIdentity: typeof CheckinsOpenDeliveryActionIdentity.Type;
+  readonly deliveryKey: DeliveryKey;
+  readonly outcome: typeof CheckinsOpenCohortDeliveryOutcome.Type;
+  readonly operation?: BotDeliveryOperation | undefined;
+  readonly receiptMatchesKey: boolean;
+  readonly workflowReceiptMatches: boolean;
+  readonly workflowReceiptBindingRecorded: boolean;
+  readonly workflowReceiptBindingMatches: boolean;
+};
+
+type CheckinsOpenInspectionCandidate = {
+  readonly workflowExecutionId: string;
+  readonly actionIdentity: typeof CheckinsOpenDeliveryActionIdentity.Type;
+  readonly deliveryKey: DeliveryKey;
+  readonly expectedReceiptSha256?: string | undefined;
+  readonly expectedWorkflowReceiptBindingSha256?: string | undefined;
+};
+
+type CheckinsOpenPrefixRequest = {
+  readonly workflowExecutionId: string;
+  readonly actionIdentity: typeof CheckinsOpenDeliveryActionIdentity.Type;
+  readonly prefix: string;
+};
+
+type CheckinsOpenCandidateScanState = {
+  complete: boolean;
+  scannedKeyCount: number;
+  scannedPageCount: number;
+};
+
+const checkinsCandidateBindingsMatch = (
+  previous: CheckinsOpenInspectionCandidate,
+  workflowExecutionId: string,
+  actionIdentity: typeof CheckinsOpenDeliveryActionIdentity.Type,
+  expectedReceiptSha256: string | undefined,
+  expectedWorkflowReceiptBindingSha256: string | undefined,
+) => {
+  const sameWorkflow = previous.workflowExecutionId === workflowExecutionId;
+  const sameAction = previous.actionIdentity === actionIdentity;
+  const sameReceipt =
+    previous.expectedReceiptSha256 === undefined ||
+    expectedReceiptSha256 === undefined ||
+    previous.expectedReceiptSha256 === expectedReceiptSha256;
+  const sameWorkflowReceiptBinding =
+    previous.expectedWorkflowReceiptBindingSha256 === undefined ||
+    expectedWorkflowReceiptBindingSha256 === undefined ||
+    previous.expectedWorkflowReceiptBindingSha256 === expectedWorkflowReceiptBindingSha256;
+  return sameWorkflow && sameAction && sameReceipt && sameWorkflowReceiptBinding;
+};
+
+const mergeCheckinsCandidateDigests = (
+  previous: CheckinsOpenInspectionCandidate,
+  expectedReceiptSha256: string | undefined,
+  expectedWorkflowReceiptBindingSha256: string | undefined,
+): CheckinsOpenInspectionCandidate => {
+  return {
+    ...previous,
+    ...(expectedReceiptSha256 === undefined ? {} : { expectedReceiptSha256 }),
+    ...(expectedWorkflowReceiptBindingSha256 === undefined
+      ? {}
+      : { expectedWorkflowReceiptBindingSha256 }),
+  };
+};
+
+const checkinsOpenInspectionOutcome = (
+  inspection: DeliveryReconciliationInspection,
+  unresolvedMarkerPresent: boolean,
+  candidate: CheckinsOpenInspectionCandidate,
+  expectedOperation: BotDeliveryOperation | undefined,
+): typeof CheckinsOpenCohortDeliveryOutcome.Type => {
+  if (unresolvedMarkerPresent) return "unresolved";
+  if (
+    inspection.outcome === "confirmed" &&
+    (inspection.operation !== inspection.receipt.operation ||
+      (expectedOperation !== undefined && inspection.operation !== expectedOperation) ||
+      !operationMatchesCheckinsOpenAction(
+        candidate.actionIdentity,
+        candidate.deliveryKey,
+        inspection.operation,
+      ))
+  )
+    return "receiptMismatch";
+  return checkinsOpenDeliveryOutcomeFromInspection(
+    inspection.outcome,
+    inspection.outcome === "confirmed" && inspection.receipt.deliveryKey === candidate.deliveryKey,
+  );
+};
+
+const checkinsOpenWorkflowReceiptMatches = (
+  candidate: CheckinsOpenInspectionCandidate,
+  inspection: DeliveryReconciliationInspection,
+) =>
+  candidate.expectedReceiptSha256 === undefined || inspection.outcome !== "confirmed"
+    ? Effect.succeed(false)
+    : deliveryReceiptSha256(inspection.receipt).pipe(
+        Effect.map((receiptSha256) => receiptSha256 === candidate.expectedReceiptSha256),
+      );
+
+const checkinsOpenWorkflowReceiptBindingMatches = (
+  candidate: CheckinsOpenInspectionCandidate,
+  record: typeof inspectionEvidence.Type | null,
+) =>
+  candidate.expectedWorkflowReceiptBindingSha256 !== undefined &&
+  record?.workflowReceiptAuthorization?.bindingHash ===
+    candidate.expectedWorkflowReceiptBindingSha256;
+
+const checkinsOpenActions: ReadonlyArray<typeof CheckinsOpenDeliveryActionIdentity.Type> = [
+  "deliver-checkin",
+  "finalize-checkin",
+  "deliver-primary",
+  "finalize-primary",
+  "deliver-participant-dm",
+  "deliver-monitor-dm",
+  "deliver-tentative-room-order",
+  "cleanup-checkin",
+  "cleanup-tentative-room-order",
+];
+
+// These are SHA-256 base64url digests of JSON ["suffix", value], matching checkins/keys.ts.
+const checkinsOpenSuffixDigests = {
+  monitor: "4X2gqut1jFy4P5v44O2nV3IVHRenGOJ41zbWtw_eMr8",
+  finalize: "zl03Qv-ZssyO9Tmgajqev7It3zsLfkHTGkwj7glODgs",
+} as const;
+
+const isCheckinsOpenDeliveryKeyForAction = (
+  workflowExecutionId: string,
+  actionIdentity: typeof CheckinsOpenDeliveryActionIdentity.Type,
+  deliveryKey: string,
+) => {
+  const prefix = checkinsOpenDeliveryKeyPrefix(workflowExecutionId, actionIdentity);
+  if (actionIdentity === "deliver-participant-dm" && deliveryKey.startsWith(`${prefix}:`))
+    return /^[A-Za-z0-9_-]{43}$/.test(deliveryKey.slice(prefix.length + 1));
+  if (
+    actionIdentity === "cleanup-checkin" &&
+    deliveryKey === `${prefix}:${checkinsOpenSuffixDigests.monitor}`
+  )
+    return true;
+  if (
+    actionIdentity === "deliver-tentative-room-order" &&
+    deliveryKey === `${prefix}:${checkinsOpenSuffixDigests.finalize}`
+  )
+    return true;
+  return deliveryKey === prefix;
+};
+
+const checkinsOpenActionOperations: Readonly<
+  Record<typeof CheckinsOpenDeliveryActionIdentity.Type, ReadonlyArray<BotDeliveryOperation>>
+> = {
+  "deliver-checkin": ["sendMessage"],
+  "finalize-checkin": ["editMessage"],
+  "deliver-primary": ["respond", "sendMessage"],
+  "finalize-primary": ["editMessage"],
+  "deliver-participant-dm": ["sendDirectMessage"],
+  "deliver-monitor-dm": ["sendDirectMessage"],
+  "deliver-tentative-room-order": ["sendMessage", "editMessage"],
+  "cleanup-checkin": ["deleteMessage"],
+  "cleanup-tentative-room-order": ["deleteMessage"],
+};
+
+const operationMatchesCheckinsOpenAction = (
+  actionIdentity: typeof CheckinsOpenDeliveryActionIdentity.Type,
+  key: DeliveryKey,
+  operation: BotDeliveryOperation,
+) => {
+  if (actionIdentity === "deliver-tentative-room-order")
+    return (
+      operation ===
+      (key.endsWith(":" + checkinsOpenSuffixDigests.finalize) ? "editMessage" : "sendMessage")
+    );
+  return checkinsOpenActionOperations[actionIdentity].includes(operation);
+};
 
 export class BotCapabilityStore extends Context.Service<
   BotCapabilityStore,
