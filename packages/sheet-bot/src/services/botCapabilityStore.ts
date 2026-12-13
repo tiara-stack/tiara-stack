@@ -1132,8 +1132,13 @@ export const makeBotCapabilityStore = Effect.gen(function* () {
       readonly prefix: string;
     }> = [];
     for (const workflowExecutionId of executionIds) {
-      for (const actionIdentity of checkinsOpenActions) {
+      for (const actionIdentity of CheckinsOpenDeliveryActionIdentity.literals) {
         const keyPrefix = checkinsOpenDeliveryKeyPrefix(workflowExecutionId, actionIdentity);
+        // Every action admits its base. Suffix discovery only adds variants.
+        addCandidate(workflowExecutionId, actionIdentity, keyPrefix);
+        const fixedSuffix = checkinsOpenFixedSuffixes[actionIdentity];
+        if (fixedSuffix !== undefined)
+          addCandidate(workflowExecutionId, actionIdentity, `${keyPrefix}:${fixedSuffix}`);
         if (actionIdentity === "deliver-participant-dm") {
           requests.push(
             { workflowExecutionId, actionIdentity, prefix: `${deliveryPrefix}${keyPrefix}:` },
@@ -1143,21 +1148,7 @@ export const makeBotCapabilityStore = Effect.gen(function* () {
               prefix: `${unresolvedDeliveryPrefix}${keyPrefix}:`,
             },
           );
-          continue;
         }
-        if (actionIdentity === "cleanup-checkin")
-          addCandidate(
-            workflowExecutionId,
-            actionIdentity,
-            `${keyPrefix}:${checkinsOpenSuffixDigests.monitor}`,
-          );
-        if (actionIdentity === "deliver-tentative-room-order")
-          addCandidate(
-            workflowExecutionId,
-            actionIdentity,
-            `${keyPrefix}:${checkinsOpenSuffixDigests.finalize}`,
-          );
-        addCandidate(workflowExecutionId, actionIdentity, keyPrefix);
       }
     }
     return requests;
@@ -1592,23 +1583,16 @@ const checkinsOpenWorkflowReceiptBindingMatches = (
   record?.workflowReceiptAuthorization?.bindingHash ===
     candidate.expectedWorkflowReceiptBindingSha256;
 
-const checkinsOpenActions: ReadonlyArray<typeof CheckinsOpenDeliveryActionIdentity.Type> = [
-  "deliver-checkin",
-  "finalize-checkin",
-  "deliver-primary",
-  "finalize-primary",
-  "deliver-participant-dm",
-  "deliver-monitor-dm",
-  "deliver-tentative-room-order",
-  "cleanup-checkin",
-  "cleanup-tentative-room-order",
-];
-
 // These are SHA-256 base64url digests of JSON ["suffix", value], matching checkins/keys.ts.
 const checkinsOpenSuffixDigests = {
   monitor: "4X2gqut1jFy4P5v44O2nV3IVHRenGOJ41zbWtw_eMr8",
   finalize: "zl03Qv-ZssyO9Tmgajqev7It3zsLfkHTGkwj7glODgs",
 } as const;
+
+const checkinsOpenFixedSuffixes: Partial<Record<CheckinsOpenDeliveryActionIdentity, string>> = {
+  "cleanup-checkin": checkinsOpenSuffixDigests.monitor,
+  "deliver-tentative-room-order": checkinsOpenSuffixDigests.finalize,
+};
 
 const isCheckinsOpenDeliveryKeyForAction = (
   workflowExecutionId: string,
@@ -1618,17 +1602,11 @@ const isCheckinsOpenDeliveryKeyForAction = (
   const prefix = checkinsOpenDeliveryKeyPrefix(workflowExecutionId, actionIdentity);
   if (actionIdentity === "deliver-participant-dm" && deliveryKey.startsWith(`${prefix}:`))
     return /^[A-Za-z0-9_-]{43}$/.test(deliveryKey.slice(prefix.length + 1));
-  if (
-    actionIdentity === "cleanup-checkin" &&
-    deliveryKey === `${prefix}:${checkinsOpenSuffixDigests.monitor}`
-  )
-    return true;
-  if (
-    actionIdentity === "deliver-tentative-room-order" &&
-    deliveryKey === `${prefix}:${checkinsOpenSuffixDigests.finalize}`
-  )
-    return true;
-  return deliveryKey === prefix;
+  const fixedSuffix = checkinsOpenFixedSuffixes[actionIdentity];
+  return (
+    deliveryKey === prefix ||
+    (fixedSuffix !== undefined && deliveryKey === `${prefix}:${fixedSuffix}`)
+  );
 };
 
 const checkinsOpenActionOperations: Readonly<

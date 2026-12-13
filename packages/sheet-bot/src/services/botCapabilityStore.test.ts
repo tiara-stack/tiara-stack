@@ -19,6 +19,7 @@ import {
   BotDependencyUnavailable,
   BotRequestRejected,
   DeliveryKey,
+  CheckinsOpenDeliveryActionIdentity,
   checkinsOpenDeliveryKeyPrefix,
   makeCheckinsOpenDeliveryKey,
   stableJson,
@@ -938,7 +939,16 @@ describe("BotCapabilityStore", () => {
           cursor: "0",
           returnedCount: 1,
         });
-        expect(result.items.length).toBeGreaterThan(unresolvedInspectionLimit);
+        const participantKeys = result.items
+          .filter((item) => item.actionIdentity === "deliver-participant-dm")
+          .map((item) => item.deliveryKey);
+        expect(participantKeys.sort()).toEqual(
+          [
+            keyPrefix,
+            ...firstPage.map((value) => keyPrefix + ":" + value),
+            keyPrefix + ":" + laterPageKey,
+          ].sort(),
+        );
       }).pipe(Effect.provide(Unstorage.memoryLayer)),
   );
 
@@ -1321,4 +1331,158 @@ it.effect("distinguishes two permitted primary operations on the same key", () =
       workflowReceiptMatches: true,
     });
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+const participantBase = makeCheckinsOpenDeliveryKey(executionId, "deliver-participant-dm");
+const participantQuery = { workflowExecutionIds: [executionId], requiredReceipts: [] };
+for (const mode of ["pending", "marker"] as const) {
+  it.effect(
+    `discovers a bare participant DM with only a ${mode} record and no required receipt`,
+    () =>
+      Effect.gen(function* () {
+        const storage = yield* Unstorage;
+        const store = yield* makeStore;
+        const key =
+          (mode === "pending" ? deliveryStoragePrefix : unresolvedDeliveryStoragePrefix) +
+          participantBase;
+        const record =
+          mode === "pending"
+            ? { state: "pending", operation: "sendDirectMessage", inputHash: "synthetic" }
+            : { deliveryKey: participantBase, operation: "sendDirectMessage" };
+        yield* Effect.promise(() => storage.setItem(key, record));
+        const result = yield* store.inspectCheckinsOpenCohort(participantQuery);
+        expect(result.enumerationComplete).toBe(true);
+        expect(result.items.filter((item) => item.deliveryKey === participantBase)).toMatchObject([
+          { outcome: "unresolved", actionIdentity: "deliver-participant-dm" },
+        ]);
+        expect(yield* store.inspectCheckinsOpenCohort(participantQuery)).toEqual(result);
+        expect(yield* Effect.promise(() => storage.getItem(key))).toEqual(record);
+      }).pipe(Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect(
+  "covers every base and fixed variant alongside participant descendants and preserves required digests",
+  () =>
+    Effect.gen(function* () {
+      const storage = yield* Unstorage;
+      const store = yield* makeStore;
+      const descendant = deliveryKey(participantBase + ":" + suffix("participant"));
+      const saved: DeliveryReceipt = {
+        deliveryKey: participantBase,
+        operation: "sendDirectMessage",
+        target: {
+          _tag: "DirectMessage",
+          recipient: { client, userId: "participant" },
+          message: { conversation, messageId: "direct" },
+        },
+      };
+      const bindingHash = "a".repeat(43);
+      const record = {
+        state: "completed",
+        operation: saved.operation,
+        inputHash: "synthetic",
+        receipt: saved,
+        workflowReceiptAuthorization: {
+          bindingHash,
+          authenticatedCaller: { kind: "service", serviceId: "local", oauthClientId: "client" },
+        },
+      };
+      yield* Effect.promise(() => storage.setItem(deliveryStoragePrefix + participantBase, record));
+      yield* Effect.promise(() =>
+        storage.setItem(unresolvedDeliveryStoragePrefix + descendant, {
+          deliveryKey: descendant,
+          operation: saved.operation,
+        }),
+      );
+      const result = yield* store.inspectCheckinsOpenCohort(participantQuery);
+      const bases = CheckinsOpenDeliveryActionIdentity.literals.map((action) =>
+        makeCheckinsOpenDeliveryKey(executionId, action),
+      );
+      const expected = [
+        ...bases,
+        descendant,
+        makeCheckinsOpenDeliveryKey(executionId, "cleanup-checkin") + ":" + suffix("monitor"),
+        makeCheckinsOpenDeliveryKey(executionId, "deliver-tentative-room-order") +
+          ":" +
+          suffix("finalize"),
+      ];
+      expect(result.enumerationComplete).toBe(true);
+      expect(result.items.map((item) => item.deliveryKey).sort()).toEqual(expected.sort());
+      expect(result.items.find((item) => item.deliveryKey === descendant)?.outcome).toBe(
+        "unresolved",
+      );
+      const query = {
+        ...participantQuery,
+        requiredReceipts: [
+          {
+            workflowExecutionId: executionId,
+            actionIdentity: "deliver-participant-dm",
+            deliveryKey: participantBase,
+            operation: saved.operation,
+            receiptSha256: "sha256:" + createHash("sha256").update(stableJson(saved)).digest("hex"),
+            workflowReceiptBindingSha256: bindingHash,
+          },
+        ],
+      } as const;
+      const inspect = Effect.map(store.inspectCheckinsOpenCohort(query), (r) =>
+        r.items.filter((item) => item.deliveryKey === participantBase),
+      );
+      expect(yield* inspect).toMatchObject([
+        { outcome: "confirmed", workflowReceiptMatches: true, workflowReceiptBindingMatches: true },
+      ]);
+      yield* Effect.promise(() =>
+        storage.setItem(unresolvedDeliveryStoragePrefix + participantBase, {
+          deliveryKey: participantBase,
+          operation: saved.operation,
+        }),
+      );
+      expect(yield* inspect).toMatchObject([
+        {
+          outcome: "unresolved",
+          workflowReceiptMatches: true,
+          workflowReceiptBindingMatches: true,
+        },
+      ]);
+      expect(
+        yield* Effect.promise(() => storage.getItem(deliveryStoragePrefix + participantBase)),
+      ).toEqual(record);
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect(
+  "counts the participant base at the exact candidate limit and marks one extra suffix incomplete",
+  () =>
+    Effect.gen(function* () {
+      const backing = yield* Unstorage;
+      const fixedCount = CheckinsOpenDeliveryActionIdentity.literals.length + 2;
+      const suffixCount = 5000 - fixedCount;
+      for (const extra of [0, 1]) {
+        const store = yield* makeStore.pipe(
+          Effect.provide(
+            Unstorage.layer({
+              ...backing,
+              scanKeys: async (prefix) => ({
+                cursor: "0",
+                keys: prefix.startsWith(deliveryStoragePrefix)
+                  ? Array.from(
+                      { length: suffixCount + extra },
+                      (_, i) => prefix + String(i).padStart(43, "0"),
+                    )
+                  : [],
+              }),
+            }),
+          ),
+        );
+        const result = yield* store.inspectCheckinsOpenCohort(participantQuery);
+        expect(result.enumerationComplete).toBe(extra === 0);
+        expect(result.items).toHaveLength(5000);
+        const keys = new Set(result.items.map((item) => item.deliveryKey));
+        expect(keys.size).toBe(5000);
+        expect(keys.has(participantBase)).toBe(true);
+        expect(
+          keys.has(deliveryKey(participantBase + ":" + String(suffixCount - 1).padStart(43, "0"))),
+        ).toBe(true);
+      }
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
