@@ -48,6 +48,7 @@ const conversation = {
 } as const;
 
 const deliveryKey = (value: string) => Schema.decodeUnknownSync(DeliveryKey)(value);
+const participantNamespace = "checkins.open:1:deliver-participant-dm:1";
 const deliveryStoragePrefix = "capabilities:deliveries:";
 const unresolvedDeliveryStoragePrefix = "capabilities:unresolved-deliveries:";
 
@@ -913,10 +914,13 @@ describe("BotCapabilityStore", () => {
             if (prefix.startsWith(deliveryStoragePrefix)) {
               result =
                 requestPage === 0
-                  ? { cursor: "next", keys: firstPage.map((suffix) => `${prefix}${suffix}`) }
+                  ? {
+                      cursor: "next",
+                      keys: firstPage.map((suffix) => `${prefix}:${executionId}:${suffix}`),
+                    }
                   : { cursor: "0", keys: [] };
             } else {
-              result = { cursor: "0", keys: [`${prefix}${laterPageKey}`] };
+              result = { cursor: "0", keys: [`${prefix}:${executionId}:${laterPageKey}`] };
             }
             pageCalls.push({ prefix, cursor, limit, returnedCount: result.keys.length });
             return result;
@@ -928,14 +932,14 @@ describe("BotCapabilityStore", () => {
         expect(result.enumerationComplete).toBe(true);
         expect(pageCalls).toHaveLength(3);
         expect(pageCalls[0]).toMatchObject({
-          prefix: `${deliveryStoragePrefix}${keyPrefix}:`,
+          prefix: deliveryStoragePrefix + participantNamespace,
           cursor: "0",
           limit: unresolvedInspectionLimit,
           returnedCount: unresolvedInspectionLimit + 1,
         });
         expect(pageCalls[1]).toMatchObject({ cursor: "next", returnedCount: 0 });
         expect(pageCalls[2]).toMatchObject({
-          prefix: `${unresolvedDeliveryStoragePrefix}${keyPrefix}:`,
+          prefix: unresolvedDeliveryStoragePrefix + participantNamespace,
           cursor: "0",
           returnedCount: 1,
         });
@@ -1467,7 +1471,7 @@ it.effect(
                 keys: prefix.startsWith(deliveryStoragePrefix)
                   ? Array.from(
                       { length: suffixCount + extra },
-                      (_, i) => prefix + String(i).padStart(43, "0"),
+                      (_, i) => prefix + ":" + executionId + ":" + String(i).padStart(43, "0"),
                     )
                   : [],
               }),
@@ -1483,6 +1487,137 @@ it.effect(
         expect(
           keys.has(deliveryKey(participantBase + ":" + String(suffixCount - 1).padStart(43, "0"))),
         ).toBe(true);
+      }
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+const cohortIds = Array.from(
+  { length: 250 },
+  (_, i) => "00000000-0000-4000-8000-" + String(i + 1).padStart(12, "0"),
+);
+
+it.effect("walks each sparse participant namespace once for 250 executions", () =>
+  Effect.gen(function* () {
+    const backing = yield* Unstorage;
+    const last = cohortIds[249]!;
+    const base = makeCheckinsOpenDeliveryKey(last, "deliver-participant-dm");
+    const late = deliveryKey(base + ":" + suffix("last"));
+    const marked = deliveryKey(base + ":" + suffix("marked"));
+    const unrelated = makeCheckinsOpenDeliveryKey(
+      "00000000-0000-4000-8000-000000999999",
+      "deliver-participant-dm",
+    );
+    yield* Effect.promise(() =>
+      backing.setItem(deliveryStoragePrefix + late, {
+        state: "pending",
+        operation: "sendDirectMessage",
+        inputHash: "local",
+      }),
+    );
+    yield* Effect.promise(() =>
+      backing.setItem(unresolvedDeliveryStoragePrefix + marked, {
+        deliveryKey: marked,
+        operation: "sendDirectMessage",
+      }),
+    );
+    const calls = new Map<string, number>();
+    let starts = 0;
+    let returnedKeys = 0;
+    const store = yield* makeStore.pipe(
+      Effect.provide(
+        Unstorage.layer({
+          ...backing,
+          scanKeys: async (prefix, cursor) => {
+            calls.set(prefix, (calls.get(prefix) ?? 0) + 1);
+            if (cursor === "0") starts++;
+            const page = Number(cursor);
+            if (page < 10) return { cursor: String(page + 1), keys: [] };
+            const namespace = prefix.startsWith(deliveryStoragePrefix)
+              ? deliveryStoragePrefix
+              : unresolvedDeliveryStoragePrefix;
+            const match = namespace === deliveryStoragePrefix ? late : marked;
+            const keys = [base, match, match, unrelated + ":" + suffix("outside")].map(
+              (k) => namespace + k,
+            );
+            const matches = keys.filter((k) => k.startsWith(prefix + ":"));
+            returnedKeys += matches.length;
+            return { cursor: "0", keys: matches };
+          },
+        }),
+      ),
+    );
+    const result = yield* store.inspectCheckinsOpenCohort({
+      workflowExecutionIds: cohortIds,
+      requiredReceipts: [],
+    });
+    expect(result.enumerationComplete).toBe(true);
+    expect(starts).toBe(2);
+    expect(returnedKeys).toBe(8);
+    expect(result.requestedExecutionCount).toBe(250);
+    expect(result.inspectedExecutionCount).toBe(250);
+    expect([...calls]).toEqual([
+      [deliveryStoragePrefix + participantNamespace, 11],
+      [unresolvedDeliveryStoragePrefix + participantNamespace, 11],
+    ]);
+    expect(
+      result.items
+        .filter((i) => i.outcome === "unresolved")
+        .map((i) => i.deliveryKey)
+        .sort(),
+    ).toEqual([late, marked].sort());
+    expect(result.items).toHaveLength(250 * 11 + 2);
+    expect(new Set(result.items.map((i) => i.workflowExecutionId))).toEqual(new Set(cohortIds));
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("counts only represented executions when required keys fill the candidate budget", () =>
+  Effect.gen(function* () {
+    const store = yield* makeStore;
+    const requiredReceipts = Array.from({ length: 5000 }, (_, i) => ({
+      ...required,
+      actionIdentity: "deliver-participant-dm" as const,
+      operation: "sendDirectMessage" as const,
+      deliveryKey: deliveryKey(participantBase + ":" + String(i).padStart(43, "0")),
+    }));
+    const result = yield* store.inspectCheckinsOpenCohort({
+      workflowExecutionIds: [executionId, cohortIds[0]!],
+      requiredReceipts,
+    });
+    expect(result.enumerationComplete).toBe(false);
+    expect(result.items).toHaveLength(5000);
+    expect(new Set(result.items.map((i) => i.workflowExecutionId))).toEqual(new Set([executionId]));
+    expect(result.requestedExecutionCount).toBe(2);
+    expect(result.inspectedExecutionCount).toBe(1);
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect(
+  "charges unrelated keys to the global scan budget without counting their executions",
+  () =>
+    Effect.gen(function* () {
+      const backing = yield* Unstorage;
+      const other = cohortIds[0]!;
+      for (const extra of [0, 1]) {
+        const store = yield* makeStore.pipe(
+          Effect.provide(
+            Unstorage.layer({
+              ...backing,
+              scanKeys: async (prefix) => ({
+                cursor: "0",
+                keys: prefix.startsWith(deliveryStoragePrefix)
+                  ? Array.from(
+                      { length: 4999 },
+                      (_, i) => prefix + ":" + other + ":" + String(i).padStart(43, "0"),
+                    )
+                  : Array.from({ length: 1 + extra }, () => prefix + ":" + executionId),
+              }),
+            }),
+          ),
+        );
+        const result = yield* store.inspectCheckinsOpenCohort(participantQuery);
+        expect(result.enumerationComplete).toBe(extra === 0);
+        expect(result.inspectedExecutionCount).toBe(1);
+        expect(result.items.every((item) => item.workflowExecutionId === executionId)).toBe(true);
       }
     }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );

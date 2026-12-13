@@ -28,6 +28,7 @@ import {
   CheckinsOpenCohortDeliveryOutcome,
   checkinsOpenDeliveryOutcomeFromInspection,
   checkinsOpenDeliveryKeyPrefix,
+  checkinsOpenDeliveryKeyScope,
   CheckinsOpenCohortInspectionRequest,
   stableJson as stableReceiptJson,
   WorkflowReceiptBindingSha256,
@@ -1126,11 +1127,6 @@ export const makeBotCapabilityStore = Effect.gen(function* () {
       rawDeliveryKey: string,
     ) => void,
   ) => {
-    const requests: Array<{
-      readonly workflowExecutionId: string;
-      readonly actionIdentity: typeof CheckinsOpenDeliveryActionIdentity.Type;
-      readonly prefix: string;
-    }> = [];
     for (const workflowExecutionId of executionIds) {
       for (const actionIdentity of CheckinsOpenDeliveryActionIdentity.literals) {
         const keyPrefix = checkinsOpenDeliveryKeyPrefix(workflowExecutionId, actionIdentity);
@@ -1139,19 +1135,24 @@ export const makeBotCapabilityStore = Effect.gen(function* () {
         const fixedSuffix = checkinsOpenFixedSuffixes[actionIdentity];
         if (fixedSuffix !== undefined)
           addCandidate(workflowExecutionId, actionIdentity, `${keyPrefix}:${fixedSuffix}`);
-        if (actionIdentity === "deliver-participant-dm") {
-          requests.push(
-            { workflowExecutionId, actionIdentity, prefix: `${deliveryPrefix}${keyPrefix}:` },
-            {
-              workflowExecutionId,
-              actionIdentity,
-              prefix: `${unresolvedDeliveryPrefix}${keyPrefix}:`,
-            },
-          );
-        }
       }
     }
-    return requests;
+    // The storage adapter appends the delimiter. Walk each versioned namespace
+    // once and filter execution IDs locally, even when most pages are empty.
+    const { contractIdentity, workflowDefinitionVersion, actionVersion } =
+      checkinsOpenDeliveryKeyScope;
+    const participantPrefix = [
+      contractIdentity,
+      workflowDefinitionVersion,
+      "deliver-participant-dm",
+      actionVersion,
+    ].join(":");
+    const requested = new Set(executionIds);
+    return [deliveryPrefix, unresolvedDeliveryPrefix].map((storagePrefix) => ({
+      prefix: storagePrefix + participantPrefix,
+      storagePrefix,
+      requested,
+    }));
   };
 
   const readCheckinsOpenScanPage = (
@@ -1189,19 +1190,24 @@ export const makeBotCapabilityStore = Effect.gen(function* () {
     if (page.keys.length > remainingGlobalKeyBudget) state.complete = false;
     const keys = page.keys.slice(0, remainingGlobalKeyBudget);
     state.scannedKeyCount += keys.length;
-    const storagePrefix = request.prefix.startsWith(deliveryPrefix)
-      ? deliveryPrefix
-      : unresolvedDeliveryPrefix;
+    const namespace = request.prefix + ":";
     for (const storageKey of keys) {
-      const rawDeliveryKey = storageKey.startsWith(request.prefix)
-        ? storageKey.slice(storagePrefix.length)
-        : "";
+      if (!storageKey.startsWith(namespace)) {
+        state.complete = false;
+        return;
+      }
+      const [executionId] = storageKey.slice(namespace.length).split(":", 1);
+      if (!executionId) {
+        state.complete = false;
+        return;
+      }
+      if (!request.requested.has(executionId)) continue;
       addCheckinsOpenCandidate(
         candidates,
         state,
-        request.workflowExecutionId,
-        request.actionIdentity,
-        rawDeliveryKey,
+        executionId,
+        "deliver-participant-dm",
+        storageKey.slice(request.storagePrefix.length),
       );
     }
   };
@@ -1420,7 +1426,7 @@ export const makeBotCapabilityStore = Effect.gen(function* () {
       const items = inspected.slice(0, checkinsOpenCandidateLimit);
       return {
         requestedExecutionCount: input.workflowExecutionIds.length,
-        inspectedExecutionCount: input.workflowExecutionIds.length,
+        inspectedExecutionCount: new Set(items.map((item) => item.workflowExecutionId)).size,
         requestedReceiptCount: input.requiredReceipts.length,
         inspectedRecordCount: items.length,
         enumerationComplete: collected.enumerationComplete && withinRecordLimit,
@@ -1496,9 +1502,9 @@ type CheckinsOpenInspectionCandidate = {
 };
 
 type CheckinsOpenPrefixRequest = {
-  readonly workflowExecutionId: string;
-  readonly actionIdentity: typeof CheckinsOpenDeliveryActionIdentity.Type;
   readonly prefix: string;
+  readonly storagePrefix: string;
+  readonly requested: ReadonlySet<string>;
 };
 
 type CheckinsOpenCandidateScanState = {
