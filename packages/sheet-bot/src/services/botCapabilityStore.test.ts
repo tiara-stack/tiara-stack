@@ -916,11 +916,11 @@ describe("BotCapabilityStore", () => {
                 requestPage === 0
                   ? {
                       cursor: "next",
-                      keys: firstPage.map((suffix) => `${prefix}:${executionId}:${suffix}`),
+                      keys: firstPage.map((suffix) => `${prefix}:${suffix}`),
                     }
                   : { cursor: "0", keys: [] };
             } else {
-              result = { cursor: "0", keys: [`${prefix}:${executionId}:${laterPageKey}`] };
+              result = { cursor: "0", keys: [`${prefix}:${laterPageKey}`] };
             }
             pageCalls.push({ prefix, cursor, limit, returnedCount: result.keys.length });
             return result;
@@ -932,14 +932,14 @@ describe("BotCapabilityStore", () => {
         expect(result.enumerationComplete).toBe(true);
         expect(pageCalls).toHaveLength(3);
         expect(pageCalls[0]).toMatchObject({
-          prefix: deliveryStoragePrefix + participantNamespace,
+          prefix: deliveryStoragePrefix + keyPrefix,
           cursor: "0",
           limit: unresolvedInspectionLimit,
           returnedCount: unresolvedInspectionLimit + 1,
         });
         expect(pageCalls[1]).toMatchObject({ cursor: "next", returnedCount: 0 });
         expect(pageCalls[2]).toMatchObject({
-          prefix: unresolvedDeliveryStoragePrefix + participantNamespace,
+          prefix: unresolvedDeliveryStoragePrefix + keyPrefix,
           cursor: "0",
           returnedCount: 1,
         });
@@ -1399,7 +1399,18 @@ it.effect(
           operation: saved.operation,
         }),
       );
+      const groupedIds = [executionId, cohortIds[0]!];
+      const grouped = yield* store.inspectCheckinsOpenCohort({
+        ...participantQuery,
+        workflowExecutionIds: groupedIds,
+      });
+      expect(grouped.enumerationComplete).toBe(true);
+      expect(grouped.inspectedExecutionCount).toBe(2);
       const result = yield* store.inspectCheckinsOpenCohort(participantQuery);
+      expect(result.inspectedExecutionCount).toBe(1);
+      expect(grouped.items.filter((item) => item.workflowExecutionId === executionId)).toEqual(
+        result.items,
+      );
       const bases = CheckinsOpenDeliveryActionIdentity.literals.map((action) =>
         makeCheckinsOpenDeliveryKey(executionId, action),
       );
@@ -1441,6 +1452,13 @@ it.effect(
           operation: saved.operation,
         }),
       );
+      const withMarker = yield* store.inspectCheckinsOpenCohort({
+        ...query,
+        workflowExecutionIds: groupedIds,
+      });
+      expect(withMarker.items.filter((item) => item.deliveryKey === participantBase)).toEqual(
+        yield* inspect,
+      );
       expect(yield* inspect).toMatchObject([
         {
           outcome: "unresolved",
@@ -1471,7 +1489,7 @@ it.effect(
                 keys: prefix.startsWith(deliveryStoragePrefix)
                   ? Array.from(
                       { length: suffixCount + extra },
-                      (_, i) => prefix + ":" + executionId + ":" + String(i).padStart(43, "0"),
+                      (_, i) => prefix + ":" + String(i).padStart(43, "0"),
                     )
                   : [],
               }),
@@ -1614,10 +1632,105 @@ it.effect(
             }),
           ),
         );
-        const result = yield* store.inspectCheckinsOpenCohort(participantQuery);
+        const result = yield* store.inspectCheckinsOpenCohort({
+          ...participantQuery,
+          workflowExecutionIds: [executionId, cohortIds[1]!],
+        });
         expect(result.enumerationComplete).toBe(extra === 0);
-        expect(result.inspectedExecutionCount).toBe(1);
-        expect(result.items.every((item) => item.workflowExecutionId === executionId)).toBe(true);
+        expect(result.inspectedExecutionCount).toBe(2);
+        expect(new Set(result.items.map((item) => item.workflowExecutionId))).toEqual(
+          new Set([executionId, cohortIds[1]!]),
+        );
       }
     }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect(
+  "repeats singleton inspection after 5000 unrelated participant deliveries without losing late evidence",
+  () =>
+    Effect.gen(function* () {
+      const backing = yield* Unstorage;
+      const other = makeCheckinsOpenDeliveryKey(cohortIds[0]!, "deliver-participant-dm");
+      const late = deliveryKey(participantBase + ":" + suffix("late"));
+      const marked = deliveryKey(participantBase + ":" + suffix("marker"));
+      const unrelated = Array.from(
+        { length: 5000 },
+        (_, i) => deliveryStoragePrefix + other + ":" + String(i).padStart(43, "0"),
+      );
+      const keys = [
+        ...unrelated,
+        deliveryStoragePrefix + late,
+        unresolvedDeliveryStoragePrefix + marked,
+      ];
+      yield* Effect.promise(() =>
+        backing.setItem(deliveryStoragePrefix + late, {
+          state: "pending",
+          operation: "sendDirectMessage",
+          inputHash: "local",
+        }),
+      );
+      yield* Effect.promise(() =>
+        backing.setItem(unresolvedDeliveryStoragePrefix + marked, {
+          deliveryKey: marked,
+          operation: "sendDirectMessage",
+        }),
+      );
+      const pages: string[] = [];
+      const store = yield* makeStore.pipe(
+        Effect.provide(
+          Unstorage.layer({
+            ...backing,
+            scanKeys: async (prefix, cursor, limit) => {
+              pages.push(prefix);
+              const matching = keys.filter((key) => key.startsWith(prefix + ":"));
+              const offset = Number(cursor);
+              const next = offset + limit;
+              return {
+                cursor: next < matching.length ? String(next) : "0",
+                keys: matching.slice(offset, next),
+              };
+            },
+          }),
+        ),
+      );
+      const first = yield* store.inspectCheckinsOpenCohort(participantQuery);
+      const repeat = yield* store.inspectCheckinsOpenCohort(participantQuery);
+      expect(repeat).toEqual(first);
+      expect(first.enumerationComplete).toBe(true);
+      expect(first.inspectedExecutionCount).toBe(1);
+      expect(
+        first.items
+          .filter((item) => item.outcome === "unresolved")
+          .map((item) => item.deliveryKey)
+          .sort(),
+      ).toEqual([late, marked].sort());
+      const expected = [
+        deliveryStoragePrefix + participantBase,
+        unresolvedDeliveryStoragePrefix + participantBase,
+      ];
+      expect(pages).toEqual([...expected, ...expected]);
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("rejects imprecise singleton scan segments and malformed requested suffixes", () =>
+  Effect.gen(function* () {
+    const backing = yield* Unstorage;
+    for (const tail of ["extra:" + suffix("neighbor"), ":short", ":" + suffix("one") + ":extra"]) {
+      const store = yield* makeStore.pipe(
+        Effect.provide(
+          Unstorage.layer({
+            ...backing,
+            scanKeys: async (prefix) => ({ cursor: "0", keys: [prefix + tail] }),
+          }),
+        ),
+      );
+      const result = yield* store.inspectCheckinsOpenCohort(participantQuery);
+      expect(result.enumerationComplete).toBe(false);
+      expect(
+        result.items
+          .filter((item) => item.actionIdentity === "deliver-participant-dm")
+          .map((item) => item.deliveryKey),
+      ).toEqual([participantBase]);
+    }
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );

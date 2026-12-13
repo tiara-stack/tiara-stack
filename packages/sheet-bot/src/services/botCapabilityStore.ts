@@ -1137,8 +1137,8 @@ export const makeBotCapabilityStore = Effect.gen(function* () {
           addCandidate(workflowExecutionId, actionIdentity, `${keyPrefix}:${fixedSuffix}`);
       }
     }
-    // The storage adapter appends the delimiter. Walk each versioned namespace
-    // once and filter execution IDs locally, even when most pages are empty.
+    // The adapter appends the delimiter. Narrow singleton scans before charging
+    // the raw key budget, but never multiply cursor walks for grouped queries.
     const { contractIdentity, workflowDefinitionVersion, actionVersion } =
       checkinsOpenDeliveryKeyScope;
     const participantPrefix = [
@@ -1147,9 +1147,15 @@ export const makeBotCapabilityStore = Effect.gen(function* () {
       "deliver-participant-dm",
       actionVersion,
     ].join(":");
+    const [firstExecution] = executionIds;
+    const scanPrefix =
+      executionIds.length === 1 && firstExecution !== undefined
+        ? checkinsOpenDeliveryKeyPrefix(firstExecution, "deliver-participant-dm")
+        : participantPrefix;
     const requested = new Set(executionIds);
     return [deliveryPrefix, unresolvedDeliveryPrefix].map((storagePrefix) => ({
-      prefix: storagePrefix + participantPrefix,
+      prefix: storagePrefix + scanPrefix,
+      executionPrefix: storagePrefix + participantPrefix + ":",
       storagePrefix,
       requested,
     }));
@@ -1196,7 +1202,7 @@ export const makeBotCapabilityStore = Effect.gen(function* () {
         state.complete = false;
         return;
       }
-      const [executionId] = storageKey.slice(namespace.length).split(":", 1);
+      const [executionId] = storageKey.slice(request.executionPrefix.length).split(":", 1);
       if (!executionId) {
         state.complete = false;
         return;
@@ -1504,6 +1510,7 @@ type CheckinsOpenInspectionCandidate = {
 type CheckinsOpenPrefixRequest = {
   readonly prefix: string;
   readonly storagePrefix: string;
+  readonly executionPrefix: string;
   readonly requested: ReadonlySet<string>;
 };
 
