@@ -1,0 +1,141 @@
+import { Effect, Schema } from "effect";
+import { SqlClient, type SqlError } from "effect/unstable/sql";
+import { ownedInertSmokeTargetId } from "sheet-workflow-contracts";
+
+const Identifier = Schema.NonEmptyString.check(Schema.isTrimmed());
+
+/** Evidence returned by an operator-controlled provider permission check. */
+const VerifiedDevelopmentTarget = Schema.Struct({
+  target: Identifier,
+  kind: Schema.Literals(["spreadsheet", "guild"]),
+  resourceId: Identifier,
+  credentialIdentity: Identifier,
+  permissionChecks: Schema.Struct({ read: Schema.Boolean, write: Schema.Boolean }),
+  verifiedAt: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+export type VerifiedDevelopmentTarget = typeof VerifiedDevelopmentTarget.Type;
+class DevelopmentTargetError extends Schema.TaggedErrorClass<DevelopmentTargetError>()(
+  "DevelopmentTargetError",
+  { reason: Schema.String },
+) {}
+interface DevelopmentTargetRegistry {
+  /** Registration is reserved for the provider verifier/operator boundary. */
+  readonly registerVerified: (
+    input: VerifiedDevelopmentTarget,
+  ) => Effect.Effect<void, DevelopmentTargetError | SqlError.SqlError>;
+  readonly findVerifiedTarget: (input: {
+    readonly kind: "spreadsheet" | "guild";
+    readonly resourceId: string;
+  }) => Effect.Effect<string, DevelopmentTargetError | SqlError.SqlError>;
+}
+
+const fail = (reason: string) => Effect.fail(new DevelopmentTargetError({ reason }));
+
+// A registry cannot validate an isolated supervisor lease. Refuse marked
+// stores on open and again in each transaction, including cached handles.
+const requireOrdinaryStore = (sql: SqlClient.SqlClient) =>
+  Effect.gen(function* () {
+    const marked =
+      yield* sql`SELECT 1 FROM sqlite_schema WHERE name='preview_isolated_domain' COLLATE NOCASE`;
+    if (marked.length) return yield* fail("isolated-trigger-store-unsupported");
+  });
+
+/** Internal verifier input only. Registration confers no work or reservation authority. */
+export const makeDevelopmentTargetRegistry = (approvedGoogleIdentity: string) =>
+  Effect.gen(function* () {
+    if (!Schema.is(Identifier)(approvedGoogleIdentity))
+      return yield* fail("invalid-development-google-account");
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        yield* requireOrdinaryStore(sql);
+        yield* sql`CREATE TABLE IF NOT EXISTS preview_verified_targets (
+          target TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('spreadsheet','guild')),
+          resource_id TEXT NOT NULL, credential_identity TEXT NOT NULL,
+          can_read INTEGER NOT NULL, can_write INTEGER NOT NULL, verified_at INTEGER NOT NULL
+        )`;
+        yield* sql`CREATE UNIQUE INDEX IF NOT EXISTS preview_verified_target_resource
+          ON preview_verified_targets(kind, resource_id)`;
+        yield* sql`CREATE TABLE IF NOT EXISTS preview_target_credential_identity (
+          singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL
+        )`;
+      }),
+    );
+    const requireSharedGoogleAccount = (target: VerifiedDevelopmentTarget) =>
+      Effect.gen(function* () {
+        if (target.kind !== "spreadsheet") return;
+        if (target.credentialIdentity !== approvedGoogleIdentity)
+          return yield* fail("development-google-account-must-be-shared");
+        const sharedAccount =
+          yield* sql`SELECT identity FROM preview_target_credential_identity WHERE singleton=1`;
+        if (sharedAccount.length > 0 && sharedAccount[0]?.identity !== target.credentialIdentity)
+          return yield* fail("development-google-account-must-be-shared");
+      });
+    const requireRegisteredTargetIdentity = (target: VerifiedDevelopmentTarget) =>
+      Effect.gen(function* () {
+        const existing =
+          yield* sql`SELECT target, kind, resource_id, credential_identity FROM preview_verified_targets
+            WHERE target=${target.target} OR (kind=${target.kind} AND resource_id=${target.resourceId})`;
+        if (existing.length === 0) return;
+        const row = existing[0];
+        if (
+          existing.length !== 1 ||
+          row === undefined ||
+          row.target !== target.target ||
+          row.kind !== target.kind ||
+          row.resource_id !== target.resourceId ||
+          row.credential_identity !== target.credentialIdentity
+        )
+          return yield* fail("development-target-identity-conflict");
+      });
+    const registry: DevelopmentTargetRegistry = {
+      registerVerified: (input) =>
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const target = yield* Schema.decodeUnknownEffect(VerifiedDevelopmentTarget)(input).pipe(
+              Effect.mapError(() => new DevelopmentTargetError({ reason: "invalid-target-proof" })),
+            );
+            yield* requireOrdinaryStore(sql);
+            if (
+              target.target === ownedInertSmokeTargetId ||
+              target.resourceId === ownedInertSmokeTargetId
+            )
+              return yield* fail("development-target-reserved-for-inert-smoke");
+            if (!target.permissionChecks.read || !target.permissionChecks.write)
+              return yield* fail("development-target-permission-unverified");
+            yield* requireSharedGoogleAccount(target);
+            yield* requireRegisteredTargetIdentity(target);
+            yield* sql`INSERT INTO preview_verified_targets (target, kind, resource_id, credential_identity, can_read, can_write, verified_at)
+          VALUES (${target.target}, ${target.kind}, ${target.resourceId}, ${target.credentialIdentity}, 1, 1, ${target.verifiedAt})
+          ON CONFLICT(target) DO UPDATE SET can_read=1, can_write=1, verified_at=excluded.verified_at`;
+            if (target.kind === "spreadsheet")
+              yield* sql`INSERT INTO preview_target_credential_identity (singleton, identity) VALUES (1, ${target.credentialIdentity}) ON CONFLICT(singleton) DO NOTHING`;
+          }),
+        ),
+      findVerifiedTarget: ({ kind, resourceId }) =>
+        sql.withTransaction(
+          Effect.gen(function* () {
+            yield* requireOrdinaryStore(sql);
+            const rows =
+              yield* sql`SELECT target FROM preview_verified_targets WHERE kind=${kind} AND resource_id=${resourceId}
+              AND can_read=1 AND can_write=1 AND length(trim(credential_identity))>0
+              AND resource_id<>${ownedInertSmokeTargetId}
+              AND (kind='guild' OR (kind='spreadsheet' AND credential_identity=${approvedGoogleIdentity}
+              AND credential_identity=(SELECT identity FROM preview_target_credential_identity WHERE singleton=1)))`;
+            if (rows.length !== 1)
+              return yield* fail("development-target-resource-not-uniquely-verified");
+            return yield* Schema.decodeUnknownEffect(Identifier)(rows[0]?.target).pipe(
+              Effect.mapError(
+                () => new DevelopmentTargetError({ reason: "development-target-resource-invalid" }),
+              ),
+              Effect.flatMap((target) =>
+                target === ownedInertSmokeTargetId
+                  ? fail("development-target-reserved-for-inert-smoke")
+                  : Effect.succeed(target),
+              ),
+            );
+          }),
+        ),
+    };
+    return registry;
+  });
