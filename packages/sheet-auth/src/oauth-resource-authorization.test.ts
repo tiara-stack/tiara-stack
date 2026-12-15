@@ -1,4 +1,5 @@
 import { Effect, Exit, Redacted } from "effect";
+import { TestClock } from "effect/testing";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import { describe, expect, it } from "@effect/vitest";
 import { afterEach, vi } from "vitest";
@@ -104,6 +105,63 @@ describe("makeOAuthResourceTokenAuthorizer", () => {
           },
         }),
       );
+    }),
+  );
+
+  it.live("keeps the discovery timeout active while reading the metadata body", () =>
+    Effect.gen(function* () {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        let aborted = false;
+        vi.stubGlobal("fetch", async (_url: string, { signal }: { signal: AbortSignal }) => ({
+          ok: true,
+          json: async () => {
+            await vi.advanceTimersByTimeAsync(5_000);
+            aborted = signal.aborted;
+            signal.throwIfAborted();
+            return { issuer: "https://auth.example.com" };
+          },
+        }));
+        yield* makeOAuthResourceTokenAuthorizer({
+          issuer: "http://sheet-auth-service",
+          audience: "sheet-zero",
+          requiredScopes: ["workflow.enqueue"],
+        });
+        expect(aborted).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    }),
+  );
+
+  it.effect("recovers browser workflow authorization after issuer discovery fails at startup", () =>
+    Effect.gen(function* () {
+      const issuer = "https://auth.example.com";
+      const fetch = vi
+        .fn(async () => Response.json({ issuer }))
+        .mockRejectedValueOnce(new Error("connection refused"));
+      vi.stubGlobal("fetch", fetch);
+      verifyAccessToken.mockImplementation(
+        async (_token: string, options: { verifyOptions: { issuer: string } }) => {
+          if (options.verifyOptions.issuer !== issuer) throw new Error("invalid access token");
+          return { scope: "workflow.enqueue" };
+        },
+      );
+      const authorizer = yield* makeOAuthResourceTokenAuthorizer({
+        issuer: "http://sheet-auth-service",
+        audience: "sheet-zero",
+        requiredScopes: ["workflow.enqueue"],
+      });
+      const authorize = authorizer.requireAuthorizedBearerToken;
+      expect(Exit.isFailure(yield* Effect.exit(authorize("browser-token")))).toBe(true);
+      expect(Exit.isFailure(yield* Effect.exit(authorize("refreshed-token")))).toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      yield* TestClock.adjust("10 seconds");
+      yield* authorize("browser-token");
+      yield* TestClock.adjust("10 seconds");
+      yield* authorize("another-token");
+      expect(fetch).toHaveBeenCalledTimes(2);
     }),
   );
 

@@ -141,23 +141,22 @@ const getAuthorizationServerIssuer = (issuer: string) => {
     try: async () => {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 5_000);
-      let response: Response;
+      let metadata: unknown;
       try {
-        response = await fetch(`${issuerBaseUrl}/.well-known/oauth-authorization-server`, {
+        const response = await fetch(`${issuerBaseUrl}/.well-known/oauth-authorization-server`, {
           headers: {
             Accept: "application/json",
           },
           signal: controller.signal,
         });
+        if (!response.ok) {
+          throw new Error(`Authorization server metadata request failed with ${response.status}`);
+        }
+        metadata = await response.json();
       } finally {
         clearTimeout(timeout);
       }
 
-      if (!response.ok) {
-        throw new Error(`Authorization server metadata request failed with ${response.status}`);
-      }
-
-      const metadata: unknown = await response.json();
       if (
         typeof metadata !== "object" ||
         metadata === null ||
@@ -178,7 +177,6 @@ const getAuthorizationServerIssuer = (issuer: string) => {
         issuer,
       }),
     ),
-    Effect.orElseSucceed(() => issuerBaseUrl),
   );
 };
 
@@ -244,7 +242,19 @@ export const makeOAuthResourceTokenAuthorizer = <E = Unauthorized>(
       return Effect.void;
     };
     const verifier = oauthProviderResourceClient().getActions().verifyAccessToken;
-    const authorizationServerIssuer = yield* getAuthorizationServerIssuer(issuer);
+    // A rolling deployment can briefly leave discovery unavailable. Keep the
+    // configured fallback only until discovery can be retried on a token miss.
+    const issuerCache = yield* Cache.makeWith(getAuthorizationServerIssuer, {
+      capacity: 1,
+      timeToLive: Exit.match({
+        onFailure: () => Duration.seconds(5),
+        onSuccess: () => Duration.infinity,
+      }),
+    });
+    const resolveIssuer = Cache.get(issuerCache, issuer).pipe(
+      Effect.orElseSucceed(() => issuer.replace(/\/$/, "")),
+    );
+    yield* resolveIssuer;
 
     const toCachedVerifiedToken = (
       payload: JWTPayload,
@@ -281,35 +291,37 @@ export const makeOAuthResourceTokenAuthorizer = <E = Unauthorized>(
         };
       });
 
-    const tokenCache = yield* Cache.makeWith(
-      (token: string) =>
-        Effect.tryPromise({
-          try: () => {
-            const resourceMetadataMappings = oauthResourceMetadataMappings(issuer, audience);
-            return verifier(token, {
-              jwksUrl,
-              verifyOptions: {
-                audience,
-                issuer: authorizationServerIssuer,
-              },
-              ...(resourceMetadataMappings === undefined ? {} : { resourceMetadataMappings }),
-              scopes: [...requiredScopes],
-            });
-          },
-          catch: (cause) => new OAuthResourceAuthorizationError({ message: String(cause), cause }),
-        }).pipe(
-          Effect.tapError((cause) =>
-            Effect.logWarning("Failed to verify OAuth resource token", {
+    const verifyToken = (token: string, authorizationServerIssuer: string) =>
+      Effect.tryPromise({
+        try: () => {
+          const resourceMetadataMappings = oauthResourceMetadataMappings(issuer, audience);
+          return verifier(token, {
+            jwksUrl,
+            verifyOptions: {
               audience,
-              cause,
-              requiredScopes,
-            }),
-          ),
-          Effect.mapError((cause) =>
-            makeUnauthorized({ message: "Invalid OAuth resource token", cause }),
-          ),
-          Effect.flatMap(toCachedVerifiedToken),
+              issuer: authorizationServerIssuer,
+            },
+            ...(resourceMetadataMappings === undefined ? {} : { resourceMetadataMappings }),
+            scopes: [...requiredScopes],
+          });
+        },
+        catch: (cause) => new OAuthResourceAuthorizationError({ message: String(cause), cause }),
+      }).pipe(
+        Effect.tapError((cause) =>
+          Effect.logWarning("Failed to verify OAuth resource token", {
+            audience,
+            cause,
+            requiredScopes,
+          }),
         ),
+        Effect.mapError((cause) =>
+          makeUnauthorized({ message: "Invalid OAuth resource token", cause }),
+        ),
+        Effect.flatMap(toCachedVerifiedToken),
+      );
+
+    const tokenCache = yield* Cache.makeWith(
+      (token: string) => Effect.flatMap(resolveIssuer, (resolved) => verifyToken(token, resolved)),
       {
         capacity: cacheCapacity,
         timeToLive: Exit.match({
