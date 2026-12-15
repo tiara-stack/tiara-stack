@@ -1,3 +1,4 @@
+import { PGlite } from "@electric-sql/pglite";
 import {
   createBuilder,
   createSchema,
@@ -176,6 +177,7 @@ const authoritativeRunRow = (runId = input.runId) => ({
   definition_matches: true,
   payload_matches: true,
   max_attempts_matches: true,
+  schedule_matches: true,
 });
 
 const promiseEffect = <A>(tryPromise: () => Promise<A>) =>
@@ -723,6 +725,10 @@ describe("Zero workflow component", () => {
         statements.push({ sql, args });
         return Promise.resolve([{ run_exists: true, inserted: true }]);
       });
+      const cancellationPayload = {
+        reason: "operator request",
+        acceptedAtEpochMs: 1_767_225_600_000,
+      };
       const eventId = Schema.decodeUnknownSync(WorkflowEventId)(
         "workflow:example/execution:execution-1/deferred:effect-zero%2Fworkflow%2Fevent",
       );
@@ -732,7 +738,7 @@ describe("Zero workflow component", () => {
           commandId: "cancel:invocation-1",
           runId: "invocation-1",
           kind: "cancel",
-          payload: { reason: "operator request" },
+          payload: cancellationPayload,
           availableAt,
         }),
       );
@@ -746,7 +752,7 @@ describe("Zero workflow component", () => {
         }),
       );
 
-      expect(statements[0]?.args[2]).toBe('{"reason":"operator request"}');
+      expect(statements[0]?.args[2]).toBe(JSON.stringify(cancellationPayload));
       expect(statements[0]?.args[3]).toBe(availableAtIso);
       expect(statements[0]?.sql).toContain("status NOT IN ('succeeded', 'failed', 'cancelled')");
       expect(statements[1]?.args[2]).toBe(`{"eventId":"${eventId}","value":{"approved":true}}`);
@@ -858,3 +864,118 @@ describe("Zero workflow component", () => {
     }),
   );
 });
+
+it.live(
+  "fences Zero server cancellation on the visible locked run and replays exact admission",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const db = yield* Effect.acquireRelease(
+          Effect.promise(() => PGlite.create("memory://")),
+          (db) => Effect.promise(() => db.close()),
+        );
+        const exec = (s: string) => Effect.promise(() => db.exec(s));
+        yield* exec(`
+ CREATE TABLE sheet_db_workflow_run(run_id text PRIMARY KEY,visibility_key text,status text,created_at timestamptz);
+ CREATE TABLE sheet_db_workflow_command(command_id text PRIMARY KEY,run_id text,kind text,payload jsonb,status text,attempts int,available_at timestamptz,lease_owner text,lease_token int,lease_until timestamptz,delivered_at timestamptz,last_error jsonb,created_at timestamptz,updated_at timestamptz);
+ CREATE TABLE wall(t timestamptz); INSERT INTO wall VALUES(now()-interval '1 hour');
+ CREATE FUNCTION public.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE AS 'SELECT t FROM public.wall';
+ SET search_path TO public, pg_catalog;
+ INSERT INTO sheet_db_workflow_run SELECT 'r','account:account-1','pending',t-interval '10 minutes' FROM wall;`);
+        const tx = makeServerTx(async (q, args) => (await db.query(q, [...args])).rows);
+        const request = { commandId: "c", runId: "r", kind: "cancel" as const, payload: null };
+        const send = (
+          command: Parameters<typeof component.enqueueWorkflowCommandInZeroTransaction>[2],
+          ctx = context,
+        ) =>
+          promiseEffect(() => component.enqueueWorkflowCommandInZeroTransaction(tx, ctx, command));
+        yield* exec("UPDATE sheet_db_workflow_run SET status='succeeded'");
+        expect(Exit.isFailure(yield* Effect.exit(send(request)))).toBe(true);
+        yield* exec("UPDATE sheet_db_workflow_run SET status='pending'");
+        expect(
+          Exit.isFailure(yield* Effect.exit(send(request, { ...context, visibilityKey: "other" }))),
+        ).toBe(true);
+        yield* send(request);
+        yield* send({ ...request, commandId: "scheduled", availableAt });
+        const read = () =>
+          db.query<{ available_at: Date }>(
+            "SELECT * FROM sheet_db_workflow_command ORDER BY command_id",
+          );
+        const before = yield* Effect.promise(read);
+        yield* exec("UPDATE wall SET t=t+interval '1 microsecond'");
+        expect(Exit.isFailure(yield* Effect.exit(send({ ...request, commandId: "late" })))).toBe(
+          true,
+        );
+        yield* send(request);
+        expect(
+          Exit.isFailure(yield* Effect.exit(send({ ...request, payload: { changed: true } }))),
+        ).toBe(true);
+        expect(
+          Exit.isFailure(yield* Effect.exit(send(request, { ...context, visibilityKey: "other" }))),
+        ).toBe(true);
+        expect((yield* Effect.promise(read)).rows).toEqual(before.rows);
+        expect(before.rows[1]?.available_at).toEqual(new Date(availableAt));
+        expect(
+          (yield* Effect.promise(() =>
+            db.query(
+              "SELECT created_at=updated_at AND created_at=available_at AND created_at=t-interval '1 microsecond' AS exact FROM sheet_db_workflow_command CROSS JOIN wall WHERE command_id='c'",
+            ),
+          )).rows,
+        ).toEqual([{ exact: true }]);
+        yield* send({ ...request, kind: "resume", commandId: "resume" });
+      }),
+    ),
+  15000,
+);
+
+it.live(
+  "preserves the original schedule on Zero server enqueue replay",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const db = yield* Effect.acquireRelease(
+          Effect.promise(() => PGlite.create("memory://")),
+          (db) => Effect.promise(() => db.close()),
+        );
+        yield* Effect.promise(() =>
+          db.exec(`
+ CREATE TABLE sheet_db_workflow_run(run_id text PRIMARY KEY,workflow_name text,definition_version text,execution_id text,idempotency_key text,visibility_key text,principal jsonb,input jsonb,status text,result jsonb,error jsonb,max_attempts int,run_after timestamptz,started_at timestamptz,completed_at timestamptz,created_at timestamptz,updated_at timestamptz, UNIQUE(workflow_name,idempotency_key));
+ CREATE TABLE sheet_db_workflow_command(command_id text PRIMARY KEY,run_id text,kind text,payload jsonb,status text,attempts int,available_at timestamptz,lease_owner text,lease_token int,lease_until timestamptz,delivered_at timestamptz,last_error jsonb,created_at timestamptz,updated_at timestamptz);`),
+        );
+        const tx = makeServerTx(async (q, args) => (await db.query(q, [...args])).rows);
+        const send = (request: WorkflowEnqueueRequest, ctx = context) =>
+          promiseEffect(() =>
+            component.mutateWithWorkflow(tx, ctx, request, () => Promise.resolve()),
+          );
+        yield* send(input);
+        const snapshot = () =>
+          Effect.promise(() =>
+            db.query(
+              "SELECT r.run_after, c.available_at, to_jsonb(r) AS run,to_jsonb(c) AS command FROM sheet_db_workflow_run r CROSS JOIN sheet_db_workflow_command c",
+            ),
+          );
+        const before = yield* snapshot();
+        expect(before.rows).toMatchObject([
+          { run_after: new Date(runAfterIso), available_at: new Date(runAfterIso) },
+        ]);
+        expect(before.rows).toHaveLength(1);
+        yield* send(input);
+        yield* send({ ...input, runAfter: undefined });
+        expect(Exit.isFailure(yield* Effect.exit(send({ ...input, runAfter: 0 })))).toBe(true);
+        expect(
+          Exit.isFailure(yield* Effect.exit(send(input, { ...context, visibilityKey: "other" }))),
+        ).toBe(true);
+        expect((yield* snapshot()).rows).toEqual(before.rows);
+        const returned = makeServerTx(() =>
+          Promise.resolve([{ ...authoritativeRunRow(), schedule_matches: false }]),
+        );
+        const mismatch = yield* Effect.exit(
+          promiseEffect(() =>
+            component.mutateWithWorkflow(returned, context, input, () => Promise.resolve()),
+          ),
+        );
+        expectFailureMessage(mismatch, "different parameters");
+      }),
+    ),
+  15000,
+);

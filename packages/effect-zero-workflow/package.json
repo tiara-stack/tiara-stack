@@ -69,7 +69,9 @@
     "typhoon-zero": "workspace:*"
   },
   "devDependencies": {
+    "@effect/sql-pg": "catalog:",
     "@effect/vitest": "catalog:",
+    "@electric-sql/pglite": "^0.5.4",
     "@types/node": "catalog:",
     "tooling-config": "workspace:*",
     "vite": "catalog:",

@@ -18,6 +18,10 @@ import {
   validateInvocationReuse,
   workflowContractExecutionPayload,
 } from "../contract-server";
+import {
+  acceptedChildCompletionDrainMillis,
+  acceptedChildSafeFinalizationMillis,
+} from "../contract";
 import { WorkflowInvocationUnauthorized } from "../contract-transport";
 import {
   WorkflowRunNotAccessibleError,
@@ -75,6 +79,7 @@ const AuthoritativeRunResult = Schema.Struct({
   definition_matches: Schema.Boolean,
   payload_matches: Schema.Boolean,
   max_attempts_matches: Schema.Boolean,
+  schedule_matches: Schema.Boolean,
 });
 
 const CommandInsertResult = Schema.Struct({
@@ -136,6 +141,7 @@ const validateExistingRun = (
   if (
     !existingRun.definition_matches ||
     !existingRun.payload_matches ||
+    !existingRun.schedule_matches ||
     !existingRun.max_attempts_matches
   ) {
     return Effect.fail(
@@ -192,6 +198,49 @@ const validateExistingCommand = (
   return Effect.void;
 };
 
+/** @internal Shared by the Zero producer and its PostgreSQL contention fixture. */
+export const workflowCommandInsertSql = (
+  tables: ReturnType<typeof workflowTableNames>,
+  cancel: boolean,
+) => {
+  const { run: runTable, command: commandTable } = tables;
+  // The volatile projection depends on the locked row. A waiter cannot
+  // carry an earlier time through the lock or refresh it during insert.
+  const target = cancel
+    ? `locked_run AS MATERIALIZED (
+          SELECT run_id,created_at,status FROM ${runTable}
+          WHERE run_id=$6 AND visibility_key=$7 FOR UPDATE
+        ), target_run AS MATERIALIZED (
+          SELECT run_id, created_at, status, clock_timestamp() AS admitted_at FROM locked_run
+        )`
+    : `target_run AS (
+          SELECT run_id FROM ${runTable}
+          WHERE run_id = $6 AND visibility_key = $7
+            AND status NOT IN ('succeeded', 'failed', 'cancelled')
+        )`;
+  const timestamp = cancel ? "admitted_at" : "$5";
+  const availability = cancel ? "COALESCE($4::timestamptz, admitted_at)" : "$4";
+  const eligible = cancel
+    ? `WHERE status NOT IN ('succeeded', 'failed', 'cancelled')
+          AND admitted_at <= created_at + ($5::bigint * INTERVAL '1 millisecond')`
+    : "";
+  return `WITH ${target}, inserted AS (
+          INSERT INTO ${commandTable} (
+            command_id, run_id, kind, payload, status, attempts, available_at,
+            lease_owner, lease_token, lease_until, delivered_at, last_error,
+            created_at, updated_at
+          )
+          SELECT $1, run_id, $2, $3::jsonb, 'pending', 0, ${availability},
+            NULL, 0, NULL, NULL, NULL, ${timestamp}, ${timestamp}
+          FROM target_run ${eligible}
+          ON CONFLICT (command_id) DO NOTHING
+          RETURNING command_id
+        )
+        SELECT
+          EXISTS (SELECT 1 FROM target_run) AS run_exists,
+          EXISTS (SELECT 1 FROM inserted) AS inserted`;
+};
+
 export const makeWorkflowZeroTransaction = (options: { readonly tablePrefix: string }) => {
   const tablePrefix = Schema.decodeUnknownSync(workflowTablePrefixSchema)(options.tablePrefix);
   const tables = workflowTableNames(tablePrefix);
@@ -228,10 +277,12 @@ export const makeWorkflowZeroTransaction = (options: { readonly tablePrefix: str
         ON CONFLICT (workflow_name, idempotency_key)
         DO UPDATE SET updated_at = ${runTable}.updated_at
         WHERE ${runTable}.visibility_key = EXCLUDED.visibility_key
+          AND (NOT $11::boolean OR ${runTable}.run_after = EXCLUDED.run_after)
         RETURNING run_id,
           visibility_key,
           definition_version = $3 AS definition_matches,
           input = $7::jsonb AS payload_matches,
+          (NOT $11::boolean OR run_after = $9) AS schedule_matches,
           max_attempts = $8 AS max_attempts_matches`,
                 [
                   input.runId,
@@ -244,6 +295,7 @@ export const makeWorkflowZeroTransaction = (options: { readonly tablePrefix: str
                   input.maxAttempts ?? defaultWorkflowMaxAttempts,
                   encoded.runAfter,
                   encoded.now,
+                  input.runAfter !== undefined,
                 ],
               ),
             catch: (error) =>
@@ -489,40 +541,21 @@ export const makeWorkflowZeroTransaction = (options: { readonly tablePrefix: str
           now: encodeTimestamp(now),
           payload: encodeJson(input.payload),
         });
+        const cancel = input.kind === "cancel";
         const rows = Array.from(
           yield* Effect.tryPromise({
             try: () =>
-              tx.dbTransaction.query(
-                `WITH target_run AS (
-          SELECT run_id
-          FROM ${runTable}
-          WHERE run_id = $6 AND visibility_key = $7
-            AND status NOT IN ('succeeded', 'failed', 'cancelled')
-        ), inserted AS (
-          INSERT INTO ${commandTable} (
-            command_id, run_id, kind, payload, status, attempts, available_at,
-            lease_owner, lease_token, lease_until, delivered_at, last_error,
-            created_at, updated_at
-          )
-          SELECT $1, run_id, $2, $3::jsonb, 'pending', 0, $4,
-            NULL, 0, NULL, NULL, NULL, $5, $5
-          FROM target_run
-          ON CONFLICT (command_id) DO NOTHING
-          RETURNING command_id
-        )
-        SELECT
-          EXISTS (SELECT 1 FROM target_run) AS run_exists,
-          EXISTS (SELECT 1 FROM inserted) AS inserted`,
-                [
-                  input.commandId,
-                  input.kind,
-                  encoded.payload,
-                  encoded.availableAt,
-                  encoded.now,
-                  input.runId,
-                  context.visibilityKey,
-                ],
-              ),
+              tx.dbTransaction.query(workflowCommandInsertSql(tables, cancel), [
+                input.commandId,
+                input.kind,
+                encoded.payload,
+                cancel && input.availableAt === undefined ? null : encoded.availableAt,
+                cancel
+                  ? acceptedChildCompletionDrainMillis + acceptedChildSafeFinalizationMillis
+                  : encoded.now,
+                input.runId,
+                context.visibilityKey,
+              ]),
             catch: (error) => error,
           }),
         );

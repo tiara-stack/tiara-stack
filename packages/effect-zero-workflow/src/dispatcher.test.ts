@@ -1,25 +1,33 @@
-import { Cause, Duration, Effect, Exit, Layer, Ref, Schema } from "effect";
-import { describe, expect, layer } from "@effect/vitest";
+import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Ref, Schema } from "effect";
+import { describe, expect, it, layer } from "@effect/vitest";
+import { TestClock } from "effect/testing";
 import {
   dispatchWorkflowCommandBatch,
   WorkflowCommandExecutor,
   type WorkflowCommandExecutorService,
 } from "./dispatcher";
-import { WorkflowStore, type WorkflowCommand, type WorkflowStoreService } from "./store";
+import {
+  WorkflowCancellationDeadlineExpired,
+  WorkflowStartAcceptanceUncertain,
+  WorkflowStore,
+  type WorkflowCommand,
+  type WorkflowStoreService,
+} from "./store";
 
-const command = (attempts = 1): WorkflowCommand => ({
-  commandId: "start:run-1",
+const command = (attempts = 1, kind: "start" | "cancel" = "start"): WorkflowCommand => ({
+  commandId: `${kind}:run-1`,
   runId: "run-1",
   workflowName: "example.v1",
   executionId: "execution-1",
   definitionVersion: "1",
-  kind: "start",
-  payload: { input: "value" },
+  kind,
+  payload: kind === "cancel" ? { acceptedAtEpochMs: 1_767_225_600_000 } : { input: "value" },
   status: "delivering",
   attempts,
   maxAttempts: 10,
   leaseOwner: "worker-1",
   leaseToken: 1,
+  ...(kind === "cancel" ? { acceptedAtEpochMs: 1_767_225_600_000 } : {}),
 });
 
 type Events = ReadonlyArray<string>;
@@ -30,6 +38,9 @@ const makeTestLayer = (
   execute: WorkflowCommandExecutorService["execute"],
   attempts = 1,
   failCommandSettles = true,
+  commandKind: "start" | "cancel" = "start",
+  claimedCommand?: WorkflowCommand,
+  failCommandOverride?: WorkflowStoreService["failCommand"],
 ) =>
   WorkflowStore.testLayer(
     Effect.gen(function* () {
@@ -44,8 +55,17 @@ const makeTestLayer = (
         failure,
         enqueue: () => Effect.die("unused"),
         enqueueCommand: () => Effect.die("unused"),
-        claim: () => append("claim").pipe(Effect.as([command(attempts)])),
+        claim: () =>
+          append("claim").pipe(Effect.as([claimedCommand ?? command(attempts, commandKind)])),
         getRun: () => Effect.die("unused"),
+        getRunForEnqueueReplay: () => Effect.die("unused"),
+        getRunForReconciliation: () => Effect.die("unused"),
+        getRunForCurrentCancellationAcknowledgement: () => Effect.die("unused"),
+        hasCancellationRequest: () => Effect.succeed(false),
+        beginClaimedStart: () => Effect.succeed(true),
+        suppressUnclaimedStart: () => Effect.succeed(false),
+        suppressClaimedStart: () => Effect.succeed(false),
+        markAcceptedStart: () => Effect.succeed(false),
         listRuns: () => Effect.die("unused"),
         getRunForOwner: () => Effect.die("unused"),
         listRunsForOwner: () => Effect.die("unused"),
@@ -54,12 +74,16 @@ const makeTestLayer = (
           append(`retry:${Schema.decodeUnknownSync(WorkflowFailure)(error).message}`).pipe(
             Effect.as(true),
           ),
-        failCommand: (_, error) =>
-          Ref.set(failure, error).pipe(
-            Effect.andThen(append(`failed:${failCommandSettles}`)),
-            Effect.as(failCommandSettles),
-          ),
+        failCommand:
+          failCommandOverride ??
+          ((_, error) =>
+            Ref.set(failure, error).pipe(
+              Effect.andThen(append(`failed:${failCommandSettles}`)),
+              Effect.as(failCommandSettles),
+            )),
         markRun: (_, status) => append(`run:${status}`),
+        markRunFromReconciliation: (_, status) => append(`run:${status}`).pipe(Effect.as(true)),
+        markRunBeforeDeadline: () => Effect.succeed(false),
       };
       return service;
     }),
@@ -88,6 +112,19 @@ const failure = Effect.gen(function* () {
 });
 
 describe("workflow command dispatcher", () => {
+  layer(makeTestLayer(() => Effect.fail(new WorkflowStartAcceptanceUncertain({ runId: "run-1" }))))(
+    "uncertain start acceptance",
+    (it) => {
+      it.effect("leaves the leased command and run fenced without retry or terminal status", () =>
+        Effect.gen(function* () {
+          expect(yield* dispatchWorkflowCommandBatch()).toBe(1);
+          expect(yield* events).toEqual(["claim"]);
+          expect(yield* failure).toBeUndefined();
+        }),
+      );
+    },
+  );
+
   layer(makeTestLayer(() => Effect.void))("successful delivery", (it) => {
     it.effect("marks commands delivered", () =>
       Effect.gen(function* () {
@@ -165,6 +202,60 @@ describe("workflow command dispatcher", () => {
     },
   );
 
+  it.effect("routes exhausted event and resume failures through the durable store fence", () =>
+    Effect.gen(function* () {
+      for (const kind of ["event", "resume"] as const) {
+        const commandForKind: WorkflowCommand = {
+          ...command(1),
+          commandId: `${kind}:run-1`,
+          kind,
+          payload: null,
+        };
+        const layerForKind = makeTestLayer(
+          () => Effect.fail(new Error(`${kind} failed`)),
+          1,
+          true,
+          "start",
+          commandForKind,
+        );
+        const observed = yield* Effect.gen(function* () {
+          expect(yield* dispatchWorkflowCommandBatch({ maxAttempts: 1 })).toBe(1);
+          return { events: yield* events, failure: yield* failure };
+        }).pipe(Effect.provide(layerForKind));
+        expect(observed.events).toEqual(["claim", "failed:true"]);
+        expect(observed.failure).toEqual({ message: `${kind} failed` });
+      }
+    }),
+  );
+
+  layer(makeTestLayer(() => Effect.fail(new Error("termination not proved")), 3, true, "cancel"))(
+    "exhausted cancellation",
+    (it) => {
+      it.effect("fails only the cancel command after its retry limit", () =>
+        Effect.gen(function* () {
+          expect(yield* dispatchWorkflowCommandBatch({ maxAttempts: 3 })).toBe(1);
+          expect(yield* events).toEqual(["claim", "failed:true"]);
+        }),
+      );
+    },
+  );
+
+  layer(
+    makeTestLayer(
+      () => Effect.fail(new WorkflowCancellationDeadlineExpired({ runId: "run-1" })),
+      1,
+      true,
+      "cancel",
+    ),
+  )("expired cancellation deadline", (it) => {
+    it.effect("fails the cancellation command without scheduling another attempt", () =>
+      Effect.gen(function* () {
+        expect(yield* dispatchWorkflowCommandBatch({ maxAttempts: 10 })).toBe(1);
+        expect(yield* events).toEqual(["claim", "failed:true"]);
+      }),
+    );
+  });
+
   layer(makeTestLayer(() => Effect.failCause(Cause.fail("permanent")), 3))(
     "throwing permanent failure materializer",
     (it) => {
@@ -196,4 +287,122 @@ describe("workflow command dispatcher", () => {
       );
     },
   );
+
+  it.effect("does not retry or write a post-deadline cancellation failure", () =>
+    Effect.gen(function* () {
+      const now = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+      const acceptedAt = now - Duration.toMillis(Duration.minutes(11));
+      const expiredCancel: WorkflowCommand = {
+        ...command(1, "cancel"),
+        payload: { acceptedAtEpochMs: acceptedAt },
+        acceptedAtEpochMs: acceptedAt,
+      };
+      const testLayer = makeTestLayer(
+        () => Effect.fail(new Error("read-only acknowledgement failed")),
+        1,
+        true,
+        "cancel",
+        expiredCancel,
+      );
+      const observed = yield* Effect.gen(function* () {
+        expect(yield* dispatchWorkflowCommandBatch({ maxAttempts: 10 })).toBe(1);
+        return yield* events;
+      }).pipe(Effect.provide(testLayer));
+
+      expect(observed).toEqual(["claim"]);
+    }),
+  );
+
+  it.effect(
+    "keeps malformed cancellation payloads inside their immutable accepted-at deadline",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+        const acceptedAt = now - Duration.toMillis(Duration.minutes(11));
+        const malformedCancel: WorkflowCommand = {
+          ...command(1, "cancel"),
+          payload: { malformed: true },
+          acceptedAtEpochMs: acceptedAt,
+        };
+        const observed = yield* Effect.gen(function* () {
+          expect(
+            yield* dispatchWorkflowCommandBatch({
+              maxAttempts: 10,
+              retryDelay: () => Duration.zero,
+            }),
+          ).toBe(1);
+          return yield* events;
+        }).pipe(
+          Effect.provide(
+            makeTestLayer(
+              () => Effect.fail(new Error("malformed cancellation cannot be acknowledged")),
+              1,
+              true,
+              "cancel",
+              malformedCancel,
+            ),
+          ),
+        );
+
+        expect(observed).toEqual(["claim"]);
+      }),
+  );
+
+  it.effect("bounds cancellation command failure persistence by the remaining deadline", () =>
+    Effect.gen(function* () {
+      const now = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+      const acceptedAt = now - Duration.toMillis(Duration.minutes(9));
+      const cancel: WorkflowCommand = {
+        ...command(3, "cancel"),
+        payload: { acceptedAtEpochMs: acceptedAt },
+        acceptedAtEpochMs: acceptedAt,
+      };
+      const persistenceStarted = yield* Deferred.make<void>();
+      const releasePersistence = yield* Deferred.make<void>();
+      let persistenceCompleted = false;
+      const testLayer = makeTestLayer(
+        () => Effect.fail(new Error("permanent cancellation failure")),
+        3,
+        true,
+        "cancel",
+        cancel,
+        () =>
+          Deferred.succeed(persistenceStarted, undefined).pipe(
+            Effect.andThen(Effect.uninterruptible(Deferred.await(releasePersistence))),
+            Effect.tap(() => Effect.sync(() => void (persistenceCompleted = true))),
+            Effect.as(true),
+          ),
+      );
+      const fiber = yield* Effect.forkChild(
+        Effect.gen(function* () {
+          yield* dispatchWorkflowCommandBatch({ maxAttempts: 3 });
+          return yield* events;
+        }).pipe(Effect.provide(testLayer)),
+      );
+
+      yield* Deferred.await(persistenceStarted);
+      yield* TestClock.adjust(Duration.minutes(1));
+      yield* Effect.yieldNow;
+      const completedBeforeUnblock = fiber.pollUnsafe() !== undefined;
+      yield* Deferred.succeed(releasePersistence, undefined);
+      const observed = yield* Fiber.join(fiber);
+
+      expect(completedBeforeUnblock).toBe(true);
+      expect(persistenceCompleted).toBe(false);
+      expect(observed).toEqual(["claim"]);
+    }),
+  );
 });
+
+it.effect("does not forgive arbitrary failures just because the claim clock is ahead", () =>
+  Effect.gen(function* () {
+    const claimed = { ...command(1, "cancel"), acceptedAtEpochMs: 100, maxAttempts: 1 };
+    const observed = yield* dispatchWorkflowCommandBatch({ maxAttempts: 1 }).pipe(
+      Effect.andThen(events),
+      Effect.provide(
+        makeTestLayer(() => Effect.fail(new Error("invalid command")), 1, true, "cancel", claimed),
+      ),
+    );
+    expect(observed).toEqual(["claim", "failed:true"]);
+  }),
+);

@@ -56,6 +56,7 @@ describe("Sheet workflow Zero component installation", () => {
                   definition_matches: true,
                   payload_matches: true,
                   max_attempts_matches: true,
+                  schedule_matches: true,
                 },
               ]
             : [],
@@ -89,6 +90,7 @@ describe("Sheet workflow Zero component installation", () => {
                   definition_matches: true,
                   payload_matches: true,
                   max_attempts_matches: true,
+                  schedule_matches: true,
                 },
               ]
             : [],

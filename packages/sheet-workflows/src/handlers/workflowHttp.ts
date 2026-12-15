@@ -95,8 +95,13 @@ const materializedRun = (run: WorkflowRunObservation) => ({
   updatedAt: run.updatedAt,
 });
 
+type WorkflowInvocationStoreBackend = Pick<
+  typeof WorkflowStore.Service,
+  "enqueue" | "getRunForOwner" | "listRunsForOwner"
+>;
+
 export const makeWorkflowInvocationStore = (
-  store: typeof WorkflowStore.Service,
+  store: WorkflowInvocationStoreBackend,
 ): WorkflowInvocationStore<
   SheetWorkflowZeroContext["principal"],
   ReadOnlyWorkflowAuthorization,

@@ -1,20 +1,45 @@
-import { Cause, Context, Effect, Layer, Match, Option, Predicate, Ref, Schema } from "effect";
+import {
+  Cause,
+  Context,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Match,
+  Option,
+  Predicate,
+  Ref,
+  Schema,
+} from "effect";
 import { ClusterError } from "effect/unstable/cluster";
 import { Workflow, WorkflowEngine } from "effect/unstable/workflow";
 import { WorkflowCommandExecutor } from "./dispatcher";
+import {
+  runEffectBeforeDeadline,
+  workflowReconciliationObservationBudgetMillis,
+  type DeadlineResult,
+} from "./internal/deadline";
 import {
   parseWorkflowEventId,
   WorkflowEventCommandPayload,
   type AnyWorkflowEvent,
   type WorkflowEventId,
 } from "./event";
+import { acceptedChildFinalizationDeadline } from "./contract";
 import {
   WorkflowStore,
+  WorkflowCancellationDeadlineExpired,
+  WorkflowClockBehindAcceptance,
+  WorkflowStartAcceptanceUncertain,
+  isTerminalWorkflowRunStatus,
   type WorkflowCommand,
   type WorkflowJson,
   type WorkflowRun,
   type WorkflowRunCursor,
+  type WorkflowReconciliationSnapshot,
   type WorkflowStoreService,
+  workflowRunCursorFrom,
 } from "./store";
 
 type WorkflowPayloadSchema = Workflow.AnyStructSchema & {
@@ -65,6 +90,10 @@ export type WorkflowRuntimeOptions = {
 };
 
 export interface WorkflowRuntimeService {
+  readonly registeredDefinitions?: ReadonlyArray<{
+    readonly name: string;
+    readonly version: string;
+  }>;
   readonly workflow: (name: string) => Effect.Effect<RunnableWorkflow, Error>;
   readonly event: (eventId: WorkflowEventId) => Effect.Effect<AnyWorkflowEvent, Error>;
   readonly version: (workflow: WorkflowDefinition) => string;
@@ -107,7 +136,12 @@ export const makeWorkflowRuntime = (options: WorkflowRuntimeOptions): WorkflowRu
     }
     eventsByName.set(event.name, event);
   }
+  const version = options.definitionVersion ?? (() => "1");
   return {
+    registeredDefinitions: options.workflows.map((workflow) => ({
+      name: workflow.name,
+      version: version(workflow),
+    })),
     workflow: (name) =>
       Option.fromNullishOr(workflowsByName.get(name)).pipe(
         Option.match({
@@ -127,7 +161,7 @@ export const makeWorkflowRuntime = (options: WorkflowRuntimeOptions): WorkflowRu
           ),
         ),
       ),
-    version: options.definitionVersion ?? (() => "1"),
+    version,
     materializeFailure:
       options.materializeFailure ?? ((_, cause) => ({ message: Cause.pretty(cause) })),
   };
@@ -180,6 +214,137 @@ const withWorkflowEngine =
   <A, E>(effect: Effect.Effect<A, E, WorkflowEngine.WorkflowEngine>) =>
     effect.pipe(Effect.provideService(WorkflowEngine.WorkflowEngine, engine));
 
+type ReconciliationPollWorkerResult<A, E> =
+  | { readonly _tag: "NotStarted" }
+  | { readonly _tag: "Started"; readonly exit: Exit.Exit<A, E> };
+
+type ReconciliationPollObservation<A, E> =
+  | DeadlineResult<A, E>
+  | { readonly _tag: "AlreadyRunning" };
+
+const activeReconciliationPolls = new WeakMap<object, Map<string, symbol>>();
+
+const claimReconciliationPoll = (engine: object, executionId: string) => {
+  let polls = activeReconciliationPolls.get(engine);
+  if (polls === undefined) {
+    polls = new Map();
+    activeReconciliationPolls.set(engine, polls);
+  }
+  if (polls.has(executionId)) return undefined;
+
+  const token = Symbol(executionId);
+  polls.set(executionId, token);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const current = activeReconciliationPolls.get(engine);
+    if (current?.get(executionId) !== token) return;
+    current.delete(executionId);
+    if (current.size === 0) activeReconciliationPolls.delete(engine);
+  };
+};
+
+const interruptReconciliationPollWithoutWaiting = (
+  fiber: Fiber.Fiber<ReconciliationPollWorkerResult<unknown, unknown>, never>,
+) => Effect.forkDetach(Fiber.interrupt(fiber)).pipe(Effect.asVoid);
+
+const observeReconciliationPollBeforeDeadline = <A, E>(
+  fiber: Fiber.Fiber<ReconciliationPollWorkerResult<A, E>, never>,
+  deadline: number,
+): Effect.Effect<DeadlineResult<A, E>> =>
+  Effect.gen(function* () {
+    const observation = yield* Effect.exit(runEffectBeforeDeadline(Fiber.join(fiber), deadline));
+    if (Exit.isFailure(observation)) {
+      yield* interruptReconciliationPollWithoutWaiting(fiber);
+      return yield* Effect.failCause(observation.cause);
+    }
+    if (observation.value._tag === "TimedOut") {
+      yield* interruptReconciliationPollWithoutWaiting(fiber);
+      return observation.value;
+    }
+    if (Exit.isFailure(observation.value.exit))
+      return yield* Effect.failCause(observation.value.exit.cause);
+    const result = observation.value.exit.value;
+    if (result._tag === "NotStarted") return { _tag: "TimedOut", deadline };
+    return {
+      _tag: "Completed",
+      exit: result.exit,
+      completedAt: observation.value.completedAt,
+    };
+  });
+
+const runReconciliationPollBeforeDeadline = <A, E, R>(
+  engine: WorkflowEngine.WorkflowEngine["Service"],
+  executionId: string,
+  operation: Effect.Effect<A, E, R>,
+  deadline: number,
+): Effect.Effect<ReconciliationPollObservation<A, E>, never, R> =>
+  Effect.gen(function* () {
+    const now = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+    if (!Number.isFinite(deadline) || now >= deadline)
+      return { _tag: "TimedOut", deadline } as const;
+
+    const release = yield* Effect.sync(() => claimReconciliationPoll(engine, executionId));
+    if (release === undefined) return { _tag: "AlreadyRunning" } as const;
+    let workerSpawned = false;
+    return yield* Effect.gen(function* () {
+      const worker = Effect.gen(function* () {
+        const startedAt = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+        if (!Number.isFinite(deadline) || startedAt >= deadline)
+          return { _tag: "NotStarted" } as const;
+        return { _tag: "Started", exit: yield* Effect.exit(operation) } as const;
+      }).pipe(Effect.ensuring(Effect.sync(release)));
+      const spawned = yield* Effect.exit(Effect.forkDetach(worker));
+      if (Exit.isFailure(spawned)) {
+        release();
+        return yield* Effect.failCause(spawned.cause);
+      }
+      workerSpawned = true;
+      return yield* observeReconciliationPollBeforeDeadline(spawned.value, deadline);
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (!workerSpawned) release();
+        }),
+      ),
+    );
+  });
+
+const preserveUncertainStartAcceptance = (cause: Cause.Cause<unknown>, runId: string) =>
+  Cause.hasInterruptsOnly(cause)
+    ? Effect.failCause(cause)
+    : Effect.fail(new WorkflowStartAcceptanceUncertain({ runId }));
+
+const requireClaimedStartCanExecute = (command: WorkflowCommand, store: WorkflowStoreService) =>
+  Effect.gen(function* () {
+    const started = yield* Effect.exit(store.beginClaimedStart(command));
+    if (Exit.isSuccess(started) && started.value) return true;
+    if (Exit.isFailure(started))
+      return yield* preserveUncertainStartAcceptance(started.cause, command.runId);
+    if (command.attempts !== 1)
+      return yield* Effect.fail(new WorkflowStartAcceptanceUncertain({ runId: command.runId }));
+
+    const suppressed = yield* Effect.exit(store.suppressClaimedStart(command));
+    if (Exit.isSuccess(suppressed) && suppressed.value) return false;
+    if (Exit.isFailure(suppressed))
+      return yield* preserveUncertainStartAcceptance(suppressed.cause, command.runId);
+    return yield* Effect.fail(new WorkflowStartAcceptanceUncertain({ runId: command.runId }));
+  });
+
+const persistAcceptedWorkflowStart = (
+  command: WorkflowCommand,
+  store: WorkflowStoreService,
+  onRefused: Effect.Effect<void>,
+) =>
+  Effect.gen(function* () {
+    const marked = yield* Effect.exit(store.markAcceptedStart(command, onRefused));
+    if (Exit.isFailure(marked))
+      return yield* preserveUncertainStartAcceptance(marked.cause, command.runId);
+    if (!marked.value)
+      return yield* Effect.fail(new WorkflowStartAcceptanceUncertain({ runId: command.runId }));
+  });
+
 const executeStartCommand = (
   command: WorkflowCommand,
   workflow: RunnableWorkflow,
@@ -187,19 +352,350 @@ const executeStartCommand = (
   store: WorkflowStoreService,
 ) =>
   Effect.gen(function* () {
+    const canExecute = yield* requireClaimedStartCanExecute(command, store);
+    if (!canExecute) return;
     const payload = yield* Schema.decodeUnknownEffect(workflow.payloadSchema)(command.payload);
     const executionId = yield* withWorkflowEngine(engine)(
       workflow.execute(payload, { discard: true }),
     );
     if (executionId !== command.executionId) {
-      yield* withWorkflowEngine(engine)(workflow.interrupt(executionId));
-      return yield* Effect.fail(
-        new Error(
-          `Workflow execution id mismatch for ${command.workflowName}: expected ${command.executionId}, received ${executionId}`,
-        ),
-      );
+      // A returned ID may identify someone else's existing execution.
+      // Neither an interrupt nor another start is safe on a mismatch.
+      return yield* Effect.fail(new WorkflowStartAcceptanceUncertain({ runId: command.runId }));
     }
-    yield* store.markRun(command.runId, "running");
+    yield* persistAcceptedWorkflowStart(
+      command,
+      store,
+      Effect.suspend(() => withWorkflowEngine(engine)(workflow.interrupt(executionId))),
+    );
+  });
+
+const requestWorkflowInterruptBeforeDeadline = (
+  workflow: RunnableWorkflow,
+  command: Pick<WorkflowCommand, "executionId" | "runId">,
+  engine: WorkflowEngine.WorkflowEngine["Service"],
+  deadline: number,
+): Effect.Effect<void, unknown> =>
+  Effect.gen(function* () {
+    const interrupt = yield* runEffectBeforeDeadline(
+      withWorkflowEngine(engine)(workflow.interrupt(command.executionId)),
+      deadline,
+    );
+    if (interrupt._tag === "TimedOut")
+      return yield* Effect.fail(new WorkflowCancellationDeadlineExpired({ runId: command.runId }));
+    if (Exit.isFailure(interrupt.exit) && Cause.hasInterruptsOnly(interrupt.exit.cause))
+      return yield* Effect.interrupt;
+  });
+
+const pollWorkflowTerminationBeforeDeadline = (
+  workflow: RunnableWorkflow,
+  command: Pick<WorkflowCommand, "executionId" | "runId">,
+  engine: WorkflowEngine.WorkflowEngine["Service"],
+  deadline: number,
+): Effect.Effect<Option.Option<Workflow.Complete<unknown, unknown>>, unknown> =>
+  Effect.gen(function* () {
+    const observed = yield* runEffectBeforeDeadline(
+      withWorkflowEngine(engine)(workflow.poll(command.executionId)),
+      deadline,
+    );
+    if (observed._tag === "TimedOut")
+      return yield* Effect.fail(new WorkflowCancellationDeadlineExpired({ runId: command.runId }));
+    if (Exit.isFailure(observed.exit)) return yield* Effect.failCause(observed.exit.cause);
+    const result = observed.exit.value;
+    if (Option.isSome(result) && result.value._tag === "Complete") return Option.some(result.value);
+    return Option.none();
+  });
+
+const awaitWorkflowTerminationProof = (
+  workflow: RunnableWorkflow,
+  command: Pick<WorkflowCommand, "executionId" | "runId">,
+  engine: WorkflowEngine.WorkflowEngine["Service"],
+  deadline: number,
+): Effect.Effect<Workflow.Complete<unknown, unknown>, unknown> =>
+  Effect.gen(function* () {
+    while (true) {
+      yield* requestWorkflowInterruptBeforeDeadline(workflow, command, engine, deadline);
+      const proof = yield* pollWorkflowTerminationBeforeDeadline(
+        workflow,
+        command,
+        engine,
+        deadline,
+      );
+      if (Option.isSome(proof)) return proof.value;
+      const now = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+      if (now >= deadline)
+        return yield* Effect.fail(
+          new WorkflowCancellationDeadlineExpired({ runId: command.runId }),
+        );
+      yield* Effect.sleep(Duration.millis(Math.min(1_000, deadline - now)));
+    }
+  });
+
+const acceptedAtForCancellation = (command: WorkflowCommand) =>
+  Predicate.isNotUndefined(command.acceptedAtEpochMs)
+    ? Effect.succeed(command.acceptedAtEpochMs)
+    : Effect.fail(new Error("Cancellation command is missing its claimed acceptance time"));
+
+const lateTerminalReadbackBudgetMillis = Duration.millis(
+  workflowReconciliationObservationBudgetMillis,
+);
+
+const cancellationRunMatchesAcceptedChild = (
+  run: WorkflowRun | undefined,
+  command: WorkflowCommand,
+  acceptedAt: number,
+): run is WorkflowRun =>
+  run !== undefined &&
+  run.runId === command.runId &&
+  run.workflowName === command.workflowName &&
+  run.definitionVersion === command.definitionVersion &&
+  run.executionId === command.executionId &&
+  run.createdAt?.getTime() === acceptedAt;
+
+const terminalRunWasUpdatedInsideDeadline = (run: WorkflowRun, deadline: number) =>
+  isTerminalWorkflowRunStatus(run.status) && run.updatedAt.getTime() <= deadline;
+
+const cancellationReadTimeoutError = (
+  command: WorkflowCommand,
+  startedAt: number,
+  deadline: number,
+) =>
+  startedAt >= deadline
+    ? new WorkflowCancellationDeadlineExpired({ runId: command.runId })
+    : new Error("Accepted child identity could not be confirmed");
+
+const cancellationReadDeadline = (startedAt: number, deadline: number) =>
+  startedAt >= deadline
+    ? startedAt + Duration.toMillis(lateTerminalReadbackBudgetMillis)
+    : deadline;
+
+const failCancellationRead = (
+  command: WorkflowCommand,
+  startedAt: number,
+  deadline: number,
+  cause: Cause.Cause<unknown>,
+) => {
+  if (Cause.hasInterrupts(cause)) return Effect.failCause(cause);
+  if (startedAt >= deadline) {
+    return Effect.fail(new WorkflowCancellationDeadlineExpired({ runId: command.runId }));
+  }
+  return Effect.failCause(cause);
+};
+
+const cancellationRunFromRead = <Error>(
+  result: DeadlineResult<WorkflowRun | undefined, Error>,
+  command: WorkflowCommand,
+  startedAt: number,
+  deadline: number,
+) => {
+  if (result._tag === "TimedOut") {
+    return Effect.fail(cancellationReadTimeoutError(command, startedAt, deadline));
+  }
+  if (Exit.isFailure(result.exit)) {
+    return failCancellationRead(command, startedAt, deadline, result.exit.cause);
+  }
+  return Effect.succeed(result.exit.value);
+};
+
+const cancellationIdentityError = (command: WorkflowCommand, startedAt: number, deadline: number) =>
+  startedAt >= deadline
+    ? new WorkflowCancellationDeadlineExpired({ runId: command.runId })
+    : new Error("Cancellation command no longer matches its accepted child");
+
+const acceptedChildCancellationDeadline = (command: WorkflowCommand) =>
+  Effect.gen(function* () {
+    const acceptedAt = yield* acceptedAtForCancellation(command);
+    if (
+      !Number.isSafeInteger(acceptedAt) ||
+      !Number.isFinite(new Date(acceptedChildFinalizationDeadline(acceptedAt)).getTime())
+    ) {
+      return yield* Effect.fail(new Error("Cancellation command has an invalid acceptance time"));
+    }
+    const now = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+    if (acceptedAt > now) {
+      return yield* Effect.fail(new WorkflowClockBehindAcceptance({ acceptedAt }));
+    }
+    return {
+      acceptedAt,
+      deadline: acceptedChildFinalizationDeadline(acceptedAt),
+    };
+  });
+
+const resolveCancellationOperation = <Value, Error>(
+  result: DeadlineResult<Value, Error>,
+  runId: string,
+): Effect.Effect<Value, Error | WorkflowCancellationDeadlineExpired> => {
+  if (result._tag === "TimedOut") {
+    return Effect.fail(new WorkflowCancellationDeadlineExpired({ runId }));
+  }
+  if (Exit.isFailure(result.exit)) return Effect.failCause(result.exit.cause);
+  return Effect.succeed(result.exit.value);
+};
+
+const operationBeforeCancellationDeadline = <Value, Error, Requirements>(
+  operation: Effect.Effect<Value, Error, Requirements>,
+  deadline: number,
+  runId: string,
+): Effect.Effect<Value, Error | WorkflowCancellationDeadlineExpired, Requirements> =>
+  runEffectBeforeDeadline(operation, deadline).pipe(
+    Effect.flatMap((result) => resolveCancellationOperation(result, runId)),
+  );
+
+const readAcceptedChildForCancellation = (
+  command: WorkflowCommand,
+  store: WorkflowStoreService,
+  acceptedAt: number,
+  deadline: number,
+) =>
+  Effect.gen(function* () {
+    const startedAt = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+    const readAcceptedChild =
+      startedAt >= deadline
+        ? store.getRunForCurrentCancellationAcknowledgement(command)
+        : store.getRun(command.runId);
+    const readResult = yield* runEffectBeforeDeadline(
+      readAcceptedChild,
+      cancellationReadDeadline(startedAt, deadline),
+    );
+    const run = yield* cancellationRunFromRead(readResult, command, startedAt, deadline);
+    if (!cancellationRunMatchesAcceptedChild(run, command, acceptedAt)) {
+      return yield* Effect.fail(cancellationIdentityError(command, startedAt, deadline));
+    }
+    if (startedAt >= deadline && !terminalRunWasUpdatedInsideDeadline(run, deadline))
+      return yield* Effect.fail(new WorkflowCancellationDeadlineExpired({ runId: command.runId }));
+    return run;
+  });
+
+const persistTerminationProof = (
+  command: WorkflowCommand,
+  workflow: RunnableWorkflow,
+  store: WorkflowStoreService,
+  runtime: WorkflowRuntimeService,
+  proof: Workflow.Complete<unknown, unknown>,
+  acceptedAt: number,
+  deadline: number,
+) => {
+  const persistOrReadExactTerminal = (
+    status: WorkflowRun["status"],
+    details?: Parameters<WorkflowStoreService["markRun"]>[2],
+  ) =>
+    operationBeforeCancellationDeadline(
+      store.markRunBeforeDeadline(command, status, deadline, details),
+      deadline,
+      command.runId,
+    ).pipe(
+      Effect.flatMap((persisted) => {
+        if (persisted) return Effect.void;
+        return operationBeforeCancellationDeadline(
+          store.getRun(command.runId),
+          deadline,
+          command.runId,
+        ).pipe(
+          Effect.flatMap((observed) =>
+            observed !== undefined &&
+            cancellationRunMatchesAcceptedChild(observed, command, acceptedAt) &&
+            isTerminalWorkflowRunStatus(observed.status) &&
+            terminalRunWasUpdatedInsideDeadline(observed, deadline)
+              ? Effect.void
+              : Effect.fail(new WorkflowCancellationDeadlineExpired({ runId: command.runId })),
+          ),
+        );
+      }),
+    );
+
+  return Match.valueTags(proof.exit, {
+    Success: ({ value }) =>
+      persistOrReadExactTerminal("succeeded", { result: jsonOrDescription(value) }),
+    Failure: ({ cause }) =>
+      Cause.hasInterruptsOnly(cause)
+        ? persistOrReadExactTerminal("cancelled")
+        : Effect.sync(() => runtime.materializeFailure(workflow, cause)).pipe(
+            Effect.catchCause((materializationCause) =>
+              Effect.logError("Failed to materialize cancelled workflow failure").pipe(
+                Effect.annotateLogs({
+                  cause: Cause.pretty(materializationCause),
+                  executionId: command.executionId,
+                  runId: command.runId,
+                  workflowName: command.workflowName,
+                }),
+                Effect.as({ message: Cause.pretty(cause) }),
+              ),
+            ),
+            Effect.flatMap((error) => persistOrReadExactTerminal("failed", { error })),
+          ),
+  });
+};
+
+const cancelAndPersistAfterProof = (
+  command: WorkflowCommand,
+  workflow: RunnableWorkflow,
+  engine: WorkflowEngine.WorkflowEngine["Service"],
+  store: WorkflowStoreService,
+  runtime: WorkflowRuntimeService,
+  acceptedAt: number,
+  deadline: number,
+) =>
+  Effect.gen(function* () {
+    const proof = yield* awaitWorkflowTerminationProof(workflow, command, engine, deadline);
+    return yield* persistTerminationProof(
+      command,
+      workflow,
+      store,
+      runtime,
+      proof,
+      acceptedAt,
+      deadline,
+    );
+  });
+
+const executeCancelCommand = (
+  command: WorkflowCommand,
+  workflow: RunnableWorkflow,
+  engine: WorkflowEngine.WorkflowEngine["Service"],
+  store: WorkflowStoreService,
+  runtime: WorkflowRuntimeService,
+) =>
+  Effect.gen(function* () {
+    const { acceptedAt, deadline } = yield* acceptedChildCancellationDeadline(command);
+    const run = yield* readAcceptedChildForCancellation(command, store, acceptedAt, deadline);
+    if (isTerminalWorkflowRunStatus(run.status)) return;
+    const now = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+    if (now >= deadline)
+      return yield* Effect.fail(new WorkflowCancellationDeadlineExpired({ runId: command.runId }));
+    const startSuppressed = yield* operationBeforeCancellationDeadline(
+      store.suppressUnclaimedStart({
+        command,
+        runId: command.runId,
+        workflowName: command.workflowName,
+        definitionVersion: command.definitionVersion,
+        executionId: command.executionId,
+        acceptedAtEpochMs: acceptedAt,
+        deadlineEpochMs: deadline,
+      }),
+      deadline,
+      command.runId,
+    );
+    if (startSuppressed) return;
+    const afterSuppressionAt = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+    if (afterSuppressionAt >= deadline)
+      return yield* Effect.fail(new WorkflowCancellationDeadlineExpired({ runId: command.runId }));
+    const currentRun = yield* operationBeforeCancellationDeadline(
+      store.getRun(command.runId),
+      deadline,
+      command.runId,
+    );
+    if (!cancellationRunMatchesAcceptedChild(currentRun, command, acceptedAt))
+      return yield* Effect.fail(cancellationIdentityError(command, afterSuppressionAt, deadline));
+    if (isTerminalWorkflowRunStatus(currentRun.status)) return;
+    return yield* cancelAndPersistAfterProof(
+      command,
+      workflow,
+      engine,
+      store,
+      runtime,
+      acceptedAt,
+      deadline,
+    );
   });
 
 const executeWorkflowCommand = (
@@ -220,11 +716,7 @@ const executeWorkflowCommand = (
     }
     return yield* Match.value(command.kind).pipe(
       Match.when("start", () => executeStartCommand(command, workflow, engine, store)),
-      Match.when("cancel", () =>
-        withWorkflowEngine(engine)(workflow.interrupt(command.executionId)).pipe(
-          Effect.andThen(store.markRun(command.runId, "cancelled")),
-        ),
-      ),
+      Match.when("cancel", () => executeCancelCommand(command, workflow, engine, store, runtime)),
       Match.when("resume", () =>
         withWorkflowEngine(engine)(workflow.resume(command.executionId)).pipe(
           Effect.andThen(store.markRun(command.runId, "running")),
@@ -264,6 +756,19 @@ export const workflowRuntimeCommandExecutorLayer = Layer.effect(
     return {
       execute: (command: WorkflowCommand) =>
         executeWorkflowCommand(command, runtime, engine, store),
+      recoverLateStart: Effect.suspend(
+        () =>
+          store.recoverLateStart?.(
+            (name, version, id) =>
+              Effect.gen(function* () {
+                const workflow = yield* runtime.workflow(name);
+                if (runtime.version(workflow) !== version)
+                  return yield* Effect.fail(new Error("Late admission definition changed"));
+                yield* withWorkflowEngine(engine)(workflow.interrupt(id));
+              }),
+            runtime.registeredDefinitions ?? [],
+          ) ?? Effect.void,
+      ),
     };
   }),
 );
@@ -288,32 +793,43 @@ const hasMalformedMessageDefect = (cause: Cause.Cause<unknown>) =>
   );
 
 const markRunFailedAfterPermanentReconciliationError = (
-  run: WorkflowRun,
+  snapshot: WorkflowReconciliationSnapshot,
   store: WorkflowStoreService,
   options: {
     readonly reconciliationCause: string;
     readonly errorMessage: string;
     readonly successLog: string;
     readonly failureLog: string;
+    readonly operationDeadline: number;
   },
 ) => {
+  const run = snapshot.run;
   const runAnnotations = {
     executionId: run.executionId,
     runId: run.runId,
     workflowName: run.workflowName,
   };
   return store
-    .markRun(run.runId, "failed", {
+    .markRunFromReconciliation(snapshot, "failed", options.operationDeadline, {
       error: { message: options.errorMessage },
     })
     .pipe(
-      Effect.tap(() =>
-        Effect.logWarning(options.successLog).pipe(
-          Effect.annotateLogs({
-            ...runAnnotations,
-            cause: options.reconciliationCause,
-          }),
-        ),
+      Effect.flatMap((marked) =>
+        marked
+          ? Effect.logWarning(options.successLog).pipe(
+              Effect.annotateLogs({
+                ...runAnnotations,
+                cause: options.reconciliationCause,
+              }),
+            )
+          : Effect.logWarning(
+              "Kept workflow run fenced because reconciliation was not persisted",
+            ).pipe(
+              Effect.annotateLogs({
+                ...runAnnotations,
+                cause: options.reconciliationCause,
+              }),
+            ),
       ),
       Effect.tapCause((markingCause) =>
         Effect.logError(options.failureLog).pipe(
@@ -328,71 +844,211 @@ const markRunFailedAfterPermanentReconciliationError = (
     );
 };
 
-const reconcileRun = (
-  run: WorkflowRun,
+const persistReconciliationFailure = (
+  cause: Cause.Cause<unknown>,
   runtime: WorkflowRuntimeService,
-  engine: WorkflowEngine.WorkflowEngine["Service"],
+  workflow: RunnableWorkflow,
+  run: WorkflowRun,
+  snapshot: WorkflowReconciliationSnapshot,
   store: WorkflowStoreService,
+  deadline: number,
+) =>
+  Cause.hasInterruptsOnly(cause)
+    ? store.markRunFromReconciliation(snapshot, "cancelled", deadline)
+    : Effect.sync(() => runtime.materializeFailure(workflow, cause)).pipe(
+        Effect.catchCause((materializationCause) =>
+          Effect.logError("Failed to materialize workflow run failure").pipe(
+            Effect.annotateLogs({
+              cause: Cause.pretty(materializationCause),
+              executionId: run.executionId,
+              runId: run.runId,
+              workflowName: run.workflowName,
+            }),
+            Effect.as({ message: Cause.pretty(cause) }),
+          ),
+        ),
+        Effect.flatMap((error) =>
+          store.markRunFromReconciliation(snapshot, "failed", deadline, { error }),
+        ),
+      );
+
+const persistReconciliationExit = (
+  exit: Exit.Exit<unknown, unknown>,
+  runtime: WorkflowRuntimeService,
+  workflow: RunnableWorkflow,
+  run: WorkflowRun,
+  snapshot: WorkflowReconciliationSnapshot,
+  store: WorkflowStoreService,
+  deadline: number,
+) =>
+  Match.valueTags(exit, {
+    Success: ({ value }) =>
+      store.markRunFromReconciliation(snapshot, "succeeded", deadline, {
+        result: jsonOrDescription(value),
+      }),
+    Failure: ({ cause }) =>
+      persistReconciliationFailure(cause, runtime, workflow, run, snapshot, store, deadline),
+  });
+
+const persistReconciliationResult = (
+  result: Workflow.Result<unknown, unknown>,
+  runtime: WorkflowRuntimeService,
+  workflow: RunnableWorkflow,
+  run: WorkflowRun,
+  snapshot: WorkflowReconciliationSnapshot,
+  store: WorkflowStoreService,
+  deadline: number,
+) =>
+  Match.valueTags(result, {
+    Suspended: () => Effect.void,
+    Complete: ({ exit }) =>
+      persistReconciliationExit(exit, runtime, workflow, run, snapshot, store, deadline),
+  });
+
+const reconcileWorkflowPollResult = (
+  result: Option.Option<Workflow.Result<unknown, unknown>>,
+  runtime: WorkflowRuntimeService,
+  workflow: RunnableWorkflow,
+  run: WorkflowRun,
+  snapshot: WorkflowReconciliationSnapshot,
+  store: WorkflowStoreService,
+  deadline: number,
+) =>
+  Option.match(result, {
+    onNone: () => Effect.void,
+    onSome: (value) =>
+      persistReconciliationResult(value, runtime, workflow, run, snapshot, store, deadline),
+  });
+
+const recoverReconciliationPollFailure = (
+  cause: Cause.Cause<unknown>,
+  run: WorkflowRun,
+  snapshot: WorkflowReconciliationSnapshot,
+  store: WorkflowStoreService,
+  deadline: number,
+) => {
+  if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+  // Workflow.poll converts remote result-decoding failures to defects with
+  // Effect.orDie. The execution is already terminal in storage, so record
+  // that defect once instead of warning on every reconciliation forever.
+  if (hasMalformedMessageDefect(cause)) {
+    const reconciliationCause = Cause.pretty(cause);
+    return markRunFailedAfterPermanentReconciliationError(snapshot, store, {
+      reconciliationCause,
+      errorMessage: `Workflow execution state could not be decoded: ${reconciliationCause}`,
+      successLog: "Marked workflow run as failed after undecodable execution state",
+      failureLog: "Failed to mark workflow run after undecodable execution state",
+      operationDeadline: deadline,
+    });
+  }
+  return Effect.logWarning("Failed to reconcile workflow run").pipe(
+    Effect.annotateLogs({
+      cause: Cause.pretty(cause),
+      executionId: run.executionId,
+      runId: run.runId,
+      workflowName: run.workflowName,
+    }),
+  );
+};
+
+const getFreshReconciliationSnapshot = (
+  listedRun: WorkflowRun,
+  store: WorkflowStoreService,
+  observationDeadline: number,
+) =>
+  store
+    .getRunForReconciliation(listedRun, observationDeadline)
+    .pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterrupts(cause)
+          ? Effect.interrupt
+          : Effect.logWarning(
+              "Kept workflow reconciliation fenced because fresh state could not be read",
+              cause,
+            ).pipe(Effect.as(undefined)),
+      ),
+    );
+
+const getReconciliationOperationDeadline = (
+  snapshot: WorkflowReconciliationSnapshot,
+  afterReadAt: number,
+  observationDeadline: number,
 ) =>
   Effect.gen(function* () {
-    const workflow = yield* runtime.workflow(run.workflowName);
-    const result = yield* withWorkflowEngine(engine)(workflow.poll(run.executionId));
-    return yield* Match.valueTags(result, {
-      None: () => Effect.void,
-      Some: ({ value }) =>
-        Match.valueTags(value, {
-          Suspended: () => Effect.void,
-          Complete: ({ exit }) =>
-            Match.valueTags(exit, {
-              Success: ({ value }) =>
-                store.markRun(run.runId, "succeeded", {
-                  result: jsonOrDescription(value),
-                }),
-              Failure: ({ cause }) =>
-                Effect.sync(() => runtime.materializeFailure(workflow, cause)).pipe(
-                  Effect.catchCause((materializationCause) =>
-                    Effect.logError("Failed to materialize workflow run failure").pipe(
-                      Effect.annotateLogs({
-                        cause: Cause.pretty(materializationCause),
-                        executionId: run.executionId,
-                        runId: run.runId,
-                        workflowName: run.workflowName,
-                      }),
-                      Effect.as({ message: Cause.pretty(cause) }),
-                    ),
-                  ),
-                  Effect.flatMap((error) => store.markRun(run.runId, "failed", { error })),
-                ),
-            }),
-        }),
-    });
-  }).pipe(
-    Effect.catchCause((cause) => {
-      if (Cause.hasInterrupts(cause)) {
-        return Effect.interrupt;
-      }
-      // Workflow.poll converts remote result-decoding failures to defects with
-      // Effect.orDie. The execution is already terminal in storage, so record
-      // that defect once instead of warning on every reconciliation forever.
-      if (hasMalformedMessageDefect(cause)) {
-        const reconciliationCause = Cause.pretty(cause);
-        return markRunFailedAfterPermanentReconciliationError(run, store, {
-          reconciliationCause,
-          errorMessage: `Workflow execution state could not be decoded: ${reconciliationCause}`,
-          successLog: "Marked workflow run as failed after undecodable execution state",
-          failureLog: "Failed to mark workflow run after undecodable execution state",
-        });
-      }
-      return Effect.logWarning("Failed to reconcile workflow run").pipe(
+    const run = snapshot.run;
+    const cancellationDeadline = Predicate.isNotNullish(run.cancellationDeadline)
+      ? run.cancellationDeadline.getTime()
+      : undefined;
+    if (Predicate.isNotUndefined(cancellationDeadline) && afterReadAt >= cancellationDeadline) {
+      // The durable non-cancelled command and its immutable deadline remain
+      // the uncertainty record. Do not open another engine-poll or mutation
+      // window after the one exact bounded acknowledgement has elapsed.
+      yield* Effect.logWarning(
+        "Workflow run remains unresolved after its immutable cancellation deadline",
+      ).pipe(
         Effect.annotateLogs({
-          cause: Cause.pretty(cause),
+          cancellationDeadline,
           executionId: run.executionId,
           runId: run.runId,
           workflowName: run.workflowName,
         }),
       );
-    }),
-  );
+      return undefined;
+    }
+    const admissionDeadline = acceptedChildFinalizationDeadline(run.createdAt.getTime());
+    if (Predicate.isNotUndefined(cancellationDeadline))
+      return Math.min(observationDeadline, cancellationDeadline);
+    return afterReadAt < admissionDeadline
+      ? Math.min(observationDeadline, admissionDeadline)
+      : observationDeadline;
+  });
+
+const reconcileRun = (
+  listedRun: WorkflowRun,
+  runtime: WorkflowRuntimeService,
+  engine: WorkflowEngine.WorkflowEngine["Service"],
+  store: WorkflowStoreService,
+) =>
+  Effect.gen(function* () {
+    const readStartedAt = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+    const observationDeadline = readStartedAt + Duration.toMillis(lateTerminalReadbackBudgetMillis);
+    const snapshot = yield* getFreshReconciliationSnapshot(listedRun, store, observationDeadline);
+    if (Predicate.isUndefined(snapshot)) return;
+    const run = snapshot.run;
+    const afterReadAt = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+    const boundedDeadline = yield* getReconciliationOperationDeadline(
+      snapshot,
+      afterReadAt,
+      observationDeadline,
+    );
+    if (Predicate.isUndefined(boundedDeadline)) return;
+    const reconciliation = Effect.gen(function* () {
+      const workflow = yield* runtime.workflow(run.workflowName);
+      const result = yield* withWorkflowEngine(engine)(workflow.poll(run.executionId));
+      yield* reconcileWorkflowPollResult(
+        result,
+        runtime,
+        workflow,
+        run,
+        snapshot,
+        store,
+        boundedDeadline,
+      );
+    }).pipe(
+      Effect.catchCause((cause) =>
+        recoverReconciliationPollFailure(cause, run, snapshot, store, boundedDeadline),
+      ),
+    );
+    const observed = yield* runReconciliationPollBeforeDeadline(
+      engine,
+      run.executionId,
+      reconciliation,
+      boundedDeadline,
+    );
+    if (observed._tag === "AlreadyRunning" || observed._tag === "TimedOut") return;
+    if (Exit.isFailure(observed.exit)) return yield* Effect.failCause(observed.exit.cause);
+    return observed.exit.value;
+  });
 
 export type WorkflowReconciliationOptions = {
   readonly batchSize?: number | undefined;
@@ -405,19 +1061,28 @@ export const reconcileWorkflowRuns = (options: WorkflowReconciliationOptions = {
     const runtime = yield* WorkflowRuntime;
     const engine = yield* WorkflowEngine.WorkflowEngine;
     const store = yield* WorkflowStore;
+    const now = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+    const listDeadline = now + Duration.toMillis(lateTerminalReadbackBudgetMillis);
     const cursor = Predicate.isUndefined(options.cursor)
       ? undefined
       : yield* Ref.get(options.cursor);
-    const listed = yield* store.listRuns("running", options.batchSize ?? 100, cursor).pipe(
-      Effect.map(Option.some),
-      Effect.catchCause((cause) =>
-        Cause.hasInterrupts(cause)
-          ? Effect.interrupt
-          : Effect.logError("Failed to list workflow runs for reconciliation", cause).pipe(
-              Effect.as(Option.none<ReadonlyArray<WorkflowRun>>()),
-            ),
+    const listedObservation = yield* runEffectBeforeDeadline(
+      store.listRuns("running", options.batchSize ?? 100, cursor, listDeadline).pipe(
+        Effect.map(Option.some),
+        Effect.catchCause((cause) =>
+          Cause.hasInterrupts(cause)
+            ? Effect.interrupt
+            : Effect.logError("Failed to list workflow runs for reconciliation", cause).pipe(
+                Effect.as(Option.none<ReadonlyArray<WorkflowRun>>()),
+              ),
+        ),
       ),
+      listDeadline,
     );
+    if (listedObservation._tag === "TimedOut") return 0;
+    if (Exit.isFailure(listedObservation.exit))
+      return yield* Effect.failCause(listedObservation.exit.cause);
+    const listed = listedObservation.exit.value;
     if (Option.isNone(listed)) {
       return 0;
     }
@@ -430,9 +1095,7 @@ export const reconcileWorkflowRuns = (options: WorkflowReconciliationOptions = {
     if (Predicate.isNotUndefined(options.cursor)) {
       yield* Ref.set(
         options.cursor,
-        Predicate.isUndefined(lastRun)
-          ? undefined
-          : { runId: lastRun.runId, updatedAt: lastRun.updatedAt },
+        Predicate.isUndefined(lastRun) ? undefined : workflowRunCursorFrom(lastRun),
       );
     }
     return runs.length;

@@ -353,9 +353,15 @@ importers:
         specifier: workspace:*
         version: link:../typhoon-zero
     devDependencies:
+      '@effect/sql-pg':
+        specifier: 'catalog:'
+        version: 4.0.0-beta.67(effect@4.0.0-beta.67(patch_hash=10ab2392d23414eebfeb71ece852e826fe34754a00ec9722282d4f5d9d2cf584))
       '@effect/vitest':
         specifier: 'catalog:'
         version: '@tiara-stack/effect-vitest@4.0.0-beta.93.tiara.2(@tiara-stack/vite-plus@0.2.4(@opentelemetry/api@1.9.0)(@tiara-stack/vite-plus@0.2.4)(@types/node@24.10.9)(@voidzero-dev/vite-plus-core@0.2.2(@types/node@24.10.9)(esbuild@0.28.1)(jiti@2.6.1)(tsx@4.22.3)(typescript@5.9.3)(yaml@2.9.0))(esbuild@0.28.1)(jiti@2.6.1)(jsdom@27.4.0(@noble/hashes@2.0.1))(tsx@4.22.3)(typescript@5.9.3)(yaml@2.9.0))(effect@4.0.0-beta.67(patch_hash=10ab2392d23414eebfeb71ece852e826fe34754a00ec9722282d4f5d9d2cf584))'
+      '@electric-sql/pglite':
+        specifier: ^0.5.4
+        version: 0.5.4
       '@types/node':
         specifier: 'catalog:'
         version: 24.10.9

@@ -716,6 +716,14 @@ describe("sheet workflow HTTP contract boundary", () => {
           enqueueCommand: unused,
           claim: unused,
           getRun: unused,
+          getRunForEnqueueReplay: unused,
+          getRunForReconciliation: unused,
+          getRunForCurrentCancellationAcknowledgement: unused,
+          hasCancellationRequest: () => Effect.succeed(false),
+          beginClaimedStart: () => Effect.succeed(true),
+          suppressUnclaimedStart: () => Effect.succeed(false),
+          suppressClaimedStart: () => Effect.succeed(false),
+          markAcceptedStart: () => Effect.succeed(false),
           listRuns: unused,
           getRunForOwner: (actualOwnerKey, actualWorkflowName, actualRunId) => {
             getCalls.push({ actualOwnerKey, actualWorkflowName, actualRunId });
@@ -735,6 +743,8 @@ describe("sheet workflow HTTP contract boundary", () => {
           retryCommand: unused,
           failCommand: unused,
           markRun: unused,
+          markRunFromReconciliation: unused,
+          markRunBeforeDeadline: unused,
         };
       });
       const filter: WorkflowRunListFilter = {
