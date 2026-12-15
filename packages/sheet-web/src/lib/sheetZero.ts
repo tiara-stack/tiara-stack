@@ -1,7 +1,7 @@
 import { Zero } from "@rocicorp/zero";
 import { createIsomorphicFn } from "@tanstack/react-start";
 import { Duration, Effect, Match, Option, Predicate, Redacted, Schema, Stream } from "effect";
-import { Atom } from "effect/unstable/reactivity";
+import { AsyncResult, Atom } from "effect/unstable/reactivity";
 import {
   WorkflowObservationInvalidData,
   WorkflowTransportUnavailable,
@@ -239,18 +239,24 @@ export interface SheetWebZeroClient {
   readonly close: () => void;
 }
 
-const makeSheetWebZeroClient = (options: {
+type SheetWebZeroOptions = {
   readonly principalId: string;
   readonly endpoint: URL;
   readonly workflowEndpoint: URL;
   readonly accessToken: string;
   readonly httpClient: HttpClient.HttpClient;
-}): SheetWebZeroClient => {
+};
+
+const makeSheetWebZeroClient = (
+  options: SheetWebZeroOptions,
+  onClientStateNotFound: () => void,
+): SheetWebZeroClient => {
   const previewGatewayMediated = isPreviewGatewayDependencyUrl(options.endpoint);
   let currentAccessToken = previewGatewayMediated ? previewGatewayOAuthMarker : options.accessToken;
   const zero = new Zero({
     cacheURL: options.endpoint.href.replace(/\/$/, ""),
     userID: options.principalId,
+    onClientStateNotFound,
     auth: currentAccessToken,
     schema,
     mutators,
@@ -333,7 +339,7 @@ const makeSheetWebZeroClient = (options: {
 
 type CachedSheetWebZeroClient = {
   readonly client: SheetWebZeroClient;
-  holders: number;
+  readonly holders: Set<() => void>;
   cached: boolean;
 };
 
@@ -348,7 +354,7 @@ const clientKey = (principalId: string, endpoint: URL, workflowEndpoint: URL) =>
   `${principalId}:${endpoint.href}:${workflowEndpoint.href}`;
 
 const closeWhenUnused = (entry: CachedSheetWebZeroClient) => {
-  if (entry.cached || entry.holders > 0) return;
+  if (entry.cached || entry.holders.size > 0) return;
   entry.client.close();
 };
 
@@ -363,32 +369,30 @@ const clearSheetZeroClients = () => {
   clients.clear();
 };
 
-const leaseClient = (key: string, entry: CachedSheetWebZeroClient): SheetWebZeroClientLease => {
-  entry.holders += 1;
-  let released = false;
+const leaseClient = (
+  key: string,
+  entry: CachedSheetWebZeroClient,
+  refresh: () => void,
+): SheetWebZeroClientLease => {
+  const holder = () => refresh();
+  entry.holders.add(holder);
   return {
     client: entry.client,
     release: () => {
-      if (released) return;
-      released = true;
-      entry.holders -= 1;
-      if (entry.holders === 0) retireClient(key, entry);
+      if (entry.holders.delete(holder) && entry.holders.size === 0) retireClient(key, entry);
     },
   };
 };
 
-const acquireSheetWebZeroClient = (options: {
-  readonly principalId: string;
-  readonly endpoint: URL;
-  readonly workflowEndpoint: URL;
-  readonly accessToken: string;
-  readonly httpClient: HttpClient.HttpClient;
-}): SheetWebZeroClientLease => {
+export const acquireSheetWebZeroClient = (
+  options: SheetWebZeroOptions,
+  refresh: () => void,
+): SheetWebZeroClientLease => {
   const key = clientKey(options.principalId, options.endpoint, options.workflowEndpoint);
   const existing = clients.get(key);
   if (Predicate.isNotUndefined(existing)) {
     existing.client.refreshAuth(options.accessToken);
-    return leaseClient(key, existing);
+    return leaseClient(key, existing, refresh);
   }
 
   for (const [existingKey, entry] of clients) {
@@ -398,50 +402,41 @@ const acquireSheetWebZeroClient = (options: {
   }
 
   const entry: CachedSheetWebZeroClient = {
-    client: makeSheetWebZeroClient(options),
-    holders: 0,
+    client: makeSheetWebZeroClient(options, () => {
+      // Zero has disabled the missing group. Evict before refreshing so even
+      // synchronous subscribers acquire a fresh group without a page reload.
+      if (clients.get(key) !== entry) return;
+      retireClient(key, entry);
+      for (const notify of entry.holders) notify();
+    }),
+    holders: new Set(),
     cached: true,
   };
   clients.set(key, entry);
-  return leaseClient(key, entry);
+  return leaseClient(key, entry, refresh);
 };
 
 const browserSheetZeroClient = createIsomorphicFn()
-  .server(
-    (
-      _principalId: string,
-      _endpoint: URL,
-      _workflowEndpoint: URL,
-      _accessToken: string,
-      _httpClient: HttpClient.HttpClient,
-    ) =>
-      Effect.fail(
-        new SheetWebZeroBrowserOnlyError({
-          message: "Sheet Zero is available after browser hydration",
-        }),
-      ),
-  )
-  .client(
-    (
-      principalId: string,
-      endpoint: URL,
-      workflowEndpoint: URL,
-      accessToken: string,
-      httpClient: HttpClient.HttpClient,
-    ) =>
-      Effect.try({
-        try: () =>
-          acquireSheetWebZeroClient({
-            principalId,
-            endpoint,
-            workflowEndpoint,
-            accessToken,
-            httpClient,
-          }),
-        catch: () =>
-          new SheetWebZeroUnauthorized({ message: "Sheet Zero could not be initialized" }),
+  .server((_options: SheetWebZeroOptions, _refresh: () => void) =>
+    Effect.fail(
+      new SheetWebZeroBrowserOnlyError({
+        message: "Sheet Zero is available after browser hydration",
       }),
+    ),
+  )
+  .client((options: SheetWebZeroOptions, refresh: () => void) =>
+    Effect.try({
+      try: () => acquireSheetWebZeroClient(options, refresh),
+      catch: () => new SheetWebZeroUnauthorized({ message: "Sheet Zero could not be initialized" }),
+    }),
   );
+
+// A waiting success can still contain the client whose lease was just released.
+// Expose it as pending so both reactive queries and one-shot mutations wait.
+export const settledSheetZeroClient = <E>(
+  result: AsyncResult.AsyncResult<SheetWebZeroClient, E>,
+): AsyncResult.AsyncResult<SheetWebZeroClient, E> =>
+  result.waiting ? AsyncResult.initial(true) : result;
 
 export const sheetZeroClientAtom = runtimeAtom
   .atom(
@@ -488,17 +483,14 @@ export const sheetZeroClientAtom = runtimeAtom
       const workflowEndpoint = yield* get.result(sheetWorkflowsBaseUrlAtom);
       const httpClient = yield* HttpClient.HttpClient;
       const lease = yield* browserSheetZeroClient(
-        principalId,
-        endpoint,
-        workflowEndpoint,
-        accessToken.value,
-        httpClient,
+        { principalId, endpoint, workflowEndpoint, accessToken: accessToken.value, httpClient },
+        () => get.refreshSelf(),
       );
       yield* Effect.addFinalizer(() => Effect.sync(lease.release));
       return lease.client;
     }),
   )
-  .pipe(Atom.setIdleTTL(Duration.minutes(5)));
+  .pipe(Atom.setIdleTTL(Duration.minutes(5)), Atom.map(settledSheetZeroClient));
 
 export const runSheetWorkflow = <
   Contract extends AnyWorkflowContract,
