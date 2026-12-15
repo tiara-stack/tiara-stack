@@ -43,6 +43,11 @@
       "development": "./src/oauth-resource-authorization.ts",
       "default": "./dist/oauth-resource-authorization.mjs"
     },
+    "./preview-session": {
+      "types": "./dist/preview-session.d.mts",
+      "development": "./src/preview-session.ts",
+      "default": "./dist/preview-session.mjs"
+    },
     "./http-response": {
       "types": "./dist/http-response.d.mts",
       "development": "./src/http-response.ts",

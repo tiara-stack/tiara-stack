@@ -3,6 +3,7 @@ import { createAuthClient } from "better-auth/client";
 import { oauthProviderClient } from "@better-auth/oauth-provider/client";
 import { Account, Session } from "./model";
 import { sheetOAuthClient } from "./plugins/sheet-oauth/client";
+import type { PreviewSessionBinding } from "./preview-session";
 
 // =============================================================================
 // 1. Errors
@@ -377,6 +378,7 @@ export type OAuthTokenExchangeTokenOptions = {
   readonly audience?: string | undefined;
   readonly resource?: string | undefined;
   readonly scope?: readonly string[] | string | undefined;
+  readonly previewSession?: PreviewSessionBinding | undefined;
 };
 
 export type OAuthSubjectTokenOptions = {
@@ -447,6 +449,7 @@ const oauthTokenExchangeBody = (options: OAuthTokenExchangeTokenOptions) => {
     ...(options.audience ? { audience: options.audience } : {}),
     ...(options.resource ? { resource: options.resource } : {}),
     ...(scope ? { scope } : {}),
+    ...(options.previewSession ? { preview_session: options.previewSession } : {}),
   };
 };
 

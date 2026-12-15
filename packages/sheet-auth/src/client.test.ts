@@ -1,7 +1,11 @@
 import { Effect, Fiber, Redacted } from "effect";
 import { describe, expect, it } from "@effect/vitest";
 import { afterEach, vi } from "vitest";
-import { createOAuthClientCredentialsToken, createSheetAuthClient } from "./client";
+import {
+  createOAuthClientCredentialsToken,
+  createSheetAuthClient,
+  exchangeOAuthToken,
+} from "./client";
 
 describe("createSheetAuthClient", () => {
   it("rejects issuer URLs with unsupported query or fragment components", () => {
@@ -153,6 +157,63 @@ describe("createOAuthClientCredentialsToken", () => {
 
       expect(fetch).toHaveBeenCalledOnce();
       expect(aborted).toBe(true);
+    }),
+  );
+});
+
+describe("exchangeOAuthToken", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.live("sends the existing preview-session binding with the token exchange", () =>
+    Effect.gen(function* () {
+      let requestBody: unknown;
+      const fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const request = input instanceof Request ? input.clone() : new Request(input, init);
+        requestBody = await request.json();
+        return new Response(
+          JSON.stringify({
+            access_token: "session-bound-runner-token",
+            issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+            token_type: "Bearer",
+            expires_in: 60,
+            expires_at: 1_800_000_060,
+            scope: "workflow.observe",
+          }),
+          { headers: { "Content-Type": "application/json" }, status: 200 },
+        );
+      });
+      vi.stubGlobal("fetch", fetch);
+
+      const token = yield* exchangeOAuthToken(createSheetAuthClient("https://auth.example.com"), {
+        subjectToken: Redacted.make("authorized-user-subject-token"),
+        subjectTokenType: "urn:ietf:params:oauth:token-type:access_token",
+        actorToken: Redacted.make("authorized-runner-actor-token"),
+        actorTokenType: "urn:ietf:params:oauth:token-type:access_token",
+        requestedTokenType: "urn:ietf:params:oauth:token-type:access_token",
+        audience: "sheet-workflows-http",
+        scope: ["workflow.observe"],
+        previewSession: {
+          sessionId: "preview-session-7",
+          generation: 4,
+          role: "sheet-workflows-runner",
+        },
+      });
+
+      expect(Redacted.value(token.accessToken)).toBe("session-bound-runner-token");
+      expect(requestBody).toMatchObject({
+        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+        subject_token: "authorized-user-subject-token",
+        actor_token: "authorized-runner-actor-token",
+        audience: "sheet-workflows-http",
+        scope: "workflow.observe",
+        preview_session: {
+          sessionId: "preview-session-7",
+          generation: 4,
+          role: "sheet-workflows-runner",
+        },
+      });
     }),
   );
 });
