@@ -168,6 +168,7 @@ type BetterAuthRequestOptions = {
 
 type BetterAuthFetchOptions = {
   readonly headers?: Headers | HeadersInit | undefined;
+  readonly signal?: AbortSignal | undefined;
 };
 
 type OAuthTokenEndpointData = {
@@ -881,11 +882,12 @@ export function createOAuthClientCredentialsToken(
 ): Effect.Effect<OAuthClientCredentialsToken, OAuthClientCredentialsTokenError> {
   return Effect.gen(function* () {
     const response = yield* Effect.tryPromise({
-      try: async () =>
+      try: async (signal) =>
         await client.oauth2.token(oauthClientCredentialsBody(options), {
           headers: {
             "Content-Type": "application/x-www-form-urlencoded",
           },
+          signal,
         }),
       catch: (error) =>
         makeOAuthClientCredentialsTokenError(

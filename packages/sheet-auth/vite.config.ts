@@ -15,6 +15,7 @@ export default app({
         "oauth-resource-authorization": fileURLToPath(
           new URL("./src/oauth-resource-authorization.ts", import.meta.url),
         ),
+        "http-response": fileURLToPath(new URL("./src/http-response.ts", import.meta.url)),
         "plugins/sheet-oauth/client": fileURLToPath(
           new URL("./src/plugins/sheet-oauth/client.ts", import.meta.url),
         ),

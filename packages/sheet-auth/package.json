@@ -43,6 +43,11 @@
       "development": "./src/oauth-resource-authorization.ts",
       "default": "./dist/oauth-resource-authorization.mjs"
     },
+    "./http-response": {
+      "types": "./dist/http-response.d.mts",
+      "development": "./src/http-response.ts",
+      "default": "./dist/http-response.mjs"
+    },
     "./oauth": {
       "types": "./dist/oauth.d.mts",
       "development": "./src/oauth.ts",

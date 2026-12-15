@@ -1,4 +1,4 @@
-import { Effect, Redacted } from "effect";
+import { Effect, Fiber, Redacted } from "effect";
 import { describe, expect, it } from "@effect/vitest";
 import { afterEach, vi } from "vitest";
 import { createOAuthClientCredentialsToken, createSheetAuthClient } from "./client";
@@ -107,6 +107,52 @@ describe("createOAuthClientCredentialsToken", () => {
       expect(requestUrl).toBe(
         "https://p-session-sheet-web.dev.theerapakg.moe/_preview/dependencies/auth/oauth2/token",
       );
+    }),
+  );
+
+  it.live("aborts client-credentials token acquisition when its Effect is interrupted", () =>
+    Effect.gen(function* () {
+      let resolveStarted: (() => void) | undefined;
+      const started = new Promise<void>((resolve) => {
+        resolveStarted = resolve;
+      });
+      let aborted = false;
+      const fetch = vi.fn(
+        async (_input: string | URL | Request, init?: RequestInit) =>
+          await new Promise<Response>((_resolve, reject) => {
+            const signal = init?.signal;
+            if (signal?.aborted) {
+              aborted = true;
+              reject(new Error("token fetch aborted"));
+              return;
+            }
+            signal?.addEventListener(
+              "abort",
+              () => {
+                aborted = true;
+                reject(new Error("token fetch aborted"));
+              },
+              { once: true },
+            );
+            resolveStarted?.();
+          }),
+      );
+      vi.stubGlobal("fetch", fetch);
+
+      const fiber = yield* Effect.forkChild(
+        createOAuthClientCredentialsToken(createSheetAuthClient("https://auth.example.com"), {
+          clientId: "sheet-bot",
+          clientSecret: Redacted.make("client-secret"),
+          resource: "sheet-workflows-http",
+          scope: ["workflow.enqueue"],
+        }),
+      );
+      yield* Effect.promise(() => started);
+      yield* Fiber.interrupt(fiber);
+      yield* Fiber.await(fiber);
+
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(aborted).toBe(true);
     }),
   );
 });
