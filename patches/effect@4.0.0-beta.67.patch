@@ -1,0 +1,133 @@
+diff --git a/dist/unstable/cluster/SqlMessageStorage.d.ts b/dist/unstable/cluster/SqlMessageStorage.d.ts
+index 18c6170bb3232cd8544bc43b3f8c911e85f55439..abac28689e3e7158f45445943f6164915cdce2db 100644
+--- a/dist/unstable/cluster/SqlMessageStorage.d.ts
++++ b/dist/unstable/cluster/SqlMessageStorage.d.ts
+@@ -6,13 +6,15 @@ import type { ShardingConfig } from "./ShardingConfig.ts";
+ import * as Snowflake from "./Snowflake.ts";
+ /**
+  * Creates a SQL-backed `MessageStorage` implementation, running its migrations
+- * and using the optional table prefix.
++ * by default and using the optional table prefix. Set `schemaMode` to `existing`
++ * only when a separately authorized bootstrap has already verified the schema.
+  *
+  * @category Constructors
+  * @since 4.0.0
+  */
+ export declare const make: (options?: {
+     readonly prefix?: string | undefined;
++    readonly schemaMode?: "migrate" | "existing" | undefined;
+ }) => Effect.Effect<MessageStorage.MessageStorage["Service"], never, SqlClient.SqlClient | Snowflake.Generator>;
+ /**
+  * Layer that provides SQL-backed `MessageStorage` using the default table prefix
+@@ -23,12 +25,14 @@ export declare const make: (options?: {
+  */
+ export declare const layer: Layer.Layer<MessageStorage.MessageStorage, never, SqlClient.SqlClient | ShardingConfig>;
+ /**
+- * Layer that provides SQL-backed `MessageStorage` using a custom table prefix.
++ * Layer that provides SQL-backed `MessageStorage` using a custom table prefix
++ * and optional schema mode.
+  *
+  * @category Layers
+  * @since 4.0.0
+  */
+ export declare const layerWith: (options: {
+     readonly prefix?: string | undefined;
++    readonly schemaMode?: "migrate" | "existing" | undefined;
+ }) => Layer.Layer<MessageStorage.MessageStorage, never, SqlClient.SqlClient | ShardingConfig>;
+ //# sourceMappingURL=SqlMessageStorage.d.ts.map
+diff --git a/dist/unstable/cluster/SqlMessageStorage.js b/dist/unstable/cluster/SqlMessageStorage.js
+index af1017ce3e610968a7b2c1e9f4da4ae583bc345a..134ab7188d720f2f0e2ba31db8ecb0ff0eee454d 100644
+--- a/dist/unstable/cluster/SqlMessageStorage.js
++++ b/dist/unstable/cluster/SqlMessageStorage.js
+@@ -42,11 +42,17 @@ const withTracerDisabled = /*#__PURE__*/Effect.withTracerEnabled(false);
+ export const make = /*#__PURE__*/Effect.fnUntraced(function* (options) {
+   const sql = (yield* SqlClient.SqlClient).withoutTransforms();
+   const prefix = options?.prefix ?? "cluster";
++  const schemaMode = options?.schemaMode ?? "migrate";
++  if (schemaMode !== "migrate" && schemaMode !== "existing") {
++    return yield* Effect.die(new Error("Invalid SqlMessageStorage schemaMode"));
++  }
+   const table = name => `${prefix}_${name}`;
+-  yield* Effect.orDie(Migrator.make({})({
+-    loader: migrations(options),
+-    table: table("migrations")
+-  }));
++  if (schemaMode === "migrate") {
++    yield* Effect.orDie(Migrator.make({})({
++      loader: migrations(options),
++      table: table("migrations")
++    }));
++  }
+   const messageKindAckChunk = sql.literal(String(messageKind.AckChunk));
+   const messageKindInterrupt = sql.literal(String(messageKind.Interrupt));
+   const replyKindWithExit = sql.literal(String(replyKind.WithExit));
+diff --git a/dist/unstable/cluster/SqlRunnerStorage.d.ts b/dist/unstable/cluster/SqlRunnerStorage.d.ts
+index 0ae8d5ec7373086f00c7f97feb4070f6ba899c3a..f135229025cc8b9a9aafdc989628306d74ac975a 100644
+--- a/dist/unstable/cluster/SqlRunnerStorage.d.ts
++++ b/dist/unstable/cluster/SqlRunnerStorage.d.ts
+@@ -10,13 +10,15 @@ import * as ShardingConfig from "./ShardingConfig.ts";
+ /**
+  * Creates a SQL-backed `RunnerStorage` implementation for registered runners and
+  * shard locks, using the configured table prefix and advisory locks where
+- * supported and enabled.
++ * supported and enabled. Schema initialization runs by default; `schemaMode`
++ * may be set to `existing` after separate schema verification.
+  *
+  * @category Constructors
+  * @since 4.0.0
+  */
+ export declare const make: (options: {
+     readonly prefix?: string | undefined;
++    readonly schemaMode?: "migrate" | "existing" | undefined;
+ }) => Effect.Effect<{
+     readonly register: (runner: import("./Runner.ts").Runner, healthy: boolean) => Effect.Effect<import("./MachineId.ts").MachineId, PersistenceError>;
+     readonly unregister: (address: import("./RunnerAddress.ts").RunnerAddress) => Effect.Effect<void, PersistenceError>;
+@@ -35,12 +37,14 @@ export declare const make: (options: {
+  */
+ export declare const layer: Layer.Layer<RunnerStorage.RunnerStorage, SqlError, SqlClient.SqlClient | ShardingConfig.ShardingConfig>;
+ /**
+- * Layer that provides SQL-backed `RunnerStorage` using a custom table prefix.
++ * Layer that provides SQL-backed `RunnerStorage` using a custom table prefix
++ * and optional schema mode.
+  *
+  * @category Layers
+  * @since 4.0.0
+  */
+ export declare const layerWith: (options: {
+     readonly prefix?: string | undefined;
++    readonly schemaMode?: "migrate" | "existing" | undefined;
+ }) => Layer.Layer<RunnerStorage.RunnerStorage, SqlError, SqlClient.SqlClient | ShardingConfig.ShardingConfig>;
+ //# sourceMappingURL=SqlRunnerStorage.d.ts.map
+diff --git a/dist/unstable/cluster/SqlRunnerStorage.js b/dist/unstable/cluster/SqlRunnerStorage.js
+index 61466c98703867d9c781b7bb7e71fa3951a936f0..8925d9c825db22c065d5f04818b4aa3f0a977b6a 100644
+--- a/dist/unstable/cluster/SqlRunnerStorage.js
++++ b/dist/unstable/cluster/SqlRunnerStorage.js
+@@ -57,6 +57,10 @@ export const make = /*#__PURE__*/Effect.fnUntraced(function* (options) {
+   const disableAdvisoryLocks = config.shardLockDisableAdvisory;
+   const sql = (yield* SqlClient.SqlClient).withoutTransforms();
+   const prefix = options?.prefix ?? "cluster";
++  const schemaMode = options?.schemaMode ?? "migrate";
++  if (schemaMode !== "migrate" && schemaMode !== "existing") {
++    return yield* Effect.die(new Error("Invalid SqlRunnerStorage schemaMode"));
++  }
+   const table = name => `${prefix}_${name}`;
+   const acquireLockConn = sql.onDialectOrElse({
+     pg: () => Effect.fnUntraced(function* (scope) {
+@@ -84,7 +88,7 @@ export const make = /*#__PURE__*/Effect.fnUntraced(function* (options) {
+   const lockConn = acquireLockConn && (yield* ResourceRef.from(yield* Effect.scope, acquireLockConn));
+   const runnersTable = table("runners");
+   const runnersTableSql = sql(runnersTable);
+-  yield* sql.onDialectOrElse({
++  if (schemaMode === "migrate") yield* sql.onDialectOrElse({
+     mssql: () => sql`
+         IF OBJECT_ID(N'${runnersTableSql}', N'U') IS NULL
+         CREATE TABLE ${runnersTableSql} (
+@@ -131,7 +135,7 @@ export const make = /*#__PURE__*/Effect.fnUntraced(function* (options) {
+   });
+   const locksTable = table("locks");
+   const locksTableSql = sql(locksTable);
+-  yield* sql.onDialectOrElse({
++  if (schemaMode === "migrate") yield* sql.onDialectOrElse({
+     mssql: () => sql`
+         IF OBJECT_ID(N'${locksTableSql}', N'U') IS NULL
+         CREATE TABLE ${locksTableSql} (

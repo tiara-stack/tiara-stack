@@ -4,6 +4,7 @@ export {
   clusterWorkflowEngineRunnerLayer,
   clusterWorkflowRunnerLayer,
   clusterWorkflowStorageLayer,
+  clusterWorkflowStorageExistingSchemaLayer,
   type ClusterWorkflowClientOptions,
   type ClusterWorkflowRunnerOptions,
   type ClusterWorkflowStorageOptions,

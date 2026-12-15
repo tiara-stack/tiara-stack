@@ -24,6 +24,17 @@ export const clusterWorkflowStorageLayer = (options: ClusterWorkflowStorageOptio
     SqlRunnerStorage.layerWith({ prefix: options.prefix }),
   );
 
+/**
+ * Uses a schema bootstrapped and verified by a separately authorized owner.
+ * This layer performs no schema creation or migration; runtime roles must have
+ * only the DML permissions required by the cluster stores.
+ */
+export const clusterWorkflowStorageExistingSchemaLayer = (options: ClusterWorkflowStorageOptions) =>
+  Layer.mergeAll(
+    SqlMessageStorage.layerWith({ prefix: options.prefix, schemaMode: "existing" }),
+    SqlRunnerStorage.layerWith({ prefix: options.prefix, schemaMode: "existing" }),
+  );
+
 export const clientOnlyShardingConfig = (
   current: ShardingConfig.ShardingConfig["Service"],
 ): ShardingConfig.ShardingConfig["Service"] => ({
