@@ -7,6 +7,10 @@ import {
   BotCollectionPageRequest,
   BotConversationPage,
   BotDeliveryEndpoints,
+  CheckinsOpenCohortInspectionRequest,
+  ServicesDeliverStatusCohortInspectionRequest,
+  DeliveryCohortInspectionResponse,
+  CheckinsOpenCohortInspectionResponse,
   BotOutboundFile,
   BotOutboundMessage,
   BotPermissionOverwrite,
@@ -333,5 +337,126 @@ describe("sheet-bot operation contracts", () => {
       readonly responseReference: ResponseReference;
       readonly deliveryKey: DeliveryKey;
     }>();
+  });
+
+  it("binds service status delivery inspection to its exact workflow scope", () => {
+    const key = Schema.decodeUnknownSync(DeliveryKey)("workflow/action/run-1");
+    const invocationId = "123e4567-e89b-42d3-a456-426614174000";
+    const request = Schema.decodeUnknownSync(ServicesDeliverStatusCohortInspectionRequest)({
+      scope: "services.deliverStatus",
+      cohortIdSha256: `sha256:${"a".repeat(64)}`,
+      sourceRevisionSha256: `sha256:${"b".repeat(64)}`,
+      manifestDigestSha256: `sha256:${"c".repeat(64)}`,
+      cohortStartAtEpochMs: 1_600_000_000_000,
+      acceptedAtCutoffEpochMs: 1_700_000_000_000,
+      workflowExecutionIds: [invocationId],
+    });
+    const response = Schema.decodeUnknownSync(DeliveryCohortInspectionResponse)({
+      scope: "services.deliverStatus",
+      cohortIdSha256: `sha256:${"a".repeat(64)}`,
+      workflowExecutionSetSha256: `sha256:${"d".repeat(64)}`,
+      observedAtEpochMs: 1_700_000_000_000,
+      retentionStartAtEpochMs: 1_697_408_000_000,
+      requestedCount: 1,
+      inspectedCount: 1,
+      items: [
+        {
+          workflowExecutionIdSha256: `sha256:${"e".repeat(64)}`,
+          deliveryKeyDigest: `sha256:${"f".repeat(64)}`,
+          outcome: "confirmed",
+          operation: "respond",
+          receiptMatchesKey: true,
+        },
+      ],
+    });
+
+    expect(request.workflowExecutionIds).toEqual([invocationId]);
+    expect(response).toMatchObject({
+      scope: "services.deliverStatus",
+      requestedCount: 1,
+      inspectedCount: 1,
+      items: [{ outcome: "confirmed", receiptMatchesKey: true }],
+    });
+    expect(JSON.stringify(response)).not.toContain(invocationId);
+    expect(JSON.stringify(response)).not.toContain(key);
+    expect(() =>
+      Schema.decodeUnknownSync(ServicesDeliverStatusCohortInspectionRequest)({
+        scope: "checkins.open",
+        cohortIdSha256: `sha256:${"a".repeat(64)}`,
+        sourceRevisionSha256: `sha256:${"b".repeat(64)}`,
+        manifestDigestSha256: `sha256:${"c".repeat(64)}`,
+        cohortStartAtEpochMs: 1_600_000_000_000,
+        acceptedAtCutoffEpochMs: 1_700_000_000_000,
+        workflowExecutionIds: [invocationId],
+      }),
+    ).toThrow();
+  });
+
+  it("requires a checkins.open-specific inspection fence and action key binding", () => {
+    const invocationId = "123e4567-e89b-42d3-a456-426614174000";
+    const deliveryKey = Schema.decodeUnknownSync(DeliveryKey)(
+      `checkins.open:1:deliver-checkin:1:${invocationId}`,
+    );
+    const request = Schema.decodeUnknownSync(CheckinsOpenCohortInspectionRequest)({
+      fence: {
+        scope: "checkins.open",
+        cohortIdSha256: `sha256:${"a".repeat(64)}`,
+        cohortStartAtEpochMs: 1_600_000_000_000,
+        acceptedAtCutoffEpochMs: 1_700_000_000_000,
+        legacySourceRevisionSha256: `sha256:${"b".repeat(64)}`,
+        legacyManifestDigestSha256: `sha256:${"c".repeat(64)}`,
+        boundSourceRevisionSha256: `sha256:${"d".repeat(64)}`,
+        boundManifestDigestSha256: `sha256:${"e".repeat(64)}`,
+        operatorSnapshotSha256: `sha256:${"f".repeat(64)}`,
+        operatorSnapshotComplete: true,
+        operatorSnapshotObservedAtEpochMs: 1_700_000_000_000,
+      },
+      workflowExecutionIds: [invocationId],
+      requiredReceipts: [
+        {
+          workflowExecutionId: invocationId,
+          actionIdentity: "deliver-checkin",
+          deliveryKey,
+          operation: "sendMessage",
+          receiptSha256: `sha256:${"9".repeat(64)}`,
+        },
+      ],
+    });
+
+    expect(request.workflowExecutionIds).toEqual([invocationId]);
+    expect(request.requiredReceipts[0]?.actionIdentity).toBe("deliver-checkin");
+    expect(() =>
+      Schema.decodeUnknownSync(CheckinsOpenCohortInspectionRequest)({
+        ...request,
+        fence: { ...request.fence, scope: "services.deliverStatus" },
+      }),
+    ).toThrow();
+    const response = Schema.decodeUnknownSync(CheckinsOpenCohortInspectionResponse)({
+      scope: "checkins.open",
+      cohortIdSha256: request.fence.cohortIdSha256,
+      workflowExecutionSetSha256: `sha256:${"9".repeat(64)}`,
+      observedAtEpochMs: 1_700_000_000_000,
+      retentionStartAtEpochMs: 1_697_408_000_000,
+      requestedExecutionCount: 1,
+      inspectedExecutionCount: 1,
+      requestedReceiptCount: 1,
+      inspectedRecordCount: 1,
+      enumerationComplete: true,
+      items: [
+        {
+          workflowExecutionIdSha256: `sha256:${"8".repeat(64)}`,
+          actionIdentity: "deliver-checkin",
+          deliveryKeySha256: `sha256:${"7".repeat(64)}`,
+          outcome: "confirmed",
+          operation: "sendMessage",
+          receiptMatchesKey: true,
+          workflowReceiptMatches: true,
+          workflowReceiptBindingRecorded: true,
+          workflowReceiptBindingMatches: true,
+        },
+      ],
+    });
+    expect(JSON.stringify(response)).not.toContain(invocationId);
+    expect(JSON.stringify(response)).not.toContain(deliveryKey);
   });
 });
