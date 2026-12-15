@@ -1,5 +1,9 @@
-import { Effect, Redacted, Schema } from "effect";
+import { Cause, Effect, Redacted, Schema } from "effect";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http";
+import {
+  closeUnreadHttpClientResponseBodyDetached,
+  withCancellableHttpClientResponseJson,
+} from "./http-response";
 
 export const PreviewSessionBindingSchema = Schema.Struct({
   sessionId: Schema.NonEmptyString,
@@ -54,6 +58,36 @@ export const makeHttpPreviewSessionAuthority = (options: {
     throw new Error("Preview session controller URL must use HTTPS");
   }
   const url = `${endpoint.origin.replace(/\/$/, "")}/_internal/preview/v1/authorize`;
+  const filterStatusOk = (response: HttpClientResponse.HttpClientResponse) =>
+    HttpClientResponse.filterStatusOk(response).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterrupts(cause)
+          ? Effect.interrupt
+          : closeUnreadHttpClientResponseBodyDetached(response).pipe(
+              Effect.andThen(Effect.failCause(cause)),
+            ),
+      ),
+    );
+  const authorizeRequest = async (
+    request: Effect.Effect<HttpClientRequest.HttpClientRequest, unknown, never>,
+  ) => {
+    const program = request.pipe(
+      Effect.flatMap(options.httpClient.execute),
+      Effect.flatMap(filterStatusOk),
+      Effect.flatMap((response) =>
+        HttpClientResponse.schemaBodyJson(PreviewSessionAuthorityResponse)(
+          withCancellableHttpClientResponseJson(response),
+        ),
+      ),
+      Effect.timeout("5 seconds"),
+    );
+    try {
+      const response = await Effect.runPromise(program);
+      return response.authorized;
+    } catch {
+      return false;
+    }
+  };
   return {
     requiresBinding: async (clientId) => {
       if (!clientId) return false;
@@ -65,8 +99,12 @@ export const makeHttpPreviewSessionAuthority = (options: {
           oauthClientId: clientId,
         }),
         Effect.flatMap(options.httpClient.execute),
-        Effect.flatMap(HttpClientResponse.filterStatusOk),
-        Effect.flatMap(HttpClientResponse.schemaBodyJson(PreviewSessionBindingRequiredResponse)),
+        Effect.flatMap(filterStatusOk),
+        Effect.flatMap((response) =>
+          HttpClientResponse.schemaBodyJson(PreviewSessionBindingRequiredResponse)(
+            withCancellableHttpClientResponseJson(response),
+          ),
+        ),
         Effect.timeout("5 seconds"),
       );
       try {
@@ -79,7 +117,7 @@ export const makeHttpPreviewSessionAuthority = (options: {
     authorize: async (input) => {
       if (!input.clientId) return false;
       const body = { binding: input.binding, clientId: input.clientId };
-      const program = HttpClientRequest.post(url).pipe(
+      const request = HttpClientRequest.post(url).pipe(
         HttpClientRequest.bearerToken(options.authorityToken),
         HttpClientRequest.schemaBodyJson(
           Schema.Struct({
@@ -87,17 +125,8 @@ export const makeHttpPreviewSessionAuthority = (options: {
             clientId: Schema.NonEmptyString,
           }),
         )(body),
-        Effect.flatMap(options.httpClient.execute),
-        Effect.flatMap(HttpClientResponse.filterStatusOk),
-        Effect.flatMap(HttpClientResponse.schemaBodyJson(PreviewSessionAuthorityResponse)),
-        Effect.timeout("5 seconds"),
       );
-      try {
-        const response = await Effect.runPromise(program);
-        return response.authorized;
-      } catch {
-        return false;
-      }
+      return await authorizeRequest(request);
     },
   };
 };

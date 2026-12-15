@@ -54,6 +54,78 @@ describe("preview session authority HTTP client", () => {
     ).resolves.toBe(true);
   });
 
+  it("cancels an unread rejected authorization response body", async () => {
+    let bodyCancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("denied"));
+      },
+      pull: () => new Promise<void>(() => undefined),
+      cancel: () => {
+        bodyCancelled = true;
+      },
+    });
+    const client = HttpClient.make((request) =>
+      Effect.succeed(HttpClientResponse.fromWeb(request, new Response(body, { status: 403 }))),
+    );
+    const authority = makeHttpPreviewSessionAuthority({
+      controllerUrl: "https://preview-controller.dev",
+      authorityToken: Redacted.make("authority-token"),
+      httpClient: client,
+    });
+
+    await expect(
+      authority.authorize({
+        binding: { sessionId: "session-a", generation: 2, role: "sheet-web" },
+        clientId: "web-client-a",
+      }),
+    ).resolves.toBe(false);
+    expect(bodyCancelled).toBe(true);
+  });
+
+  it("returns a known authorization rejection while response-body cancellation remains pending", async () => {
+    let bodyCancelRequested = false;
+    let releaseCancel: (() => void) | undefined;
+    const cancelPending = new Promise<void>((resolve) => {
+      releaseCancel = resolve;
+    });
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("denied"));
+      },
+      pull: () => new Promise<void>(() => undefined),
+      cancel: () => {
+        bodyCancelRequested = true;
+        return cancelPending;
+      },
+    });
+    const client = HttpClient.make((request) =>
+      Effect.succeed(HttpClientResponse.fromWeb(request, new Response(body, { status: 403 }))),
+    );
+    const authority = makeHttpPreviewSessionAuthority({
+      controllerUrl: "https://preview-controller.dev",
+      authorityToken: Redacted.make("authority-token"),
+      httpClient: client,
+    });
+    const operation = authority.authorize({
+      binding: { sessionId: "session-a", generation: 2, role: "sheet-web" },
+      clientId: "web-client-a",
+    });
+    let resolvedBeforeCancel: boolean | undefined;
+    try {
+      resolvedBeforeCancel = await Promise.race([
+        operation,
+        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 100)),
+      ]);
+    } finally {
+      releaseCancel?.();
+    }
+    if (resolvedBeforeCancel === undefined) await operation;
+
+    expect(resolvedBeforeCancel).toBe(false);
+    expect(bodyCancelRequested).toBe(true);
+  });
+
   it("refuses plaintext controller URLs and fails closed on rejected authority checks", async () => {
     const client = HttpClient.make((request) =>
       Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status: 401 }))),
@@ -180,4 +252,54 @@ describe("preview session authority HTTP client", () => {
       }),
     10_000,
   );
+
+  it("returns within the whole-call deadline when a successful response body cannot be cancelled", async () => {
+    const cancelReleases: Array<() => void> = [];
+    let cancelCalls = 0;
+    const pendingBody = () =>
+      new ReadableStream<Uint8Array>(
+        {
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("{"));
+          },
+          pull: () => new Promise<void>(() => undefined),
+          cancel: () => {
+            cancelCalls++;
+            return new Promise<void>((resolve) => cancelReleases.push(resolve));
+          },
+        },
+        { highWaterMark: 0 },
+      );
+    const client = HttpClient.make((request) =>
+      Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(pendingBody(), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        ),
+      ),
+    );
+    const authority = makeHttpPreviewSessionAuthority({
+      controllerUrl: "https://preview-controller.dev",
+      authorityToken: Redacted.make("authority-token"),
+      httpClient: client,
+    });
+    const startedAt = Date.now();
+
+    const [bindingRequired, authorized] = await Promise.all([
+      authority.requiresBinding("preview-client-a"),
+      authority.authorize({
+        binding: { sessionId: "session-a", generation: 1, role: "sheet-web" },
+        clientId: "preview-client-a",
+      }),
+    ]);
+
+    expect(bindingRequired).toBe(true);
+    expect(authorized).toBe(false);
+    expect(Date.now() - startedAt).toBeLessThan(6_000);
+    expect(cancelCalls).toBe(2);
+    for (const release of cancelReleases) release();
+  }, 10_000);
 });
