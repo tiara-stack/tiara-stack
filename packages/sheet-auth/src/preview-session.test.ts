@@ -1,4 +1,4 @@
-import { Effect, Option, Redacted } from "effect";
+import { Effect, Option, Redacted, Schema } from "effect";
 import { HttpClient, HttpClientResponse, Headers } from "effect/unstable/http";
 import { describe, expect, it } from "@effect/vitest";
 import {
@@ -52,6 +52,120 @@ describe("preview session authority HTTP client", () => {
         clientId: "runner-client-a",
       }),
     ).resolves.toBe(true);
+  });
+
+  it("authorizes post-fence transitions only through the accepted-work controller route", async () => {
+    let observed:
+      | {
+          readonly url: string;
+          readonly authorization: string | undefined;
+          readonly body: Record<string, unknown>;
+        }
+      | undefined;
+    const client = HttpClient.make((request) => {
+      const body = request.body;
+      const bytes = body._tag === "Uint8Array" ? body.body : undefined;
+      observed = {
+        url: request.url,
+        authorization: Option.getOrUndefined(Headers.get(request.headers, "authorization")),
+        body:
+          bytes instanceof Uint8Array
+            ? Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Unknown))(
+                JSON.parse(new TextDecoder().decode(bytes)),
+              )
+            : {},
+      };
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(JSON.stringify({ authorized: true }), {
+            headers: { "Content-Type": "application/json" },
+          }),
+        ),
+      );
+    });
+    const authority = makeHttpPreviewSessionAuthority({
+      controllerUrl: "https://preview-controller.dev/base",
+      authorityToken: Redacted.make("authority-token"),
+      httpClient: client,
+    });
+    const binding = {
+      sessionId: "session-a",
+      generation: 3,
+      role: "sheet-bot",
+    };
+    const authorizeExternalTargetWorkTransition = authority.authorizeExternalTargetWorkTransition;
+    expect(authorizeExternalTargetWorkTransition).toBeDefined();
+    if (authorizeExternalTargetWorkTransition === undefined)
+      throw new Error("Expected accepted target-work authority method");
+
+    await expect(
+      authorizeExternalTargetWorkTransition({
+        binding,
+        clientId: "preview-bot-client",
+        workId: "bot-delivery:stable-key",
+        admissionAttemptId: "bot-delivery:attempt-1",
+      }),
+    ).resolves.toBe(true);
+    expect(observed).toEqual({
+      url: "https://preview-controller.dev/_internal/preview/v1/target/work/authorize-transition",
+      authorization: "Bearer authority-token",
+      body: {
+        binding,
+        clientId: "preview-bot-client",
+        workId: "bot-delivery:stable-key",
+        admissionAttemptId: "bot-delivery:attempt-1",
+      },
+    });
+  });
+
+  it("forwards exact trigger and smoke identities to the post-fence accepted-work endpoint", async () => {
+    const requests: Array<{ readonly url: string; readonly body: Record<string, unknown> }> = [];
+    const client = HttpClient.make((request) => {
+      const bytes = request.body._tag === "Uint8Array" ? request.body.body : undefined;
+      requests.push({
+        url: request.url,
+        body:
+          bytes instanceof Uint8Array
+            ? Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Unknown))(
+                JSON.parse(new TextDecoder().decode(bytes)),
+              )
+            : {},
+      });
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(JSON.stringify({ authorized: true }), {
+            headers: { "Content-Type": "application/json" },
+          }),
+        ),
+      );
+    });
+    const authority = makeHttpPreviewSessionAuthority({
+      controllerUrl: "https://preview-controller.dev",
+      authorityToken: Redacted.make("authority-token"),
+      httpClient: client,
+    });
+    const authorizeAcceptedWorkTransition = authority.authorizeAcceptedWorkTransition;
+    expect(authorizeAcceptedWorkTransition).toBeDefined();
+    if (authorizeAcceptedWorkTransition === undefined)
+      throw new Error("Expected accepted-work authority method");
+    const binding = { sessionId: "session-a", generation: 4, role: "sheet-workflows-runner" };
+    const acceptedWork = [
+      { kind: "trigger" as const, workId: "trigger-work-a" },
+      { kind: "smoke" as const, workId: `owned-smoke:${"a".repeat(64)}` },
+    ];
+    for (const { kind, workId } of acceptedWork) {
+      await expect(
+        authorizeAcceptedWorkTransition({ binding, clientId: "runner-client", kind, workId }),
+      ).resolves.toBe(true);
+    }
+    expect(requests).toEqual(
+      acceptedWork.map(({ kind, workId }) => ({
+        url: "https://preview-controller.dev/_internal/preview/v1/accepted-work/authorize-transition",
+        body: { binding, clientId: "runner-client", kind, workId },
+      })),
+    );
   });
 
   it("cancels an unread rejected authorization response body", async () => {

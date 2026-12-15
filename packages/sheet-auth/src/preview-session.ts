@@ -12,6 +12,9 @@ export const PreviewSessionBindingSchema = Schema.Struct({
 });
 export type PreviewSessionBinding = typeof PreviewSessionBindingSchema.Type;
 
+const PreviewAcceptedWorkKindSchema = Schema.Literals(["external-target", "trigger", "smoke"]);
+export type PreviewAcceptedWorkKind = typeof PreviewAcceptedWorkKindSchema.Type;
+
 export const assertPreviewSessionAuthorityConfiguration = (
   controllerUrlConfigured: boolean,
   authorityTokenConfigured: boolean,
@@ -39,10 +42,30 @@ export interface PreviewSessionAuthority {
     readonly binding: PreviewSessionBinding;
     readonly clientId: string | undefined;
   }) => Promise<boolean>;
+  readonly authorizeExternalTargetWorkTransition?: (input: {
+    readonly binding: PreviewSessionBinding;
+    readonly clientId: string | undefined;
+    readonly workId: string;
+    readonly admissionAttemptId: string;
+  }) => Promise<boolean>;
+  readonly authorizeAcceptedWorkTransition?: (input: {
+    readonly binding: PreviewSessionBinding;
+    readonly clientId: string | undefined;
+    readonly kind: PreviewAcceptedWorkKind;
+    readonly workId: string;
+    readonly admissionAttemptId?: string | undefined;
+  }) => Promise<boolean>;
 }
 
 const PreviewSessionAuthorityResponse = Schema.Struct({ authorized: Schema.Boolean });
 const PreviewSessionBindingRequiredResponse = Schema.Struct({ required: Schema.Boolean });
+const PreviewAcceptedWorkTransitionRequest = Schema.Struct({
+  binding: PreviewSessionBindingSchema,
+  clientId: Schema.NonEmptyString,
+  kind: PreviewAcceptedWorkKindSchema,
+  workId: Schema.NonEmptyString,
+  admissionAttemptId: Schema.optional(Schema.NonEmptyString),
+});
 
 /** HTTPS-only RPC client for the controller's narrow authorization endpoint. */
 export const makeHttpPreviewSessionAuthority = (options: {
@@ -125,6 +148,47 @@ export const makeHttpPreviewSessionAuthority = (options: {
             clientId: Schema.NonEmptyString,
           }),
         )(body),
+      );
+      return await authorizeRequest(request);
+    },
+    authorizeExternalTargetWorkTransition: async (input) => {
+      if (!input.clientId) return false;
+      const body = {
+        binding: input.binding,
+        clientId: input.clientId,
+        workId: input.workId,
+        admissionAttemptId: input.admissionAttemptId,
+      };
+      const request = HttpClientRequest.post(
+        `${endpoint.origin}/_internal/preview/v1/target/work/authorize-transition`,
+      ).pipe(
+        HttpClientRequest.bearerToken(options.authorityToken),
+        HttpClientRequest.schemaBodyJson(
+          Schema.Struct({
+            binding: PreviewSessionBindingSchema,
+            clientId: Schema.NonEmptyString,
+            workId: Schema.NonEmptyString,
+            admissionAttemptId: Schema.NonEmptyString,
+          }),
+        )(body),
+      );
+      return await authorizeRequest(request);
+    },
+    authorizeAcceptedWorkTransition: async (input) => {
+      if (!input.clientId) return false;
+      const request = HttpClientRequest.post(
+        `${endpoint.origin}/_internal/preview/v1/accepted-work/authorize-transition`,
+      ).pipe(
+        HttpClientRequest.bearerToken(options.authorityToken),
+        HttpClientRequest.schemaBodyJson(PreviewAcceptedWorkTransitionRequest)({
+          binding: input.binding,
+          clientId: input.clientId,
+          kind: input.kind,
+          workId: input.workId,
+          ...(input.admissionAttemptId === undefined
+            ? {}
+            : { admissionAttemptId: input.admissionAttemptId }),
+        }),
       );
       return await authorizeRequest(request);
     },
