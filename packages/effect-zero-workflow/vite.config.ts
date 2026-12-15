@@ -13,6 +13,7 @@ export default library({
       ),
       "contract/transport": fileURLToPath(new URL("src/contract-transport.ts", import.meta.url)),
       "contract/zero": fileURLToPath(new URL("src/contract-zero.ts", import.meta.url)),
+      "internal/deadline": fileURLToPath(new URL("src/internal/deadline.ts", import.meta.url)),
     },
   },
 });

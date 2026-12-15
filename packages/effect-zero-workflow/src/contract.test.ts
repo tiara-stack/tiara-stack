@@ -2,6 +2,9 @@ import { Effect, Option, Schema, Stream } from "effect";
 import { describe, expect, it } from "@effect/vitest";
 import { expectTypeOf } from "vitest";
 import {
+  acceptedChildCompletionDrainMillis,
+  acceptedChildFinalizationDeadline,
+  acceptedChildSafeFinalizationMillis,
   InvocationId,
   WorkflowRunCursor,
   WorkflowRunListFilter,
@@ -52,6 +55,13 @@ const EchoV2 = defineWorkflowContract({
 const invocationId = Schema.decodeUnknownSync(InvocationId)("123e4567-e89b-42d3-a456-426614174000");
 
 describe("Workflow Contract declarations", () => {
+  it("keeps accepted child work on the approved immutable 5m plus 5m policy", () => {
+    const acceptedAt = 1_800_000_000_000;
+    expect(acceptedChildCompletionDrainMillis).toBe(5 * 60_000);
+    expect(acceptedChildSafeFinalizationMillis).toBe(5 * 60_000);
+    expect(acceptedChildFinalizationDeadline(acceptedAt)).toBe(acceptedAt + 10 * 60_000);
+  });
+
   it("preserves schemas and authorization-policy metadata at the type level", () => {
     type DecodedRun = Schema.Schema.Type<ReturnType<typeof makeWorkflowRunSchema<typeof EchoV1>>>;
 

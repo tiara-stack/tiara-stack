@@ -3,6 +3,16 @@ import type { Effect, Option, Stream } from "effect";
 import type { ReadonlyJSONValue as ZeroReadonlyJSONValue } from "@rocicorp/zero";
 import { ReadonlyJSONValue } from "typhoon-zero/schema";
 
+/** Accepted child work drains for five minutes before safe cancellation begins. */
+export const acceptedChildCompletionDrainMillis = 5 * 60_000;
+
+/** Cancellation, reconciliation, and terminal proof share the next five minutes. */
+export const acceptedChildSafeFinalizationMillis = 5 * 60_000;
+
+/** Absolute end of the accepted child's immutable drain plus safe-finalization window. */
+export const acceptedChildFinalizationDeadline = (acceptedAtEpochMs: number) =>
+  acceptedAtEpochMs + acceptedChildCompletionDrainMillis + acceptedChildSafeFinalizationMillis;
+
 const StableIdentifier = Schema.Trimmed.check(Schema.isNonEmpty());
 
 export const WorkflowContractIdentity = StableIdentifier;

@@ -47,6 +47,11 @@
       "development": "./src/contract-zero.ts",
       "default": "./dist/contract/zero.mjs"
     },
+    "./internal/deadline": {
+      "types": "./dist/internal/deadline.d.mts",
+      "development": "./src/internal/deadline.ts",
+      "default": "./dist/internal/deadline.mjs"
+    },
     "./package.json": "./package.json"
   },
   "scripts": {

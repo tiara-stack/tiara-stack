@@ -1,8 +1,22 @@
-import { Cause, Effect, Exit, Layer, Predicate, Ref, Schema } from "effect";
+import {
+  Cause,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Predicate,
+  Ref,
+  Schema,
+} from "effect";
+import { TestClock } from "effect/testing";
 import { expect, it, layer } from "@effect/vitest";
 import { ClusterError } from "effect/unstable/cluster";
 import { SqlError } from "effect/unstable/sql";
 import { Workflow, WorkflowEngine } from "effect/unstable/workflow";
+import { acceptedChildFinalizationDeadline } from "./contract";
+import { runEffectBeforeDeadline } from "./internal/deadline";
 import { makeWorkflowRuntime, reconcileWorkflowRuns, workflowRuntimeLayer } from "./runtime";
 import { WorkflowStore, type WorkflowRun, type WorkflowRunCursor } from "./store";
 
@@ -246,3 +260,86 @@ layer(Layer.empty)("reconcileWorkflowRuns", (it) => {
     }),
   );
 });
+
+it.effect("returns an absolute deadline result while the observed effect is uninterruptible", () =>
+  Effect.gen(function* () {
+    const now = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+    const started = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const deadline = now + Duration.toMillis(Duration.minutes(1));
+    const operation = Effect.gen(function* () {
+      yield* Deferred.succeed(started, undefined);
+      yield* Effect.uninterruptible(Deferred.await(release));
+      return "late";
+    });
+    const fiber = yield* runEffectBeforeDeadline(operation, deadline).pipe(Effect.forkChild);
+
+    try {
+      yield* Deferred.await(started);
+      yield* TestClock.adjust(Duration.minutes(1));
+      yield* Effect.yieldNow;
+      expect(fiber.pollUnsafe()).not.toBeUndefined();
+      const result = yield* Fiber.join(fiber);
+      expect(result).toEqual({ _tag: "TimedOut", deadline });
+    } finally {
+      yield* Deferred.succeed(release, undefined);
+    }
+  }),
+);
+
+it.effect("observes success and failure against the original accepted-child deadline", () =>
+  Effect.gen(function* () {
+    const acceptedAt = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+    const deadline = acceptedChildFinalizationDeadline(acceptedAt);
+    yield* TestClock.adjust(Duration.minutes(5));
+    const success = yield* runEffectBeforeDeadline(Effect.succeed("observed"), deadline);
+    expect(success).toEqual({
+      _tag: "Completed",
+      exit: Exit.succeed("observed"),
+      completedAt: acceptedAt + 300_000,
+    });
+    yield* TestClock.adjust(Duration.millis(299_999));
+    const failure = yield* runEffectBeforeDeadline(Effect.fail("unavailable"), deadline);
+    if (failure._tag !== "Completed") throw new Error("Expected a timely failure");
+    expect(failure.completedAt).toBe(deadline - 1);
+    expect(Exit.isFailure(failure.exit) && Cause.squash(failure.exit.cause)).toBe("unavailable");
+    yield* TestClock.adjust(Duration.millis(1));
+    expect(acceptedChildFinalizationDeadline(acceptedAt)).toBe(deadline);
+    expect(yield* runEffectBeforeDeadline(Effect.die("unexpected start"), deadline)).toEqual({
+      _tag: "TimedOut",
+      deadline,
+    });
+  }),
+);
+
+it.effect("does not start expired or non-finite observations", () =>
+  Effect.gen(function* () {
+    const now = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+    let starts = 0;
+    const operation = Effect.sync(() => ++starts);
+    for (const deadline of [now - 1, now, NaN, Infinity, -Infinity]) {
+      expect(yield* runEffectBeforeDeadline(operation, deadline)).toEqual({
+        _tag: "TimedOut",
+        deadline,
+      });
+    }
+    expect(starts).toBe(0);
+  }),
+);
+
+it.effect("signals the observed fiber when the observer is interrupted", () =>
+  Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    const stopped = yield* Deferred.make<void>();
+    const operation = Deferred.succeed(started, undefined).pipe(
+      Effect.andThen(Effect.never),
+      Effect.onInterrupt(() => Deferred.succeed(stopped, undefined)),
+    );
+    const now = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+    const observer = yield* Effect.forkChild(runEffectBeforeDeadline(operation, now + 5_000));
+    yield* Deferred.await(started);
+    yield* Fiber.interrupt(observer);
+    expect(Exit.hasInterrupts(yield* Fiber.await(observer))).toBe(true);
+    yield* Deferred.await(stopped);
+  }),
+);
