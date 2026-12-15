@@ -122,6 +122,8 @@ describe("public workflow HTTP and preview admission integration", () => {
               "sheet-workflows-api": apiArtifactDigest,
               "deployed-manifest": manifestDigest,
               "schema-artifact": schemaArtifactDigest,
+              "shared-execution-mode": "producer-only",
+              "workflow-catalog": catalogDigest,
             },
             requestedRevision: `sha256:${"d".repeat(64)}`,
             groups: ["workflow-execution"],

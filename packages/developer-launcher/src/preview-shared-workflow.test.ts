@@ -1,9 +1,10 @@
 import { NodeServices } from "@effect/platform-node";
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect";
+import { Cause, Deferred, Effect, Exit, Fiber, FileSystem, Layer, Path } from "effect";
 import { it } from "@effect/vitest";
-import type * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { expect } from "vitest";
+import { makeDevelopmentTargetRegistry } from "./preview-targets";
 import { makePreviewSessionController } from "./preview-sessions";
 import {
   makePreviewSharedWorkflowAdmission,
@@ -75,6 +76,7 @@ const admitProducer = (now: { value: number }) =>
         "sheet-workflows-api": digest("b"),
         "shared-execution-mode": "producer-only",
         "schema-artifact": digest("d"),
+        "workflow-catalog": digest("c"),
       },
       requestedRevision: "revision-a",
       groups: ["workflow-execution"],
@@ -309,7 +311,13 @@ it.effect(
         expect(observation.value).toEqual({ status: 200, invocationId });
         expect(enqueue.group).toEqual(group);
         expect(observation.group).toEqual(group);
-        expect(enqueue.continuationId).not.toBe(observation.continuationId);
+        expect(enqueue.continuationId).toBe(observation.continuationId);
+        const repeated = yield* admit({
+          method: "GET",
+          path: getPath,
+          forward: Effect.succeed(200),
+        });
+        expect(repeated.continuationId).toBe(enqueue.continuationId);
         expect((yield* controller.status(group.sessionId)).unsettled).toBe(0);
       }),
     ),
@@ -437,6 +445,476 @@ it.effect("rejects expired sessions before dispatching a browser request", () =>
         });
       }
       expect(dispatched).toBe(false);
+    }),
+  ),
+);
+it.effect("keeps the root continuation token reusable across repeated explicit observations", () =>
+  configure(() =>
+    Effect.gen(function* () {
+      const { controller, group, target } = yield* admitProducer({ value: 1_000_000 });
+      const boundary = makePreviewSharedWorkflowAdmission();
+      const operations: Array<{ endpoint: string; invocationId: string; phase: string }> = [];
+      const enqueue = yield* boundary.run({
+        controller,
+        group,
+        request: {
+          operation: "enqueue",
+          workflowIdentity,
+          wireVersion,
+          oauthClientId,
+          invocationId,
+          continuationId: null,
+          endpoint: sessionApiEndpoint,
+          target,
+        },
+        timeoutMs: 100,
+        operation: Effect.sync(() => {
+          operations.push({ endpoint: group.endpoint, invocationId, phase: "accepted" });
+          return "accepted" as const;
+        }),
+      });
+      const firstObservation = yield* boundary.run({
+        controller,
+        group: enqueue.group,
+        request: {
+          operation: "observe",
+          workflowIdentity,
+          wireVersion,
+          oauthClientId,
+          invocationId,
+          continuationId: enqueue.continuationId,
+          endpoint: sessionApiEndpoint,
+          target,
+        },
+        timeoutMs: 100,
+        operation: Effect.sync(() => {
+          operations.push({
+            endpoint: enqueue.group.endpoint,
+            invocationId,
+            phase: "first-observe",
+          });
+          return "succeeded" as const;
+        }),
+      });
+      const secondObservation = yield* boundary.run({
+        controller,
+        group: firstObservation.group,
+        request: {
+          operation: "observe",
+          workflowIdentity,
+          wireVersion,
+          oauthClientId,
+          invocationId,
+          continuationId: firstObservation.continuationId,
+          endpoint: sessionApiEndpoint,
+          target,
+        },
+        timeoutMs: 100,
+        operation: Effect.sync(() => {
+          operations.push({
+            endpoint: firstObservation.group.endpoint,
+            invocationId,
+            phase: "second-observe",
+          });
+          return "succeeded" as const;
+        }),
+      });
+
+      expect(enqueue.value).toBe("accepted");
+      expect(firstObservation.value).toBe("succeeded");
+      expect(secondObservation.value).toBe("succeeded");
+      expect(firstObservation.continuationId).toBe(enqueue.continuationId);
+      expect(secondObservation.continuationId).toBe(enqueue.continuationId);
+      expect(operations).toEqual([
+        { endpoint: group.endpoint, invocationId, phase: "accepted" },
+        { endpoint: group.endpoint, invocationId, phase: "first-observe" },
+        { endpoint: group.endpoint, invocationId, phase: "second-observe" },
+      ]);
+      expect((yield* controller.status(group.sessionId)).unsettled).toBe(0);
+    }),
+  ),
+);
+
+const boundRequest = (target: string) => ({
+  workflowIdentity,
+  wireVersion,
+  oauthClientId,
+  invocationId,
+  endpoint: sessionApiEndpoint,
+  target,
+});
+it.effect("refuses substituted observations and child tokens before forwarding", () =>
+  configure((now) =>
+    Effect.gen(function* () {
+      const { controller, group, target } = yield* admitProducer(now);
+      const sql = yield* SqlClient.SqlClient;
+      const boundary = makePreviewSharedWorkflowAdmission();
+      const request = boundRequest(target);
+      const base = { controller, group, timeoutMs: 100 };
+      const root = yield* boundary.run({
+        ...base,
+        request: { ...request, operation: "enqueue", continuationId: null },
+        operation: Effect.void,
+      });
+      const observe = {
+        ...request,
+        operation: "observe" as const,
+        continuationId: root.continuationId,
+      };
+      const child = yield* boundary.run({
+        ...base,
+        request: observe,
+        operation: Effect.gen(function* () {
+          const [row] =
+            yield* sql`SELECT * FROM preview_session_work_items WHERE settled_at IS NULL`;
+          expect(row).toMatchObject({
+            target_mode: "read",
+            target_kind: "logical",
+            target_reserved: 0,
+            continuation_id: root.continuationId,
+          });
+          return String(row?.admission_id);
+        }),
+      });
+      expect(child.value).not.toBe(root.continuationId);
+      let calls = 0;
+      const operation = Effect.sync(() => {
+        calls++;
+      });
+      for (const patch of [
+        { continuationId: child.value },
+        { oauthClientId: "wrong" },
+        { invocationId: "123e4567-e89b-42d3-a456-426614174008" },
+        { target: target + "x" },
+        { endpoint: group.endpoint },
+        { operation: "enqueue" as const },
+      ]) {
+        expect(
+          yield* Effect.flip(
+            boundary.run({ ...base, request: { ...observe, ...patch }, operation }),
+          ),
+        ).toMatchObject({ outcome: "not-sent" });
+      }
+      const other = yield* admitProducer(now);
+      expect(
+        yield* Effect.isFailure(
+          boundary.run({ ...base, group: other.group, request: observe, operation }),
+        ),
+      ).toBe(true);
+      expect(calls).toBe(0);
+      expect((yield* controller.status(group.sessionId)).unsettled).toBe(0);
+      expect((yield* sql`SELECT admission_id FROM preview_session_work_items`).length).toBe(2);
+    }),
+  ),
+);
+
+for (const collision of ["target", "resourceId"] as const) {
+  it.effect("holds registered workflow-shaped " + collision + " before forwarding or lookup", () =>
+    configure((now) =>
+      Effect.gen(function* () {
+        const { controller, group, target } = yield* admitProducer(now);
+        const registry = yield* makeDevelopmentTargetRegistry("synthetic");
+        const boundary = makePreviewSharedWorkflowAdmission();
+        const request = {
+          ...boundRequest(target),
+          operation: "enqueue" as const,
+          continuationId: null,
+        };
+        const root = yield* boundary.run({
+          controller,
+          group,
+          request,
+          timeoutMs: 100,
+          operation: Effect.void,
+        });
+        yield* registry.registerVerified({
+          target: "sheet",
+          resourceId: "physical",
+          kind: "spreadsheet",
+          credentialIdentity: "synthetic",
+          verifiedAt: now.value,
+          permissionChecks: { read: true, write: true },
+          [collision]: target,
+        });
+        let calls = 0;
+        const operation = Effect.sync(() => {
+          calls++;
+        });
+        for (const update of [
+          {},
+          { operation: "observe" as const, continuationId: root.continuationId },
+          { operation: "observe" as const },
+        ]) {
+          expect(
+            yield* Effect.flip(
+              boundary.run({
+                controller,
+                group,
+                request: { ...request, ...update },
+                timeoutMs: 100,
+                operation,
+              }),
+            ),
+          ).toMatchObject({ reason: "admission-denied", outcome: "not-sent" });
+        }
+        const forged = {
+          sessionId: group.sessionId,
+          generation: group.generation,
+          role: "sheet-workflows-api" as const,
+          groupId: group.groupId,
+          ...request,
+          logicalWorkflowTarget: true,
+          targetMode: "read",
+        };
+        expect(yield* Effect.isFailure(controller.admitWorkload(forged))).toBe(true);
+        expect(calls).toBe(0);
+        expect((yield* controller.status(group.sessionId)).unsettled).toBe(0);
+      }),
+    ),
+  );
+}
+const directAdmission = (group: PreviewSharedWorkflowGroup, target: string) => ({
+  sessionId: group.sessionId,
+  generation: group.generation,
+  role: "sheet-workflows-api" as const,
+  groupId: group.groupId,
+  ...boundRequest(target),
+  continuationId: null,
+  logicalWorkflowTarget: true,
+  targetMode: "read",
+});
+
+for (const count of [1, 2]) {
+  it.effect(`filters ${count} direct roots before selecting a shared observation`, () =>
+    configure((now) =>
+      Effect.gen(function* () {
+        const { controller, group, target } = yield* admitProducer(now);
+        const direct = directAdmission(group, target);
+        const base = { controller, group, timeoutMs: 100 };
+        const boundary = makePreviewSharedWorkflowAdmission();
+        const request = {
+          ...boundRequest(target),
+          continuationId: null,
+          operation: "observe" as const,
+        };
+        for (let index = 0; index < count; index++) {
+          const row = yield* controller.admitWorkload(direct);
+          yield* controller.settleWorkload(row);
+          if (index === 0)
+            expect((yield* controller.findWorkloadAdmission(direct)).admissionId).toBe(
+              row.admissionId,
+            );
+        }
+        let forwarded = 0;
+        const observe = boundary.run({
+          ...base,
+          request,
+          operation: Effect.sync(() => {
+            forwarded++;
+          }),
+        });
+        expect(yield* Effect.isFailure(observe)).toBe(true);
+        expect(forwarded).toBe(0);
+        const root = yield* boundary.run({
+          ...base,
+          request: { ...request, operation: "enqueue" },
+          operation: Effect.void,
+        });
+        expect(yield* Effect.isFailure(controller.findWorkloadAdmission(direct))).toBe(true);
+        expect((yield* observe).continuationId).toBe(root.continuationId);
+        expect(forwarded).toBe(1);
+        expect((yield* controller.status(group.sessionId)).unsettled).toBe(0);
+      }),
+    ),
+  );
+}
+
+it.effect("keeps direct work distinct and refuses ambiguous automatic root selection", () =>
+  configure((now) =>
+    Effect.gen(function* () {
+      const { controller, group, target } = yield* admitProducer(now);
+      const direct = directAdmission(group, target);
+      const root = yield* controller.admitWorkload(direct);
+      expect(root).not.toHaveProperty("targetMode");
+      expect(root).not.toHaveProperty("logicalWorkflowTarget");
+      const sql = yield* SqlClient.SqlClient;
+      expect(yield* sql`SELECT target_kind,target_mode FROM preview_session_work_items`).toEqual([
+        { target_kind: "unknown", target_mode: "write" },
+      ]);
+      yield* controller.settleWorkload(root);
+      const boundary = makePreviewSharedWorkflowAdmission();
+      const observe = {
+        ...boundRequest(target),
+        operation: "observe" as const,
+        continuationId: root.admissionId,
+      };
+      const base = { controller, group, timeoutMs: 100, operation: Effect.die("must not forward") };
+      expect(yield* Effect.isFailure(boundary.run({ ...base, request: observe }))).toBe(true);
+      const second = yield* controller.admitWorkload(direct);
+      yield* controller.settleWorkload(second);
+      expect(yield* Effect.isFailure(controller.findWorkloadAdmission(direct))).toBe(true);
+      expect((yield* controller.status(group.sessionId)).unsettled).toBe(0);
+    }),
+  ),
+);
+
+it.live(
+  "upgrades a legacy root on the same SQLite file and keeps child tokens unusable after reopen",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "workflow-root-" });
+        const filename = path.join(directory, "ledger.sqlite");
+        const connect = <A, E>(operation: Effect.Effect<A, E, SqlClient.SqlClient>) =>
+          Effect.scoped(operation.pipe(Effect.provide(SqliteClient.layer({ filename }))));
+        const now = { value: 1000000 };
+        const boundary = makePreviewSharedWorkflowAdmission();
+        const { group, target, token } = yield* connect(
+          Effect.gen(function* () {
+            const { controller, group, target } = yield* admitProducer(now);
+            const root = yield* boundary.run({
+              controller,
+              group,
+              request: { ...boundRequest(target), operation: "enqueue", continuationId: null },
+              timeoutMs: 100,
+              operation: Effect.void,
+            });
+            // Reproduce the parent ledger shape, keeping the original controller-issued row.
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`ALTER TABLE preview_session_work_items DROP COLUMN admission_route`;
+            yield* sql`ALTER TABLE preview_session_work_items DROP COLUMN target_mode`;
+            yield* sql`ALTER TABLE preview_session_work_items DROP COLUMN target_kind`;
+            yield* sql`ALTER TABLE preview_session_work_items DROP COLUMN target_reserved`;
+            return { group, target, token: root.continuationId };
+          }),
+        );
+        const request = {
+          ...boundRequest(target),
+          operation: "observe" as const,
+          continuationId: null,
+        };
+        const child = yield* connect(
+          Effect.gen(function* () {
+            const controller = yield* makePreviewSessionController(() => now.value);
+            const sql = yield* SqlClient.SqlClient;
+            const direct = yield* controller.admitWorkload(directAdmission(group, target));
+            yield* controller.settleWorkload(direct);
+            const result = yield* boundary.run({
+              controller,
+              group,
+              request,
+              timeoutMs: 100,
+              operation: Effect.void,
+            });
+            expect(result.continuationId).toBe(token);
+            const rows =
+              yield* sql`SELECT admission_id FROM preview_session_work_items WHERE continuation_id=${token} AND target_mode='read' AND settled_at IS NOT NULL`;
+            expect(rows).toHaveLength(1);
+            return String(rows[0]?.admission_id);
+          }),
+        );
+        yield* connect(
+          Effect.gen(function* () {
+            const controller = yield* makePreviewSessionController(() => now.value);
+            const base = { controller, group, timeoutMs: 100 };
+            expect(
+              yield* Effect.isFailure(
+                boundary.run({
+                  ...base,
+                  request: { ...request, continuationId: child },
+                  operation: Effect.die("child forwarded"),
+                }),
+              ),
+            ).toBe(true);
+            expect(
+              (yield* boundary.run({
+                ...base,
+                request: { ...request, continuationId: token },
+                operation: Effect.void,
+              })).continuationId,
+            ).toBe(token);
+            yield* boundary.run({
+              ...base,
+              request: { ...request, operation: "enqueue" },
+              operation: Effect.void,
+            });
+            expect(
+              yield* Effect.isFailure(
+                boundary.run({
+                  ...base,
+                  request,
+                  operation: Effect.die("legacy and shared ambiguity forwarded"),
+                }),
+              ),
+            ).toBe(true);
+            expect((yield* controller.status(group.sessionId)).unsettled).toBe(0);
+          }),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("requires one root for implicit observation and preserves explicit roots", () =>
+  configure((now) =>
+    Effect.gen(function* () {
+      const { controller, group, target } = yield* admitProducer(now);
+      const boundary = makePreviewSharedWorkflowAdmission();
+      const base = { controller, group, timeoutMs: 100 };
+      const request = {
+        ...boundRequest(target),
+        operation: "enqueue" as const,
+        continuationId: null,
+      };
+      const enqueue = boundary.run({ ...base, request, operation: Effect.void });
+      const first = yield* enqueue;
+      const second = yield* enqueue;
+      expect(second.continuationId).not.toBe(first.continuationId);
+      const observe = { ...request, operation: "observe" as const };
+      expect(
+        yield* Effect.isFailure(
+          boundary.run({
+            ...base,
+            request: observe,
+            operation: Effect.die("ambiguous observation forwarded"),
+          }),
+        ),
+      ).toBe(true);
+      expect(
+        (yield* boundary.run({
+          ...base,
+          request: { ...observe, continuationId: first.continuationId },
+          operation: Effect.void,
+        })).continuationId,
+      ).toBe(first.continuationId);
+      expect((yield* controller.status(group.sessionId)).unsettled).toBe(0);
+    }),
+  ),
+);
+
+it.effect("rejects an incompatible producer catalog even when the target is allowed", () =>
+  configure((now) =>
+    Effect.gen(function* () {
+      const { controller, group, target } = yield* admitProducer(now);
+      // The logical key includes a digest prefix. The session must check the full digest.
+      const changed = {
+        ...group,
+        workflowContractCatalogDigest: group.workflowContractCatalogDigest.slice(0, -1) + "a",
+      };
+      expect(previewSharedWorkflowTarget(changed, workflowIdentity, wireVersion)).toBe(target);
+      expect(
+        yield* Effect.flip(
+          makePreviewSharedWorkflowAdmission().run({
+            controller,
+            group: changed,
+            request: { ...boundRequest(target), operation: "enqueue", continuationId: null },
+            timeoutMs: 100,
+            operation: Effect.die("catalog mismatch forwarded"),
+          }),
+        ),
+      ).toMatchObject({ outcome: "not-sent" });
+      expect((yield* controller.status(group.sessionId)).unsettled).toBe(0);
     }),
   ),
 );

@@ -139,3 +139,16 @@ export const makeDevelopmentTargetRegistry = (approvedGoogleIdentity: string) =>
     };
     return registry;
   });
+
+// Physical reservations need the supervisor and allocator transaction.
+// Until they are available even a workflow-shaped alias must fail closed.
+export const hasPhysicalWorkTarget = (sql: SqlClient.SqlClient, target: string) =>
+  Effect.gen(function* () {
+    const tables =
+      yield* sql`SELECT lower(name) AS name FROM sqlite_schema WHERE lower(name) IN ('preview_verified_targets','preview_isolated_domain')`;
+    if (tables.some((row) => row.name === "preview_isolated_domain")) return true;
+    if (tables.length === 0) return false;
+    const rows =
+      yield* sql`SELECT 1 FROM preview_verified_targets WHERE target=${target} OR resource_id=${target} LIMIT 1`;
+    return rows.length > 0;
+  });

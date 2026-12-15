@@ -272,49 +272,44 @@ const validateWorkflowAdmission = (
     return { group, request };
   });
 
-const findExistingWorkflowContinuation = (
-  controller: PreviewSessionControllerApi,
-  group: PreviewSharedWorkflowGroup,
-  request: PreviewSharedWorkflowRequest,
-) => {
-  if (request.operation !== "observe" || request.continuationId !== null)
-    return Effect.succeed(request.continuationId);
-  return controller
-    .findWorkloadAdmission({
-      sessionId: group.sessionId,
-      generation: group.generation,
-      role: "sheet-workflows-api",
-      oauthClientId: request.oauthClientId,
-      groupId: group.groupId,
-      invocationId: request.invocationId,
-      endpoint: request.endpoint,
-      target: request.target,
-    })
-    .pipe(
-      Effect.map((found) => found.admissionId),
-      Effect.mapError(() => workflowAdmissionError("admission-denied", request, "not-sent")),
-    );
-};
+// Only a validated in-process route can attach this evidence. It cannot be
+// supplied through a protocol field or copied into a later request.
+type WorkInput = Parameters<PreviewSessionControllerApi["admitWorkload"]>[0];
+const routes = new WeakMap<
+  WorkInput,
+  {
+    readonly group: PreviewSharedWorkflowGroup;
+    readonly operation: PreviewSharedWorkflowRequest["operation"];
+  }
+>();
+export const sharedWorkflowRouteFor = (input: WorkInput) => routes.get(input);
 
 const admitWorkflowRequest = (
   controller: PreviewSessionControllerApi,
   group: PreviewSharedWorkflowGroup,
   request: PreviewSharedWorkflowRequest,
-  continuationId: string | null,
-) =>
-  controller
-    .admitWorkload({
-      sessionId: group.sessionId,
-      generation: group.generation,
-      role: "sheet-workflows-api",
-      oauthClientId: request.oauthClientId,
-      groupId: group.groupId,
-      invocationId: request.invocationId,
-      continuationId,
-      endpoint: request.endpoint,
-      target: request.target,
-    })
-    .pipe(Effect.mapError(() => workflowAdmissionError("admission-denied", request, "not-sent")));
+) => {
+  const input: WorkInput = Object.freeze({
+    sessionId: group.sessionId,
+    generation: group.generation,
+    role: "sheet-workflows-api" as const,
+    oauthClientId: request.oauthClientId,
+    groupId: group.groupId,
+    invocationId: request.invocationId,
+    continuationId: request.continuationId,
+    endpoint: request.endpoint,
+    target: request.target,
+  });
+  routes.set(input, Object.freeze({ group: Object.freeze(group), operation: request.operation }));
+  return controller.admitWorkload(input).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        routes.delete(input);
+      }),
+    ),
+    Effect.mapError(() => workflowAdmissionError("admission-denied", request, "not-sent")),
+  );
+};
 
 const runWorkflowRequestWithFence = <A, E, R>(
   controller: PreviewSessionControllerApi,
@@ -357,7 +352,11 @@ const settleWorkflowRequest = <A, E>(
         workflowAdmissionError("admission-settlement-failed", request, "unknown"),
       );
     if (Exit.isFailure(operationExit)) return yield* Effect.failCause(operationExit.cause);
-    return { value: operationExit.value, continuationId: admission.admissionId, group };
+    return {
+      value: operationExit.value,
+      continuationId: admission.continuationId ?? admission.admissionId,
+      group,
+    };
   });
 
 export const makePreviewSharedWorkflowAdmission = (): PreviewSharedWorkflowAdmissionApi => ({
@@ -367,8 +366,7 @@ export const makePreviewSharedWorkflowAdmission = (): PreviewSharedWorkflowAdmis
       Effect.gen(function* () {
         const validated = yield* validateWorkflowAdmission(groupInput, requestInput, timeoutMs);
         const { group, request } = validated;
-        const continuationId = yield* findExistingWorkflowContinuation(controller, group, request);
-        const admission = yield* admitWorkflowRequest(controller, group, request, continuationId);
+        const admission = yield* admitWorkflowRequest(controller, group, request);
         const operationExit = yield* Effect.exit(
           restore(runWorkflowRequestWithFence(controller, group, request, timeoutMs, operation)),
         );

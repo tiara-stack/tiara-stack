@@ -10,6 +10,8 @@ import {
   type ConnectedPreviewGroup,
   type ConnectedPreviewRole,
 } from "./types";
+import { sharedWorkflowRouteFor } from "./preview-shared-workflow";
+import { hasPhysicalWorkTarget } from "./preview-targets";
 import { isApprovedDevelopmentGatewayDomain } from "./preview-gateway-domain";
 
 export const previewSessionLeaseMs = 120_000;
@@ -460,11 +462,6 @@ export class PreviewSessionRuntime extends Context.Service<
 export const digestIdentity = (identity: string) =>
   createHash("sha256").update(identity).digest("hex");
 const sessionError = (reason: string) => new PreviewSessionError({ reason });
-const decodeSqlRow = (value: unknown, reason: string) =>
-  Schema.decodeUnknownEffect(Schema.Record(Schema.String, Schema.Unknown))(value).pipe(
-    Effect.mapError(() => sessionError(reason)),
-  );
-
 /** A heartbeat timeout is an unconfirmed lease renewal, not a successful heartbeat. */
 export const timeoutPreviewSessionHeartbeat = <A, E, R>(
   heartbeat: Effect.Effect<A, E, R>,
@@ -622,6 +619,21 @@ export const makePreviewSessionController = (now: () => number) =>
       )
     `;
 
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const columns = yield* sql`PRAGMA table_info(preview_session_work_items)`;
+        const missing = (name: string) => !columns.some((c) => c.name === name);
+        if (missing("admission_route"))
+          yield* sql`ALTER TABLE preview_session_work_items ADD COLUMN admission_route TEXT NOT NULL DEFAULT 'legacy'`;
+        if (missing("target_kind"))
+          yield* sql`ALTER TABLE preview_session_work_items ADD COLUMN target_kind TEXT NOT NULL DEFAULT 'unknown' CHECK(target_kind IN ('unknown','logical','physical'))`;
+        if (missing("target_mode"))
+          yield* sql`ALTER TABLE preview_session_work_items ADD COLUMN target_mode TEXT NOT NULL DEFAULT 'write' CHECK(target_mode IN ('read','write'))`;
+        if (missing("target_reserved"))
+          yield* sql`ALTER TABLE preview_session_work_items ADD COLUMN target_reserved INTEGER NOT NULL DEFAULT 0 CHECK(target_reserved IN (0,1))`;
+      }),
+    );
+
     const find = (id: string) =>
       sql`SELECT * FROM preview_sessions WHERE id = ${id}`.pipe(Effect.map((rows) => rows[0]));
     const expireIfNeeded = (id: string, session: PreviewSession) =>
@@ -764,14 +776,67 @@ export const makePreviewSessionController = (now: () => number) =>
           if (rows.length !== 1) return yield* Effect.fail(sessionError(`unapproved-work-${kind}`));
         }
       });
-    const requireOriginalContinuation = (input: Omit<PreviewWorkloadAdmission, "admissionId">) =>
+    const classifyWorkload = (
+      input: Omit<PreviewWorkloadAdmission, "admissionId">,
+      session: PreviewSession,
+    ) =>
+      Effect.gen(function* () {
+        if (yield* hasPhysicalWorkTarget(sql, input.target))
+          return yield* Effect.fail(sessionError("physical-target-reservation-required"));
+        const route = sharedWorkflowRouteFor(input);
+        if (!route) return "direct" as const;
+        const { group } = route;
+        const manifests = session.manifests;
+        if (
+          manifests["shared-execution-mode"] !== "producer-only" ||
+          manifests["sheet-workflows-api"] !== group.apiArtifactDigest ||
+          manifests["workflow-catalog"] !== group.workflowContractCatalogDigest ||
+          manifests["schema-artifact"] !== group.schemaArtifactDigest
+        )
+          return yield* Effect.fail(sessionError("unapproved-shared-workflow"));
+        return route.operation;
+      });
+    // A resumed producer may rotate its credential. Within a generation
+    // the original client must still match. Never continue a child row.
+    const rootScope = (
+      input: Parameters<PreviewSessionControllerApi["findWorkloadAdmission"]>[0],
+      route?: "shared" | "direct",
+    ) =>
+      sql`session_id=${input.sessionId} AND role=${input.role} AND group_id=${input.groupId}
+        AND invocation_id=${input.invocationId} AND endpoint=${input.endpoint} AND target=${input.target}
+        AND continuation_id IS NULL AND length(trim(oauth_client_id))>0
+        AND typeof(generation)='integer' AND generation BETWEEN 1 AND ${input.generation}
+        AND (generation<${input.generation} OR oauth_client_id=${input.oauthClientId})
+        AND target_mode='write' AND target_reserved=0
+        ${route === undefined ? sql`` : sql`AND admission_route IN ('legacy',${route})`}
+        AND ((admission_route='shared' AND target_kind='logical')
+          OR (admission_route IN ('legacy','direct') AND target_kind='unknown'))`;
+
+    // Count only roots the validated observation could actually continue.
+    const findRoot = (
+      input: Parameters<PreviewSessionControllerApi["findWorkloadAdmission"]>[0],
+      route?: "shared",
+    ) =>
+      Effect.gen(function* () {
+        const rows = yield* sql`SELECT admission_id AS "admissionId", session_id AS "sessionId",
+          generation, role, oauth_client_id AS "oauthClientId", group_id AS "groupId",
+          invocation_id AS "invocationId", continuation_id AS "continuationId", endpoint, target
+          FROM preview_session_work_items WHERE ${rootScope(input, route)} LIMIT 2`;
+        if (rows.length !== 1)
+          return yield* Effect.fail(sessionError("original-work-admission-not-found"));
+        return yield* Schema.decodeUnknownEffect(PreviewWorkloadAdmissionSchema)(rows[0]).pipe(
+          Effect.mapError(() => sessionError("stored-work-admission-invalid")),
+        );
+      });
+
+    const requireOriginalContinuation = (
+      input: Omit<PreviewWorkloadAdmission, "admissionId">,
+      route: "shared" | "direct",
+    ) =>
       Effect.gen(function* () {
         if (input.continuationId === null) return;
-        const rows =
-          // A resumed producer may use a new generation-scoped OAuth client to
-          // observe the same accepted invocation. Its original session, role,
-          // group, invocation, endpoint, and target remain the durable fence.
-          yield* sql`SELECT admission_id FROM preview_session_work_items WHERE admission_id=${input.continuationId} AND session_id=${input.sessionId} AND role=${input.role} AND group_id=${input.groupId} AND invocation_id=${input.invocationId} AND endpoint=${input.endpoint} AND target=${input.target}`;
+        const rows = yield* sql`SELECT admission_id FROM preview_session_work_items
+          WHERE admission_id=${input.continuationId} AND ${rootScope(input, route)}`;
         if (rows.length !== 1)
           return yield* Effect.fail(sessionError("continuation-not-bound-to-original-work"));
       });
@@ -1135,47 +1200,54 @@ export const makePreviewSessionController = (now: () => number) =>
             );
             yield* requireWorkloadIdentity(input);
             yield* requireAllowedWork(input, session);
-            yield* requireOriginalContinuation(input);
-            yield* reserveWorkloadAdmission(input, nowMs);
+            yield* reserveWorkloadAdmission(input, now());
+            const operation = yield* classifyWorkload(input, session);
+            const route = operation === "direct" ? "direct" : "shared";
+            const mode = operation === "observe" ? "read" : "write";
+            // Resolve implicit observations after taking the session writer lock.
+            const continuationId =
+              operation === "observe" && input.continuationId === null
+                ? (yield* findRoot(input, "shared")).admissionId
+                : input.continuationId;
+            yield* requireOriginalContinuation({ ...input, continuationId }, route);
             const admissionId = randomBytes(32).toString("base64url");
-            yield* sql`INSERT INTO preview_session_work_items (admission_id, session_id, generation, role, oauth_client_id, group_id, invocation_id, continuation_id, endpoint, target) VALUES (${admissionId}, ${input.sessionId}, ${input.generation}, ${input.role}, ${input.oauthClientId}, ${input.groupId}, ${input.invocationId}, ${input.continuationId}, ${input.endpoint}, ${input.target})`;
-            return { ...input, admissionId };
+            yield* sql`INSERT INTO preview_session_work_items (
+              admission_id, session_id, generation, role, oauth_client_id, group_id, invocation_id,
+              continuation_id, endpoint, target, admission_route, target_kind, target_mode
+            ) VALUES (
+              ${admissionId}, ${input.sessionId}, ${input.generation}, ${input.role}, ${input.oauthClientId},
+              ${input.groupId}, ${input.invocationId}, ${continuationId}, ${input.endpoint}, ${input.target},
+              ${route}, ${route === "shared" ? "logical" : "unknown"}, ${mode}
+            )`;
+            return yield* Schema.decodeUnknownEffect(PreviewWorkloadAdmissionSchema)({
+              ...input,
+              continuationId,
+              admissionId,
+            }).pipe(Effect.mapError(() => sessionError("invalid-work-admission")));
           }),
         ),
       findWorkloadAdmission: (input) =>
-        Effect.gen(function* () {
-          const nowMs = now();
-          const session = yield* requireActiveWorkloadSession(
-            input.sessionId,
-            input.generation,
-            nowMs,
-          );
-          const admissionInput = { ...input, continuationId: null };
-          yield* requireWorkloadIdentity(admissionInput);
-          yield* requireAllowedWork(admissionInput, session);
-          const rows =
-            yield* sql`SELECT admission_id,session_id,generation,role,oauth_client_id,group_id,invocation_id,continuation_id,endpoint,target FROM preview_session_work_items WHERE session_id=${input.sessionId} AND role=${input.role} AND group_id=${input.groupId} AND invocation_id=${input.invocationId} AND continuation_id IS NULL AND endpoint=${input.endpoint} AND target=${input.target} ORDER BY rowid LIMIT 1`;
-          if (rows.length !== 1)
-            return yield* Effect.fail(sessionError("original-work-admission-not-found"));
-          const row = yield* decodeSqlRow(rows[0], "stored-work-admission-invalid");
-          return yield* Schema.decodeUnknownEffect(PreviewWorkloadAdmissionSchema)({
-            admissionId: String(row.admission_id),
-            sessionId: String(row.session_id),
-            generation: Number(row.generation),
-            role: row.role,
-            oauthClientId: String(row.oauth_client_id),
-            groupId: String(row.group_id),
-            invocationId: String(row.invocation_id),
-            continuationId: null,
-            endpoint: String(row.endpoint),
-            target: String(row.target),
-          }).pipe(Effect.mapError(() => sessionError("stored-work-admission-invalid")));
-        }),
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const nowMs = now();
+            const session = yield* requireActiveWorkloadSession(
+              input.sessionId,
+              input.generation,
+              nowMs,
+            );
+            const admissionInput = { ...input, continuationId: null };
+            yield* requireWorkloadIdentity(admissionInput);
+            yield* requireAllowedWork(admissionInput, session);
+            if (yield* hasPhysicalWorkTarget(sql, input.target))
+              return yield* Effect.fail(sessionError("physical-target-reservation-required"));
+            return yield* findRoot(input);
+          }),
+        ),
       settleWorkload: (admission) =>
         sql.withTransaction(
           Effect.gen(function* () {
             const settled =
-              yield* sql`UPDATE preview_session_work_items SET settled_at=${now()} WHERE admission_id=${admission.admissionId} AND session_id=${admission.sessionId} AND generation=${admission.generation} AND role=${admission.role} AND oauth_client_id=${admission.oauthClientId} AND group_id=${admission.groupId} AND invocation_id=${admission.invocationId} AND continuation_id IS ${admission.continuationId} AND endpoint=${admission.endpoint} AND target=${admission.target} AND settled_at IS NULL RETURNING session_id`;
+              yield* sql`UPDATE preview_session_work_items SET settled_at=${now()} WHERE admission_id=${admission.admissionId} AND session_id=${admission.sessionId} AND generation=${admission.generation} AND role=${admission.role} AND oauth_client_id=${admission.oauthClientId} AND group_id=${admission.groupId} AND invocation_id=${admission.invocationId} AND continuation_id IS ${admission.continuationId} AND endpoint=${admission.endpoint} AND target=${admission.target} AND target_reserved=0 AND target_kind IN ('unknown','logical') AND settled_at IS NULL RETURNING session_id`;
             if (settled.length !== 1)
               return yield* Effect.fail(sessionError("settlement-authority-mismatch"));
             const decremented =

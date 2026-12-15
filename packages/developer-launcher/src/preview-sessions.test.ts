@@ -1139,6 +1139,27 @@ it.live("allows a resumed producer to observe the original accepted shared invoc
       expect(found.admissionId).toBe(original.admissionId);
       expect(continuation.invocationId).toBe(original.invocationId);
       expect(continuation.groupId).toBe(original.groupId);
+      const { admissionId, ...scope } = continuation;
+      for (const patch of [
+        { continuationId: admissionId },
+        { generation: 1 },
+        { oauthClientId: original.oauthClientId },
+        { role: "sheet-workflows-runner" as const },
+        { invocationId: "another" },
+        { groupId: "other" },
+        { target: "other" },
+        { endpoint: "other" },
+      ]) {
+        expect(yield* Effect.isFailure(controller.admitWorkload({ ...scope, ...patch }))).toBe(
+          true,
+        );
+      }
+      expect((yield* controller.status(created.session.id)).unsettled).toBe(1);
+      expect(
+        yield* Effect.isFailure(
+          controller.settleWorkload({ ...continuation, continuationId: null }),
+        ),
+      ).toBe(true);
       yield* controller.settleWorkload(continuation);
       expect((yield* controller.status(created.session.id)).unsettled).toBe(0);
     }),
