@@ -1448,3 +1448,359 @@ it.live("persists overlapping target declarations once and refuses credential re
     }),
   ),
 );
+
+const leaseFixture: import("./preview-sessions").CreatePreviewSession = {
+  owner: "ordinary",
+  checkout: "/synthetic",
+  requestedRevision: "revision",
+  manifests: { "sheet-workflows-runner": "sha256:runner" },
+  groups: ["workflow-execution"],
+  endpoints: ["local"],
+  targets: ["ordinary"],
+};
+
+const ordinaryWork = (controller: PreviewSessionControllerApi) =>
+  Effect.gen(function* () {
+    const created = yield* controller.create(leaseFixture);
+    const { id, generation } = created.session;
+    const role = "sheet-workflows-runner" as const;
+    const oauthClientId = "synthetic-runner";
+    const issue = yield* controller.authorizeCredentialIssue(id, generation, role);
+    yield* controller.registerCredentialIdentity({
+      id,
+      generation,
+      role,
+      oauthClientId,
+      reservationId: issue.reservationId,
+      credentialName: "ordinary",
+      serviceAccount: "local/runner",
+      credentialFile: "/synthetic/runner",
+    });
+    yield* controller.activate(id, generation, created.supervisorIdentity, "revision");
+    const input = {
+      sessionId: id,
+      generation,
+      role,
+      oauthClientId,
+      groupId: "workflow-execution",
+      invocationId: "original",
+      endpoint: "local",
+      target: "ordinary",
+      continuationId: null,
+    };
+    const accepted = yield* controller.admitWorkload(input);
+    return { created, input, accepted };
+  });
+
+for (const race of ["renew", "replace"] as const) {
+  it.live("rechecks a competing lease after losing expiry: " + race, () =>
+    withController((clock) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const peer = yield* makePreviewSessionController(() => clock.value);
+          const created = yield* peer.create(leaseFixture);
+          const { id, leaseDeadline } = created.session;
+          clock.value = leaseDeadline - 1;
+          let armed = true;
+          const competing = new Proxy(sql, {
+            apply(target, receiver, args) {
+              const statement = Reflect.apply(target, receiver, args);
+              const [query] = statement.compile();
+              if (!armed || !query.includes("SET phase='expired'")) return statement;
+              armed = false;
+              const change =
+                race === "renew"
+                  ? peer.heartbeat(id, created.supervisorIdentity, 1).pipe(Effect.asVoid)
+                  : peer.resume(id, created.ownerIdentity).pipe(Effect.asVoid);
+              return change.pipe(Effect.andThen(statement));
+            },
+          });
+          const controller = yield* makePreviewSessionController(() => leaseDeadline).pipe(
+            Effect.provideService(SqlClient.SqlClient, competing),
+          );
+          const signal = yield* Deferred.make<void>();
+          yield* controller.watchFences(id, Deferred.succeed(signal, undefined));
+          if (race === "renew") {
+            expect(yield* controller.status(id)).toMatchObject({
+              phase: "pending",
+              endedAt: null,
+              leaseDeadline: clock.value + previewSessionLeaseMs,
+            });
+          } else {
+            expect(
+              yield* Effect.flip(controller.authorizeCredential(id, 1, "sheet-workflows-runner")),
+            ).toMatchObject({ reason: "stale-supervisor" });
+            expect(yield* peer.status(id)).toMatchObject({ generation: 2, endedAt: null });
+          }
+          expect(armed).toBe(false);
+          expect(yield* Deferred.isDone(signal)).toBe(false);
+        }),
+      ),
+    ),
+  );
+}
+
+it.live("commits ordinary expiry before rejection and independent fence readback", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "expiry-" });
+      const filename = path.join(directory, "session.sqlite");
+      const connect = () =>
+        Effect.gen(function* () {
+          const scope = yield* Effect.scope;
+          return yield* SqlClient.SqlClient.pipe(
+            Effect.provideContext(
+              yield* Layer.buildWithMemoMap(
+                SqliteClient.layer({ filename }),
+                Layer.makeMemoMapUnsafe(),
+                scope,
+              ),
+            ),
+          );
+        });
+      let now = 1000000;
+      const { created, accepted } = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const writer = yield* connect();
+          const reader = yield* connect();
+          const controller = yield* makePreviewSessionController(() => now).pipe(
+            Effect.provideService(SqlClient.SqlClient, writer),
+          );
+          const work = yield* ordinaryWork(controller);
+          const { id, leaseDeadline } = work.created.session;
+          const observed = yield* Deferred.make<ReadonlyArray<Record<string, unknown>>>();
+          yield* controller.watchFences(
+            id,
+            reader`SELECT phase,ended_at,unsettled FROM preview_sessions WHERE id=${id}`.pipe(
+              Effect.flatMap((rows) => Deferred.succeed(observed, rows)),
+              Effect.asVoid,
+            ),
+          );
+          now = leaseDeadline;
+          let forwarded = false;
+          const result = yield* Effect.exit(
+            controller.admitWorkload({ ...work.input, invocationId: "late" }).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  forwarded = true;
+                }),
+              ),
+            ),
+          );
+          expect(Exit.isFailure(result)).toBe(true);
+          expect(forwarded).toBe(false);
+          expect(yield* Deferred.await(observed).pipe(Effect.timeout("2 seconds"))).toEqual([
+            { phase: "expired", ended_at: now, unsettled: 1 },
+          ]);
+          return work;
+        }),
+      );
+      const reopened = yield* connect();
+      expect(
+        yield* reopened`SELECT phase,ended_at,unsettled FROM preview_sessions WHERE id=${created.session.id}`,
+      ).toEqual([{ phase: "expired", ended_at: now, unsettled: 1 }]);
+      expect(
+        yield* reopened`SELECT admission_id,settled_at FROM preview_session_work_items`,
+      ).toEqual([{ admission_id: accepted.admissionId, settled_at: null }]);
+      const controller = yield* makePreviewSessionController(() => now).pipe(
+        Effect.provideService(SqlClient.SqlClient, reopened),
+      );
+      yield* controller.settleWorkload(accepted);
+      expect((yield* controller.status(created.session.id)).unsettled).toBe(0);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("rolls back an inserted workload before reconciling the crossed deadline", () =>
+  withController((clock) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      let cutoff: number | undefined;
+      let inserted = false;
+      const crossing = new Proxy(sql, {
+        apply(target, receiver, args) {
+          const statement = Reflect.apply(target, receiver, args);
+          const [query] = statement.compile();
+          if (cutoff === undefined || !query.includes("INSERT INTO preview_session_work_items"))
+            return statement;
+          const deadline = cutoff;
+          return statement.pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                inserted = true;
+                clock.value = deadline;
+              }),
+            ),
+          );
+        },
+      });
+      const controller = yield* makePreviewSessionController(() => clock.value).pipe(
+        Effect.provideService(SqlClient.SqlClient, crossing),
+      );
+      const { created, input, accepted } = yield* ordinaryWork(controller);
+      cutoff = created.session.leaseDeadline;
+      let forwarded = false;
+      expect(
+        yield* Effect.isFailure(
+          controller.admitWorkload({ ...input, invocationId: "crossing" }).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                forwarded = true;
+              }),
+            ),
+          ),
+        ),
+      ).toBe(true);
+      expect(inserted).toBe(true);
+      expect(forwarded).toBe(false);
+      expect(yield* sql`SELECT phase,unsettled,ended_at FROM preview_sessions`).toEqual([
+        { phase: "expired", unsettled: 1, ended_at: cutoff },
+      ]);
+      expect(yield* sql`SELECT admission_id FROM preview_session_work_items`).toEqual([
+        { admission_id: accepted.admissionId },
+      ]);
+    }),
+  ),
+);
+
+it.live(
+  "does not signal a provisional expiry inside a caller transaction or for a stale owner",
+  () =>
+    withController((clock) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const controller = yield* makePreviewSessionController(() => clock.value);
+          const created = yield* controller.create(leaseFixture);
+          const { id, leaseDeadline } = created.session;
+          const signal = yield* Deferred.make<void>();
+          yield* controller.watchFences(id, Deferred.succeed(signal, undefined));
+          clock.value = leaseDeadline;
+          expect(yield* Effect.flip(controller.stop(id, "wrong", 1))).toMatchObject({
+            reason: "identity-mismatch",
+          });
+          expect(yield* Effect.flip(controller.stop(id, created.ownerIdentity, 2))).toMatchObject({
+            reason: "stale-session-generation",
+          });
+          expect(yield* Effect.isFailure(sql.withTransaction(controller.status(id)))).toBe(true);
+          expect(yield* sql`SELECT ended_at FROM preview_sessions`).toEqual([{ ended_at: null }]);
+          expect(yield* Deferred.isDone(signal)).toBe(false);
+          expect(yield* controller.status(id)).toMatchObject({
+            phase: "expired",
+            endedAt: leaseDeadline,
+          });
+          yield* Deferred.await(signal).pipe(Effect.timeout("2 seconds"));
+        }),
+      ),
+    ),
+);
+
+it.live(
+  "commits exact expiry on rejected endpoint, credential, admission and lookup operations",
+  () =>
+    withController((clock) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const controller = yield* makePreviewSessionController(() => clock.value);
+        const role = "sheet-workflows-runner" as const;
+        const check = (
+          operation: (
+            created: Effect.Success<ReturnType<typeof controller.create>>,
+            reservationId: string,
+          ) => Effect.Effect<unknown, unknown>,
+        ) =>
+          Effect.gen(function* () {
+            const created = yield* controller.create(leaseFixture);
+            const { id, leaseDeadline } = created.session;
+            const { reservationId } = yield* controller.authorizeCredentialIssue(id, 1, role);
+            clock.value = leaseDeadline;
+            expect(yield* Effect.isFailure(operation(created, reservationId))).toBe(true);
+            expect(
+              yield* sql`SELECT phase,ended_at,unsettled FROM preview_sessions WHERE id=${id}`,
+            ).toEqual([{ phase: "expired", ended_at: leaseDeadline, unsettled: 0 }]);
+          });
+        yield* check(({ session, supervisorIdentity }) =>
+          controller.authorizeWorkEndpoint(
+            session.id,
+            1,
+            supervisorIdentity,
+            "https://session-api.dev.tiara-stack.moe",
+          ),
+        );
+        yield* check(({ session }) => controller.authorizeCredentialIssue(session.id, 1, role));
+        yield* check(({ session }, reservationId) =>
+          controller.registerCredentialIdentity({
+            id: session.id,
+            generation: 1,
+            role,
+            reservationId,
+            credentialName: "ordinary",
+            serviceAccount: "local/runner",
+            oauthClientId: "expired",
+            credentialFile: "/synthetic/runner",
+          }),
+        );
+        yield* check(({ session }) => controller.admit(session.id, 1));
+        yield* check(({ session, supervisorIdentity }) =>
+          controller.heartbeat(session.id, supervisorIdentity, 1),
+        );
+        yield* check(({ session, ownerIdentity }) => controller.resume(session.id, ownerIdentity));
+        const { created, input } = yield* ordinaryWork(controller);
+        clock.value = created.session.leaseDeadline;
+        expect(yield* Effect.isFailure(controller.findWorkloadAdmission(input))).toBe(true);
+        expect(
+          yield* sql`SELECT phase,unsettled FROM preview_sessions WHERE id=${input.sessionId}`,
+        ).toEqual([{ phase: "expired", unsettled: 1 }]);
+      }),
+    ),
+);
+
+it.live(
+  "does not expire a rotated sheet-web supervisor with the same generation and deadline",
+  () =>
+    withController((clock) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const peer = yield* makePreviewSessionController(() => clock.value);
+          const created = yield* peer.create({
+            ...leaseFixture,
+            manifests: { "sheet-web": "web" },
+          });
+          const { id, leaseDeadline } = created.session;
+          clock.value = leaseDeadline - 1;
+          let rotations = 0;
+          const racing = new Proxy(sql, {
+            apply(target, receiver, args) {
+              const statement = Reflect.apply(target, receiver, args);
+              const [query] = statement.compile();
+              if (!query.includes("SET phase='expired'")) return statement;
+              rotations++;
+              return peer
+                .resume(id, created.ownerIdentity, created.supervisorIdentity)
+                .pipe(Effect.andThen(statement));
+            },
+          });
+          const stale = yield* makePreviewSessionController(() => leaseDeadline).pipe(
+            Effect.provideService(SqlClient.SqlClient, racing),
+          );
+          const fenced = yield* Deferred.make<void>();
+          yield* stale.watchFences(id, Deferred.succeed(fenced, undefined));
+          expect(yield* Effect.flip(stale.status(id))).toMatchObject({
+            reason: "lease-expired-or-fenced",
+          });
+          expect(rotations).toBe(1);
+          expect(yield* peer.status(id)).toMatchObject({
+            phase: "pending",
+            generation: 1,
+            leaseDeadline,
+            endedAt: null,
+          });
+          expect(yield* Deferred.isDone(fenced)).toBe(false);
+        }),
+      ),
+    ),
+);

@@ -636,13 +636,27 @@ export const makePreviewSessionController = (now: () => number) =>
 
     const find = (id: string) =>
       sql`SELECT * FROM preview_sessions WHERE id = ${id}`.pipe(Effect.map((rows) => rows[0]));
-    const expireIfNeeded = (id: string, session: PreviewSession) =>
+    const readSession = (id: string) =>
       Effect.gen(function* () {
-        const time = now();
-        if (session.endedAt !== null || session.leaseDeadline > time) return session;
-        yield* sql`UPDATE preview_sessions SET phase='expired', ended_at=${time} WHERE id=${id} AND ended_at IS NULL AND lease_deadline <= ${time}`;
-        yield* fenceSession(id);
-        return { ...session, phase: "expired" as const, endedAt: time };
+        const row = yield* find(id);
+        if (row === undefined) return yield* Effect.fail(sessionError("unknown-session"));
+        return { row, session: yield* decodeRow(row) };
+      });
+    type Snapshot = Effect.Success<ReturnType<typeof readSession>>;
+    // Never signal from a savepoint: only the outer commit makes expiry visible.
+    const expireIfNeeded = (observed: Snapshot, time: number) =>
+      Effect.gen(function* () {
+        const { session, row } = observed;
+        if (session.endedAt !== null || session.leaseDeadline > time) return observed;
+        if (Option.isSome(yield* Effect.serviceOption(sql.transactionService)))
+          return yield* Effect.fail(sessionError("session-not-active-or-expired"));
+        const [expired] = yield* sql`UPDATE preview_sessions SET phase='expired', ended_at=${time}
+          WHERE id=${session.id} AND generation=${session.generation} AND lease_deadline=${session.leaseDeadline}
+            AND supervisor_identity_digest=${row.supervisor_identity_digest} AND identity_digest=${row.identity_digest}
+            AND ended_at IS NULL AND lease_deadline<=${time} RETURNING *`;
+        if (expired === undefined) return yield* readSession(session.id);
+        yield* fenceSession(session.id);
+        return { row: expired, session: yield* decodeRow(expired) };
       });
     const validateSessionAccess = (
       row: Record<string, unknown>,
@@ -662,13 +676,82 @@ export const makePreviewSessionController = (now: () => number) =>
         }
         return session;
       });
-    const valid = (id: string, identity?: string, generation?: number, allowEnded = false) =>
+    const validSnapshot = (
+      id: string,
+      identity?: string,
+      generation?: number,
+      allowEnded = false,
+    ) =>
       Effect.gen(function* () {
-        const row = yield* find(id);
-        if (row === undefined) return yield* Effect.fail(sessionError("unknown-session"));
-        const decoded = yield* decodeRow(row);
-        const session = yield* expireIfNeeded(id, decoded);
-        return yield* validateSessionAccess(row, session, identity, generation, allowEnded);
+        const observed = yield* readSession(id);
+        yield* validateSessionAccess(
+          observed.row,
+          observed.session,
+          identity,
+          generation,
+          allowEnded,
+        );
+        const time = now();
+        const current = yield* expireIfNeeded(observed, time);
+        if (current !== observed) {
+          yield* validateSessionAccess(
+            current.row,
+            current.session,
+            identity,
+            generation,
+            allowEnded,
+          );
+          // One bounded reread. A different lease needs its own observation.
+          if (current.session.endedAt === null && current.session.leaseDeadline <= time)
+            return yield* Effect.fail(sessionError("lease-expired-or-fenced"));
+        }
+        return current;
+      });
+    const valid = (id: string, identity?: string, generation?: number, allowEnded = false) =>
+      Effect.map(validSnapshot(id, identity, generation, allowEnded), ({ session }) => session);
+
+    const checkLeaseTime = (snapshot: Snapshot) =>
+      Effect.gen(function* () {
+        const time = now();
+        if (snapshot.session.leaseDeadline <= time) {
+          yield* expireIfNeeded(snapshot, time);
+          return yield* Effect.fail(sessionError("lease-expired-or-fenced"));
+        }
+        return time;
+      });
+
+    // Admission, lookup and credential changes must roll back before expiry
+    // can commit. Reconcile only the lease actually seen in this transaction.
+    const sessionTransaction = <A>(
+      id: string,
+      generation: number,
+      operation: (session: PreviewSession) => Effect.Effect<A, ControllerError>,
+    ) =>
+      Effect.gen(function* () {
+        let observed: Snapshot | undefined;
+        const result = yield* Effect.exit(
+          sql.withTransaction(
+            Effect.gen(function* () {
+              const snapshot = yield* readSession(id);
+              const session = yield* validateSessionAccess(
+                snapshot.row,
+                snapshot.session,
+                undefined,
+                generation,
+              );
+              observed = snapshot;
+              if (session.leaseDeadline <= now())
+                return yield* Effect.fail(sessionError("session-ended"));
+              const value = yield* operation(session);
+              if (session.leaseDeadline <= now())
+                return yield* Effect.fail(sessionError("session-not-active-or-expired"));
+              return value;
+            }),
+          ),
+        );
+        if (Exit.isSuccess(result)) return result.value;
+        if (observed !== undefined) yield* expireIfNeeded(observed, now());
+        return yield* Effect.failCause(result.cause);
       });
     const persistRequestedRevision = (
       id: string,
@@ -710,6 +793,7 @@ export const makePreviewSessionController = (now: () => number) =>
       id: string,
       ownerIdentity: string,
       current: PreviewSession,
+      previousDigest: unknown,
       supervisorIdentity: string,
       generation: number,
       time: number,
@@ -718,7 +802,7 @@ export const makePreviewSessionController = (now: () => number) =>
         const rows = yield* sql`UPDATE preview_sessions
           SET generation=${generation}, phase='pending', supervisor_identity_digest=${digestIdentity(supervisorIdentity)}, supervisor_lease_until=${time + previewSupervisorLeaseMs}
           WHERE id=${id} AND identity_digest=${digestIdentity(ownerIdentity)}
-            AND generation=${current.generation} AND supervisor_lease_until <= ${time}
+            AND generation=${current.generation} AND supervisor_identity_digest=${previousDigest} AND supervisor_lease_until <= ${time}
             AND ended_at IS NULL AND lease_deadline > ${time} RETURNING *`;
         if (rows.length === 0) return yield* Effect.fail(sessionError("resume-raced-or-expired"));
         yield* fenceSession(id);
@@ -728,13 +812,6 @@ export const makePreviewSessionController = (now: () => number) =>
         };
       });
 
-    const requireActiveWorkloadSession = (id: string, generation: number, time: number) =>
-      Effect.gen(function* () {
-        const session = yield* valid(id, undefined, generation);
-        if (session.phase !== "active" || session.leaseDeadline <= time)
-          return yield* Effect.fail(sessionError("session-not-active-or-expired"));
-        return session;
-      });
     const authorizeSelectedCredential = (
       id: string,
       generation: number,
@@ -746,6 +823,16 @@ export const makePreviewSessionController = (now: () => number) =>
           return yield* Effect.fail(sessionError("role-not-selected"));
         return session;
       });
+    const activeTransaction = <A>(
+      input: { readonly sessionId: string; readonly generation: number },
+      operation: (session: PreviewSession) => Effect.Effect<A, ControllerError>,
+    ) =>
+      sessionTransaction(input.sessionId, input.generation, (session) =>
+        session.phase === "active"
+          ? operation(session)
+          : Effect.fail(sessionError("session-not-active-or-expired")),
+      );
+
     const requireWorkloadIdentity = (input: Omit<PreviewWorkloadAdmission, "admissionId">) =>
       Effect.gen(function* () {
         const rows =
@@ -861,17 +948,23 @@ export const makePreviewSessionController = (now: () => number) =>
         ? sql`UPDATE preview_sessions SET phase='ended', supervisor_lease_until=0, ended_at=${time} WHERE id=${id} AND identity_digest=${digestIdentity(ownerIdentity)} AND ended_at IS NULL RETURNING *`
         : sql`UPDATE preview_sessions SET phase='ended', supervisor_lease_until=0, ended_at=${time} WHERE id=${id} AND identity_digest=${digestIdentity(ownerIdentity)} AND generation=${expectedGeneration} AND ended_at IS NULL RETURNING *`;
 
+    const ownerStopSnapshot = (id: string, ownerIdentity: string, expectedGeneration?: number) =>
+      valid(id, ownerIdentity, expectedGeneration, true).pipe(
+        Effect.mapError((error) =>
+          error instanceof PreviewSessionError && error.reason === "stale-supervisor"
+            ? sessionError("stale-session-generation")
+            : error,
+        ),
+      );
     const reconcileGenerationBoundStop = (
       id: string,
       ownerIdentity: string,
       expectedGeneration: number,
     ) =>
       Effect.gen(function* () {
-        const latest = yield* valid(id, ownerIdentity, undefined, true);
-        if (latest.generation !== expectedGeneration)
-          return yield* Effect.fail(sessionError("stale-session-generation"));
+        const latest = yield* ownerStopSnapshot(id, ownerIdentity, expectedGeneration);
         if (latest.endedAt !== null) {
-          yield* fenceSession(id);
+          if (latest.phase !== "expired") yield* fenceSession(id);
           return latest;
         }
         return yield* Effect.fail(sessionError("session-stop-unconfirmed"));
@@ -883,18 +976,16 @@ export const makePreviewSessionController = (now: () => number) =>
       expectedGeneration: number | undefined,
     ) =>
       Effect.gen(function* () {
-        const current = yield* valid(id, ownerIdentity, undefined, true);
-        if (expectedGeneration !== undefined && current.generation !== expectedGeneration)
-          return yield* Effect.fail(sessionError("stale-session-generation"));
+        const current = yield* ownerStopSnapshot(id, ownerIdentity, expectedGeneration);
         if (current.endedAt !== null) {
-          yield* fenceSession(id);
+          if (current.phase !== "expired") yield* fenceSession(id);
           return current;
         }
         const rows = yield* updateOwnerStoppedSession(id, ownerIdentity, expectedGeneration, now());
         if (rows.length === 0 && expectedGeneration !== undefined)
           return yield* reconcileGenerationBoundStop(id, ownerIdentity, expectedGeneration);
-        yield* fenceSession(id);
         if (rows.length === 0) return yield* valid(id, ownerIdentity, undefined, true);
+        yield* fenceSession(id);
         return yield* decodeRow(rows[0]);
       });
 
@@ -936,10 +1027,11 @@ export const makePreviewSessionController = (now: () => number) =>
       heartbeat: (id, supervisorIdentity, generation) =>
         timeoutPreviewSessionHeartbeat(
           Effect.gen(function* () {
-            const current = yield* valid(id, undefined, generation);
+            const snapshot = yield* validSnapshot(id, undefined, generation);
+            const current = snapshot.session;
             if (current.phase === "ended" || current.phase === "expired")
               return yield* Effect.fail(sessionError("session-ended"));
-            const time = now();
+            const time = yield* checkLeaseTime(snapshot);
             const rows =
               yield* sql`UPDATE preview_sessions SET lease_deadline=${time + previewSessionLeaseMs}, supervisor_lease_until=${time + previewSupervisorLeaseMs}, last_renewed_at=${time} WHERE id=${id} AND supervisor_identity_digest=${digestIdentity(supervisorIdentity)} AND generation=${generation} AND ended_at IS NULL AND lease_deadline > ${time} RETURNING *`;
             if (rows.length === 0)
@@ -950,12 +1042,12 @@ export const makePreviewSessionController = (now: () => number) =>
         ),
       resume: (id, ownerIdentity, previousSupervisorIdentity) =>
         Effect.gen(function* () {
-          const current = yield* valid(id, ownerIdentity);
+          const snapshot = yield* validSnapshot(id, ownerIdentity);
+          const current = snapshot.session;
           if (current.phase === "ended" || current.phase === "expired")
             return yield* Effect.fail(sessionError("session-ended"));
-          const time = now();
-          const currentRow = yield* find(id);
-          if (currentRow === undefined) return yield* Effect.fail(sessionError("unknown-session"));
+          const time = yield* checkLeaseTime(snapshot);
+          const currentRow = snapshot.row;
           if (Number(currentRow.supervisor_lease_until) > time)
             return yield* Effect.fail(sessionError("supervisor-already-active"));
           const prepared = yield* prepareResumeIdentity(
@@ -967,6 +1059,7 @@ export const makePreviewSessionController = (now: () => number) =>
             id,
             ownerIdentity,
             current,
+            currentRow.supervisor_identity_digest,
             prepared.supervisorIdentity,
             prepared.generation,
             time,
@@ -974,7 +1067,8 @@ export const makePreviewSessionController = (now: () => number) =>
         }),
       requestRevision: (id, generation, supervisorIdentity, requestedRevision) =>
         Effect.gen(function* () {
-          const current = yield* valid(id, undefined, generation);
+          const snapshot = yield* validSnapshot(id, undefined, generation);
+          const current = snapshot.session;
           const canRequest =
             current.phase === "active" ||
             current.phase === "pending" ||
@@ -993,7 +1087,7 @@ export const makePreviewSessionController = (now: () => number) =>
                 supervisorIdentity,
                 generation,
                 requestedRevision,
-                now(),
+                yield* checkLeaseTime(snapshot),
               ))
             )
               return yield* Effect.fail(sessionError("stale-supervisor"));
@@ -1004,17 +1098,18 @@ export const makePreviewSessionController = (now: () => number) =>
             generation,
             supervisorIdentity,
             requestedRevision,
-            now(),
+            yield* checkLeaseTime(snapshot),
           );
         }),
       activate: (id, generation, supervisorIdentity, activeRevision) =>
         Effect.gen(function* () {
-          const current = yield* valid(id, undefined, generation);
+          const snapshot = yield* validSnapshot(id, undefined, generation);
+          const current = snapshot.session;
           if (current.phase !== "pending" && current.phase !== "starting")
             return yield* Effect.fail(sessionError("invalid-lifecycle-transition"));
           if (current.requestedRevision !== activeRevision)
             return yield* Effect.fail(sessionError("requested-revision-mismatch"));
-          const time = now();
+          const time = yield* checkLeaseTime(snapshot);
           const rows =
             yield* sql`UPDATE preview_sessions SET phase='active', active_revision=${activeRevision}, supervisor_lease_until=${time + previewSupervisorLeaseMs} WHERE id=${id} AND supervisor_identity_digest=${digestIdentity(supervisorIdentity)} AND generation=${generation} AND phase IN ('pending','starting') AND ended_at IS NULL AND lease_deadline > ${time} RETURNING *`;
           if (rows.length === 0) return yield* Effect.fail(sessionError("stale-supervisor"));
@@ -1040,9 +1135,8 @@ export const makePreviewSessionController = (now: () => number) =>
             },
             catch: () => sessionError("session-api-endpoint-invalid"),
           });
-          return yield* sql.withTransaction(
+          return yield* sessionTransaction(id, generation, (session) =>
             Effect.gen(function* () {
-              const session = yield* valid(id, undefined, generation);
               if (session.phase !== "pending" && session.phase !== "starting")
                 return yield* Effect.fail(
                   sessionError("route-must-be-authorized-before-readiness"),
@@ -1071,7 +1165,7 @@ export const makePreviewSessionController = (now: () => number) =>
                 yield* sql`SELECT value FROM preview_session_allowed_work WHERE session_id=${id} AND kind='endpoint' AND value=${value}`;
               if (authorized.length !== 1)
                 return yield* Effect.fail(sessionError("stale-supervisor-or-expired"));
-              return yield* valid(id, undefined, generation);
+              return session;
             }),
           );
         }),
@@ -1091,9 +1185,8 @@ export const makePreviewSessionController = (now: () => number) =>
           return yield* decodeRow(rows[0]);
         }),
       admit: (id, generation) =>
-        sql.withTransaction(
+        sessionTransaction(id, generation, () =>
           Effect.gen(function* () {
-            yield* valid(id, undefined, generation);
             const time = now();
             const rows =
               yield* sql`UPDATE preview_sessions SET unsettled=unsettled+1 WHERE id=${id} AND generation=${generation} AND phase='active' AND ended_at IS NULL AND lease_deadline > ${time} RETURNING *`;
@@ -1107,9 +1200,10 @@ export const makePreviewSessionController = (now: () => number) =>
       authorizeCredential: (id, generation, role) =>
         authorizeSelectedCredential(id, generation, role),
       authorizeCredentialIssue: (id, generation, role) =>
-        sql.withTransaction(
+        sessionTransaction(id, generation, (session) =>
           Effect.gen(function* () {
-            const session = yield* authorizeSelectedCredential(id, generation, role);
+            if (session.manifests[role] === undefined)
+              return yield* Effect.fail(sessionError("role-not-selected"));
             const time = now();
             const registered =
               yield* sql`SELECT 1 FROM preview_session_workload_identities WHERE session_id=${id} AND generation=${generation} AND role=${role}`;
@@ -1137,9 +1231,8 @@ export const makePreviewSessionController = (now: () => number) =>
         oauthClientId,
         credentialFile,
       }) =>
-        sql.withTransaction(
+        sessionTransaction(id, generation, (session) =>
           Effect.gen(function* () {
-            const session = yield* valid(id, undefined, generation);
             if (session.manifests[role] === undefined)
               return yield* Effect.fail(sessionError("role-not-selected"));
             const reservations =
@@ -1170,9 +1263,10 @@ export const makePreviewSessionController = (now: () => number) =>
         ),
       authorizeWorkload: (id, generation, role, oauthClientId) =>
         Effect.gen(function* () {
-          const session = yield* valid(id, undefined, generation);
-          const time = now();
-          if (session.phase !== "active" || session.leaseDeadline <= time)
+          const snapshot = yield* validSnapshot(id, undefined, generation);
+          const session = snapshot.session;
+          yield* checkLeaseTime(snapshot);
+          if (session.phase !== "active")
             return yield* Effect.fail(sessionError("session-not-active-or-expired"));
           const rows =
             yield* sql`SELECT oauth_client_id FROM preview_session_workload_identities WHERE session_id=${id} AND generation=${generation} AND role=${role}`;
@@ -1190,14 +1284,8 @@ export const makePreviewSessionController = (now: () => number) =>
           (rows) => rows.length > 0,
         ),
       admitWorkload: (input) =>
-        sql.withTransaction(
+        activeTransaction(input, (session) =>
           Effect.gen(function* () {
-            const nowMs = now();
-            const session = yield* requireActiveWorkloadSession(
-              input.sessionId,
-              input.generation,
-              nowMs,
-            );
             yield* requireWorkloadIdentity(input);
             yield* requireAllowedWork(input, session);
             yield* reserveWorkloadAdmission(input, now());
@@ -1227,14 +1315,8 @@ export const makePreviewSessionController = (now: () => number) =>
           }),
         ),
       findWorkloadAdmission: (input) =>
-        sql.withTransaction(
+        activeTransaction(input, (session) =>
           Effect.gen(function* () {
-            const nowMs = now();
-            const session = yield* requireActiveWorkloadSession(
-              input.sessionId,
-              input.generation,
-              nowMs,
-            );
             const admissionInput = { ...input, continuationId: null };
             yield* requireWorkloadIdentity(admissionInput);
             yield* requireAllowedWork(admissionInput, session);

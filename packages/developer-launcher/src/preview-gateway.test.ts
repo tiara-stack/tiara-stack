@@ -2771,6 +2771,13 @@ it.effect(
         });
         yield* f.sql`UPDATE preview_allocation_ledger SET state='quarantined' WHERE session_id=${f.a.target.sessionId}`;
 
+        expect(
+          yield* Effect.flip(f.gateway.grant(f.routeA.hostname, f.b.ownerIdentity, "guest", false)),
+        ).toMatchObject({ reason: "owner-mismatch" });
+        yield* denied(f.gateway.grant(f.routeA.hostname, f.a.ownerIdentity, "new", true));
+        expect(
+          yield* f.sql`SELECT user_id FROM preview_gateway_grants WHERE hostname=${f.routeA.hostname}`,
+        ).toEqual([{ user_id: "guest" }]);
         yield* f.gateway.grant(f.routeA.hostname, f.a.ownerIdentity, "guest", false);
 
         expect(
@@ -2788,7 +2795,9 @@ it.effect(
         yield* f.sql`UPDATE preview_sessions SET lease_deadline=0 WHERE id=${f.a.target.sessionId}`;
 
         yield* f.gateway.grant(f.routeA.hostname, f.a.ownerIdentity, "guest", false);
-
+        expect(
+          yield* f.sql`SELECT phase,ended_at FROM preview_sessions WHERE id=${f.a.target.sessionId}`,
+        ).toEqual([{ phase: "active", ended_at: null }]);
         expect(
           yield* f.sql`SELECT user_id FROM preview_gateway_grants WHERE hostname=${f.routeA.hostname}`,
         ).toHaveLength(0);
@@ -6270,3 +6279,64 @@ it.effect("binds a per-session public origin to its allocated listener port and 
     }),
   ),
 );
+
+it.effect("revokes only the selected expired grant without transitioning the session", () =>
+  withFixture((f) =>
+    Effect.gen(function* () {
+      const { hostname } = f.routeA;
+      const owner = f.a.ownerIdentity;
+      yield* f.gateway.grant(hostname, owner, "guest", true);
+      yield* f.gateway.grant(hostname, owner, "other", true);
+      yield* f.gateway.grant(f.routeB.hostname, f.b.ownerIdentity, "guest", true);
+      const guest = yield* f.gateway.open({ hostname, headers: f.guestA });
+      yield* TestClock.adjust(Duration.millis(previewSessionLeaseMs));
+      const grants = f.sql`SELECT user_id FROM preview_gateway_grants WHERE hostname=${hostname} ORDER BY user_id`;
+      expect(
+        yield* Effect.flip(f.gateway.grant(hostname, f.b.ownerIdentity, "guest", false)),
+      ).toMatchObject({ reason: "owner-mismatch" });
+      expect(yield* Effect.flip(f.gateway.grant(hostname, owner, "alice", false))).toMatchObject({
+        reason: "invalid-request",
+      });
+      expect(yield* Effect.flip(f.gateway.grant(hostname, owner, "new", true))).toMatchObject({
+        reason: "unavailable",
+      });
+      expect(yield* grants).toEqual([{ user_id: "guest" }, { user_id: "other" }]);
+      yield* f.gateway.grant(hostname, owner, "guest", false);
+      yield* guest.fenced;
+      expect(yield* grants).toEqual([{ user_id: "other" }]);
+      expect(
+        yield* f.sql`SELECT user_id FROM preview_gateway_grants WHERE hostname=${f.routeB.hostname}`,
+      ).toEqual([{ user_id: "guest" }]);
+      yield* denied(guest.guard(Effect.succeed("late")));
+      yield* denied(f.gateway.open({ hostname, headers: f.alice }));
+      yield* denied(f.gateway.open({ hostname, headers: f.token("other", f.a.target, "other") }));
+    }),
+  ),
+);
+
+for (const offline of [false, true]) {
+  it.effect("requires committed expiry before owner route cleanup with offline=" + offline, () =>
+    withFixture((f) =>
+      Effect.gen(function* () {
+        const gateway = offline
+          ? yield* makePreviewGateway({ domain: "", controller: f.controller, now: f.now })
+          : f.gateway;
+        const { hostname } = f.routeA;
+        expect(yield* Effect.flip(gateway.cleanup(hostname, f.a.ownerIdentity))).toMatchObject({
+          reason: "live-session",
+        });
+        yield* TestClock.adjust(Duration.millis(previewSessionLeaseMs));
+        expect(yield* Effect.flip(gateway.cleanup(hostname, f.b.ownerIdentity))).toMatchObject({
+          reason: "owner-mismatch",
+        });
+        yield* gateway.cleanup(hostname, f.a.ownerIdentity);
+        expect(
+          yield* f.sql`SELECT phase,ended_at FROM preview_sessions WHERE id=${f.a.target.sessionId}`,
+        ).toEqual([{ phase: "expired", ended_at: f.now() }]);
+        expect(
+          yield* f.sql`SELECT removed FROM preview_gateway_routes WHERE hostname=${hostname}`,
+        ).toEqual([{ removed: 1 }]);
+      }),
+    ),
+  );
+}

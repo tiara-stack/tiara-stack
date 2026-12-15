@@ -1011,12 +1011,26 @@ export const makePreviewGateway = (options: {
           return yield* Effect.fail(unavailable());
         return { hostname, target: route, ...publicPortFields() };
       });
-    const owner = (sessionId: string, ownerIdentity: string) =>
+    // Revocation needs the durable owner even when the route is no longer usable.
+    const verifyOwner = (sessionId: string, ownerIdentity: string) =>
       Effect.gen(function* () {
-        const rows = yield* sql`SELECT identity_digest FROM preview_sessions WHERE id=${sessionId}`;
-        if (rows[0]?.identity_digest !== digest(ownerIdentity))
+        const [row] =
+          yield* sql`SELECT identity_digest, owner, generation FROM preview_sessions WHERE id=${sessionId}`;
+        if (!row || row.identity_digest !== digest(ownerIdentity))
           return yield* Effect.fail(failure("owner-mismatch"));
-        return yield* options.controller.status(sessionId);
+        return row;
+      });
+    const owner = (sessionId: string, ownerIdentity: string) =>
+      verifyOwner(sessionId, ownerIdentity).pipe(
+        Effect.flatMap(() => options.controller.status(sessionId)),
+      );
+
+    // Let the controller commit a due expiry before cleanup takes its own
+    // transaction. Cleanup still rechecks owner and ended state under lock.
+    const requireEndedOwner = (sessionId: string, ownerIdentity: string) =>
+      Effect.gen(function* () {
+        const session = yield* owner(sessionId, ownerIdentity);
+        if (session.endedAt === null) return yield* Effect.fail(failure("live-session"));
       });
     const persistPublicListenerLease = (
       target: PreviewGatewayTarget,
@@ -1313,11 +1327,11 @@ export const makePreviewGateway = (options: {
       expectedHostname?: string,
     ) =>
       Effect.gen(function* () {
+        yield* requireEndedOwner(sessionId, ownerIdentity);
         yield* ensurePreviewGatewayChannelRegistry(sql);
         yield* sql.withTransaction(
           Effect.gen(function* () {
-            const session = yield* owner(sessionId, ownerIdentity);
-            if (session.endedAt === null) return yield* Effect.fail(failure("live-session"));
+            yield* requireEndedOwner(sessionId, ownerIdentity);
             const routeRows =
               yield* sql`SELECT hostname FROM preview_gateway_routes WHERE session_id=${sessionId}`;
             const routes = yield* Effect.forEach(routeRows, (row) =>
@@ -1485,8 +1499,9 @@ export const makePreviewGateway = (options: {
     ) =>
       sql.withTransaction(
         Effect.gen(function* () {
-          const latestSession = yield* owner(input.sessionId, input.ownerIdentity);
-          yield* assertRemovalSessionGeneration(input.generation, latestSession);
+          const latestOwner = yield* verifyOwner(input.sessionId, input.ownerIdentity);
+          if (latestOwner.generation !== input.generation)
+            return yield* Effect.fail(failure("identity-mismatch"));
           const latest = yield* load(hostname, true);
           yield* assertUnchangedRemovalRouteTarget(latest.target, expected, input);
           yield* assertNoApplicationRouteChannels(hostname);
@@ -1839,8 +1854,8 @@ export const makePreviewGateway = (options: {
             yield* sql.withTransaction(
               Effect.gen(function* () {
                 const route = yield* load(hostname);
-                const ownedSession = yield* owner(route.target.sessionId, ownerIdentity);
-                if (userId === ownedSession.owner)
+                const ownedSession = yield* verifyOwner(route.target.sessionId, ownerIdentity);
+                if (userId === (yield* decode(Schema.String, ownedSession.owner)))
                   return yield* Effect.fail(failure("invalid-request"));
                 if (allowed) {
                   yield* validSession(route.target, false);
@@ -1878,17 +1893,20 @@ export const makePreviewGateway = (options: {
       cleanup: (hostname, ownerIdentity) =>
         protect(
           Effect.gen(function* () {
+            const observed = yield* load(hostname, true);
             if (options.adapters === undefined) {
-              const route = yield* load(hostname, true);
               return yield* cleanupOfflineRouteMetadata(
-                route.target.sessionId,
+                observed.target.sessionId,
                 ownerIdentity,
                 hostname,
               );
             }
+            yield* requireEndedOwner(observed.target.sessionId, ownerIdentity);
             yield* sql.withTransaction(
               Effect.gen(function* () {
                 const route = yield* load(hostname, true);
+                if (!sameTarget(route.target, observed.target))
+                  return yield* Effect.fail(failure("identity-mismatch"));
                 const session = yield* owner(route.target.sessionId, ownerIdentity);
                 if (session.endedAt === null) return yield* Effect.fail(failure("live-session"));
                 yield* sql`UPDATE preview_gateway_routes SET removed=1 WHERE hostname=${hostname} AND session_id=${session.id}`;
