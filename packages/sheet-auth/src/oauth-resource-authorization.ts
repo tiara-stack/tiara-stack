@@ -10,6 +10,7 @@ import { oauthResourceMetadataMappings } from "./oauth-resource-metadata";
 import {
   authorizePreviewSession,
   PreviewSessionBindingSchema,
+  type PreviewAcceptedWorkKind,
   type PreviewSessionAuthority,
   type PreviewSessionBinding,
 } from "./preview-session";
@@ -45,6 +46,37 @@ export interface VerifiedOAuthResourceToken {
   readonly scopes: ReadonlySet<string>;
   readonly sub: string | undefined;
   readonly previewSession?: PreviewSessionBinding | undefined;
+}
+
+export interface OAuthResourceTokenAuthorizerApi<E = Unauthorized> {
+  readonly requireAuthorizedHeaders: (
+    headers: Headers.Headers,
+  ) => Effect.Effect<VerifiedOAuthResourceToken, E>;
+  readonly requireAuthorizedBearerToken: (
+    token: string | undefined,
+  ) => Effect.Effect<VerifiedOAuthResourceToken, E>;
+  readonly requireAuthorizedHeadersForTargetWork?: (
+    headers: Headers.Headers,
+    workId: string,
+    admissionAttemptId: string,
+  ) => Effect.Effect<VerifiedOAuthResourceToken, E>;
+  readonly requireAuthorizedTargetWorkBearerToken?: (
+    token: string | undefined,
+    workId: string,
+    admissionAttemptId: string,
+  ) => Effect.Effect<VerifiedOAuthResourceToken, E>;
+  readonly requireAuthorizedHeadersForAcceptedWork?: (
+    headers: Headers.Headers,
+    kind: PreviewAcceptedWorkKind,
+    workId: string,
+    admissionAttemptId?: string,
+  ) => Effect.Effect<VerifiedOAuthResourceToken, E>;
+  readonly requireAuthorizedAcceptedWorkBearerToken?: (
+    token: string | undefined,
+    kind: PreviewAcceptedWorkKind,
+    workId: string,
+    admissionAttemptId?: string,
+  ) => Effect.Effect<VerifiedOAuthResourceToken, E>;
 }
 
 interface CachedOAuthResourceToken extends VerifiedOAuthResourceToken {
@@ -152,7 +184,7 @@ const getAuthorizationServerIssuer = (issuer: string) => {
 
 export const makeOAuthResourceTokenAuthorizer = <E = Unauthorized>(
   options: OAuthResourceTokenAuthorizerOptions<E>,
-) =>
+): Effect.Effect<OAuthResourceTokenAuthorizerApi<E>> =>
   Effect.gen(function* () {
     const {
       issuer,
@@ -287,14 +319,19 @@ export const makeOAuthResourceTokenAuthorizer = <E = Unauthorized>(
       },
     );
 
+    const verifyBearerToken = (token: string | undefined) =>
+      Effect.gen(function* () {
+        if (!token) {
+          return yield* Effect.fail(makeUnauthorized({ message: "Missing OAuth authorization" }));
+        }
+        const { ttl: _ttl, ...verifiedToken } = yield* Cache.get(tokenCache, token);
+        return verifiedToken;
+      });
+
     const requireAuthorizedBearerToken = Effect.fn(
       "OAuthResourceTokenAuthorizer.requireAuthorizedBearerToken",
     )(function* (token: string | undefined) {
-      if (!token) {
-        return yield* Effect.fail(makeUnauthorized({ message: "Missing OAuth authorization" }));
-      }
-
-      const { ttl: _ttl, ...verifiedToken } = yield* Cache.get(tokenCache, token);
+      const verifiedToken = yield* verifyBearerToken(token);
       const previewSession = verifiedToken.previewSession;
       if (previewSession !== undefined) {
         if (!previewSessionAuthority) {
@@ -324,6 +361,103 @@ export const makeOAuthResourceTokenAuthorizer = <E = Unauthorized>(
       return verifiedToken;
     });
 
+    const requireAuthorizedTargetWorkBearerToken = Effect.fn(
+      "OAuthResourceTokenAuthorizer.requireAuthorizedTargetWorkBearerToken",
+    )(function* (token: string | undefined, workId: string, admissionAttemptId: string) {
+      const verifiedToken = yield* verifyBearerToken(token);
+      const previewSession = verifiedToken.previewSession;
+      const authorizeTargetWork = previewSessionAuthority?.authorizeExternalTargetWorkTransition;
+      const authorizeAcceptedWork = previewSessionAuthority?.authorizeAcceptedWorkTransition;
+      if (
+        previewSession === undefined ||
+        (authorizeTargetWork === undefined && authorizeAcceptedWork === undefined)
+      ) {
+        return yield* Effect.fail(
+          makeUnauthorized({ message: "Accepted preview target work authority is unavailable" }),
+        );
+      }
+      const authorized = yield* Effect.tryPromise({
+        try: () => {
+          if (authorizeAcceptedWork !== undefined)
+            return authorizeAcceptedWork({
+              binding: previewSession,
+              clientId: verifiedToken.clientId,
+              kind: "external-target",
+              workId,
+              admissionAttemptId,
+            });
+          if (authorizeTargetWork !== undefined)
+            return authorizeTargetWork({
+              binding: previewSession,
+              clientId: verifiedToken.clientId,
+              workId,
+              admissionAttemptId,
+            });
+          return Promise.resolve(false);
+        },
+        catch: (cause) => cause,
+      }).pipe(
+        Effect.mapError((cause) =>
+          makeUnauthorized({
+            message: "Accepted preview target work authority is unavailable",
+            cause,
+          }),
+        ),
+      );
+      if (!authorized)
+        return yield* Effect.fail(
+          makeUnauthorized({ message: "OAuth token is not bound to this accepted target work" }),
+        );
+      return verifiedToken;
+    });
+
+    const requireAuthorizedAcceptedWorkBearerToken = Effect.fn(
+      "OAuthResourceTokenAuthorizer.requireAuthorizedAcceptedWorkBearerToken",
+    )(function* (
+      token: string | undefined,
+      kind: PreviewAcceptedWorkKind,
+      workId: string,
+      admissionAttemptId?: string,
+    ) {
+      const verifiedToken = yield* verifyBearerToken(token);
+      const previewSession = verifiedToken.previewSession;
+      const authorizeAcceptedWork = previewSessionAuthority?.authorizeAcceptedWorkTransition;
+      if (previewSession === undefined || authorizeAcceptedWork === undefined) {
+        return yield* Effect.fail(
+          makeUnauthorized({ message: "Accepted preview work authority is unavailable" }),
+        );
+      }
+      const authorized = yield* Effect.tryPromise({
+        try: () =>
+          authorizeAcceptedWork({
+            binding: previewSession,
+            clientId: verifiedToken.clientId,
+            kind,
+            workId,
+            ...(admissionAttemptId === undefined ? {} : { admissionAttemptId }),
+          }),
+        catch: (cause) => cause,
+      }).pipe(
+        Effect.mapError((cause) =>
+          makeUnauthorized({
+            message: "Accepted preview work authority is unavailable",
+            cause,
+          }),
+        ),
+      );
+      if (!authorized)
+        return yield* Effect.fail(
+          makeUnauthorized({ message: "OAuth token is not bound to this accepted preview work" }),
+        );
+      return verifiedToken;
+    });
+
+    const hasTargetWorkAuthority =
+      previewSessionAuthority?.authorizeExternalTargetWorkTransition !== undefined ||
+      previewSessionAuthority?.authorizeAcceptedWorkTransition !== undefined;
+    const hasAcceptedWorkAuthority =
+      previewSessionAuthority?.authorizeAcceptedWorkTransition !== undefined;
+
     return {
       requireAuthorizedHeaders: Effect.fn("OAuthResourceTokenAuthorizer.requireAuthorizedHeaders")(
         function* (headers: Headers.Headers) {
@@ -333,5 +467,39 @@ export const makeOAuthResourceTokenAuthorizer = <E = Unauthorized>(
         },
       ),
       requireAuthorizedBearerToken,
+      ...(hasTargetWorkAuthority
+        ? {
+            requireAuthorizedHeadersForTargetWork: Effect.fn(
+              "OAuthResourceTokenAuthorizer.requireAuthorizedHeadersForTargetWork",
+            )(function* (headers: Headers.Headers, workId: string, admissionAttemptId: string) {
+              return yield* requireAuthorizedTargetWorkBearerToken(
+                getBearerToken(Option.getOrUndefined(Headers.get(headers, headerName))),
+                workId,
+                admissionAttemptId,
+              );
+            }),
+            requireAuthorizedTargetWorkBearerToken,
+          }
+        : {}),
+      ...(hasAcceptedWorkAuthority
+        ? {
+            requireAuthorizedHeadersForAcceptedWork: Effect.fn(
+              "OAuthResourceTokenAuthorizer.requireAuthorizedHeadersForAcceptedWork",
+            )(function* (
+              headers: Headers.Headers,
+              kind: PreviewAcceptedWorkKind,
+              workId: string,
+              admissionAttemptId?: string,
+            ) {
+              return yield* requireAuthorizedAcceptedWorkBearerToken(
+                getBearerToken(Option.getOrUndefined(Headers.get(headers, headerName))),
+                kind,
+                workId,
+                admissionAttemptId,
+              );
+            }),
+            requireAuthorizedAcceptedWorkBearerToken,
+          }
+        : {}),
     };
   });

@@ -292,4 +292,160 @@ describe("makeOAuthResourceTokenAuthorizer", () => {
       expect(verifyAccessToken).toHaveBeenCalledTimes(1);
     }),
   );
+
+  it.live("allows a stopped preview JWT only for its exact accepted target work", () =>
+    Effect.gen(function* () {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ issuer: "https://auth.example.com" }), {
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+      verifyAccessToken.mockResolvedValue({
+        aud: "sheet-workflows",
+        azp: "preview-runner-client",
+        exp: Math.floor(Date.now() / 1000) + 300,
+        iss: "https://auth.example.com",
+        scope: "workflow.enqueue",
+        tiara_preview_session: {
+          sessionId: "session-a",
+          generation: 4,
+          role: "sheet-workflows-runner",
+        },
+      });
+      const authorizeExternalTargetWorkTransition = vi.fn(
+        async ({ binding, clientId, workId }) =>
+          binding.sessionId === "session-a" &&
+          binding.generation === 4 &&
+          binding.role === "sheet-workflows-runner" &&
+          clientId === "preview-runner-client" &&
+          workId === "accepted-work-a",
+      );
+      const authority = {
+        requiresBinding: async () => true,
+        authorize: async () => false,
+        authorizeExternalTargetWorkTransition,
+      };
+      const authorizer = yield* makeOAuthResourceTokenAuthorizer({
+        issuer: "http://sheet-auth-service",
+        audience: "sheet-workflows",
+        requiredScopes: ["workflow.enqueue"],
+        requirePreviewSession: true,
+        previewSessionAuthority: authority,
+      });
+
+      const activeDenied = yield* Effect.exit(
+        authorizer.requireAuthorizedBearerToken("cached-fenced-workload-token"),
+      );
+      expect(Exit.isFailure(activeDenied)).toBe(true);
+
+      const accepted = yield* authorizer.requireAuthorizedTargetWorkBearerToken!(
+        "cached-fenced-workload-token",
+        "accepted-work-a",
+        "attempt-a",
+      );
+      expect(accepted.previewSession).toEqual({
+        sessionId: "session-a",
+        generation: 4,
+        role: "sheet-workflows-runner",
+      });
+      const unrelated = yield* Effect.exit(
+        authorizer.requireAuthorizedTargetWorkBearerToken!(
+          "cached-fenced-workload-token",
+          "unrelated-work",
+          "attempt-unrelated",
+        ),
+      );
+
+      expect(Exit.isFailure(unrelated)).toBe(true);
+      expect(authorizeExternalTargetWorkTransition).toHaveBeenNthCalledWith(1, {
+        binding: {
+          sessionId: "session-a",
+          generation: 4,
+          role: "sheet-workflows-runner",
+        },
+        clientId: "preview-runner-client",
+        workId: "accepted-work-a",
+        admissionAttemptId: "attempt-a",
+      });
+      expect(authorizeExternalTargetWorkTransition).toHaveBeenCalledTimes(2);
+      expect(verifyAccessToken).toHaveBeenCalledTimes(1);
+    }),
+  );
+
+  it.live("uses only persisted accepted-work authority for stopped trigger and smoke work", () =>
+    Effect.gen(function* () {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ issuer: "https://auth.example.com" }), {
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+      verifyAccessToken.mockResolvedValue({
+        aud: "sheet-workflows",
+        azp: "preview-runner-client",
+        exp: Math.floor(Date.now() / 1000) + 300,
+        iss: "https://auth.example.com",
+        scope: "workflow.enqueue",
+        tiara_preview_session: {
+          sessionId: "session-a",
+          generation: 4,
+          role: "sheet-workflows-runner",
+        },
+      });
+      const authorizeAcceptedWorkTransition = vi.fn(
+        async ({ binding, clientId, kind, workId }) =>
+          binding.sessionId === "session-a" &&
+          binding.generation === 4 &&
+          binding.role === "sheet-workflows-runner" &&
+          clientId === "preview-runner-client" &&
+          ((kind === "trigger" && workId === "trigger-work-a") ||
+            (kind === "smoke" && workId === `owned-smoke:${"a".repeat(64)}`)),
+      );
+      const authorizer = yield* makeOAuthResourceTokenAuthorizer({
+        issuer: "http://sheet-auth-service",
+        audience: "sheet-workflows",
+        requiredScopes: ["workflow.enqueue"],
+        requirePreviewSession: true,
+        previewSessionAuthority: {
+          requiresBinding: async () => true,
+          authorize: async () => false,
+          authorizeAcceptedWorkTransition,
+        },
+      });
+
+      const activeDenied = yield* Effect.exit(
+        authorizer.requireAuthorizedBearerToken("cached-fenced-workload-token"),
+      );
+      expect(Exit.isFailure(activeDenied)).toBe(true);
+      const trigger = yield* authorizer.requireAuthorizedAcceptedWorkBearerToken!(
+        "cached-fenced-workload-token",
+        "trigger",
+        "trigger-work-a",
+      );
+      const smoke = yield* authorizer.requireAuthorizedAcceptedWorkBearerToken!(
+        "cached-fenced-workload-token",
+        "smoke",
+        `owned-smoke:${"a".repeat(64)}`,
+      );
+      expect(trigger.previewSession?.generation).toBe(4);
+      expect(smoke.previewSession?.sessionId).toBe("session-a");
+      const unrelated = yield* Effect.exit(
+        authorizer.requireAuthorizedAcceptedWorkBearerToken!(
+          "cached-fenced-workload-token",
+          "trigger",
+          "unrelated-work",
+        ),
+      );
+      expect(Exit.isFailure(unrelated)).toBe(true);
+      expect(authorizeAcceptedWorkTransition).toHaveBeenCalledTimes(3);
+      expect(verifyAccessToken).toHaveBeenCalledTimes(1);
+    }),
+  );
 });
