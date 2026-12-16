@@ -274,3 +274,59 @@ describe("Kubernetes TokenRequest client", () => {
     );
   });
 });
+
+for (const conflict of [false, true]) {
+  it.live("checks creation UID across readback, conflict " + conflict, () => {
+    let posted = false;
+    const listener: RequestListener = (req, res) => {
+      res.setHeader("content-type", "application/json");
+      if (req.method === "POST") {
+        posted = true;
+        res.statusCode = conflict ? 409 : 201;
+      } else if (!posted) {
+        res.statusCode = 404;
+        res.end("{}");
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          metadata: {
+            name: "preview-session-runner",
+            namespace: "tiara-stack-dev",
+            uid: req.method === "POST" ? "created" : "replacement",
+            labels: {
+              "tiara-stack.io/preview-session": "session-a",
+              "tiara-stack.io/preview-generation": "2",
+              "tiara-stack.io/preview-role": "sheet-workflows-runner",
+              "tiara-stack.io/preview-credential": "workload-identity",
+            },
+          },
+        }),
+      );
+    };
+    return withServer(listener, (url) =>
+      Effect.gen(function* () {
+        const client = yield* KubernetesServiceAccountClient.pipe(
+          Effect.provide(
+            KubernetesServiceAccountClientLive({
+              apiServerUrl: url,
+              controllerToken: Redacted.make("synthetic"),
+              allowInsecureLoopbackForTests: true,
+            }).pipe(Layer.provide(httpClientLayer())),
+          ),
+        );
+        const result = yield* Effect.result(client.ensureOwned(request));
+        if (conflict)
+          expect(result).toMatchObject({
+            _tag: "Success",
+            success: { uid: "replacement", created: false },
+          });
+        else
+          expect(result).toMatchObject({
+            _tag: "Failure",
+            failure: { reason: "service-account-create-owner-mismatch" },
+          });
+      }),
+    );
+  });
+}

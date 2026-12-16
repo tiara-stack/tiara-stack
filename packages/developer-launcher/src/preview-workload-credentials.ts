@@ -1,6 +1,9 @@
+import { issuedRegistration, recordHostRollback } from "./runner-cleanup";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { Context, Effect, Exit, FileSystem, Layer, Redacted, Schema } from "effect";
+import { fstatSync } from "node:fs";
+import { lstat, rmdir } from "node:fs/promises";
+import { Cause, Context, Effect, Exit, FileSystem, Layer, Scope, Redacted, Schema } from "effect";
 import { NodeHttpClient } from "@effect/platform-node";
 import { HttpClient } from "effect/unstable/http";
 import {
@@ -77,10 +80,14 @@ export type PreviewWorkloadCredentialGrant = typeof PreviewWorkloadCredentialGra
 
 export class PreviewWorkloadCredentialError extends Schema.TaggedErrorClass<PreviewWorkloadCredentialError>()(
   "PreviewWorkloadCredentialError",
-  { reason: Schema.String },
+  { reason: Schema.String, recoveryPath: Schema.optionalKey(Schema.String) },
 ) {}
 
 export interface PreviewWorkloadCredentialIssuerApi {
+  readonly compensationFor?: (
+    grant: PreviewWorkloadCredentialGrant,
+  ) => Effect.Effect<Effect.Effect<void, PreviewWorkloadCredentialError> | undefined>;
+  readonly createdForIssue?: (grant: PreviewWorkloadCredentialGrant) => Effect.Effect<boolean>;
   /** The adapter must create only the named session/role identity and a private managed file. */
   readonly issue: (
     request: PreviewWorkloadCredentialRequest,
@@ -510,6 +517,90 @@ const validateProviderIdentity = (
   return Effect.succeed(identity);
 };
 
+// Keep setup outside the durable provider boundary only for this exact adapter.
+const preparedIssuers = new WeakMap<
+  PreviewWorkloadCredentialIssuerApi["issue"],
+  {
+    setup: Effect.Effect<void, PreviewWorkloadCredentialError>;
+    compensationFor: NonNullable<PreviewWorkloadCredentialIssuerApi["compensationFor"]>;
+    issuePrepared: (
+      r: PreviewWorkloadCredentialRequest,
+      confirmed?: () => void,
+    ) => Effect.Effect<PreviewWorkloadCredentialGrant, PreviewWorkloadCredentialError, Scope.Scope>;
+  }
+>();
+type FileIdentity = { readonly dev: bigint; readonly ino: bigint };
+export const sameCreatedFile = (original: FileIdentity, current: FileIdentity) =>
+  original.dev === current.dev && original.ino === current.ino;
+const cleanupFailure = (error: unknown) =>
+  error instanceof PreviewWorkloadCredentialError
+    ? error
+    : new PreviewWorkloadCredentialError({ reason: "partial-credential-cleanup-failed" });
+// Effect.onExit replaces a failed exit when the finalizer fails. Retain
+// both typed causes in order, including interruption and recovery locators.
+const preserveFailure = <E, E2, R>(primary: Cause.Cause<E>, cleanup: Effect.Effect<void, E2, R>) =>
+  Effect.uninterruptible(
+    Effect.gen(function* () {
+      const secondary = yield* Effect.exit(cleanup);
+      return yield* Effect.failCause(
+        Exit.isFailure(secondary) ? Cause.combine(primary, secondary.cause) : primary,
+      );
+    }),
+  );
+const freshHost = (facts: PreviewCredentialCreatedResources) =>
+  facts.serviceAccount && facts.oauthClient && Boolean(facts.serviceAccountUid?.trim());
+// Keep the exclusive creation descriptor open to prevent inode reuse. Check
+// the moved entry before unlink and restore mismatches without overwriting.
+const removeCreatedFile = (fs: FileSystem.FileSystem, file: string, original: FileSystem.File) =>
+  Effect.uninterruptible(
+    Effect.gen(function* () {
+      const mismatch = Effect.fail(
+        new PreviewWorkloadCredentialError({ reason: "remove-file-ownership-mismatch" }),
+      );
+      const info = yield* Effect.try({
+        try: () => fstatSync(original.fd, { bigint: true }),
+        catch: cleanupFailure,
+      });
+      // FileSystem.stat follows symlinks. Inspect the directory entry itself.
+      const matches = (name: string) =>
+        Effect.tryPromise(async () => {
+          const current = await lstat(name, { bigint: true });
+          return current.isFile() && sameCreatedFile(info, current);
+        });
+      if (!(yield* matches(file))) return yield* mismatch;
+      const directory = yield* fs.makeTempDirectory({
+        directory: path.dirname(file),
+        prefix: ".rollback-",
+      });
+      const moved = path.join(directory, "candidate");
+      yield* fs.rename(file, moved);
+      // link is exclusive. A directory or a newer destination must stay
+      // untouched. Keep the displaced entry accessible in the private directory.
+      const restored = yield* Effect.gen(function* () {
+        const ours = yield* matches(moved);
+        if (!ours) yield* fs.link(moved, file);
+        yield* fs.remove(moved);
+        return !ours;
+      }).pipe(
+        Effect.mapError(
+          () =>
+            new PreviewWorkloadCredentialError({
+              reason: "credential-file-recovery-required",
+              recoveryPath: path.join(path.basename(directory), "candidate"),
+            }),
+        ),
+      );
+      yield* Effect.tryPromise(() => rmdir(directory));
+      if (restored) return yield* mismatch;
+    }),
+  ).pipe(
+    Effect.mapError((error) =>
+      error instanceof PreviewWorkloadCredentialError
+        ? error
+        : new PreviewWorkloadCredentialError({ reason: "remove-file-ownership-mismatch" }),
+    ),
+  );
+
 /** Host TokenRequest files and projected Kubernetes tokens share the provider's exact role identity. */
 export const PreviewWorkloadCredentialIssuerLive = (credentialRoot: string) =>
   Layer.effect(
@@ -518,18 +609,24 @@ export const PreviewWorkloadCredentialIssuerLive = (credentialRoot: string) =>
       const provider = yield* PreviewWorkloadCredentialProvider;
       const fileSystem = yield* FileSystem.FileSystem;
 
-      const issue = (request: PreviewWorkloadCredentialRequest) =>
+      const fresh = new WeakMap<
+        PreviewWorkloadCredentialGrant,
+        { facts: PreviewCredentialCreatedResources; file: FileSystem.File | undefined }
+      >();
+      const setup = Effect.gen(function* () {
+        yield* mapCredentialFileError(
+          fileSystem.makeDirectory(credentialRoot, { recursive: true, mode: 0o700 }),
+        );
+        yield* mapCredentialFileError(fileSystem.chmod(credentialRoot, 0o700));
+      });
+      const issuePrepared = (request: PreviewWorkloadCredentialRequest, confirmed?: () => void) =>
         Effect.gen(function* () {
-          yield* mapCredentialFileError(
-            fileSystem.makeDirectory(credentialRoot, { recursive: true, mode: 0o700 }),
-          );
-          yield* mapCredentialFileError(fileSystem.chmod(credentialRoot, 0o700));
           const identity = yield* provider.createRoleIdentity(request);
           const grantIdentity = {
             serviceAccount: identity.serviceAccount,
             oauthClientId: identity.oauthClientId,
           };
-          let credentialFileCreated = false;
+          let createdFile: FileSystem.File | undefined;
           const createdResources = {
             serviceAccount: identity.createdServiceAccount,
             serviceAccountUid: identity.serviceAccountUid,
@@ -546,19 +643,20 @@ export const PreviewWorkloadCredentialIssuerLive = (credentialRoot: string) =>
                 fileSystem.makeDirectory(directory, { recursive: true, mode: 0o700 }),
               );
               yield* mapCredentialFileError(fileSystem.chmod(directory, 0o700));
+              createdFile = yield* fileSystem
+                .open(credentialFile, { flag: "wx", mode: 0o600 })
+                .pipe(
+                  Effect.mapError(
+                    () =>
+                      new PreviewWorkloadCredentialError({
+                        reason: "managed-credential-file-operation-failed",
+                      }),
+                  ),
+                );
               yield* mapCredentialFileError(
-                Effect.scoped(
-                  Effect.gen(function* () {
-                    const file = yield* fileSystem.open(credentialFile, {
-                      flag: "wx",
-                      mode: 0o600,
-                    });
-                    credentialFileCreated = true;
-                    yield* file.writeAll(new TextEncoder().encode(token.token));
-                    yield* file.sync;
-                  }),
-                ),
+                createdFile.writeAll(new TextEncoder().encode(token.token)),
               );
+              yield* mapCredentialFileError(createdFile.sync);
               yield* mapCredentialFileError(fileSystem.chmod(credentialFile, 0o600));
               return {
                 ...request,
@@ -582,12 +680,12 @@ export const PreviewWorkloadCredentialIssuerLive = (credentialRoot: string) =>
             } satisfies PreviewWorkloadCredentialGrant;
           });
           const cleanupPartialIssue = Effect.gen(function* () {
-            if (request.kind === "host-token-request" && credentialFileCreated) {
+            if (request.kind === "host-token-request" && createdFile) {
               const credentialFile = path.join(
                 credentialDirectoryFor(credentialRoot, request),
                 `${request.credentialName}.token`,
               );
-              yield* fileSystem.remove(credentialFile);
+              yield* removeCreatedFile(fileSystem, credentialFile, createdFile);
             }
             yield* provider.deleteRoleIdentity({
               sessionId: request.sessionId,
@@ -597,14 +695,24 @@ export const PreviewWorkloadCredentialIssuerLive = (credentialRoot: string) =>
               oauthClientId: identity.oauthClientId,
               createdResources,
             });
-          }).pipe(
-            Effect.mapError(
-              () =>
-                new PreviewWorkloadCredentialError({ reason: "partial-credential-cleanup-failed" }),
-            ),
-          );
+            // A token request or projection failure alone proves nothing. Only
+            // the exact created descriptor and acknowledged full rollback count.
+            if (createdFile && freshHost(createdResources)) confirmed?.();
+          }).pipe(Effect.mapError(cleanupFailure));
           return yield* issueGrant.pipe(
-            Effect.onExit((exit) => (Exit.isFailure(exit) ? cleanupPartialIssue : Effect.void)),
+            Effect.tap((grant) =>
+              Effect.sync(() => {
+                if (
+                  createdResources.serviceAccount &&
+                  createdResources.oauthClient &&
+                  (createdFile || createdResources.projectedWorkload)
+                )
+                  fresh.set(grant, { facts: Object.freeze(createdResources), file: createdFile });
+              }),
+            ),
+            Effect.onExit((exit) =>
+              Exit.isFailure(exit) ? preserveFailure(exit.cause, cleanupPartialIssue) : Effect.void,
+            ),
           );
         });
 
@@ -703,43 +811,69 @@ export const PreviewWorkloadCredentialIssuerLive = (credentialRoot: string) =>
           return result.value;
         });
 
-      return {
-        issue,
-        renew,
-        remove: (grant: PreviewWorkloadCredentialGrant) =>
-          Effect.gen(function* () {
-            if (grant.kind === "host-token-request") {
-              const request = Schema.decodeUnknownSync(PreviewWorkloadCredentialRequestSchema)({
-                sessionId: grant.sessionId,
-                generation: grant.generation,
-                role: grant.role,
-                kind: grant.kind,
-                credentialName: grant.credentialName,
-                audience: grant.audience,
-                serviceAccount: grant.serviceAccount,
-                expirationSeconds: previewWorkloadCredentialRequestedLifetimeSeconds,
-              });
-              const expectedFile = path.join(
-                credentialDirectoryFor(credentialRoot, request),
-                `${request.credentialName}.token`,
-              );
-              if (path.resolve(grant.credentialFile) !== expectedFile) {
-                return yield* Effect.fail(
-                  new PreviewWorkloadCredentialError({ reason: "remove-file-ownership-mismatch" }),
-                );
-              }
-              if (yield* mapCredentialFileError(fileSystem.exists(expectedFile))) {
-                yield* mapCredentialFileError(fileSystem.remove(expectedFile));
-              }
-            }
-            yield* provider.deleteRoleIdentity({
+      const remove = (
+        grant: PreviewWorkloadCredentialGrant,
+        createdResources?: PreviewCredentialCreatedResources,
+        original?: FileSystem.File,
+      ) =>
+        Effect.gen(function* () {
+          if (grant.kind === "host-token-request") {
+            const request = Schema.decodeUnknownSync(PreviewWorkloadCredentialRequestSchema)({
               sessionId: grant.sessionId,
               generation: grant.generation,
               role: grant.role,
+              kind: grant.kind,
+              credentialName: grant.credentialName,
+              audience: grant.audience,
               serviceAccount: grant.serviceAccount,
-              oauthClientId: grant.oauthClientId,
+              expirationSeconds: previewWorkloadCredentialRequestedLifetimeSeconds,
             });
+            const expectedFile = path.join(
+              credentialDirectoryFor(credentialRoot, request),
+              `${request.credentialName}.token`,
+            );
+            if (path.resolve(grant.credentialFile) !== expectedFile) {
+              return yield* Effect.fail(
+                new PreviewWorkloadCredentialError({ reason: "remove-file-ownership-mismatch" }),
+              );
+            }
+            if (createdResources) {
+              if (!original)
+                return yield* Effect.fail(
+                  new PreviewWorkloadCredentialError({ reason: "remove-file-ownership-mismatch" }),
+                );
+              yield* removeCreatedFile(fileSystem, expectedFile, original);
+            } else if (yield* mapCredentialFileError(fileSystem.exists(expectedFile))) {
+              yield* mapCredentialFileError(fileSystem.remove(expectedFile));
+            }
+          }
+          yield* provider.deleteRoleIdentity({
+            sessionId: grant.sessionId,
+            generation: grant.generation,
+            role: grant.role,
+            serviceAccount: grant.serviceAccount,
+            oauthClientId: grant.oauthClientId,
+            ...(createdResources ? { createdResources } : {}),
+          });
+        });
+      const issue = (r: PreviewWorkloadCredentialRequest) =>
+        Effect.scoped(Effect.andThen(setup, () => issuePrepared(r)));
+      preparedIssuers.set(issue, {
+        setup,
+        issuePrepared,
+        compensationFor: (grant) =>
+          Effect.sync(() => {
+            const creation = fresh.get(grant);
+            if (!creation?.facts.serviceAccountUid?.trim()) return undefined;
+            fresh.delete(grant);
+            return remove(grant, creation.facts, creation.file);
           }),
+      });
+      return {
+        issue,
+        renew,
+        remove: (grant) => remove(grant),
+        createdForIssue: (grant) => Effect.sync(() => fresh.delete(grant)),
       } satisfies PreviewWorkloadCredentialIssuerApi;
     }),
   );
@@ -819,69 +953,139 @@ const credentialGrantMatchesRequest = (
   grant.audience === request.audience &&
   grant.serviceAccount === request.serviceAccount;
 
-const cleanupUnregisteredCredential = (
+const hasRegisteredGrant = (
+  sessions: PreviewSessionControllerApi,
+  r: PreviewWorkloadCredentialRequest,
+) => sessions.isCredentialIdentityRegistered(r.sessionId, r.generation, r.role);
+const compensateUnsubmittedGrant = (
   sessions: PreviewSessionControllerApi,
   issuer: PreviewWorkloadCredentialIssuerApi,
   request: PreviewWorkloadCredentialRequest,
   grant: PreviewWorkloadCredentialGrant,
+  key: string,
 ) =>
   Effect.gen(function* () {
-    if (!credentialGrantMatchesRequest(request, grant)) return;
-    const registered = yield* Effect.exit(
-      sessions.isCredentialIdentityRegistered(request.sessionId, request.generation, request.role),
-    );
-    if (Exit.isFailure(registered) || registered.value) return;
-    const cleanup = yield* Effect.exit(issuer.remove(grant));
-    if (Exit.isFailure(cleanup))
-      return yield* Effect.fail(
-        new PreviewWorkloadCredentialError({ reason: "partial-credential-cleanup-failed" }),
-      );
+    const claims = sessions.credentialClaims;
+    const compensationFor =
+      preparedIssuers.get(issuer.issue)?.compensationFor ?? issuer.compensationFor;
+    if (!compensationFor || !credentialGrantMatchesRequest(request, grant)) return;
+    // A registered identity vetoes cleanup. Only the grant-specific hook
+    // supplies ownership evidence, never the generic remove operation.
+    if (!claims && (yield* hasRegisteredGrant(sessions, request))) return;
+    const compensate = yield* compensationFor(grant);
+    if (!compensate) return;
+    const cleanup = compensate.pipe(Effect.mapError(cleanupFailure));
+    if (!claims) return yield* cleanup;
+    yield* claims.prepare(grant, key, "compensating");
+    yield* cleanup;
+    yield* claims.finish(grant, key, "compensating");
   });
 
+const registerGrant = (
+  sessions: PreviewSessionControllerApi,
+  grant: PreviewWorkloadCredentialGrant,
+  key: string,
+) =>
+  Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const claims = sessions.credentialClaims;
+
+      const exact = issuedRegistration(key, grant);
+      const registration = claims ? exact : { ...exact };
+      const result = yield* Effect.exit(
+        restore(Effect.suspend(() => sessions.registerCredentialIdentity(registration))),
+      );
+      if (Exit.isFailure(result)) {
+        // A missing acknowledgement cannot authorize removal. Fence a delayed write
+        // only if its exact receipt is still pending. Preserve the original failure.
+        if (claims) yield* Effect.exit(claims.finish(grant, key, "pending"));
+        return yield* Effect.failCause(result.cause);
+      }
+      if (claims && (yield* claims.outcome(grant, key)) !== "committed")
+        return yield* Effect.fail(
+          new PreviewWorkloadCredentialError({ reason: "credential-registration-unconfirmed" }),
+        );
+      return grant;
+    }),
+  );
+
+/** Persist the optional opaque attempt receipt before provider work. After a lost
+ * response use controller.credentialClaims.recover(request, receipt) for status only.
+ * An unresolved attempt must not be reissued or removed. */
 export const issuePreviewWorkloadCredential = (
   request: PreviewWorkloadCredentialRequest,
   now: () => number,
+  onAttempt?: (receipt: string) => Effect.Effect<void>,
 ) =>
   Effect.gen(function* () {
     const sessions = yield* PreviewSessionController;
     const issuer = yield* PreviewWorkloadCredentialIssuer;
-    const reservation = yield* sessions.authorizeCredentialIssue(
-      request.sessionId,
-      request.generation,
-      request.role,
-    );
-    return yield* Effect.gen(function* () {
-      const grant = yield* issuer.issue(request);
-      const result = yield* Effect.exit(
-        Effect.gen(function* () {
-          const validated = yield* validatePreviewWorkloadCredentialGrant(request, grant, now());
-          yield* sessions.registerCredentialIdentity({
-            id: request.sessionId,
-            generation: request.generation,
-            role: request.role,
-            reservationId: reservation.reservationId,
-            credentialName: request.credentialName,
-            serviceAccount: request.serviceAccount,
-            oauthClientId: grant.oauthClientId,
-            credentialFile: grant.credentialFile,
-          });
-          return validated;
-        }),
+    const adapter = preparedIssuers.get(issuer.issue);
+    if ((adapter || onAttempt) && !sessions.credentialClaims)
+      return yield* Effect.fail(
+        new PreviewWorkloadCredentialError({ reason: "credential-recovery-unavailable" }),
       );
-      if (Exit.isFailure(result)) {
-        yield* cleanupUnregisteredCredential(sessions, issuer, request, grant);
-        return yield* Effect.failCause(result.cause);
+    const selected = Object.freeze({ ...request });
+    const { sessionId: id, generation, role } = selected;
+    const { reservationId } = yield* sessions.authorizeCredentialIssue(id, generation, role);
+    return yield* Effect.gen(function* () {
+      if (adapter) yield* adapter.setup;
+      if (sessions.credentialClaims) {
+        yield* sessions.credentialClaims.begin(selected, reservationId, onAttempt);
       }
-      return result.value;
+      let rolledBack = false;
+      const grant = yield* adapter
+        ? adapter
+            .issuePrepared(selected, () => {
+              rolledBack = true;
+            })
+            .pipe(
+              Effect.onExit((exit) =>
+                Exit.isFailure(exit) && rolledBack && sessions.credentialClaims
+                  ? preserveFailure(
+                      exit.cause,
+                      recordHostRollback(sessions.credentialClaims, selected, reservationId),
+                    )
+                  : Effect.void,
+              ),
+            )
+        : issuer.issue(selected);
+      Object.freeze(grant);
+      if (grant.projectedVolume) Object.freeze(grant.projectedVolume);
+      const validation = yield* Effect.exit(
+        validatePreviewWorkloadCredentialGrant(selected, grant, now()),
+      );
+      if (Exit.isFailure(validation)) {
+        return yield* preserveFailure(
+          validation.cause,
+          compensateUnsubmittedGrant(sessions, issuer, selected, grant, reservationId),
+        );
+      }
+      if (sessions.credentialClaims) {
+        yield* sessions.credentialClaims.prepare(grant, reservationId, "pending").pipe(
+          Effect.catchTag("PreviewSessionError", (error) =>
+            Effect.gen(function* () {
+              // Only a definite refusal can request compensation. The second
+              // guarded transition cannot consume a pending or submitted receipt.
+              if (error.reason === "credential-preparation-refused")
+                return yield* preserveFailure(
+                  Cause.fail(error),
+                  compensateUnsubmittedGrant(sessions, issuer, selected, grant, reservationId),
+                );
+              return yield* Effect.fail(error);
+            }),
+          ),
+        );
+      }
+      return yield* registerGrant(sessions, grant, reservationId);
     }).pipe(
-      Effect.onExit(() =>
-        sessions.releaseCredentialIssue({
-          id: request.sessionId,
-          generation: request.generation,
-          role: request.role,
-          reservationId: reservation.reservationId,
-        }),
-      ),
+      Effect.scoped,
+      Effect.onExit((exit) => {
+        const release = Effect.suspend(() =>
+          sessions.releaseCredentialIssue({ id, generation, role, reservationId }),
+        );
+        return Exit.isFailure(exit) ? preserveFailure(exit.cause, release) : release;
+      }),
     );
   });
 

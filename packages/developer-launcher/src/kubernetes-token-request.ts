@@ -315,7 +315,9 @@ export const KubernetesServiceAccountClientLive = (options: {
                 }),
               );
             }
-            yield* HttpClientResponse.schemaBodyJson(ServiceAccountResponse)(response).pipe(
+            const created = yield* HttpClientResponse.schemaBodyJson(ServiceAccountResponse)(
+              response,
+            ).pipe(
               Effect.mapError(
                 () =>
                   new KubernetesServiceAccountClientError({
@@ -324,7 +326,7 @@ export const KubernetesServiceAccountClientLive = (options: {
               ),
             );
             const owned = yield* getOwned(input);
-            if (!owned)
+            if (!owned || owned.uid !== created.metadata.uid)
               return yield* Effect.fail(
                 new KubernetesServiceAccountClientError({
                   reason: "service-account-create-owner-mismatch",

@@ -1,3 +1,4 @@
+import { issuedRegistration } from "./runner-cleanup";
 import { it } from "@effect/vitest";
 import { NodeServices } from "@effect/platform-node";
 import { SqliteClient } from "@effect/sql-sqlite-node";
@@ -2008,4 +2009,180 @@ it.live("upgrades an ordinary session without deriving trigger intent from its a
       ).toBe("active");
     }),
   ),
+);
+
+it.live(
+  "keeps exact registration claims and competing legacy reservations across SQLite reopen",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const filename = path.join(yield* fs.makeTempDirectoryScoped(), "claims.sqlite");
+        const connect = <A, E>(op: Effect.Effect<A, E, SqlClientType.SqlClient>) =>
+          Effect.scoped(op.pipe(Effect.provide(SqliteClient.layer({ filename }))));
+        const open = makePreviewSessionController(() => 10000);
+        const role = "sheet-workflows-runner";
+        const create = {
+          owner: "owner",
+          checkout: "/checkout",
+          requestedRevision: "rev",
+          manifests: { [role]: "runner" },
+        };
+        const { g, key, other } = yield* connect(
+          Effect.gen(function* () {
+            const c = yield* open;
+            const { session } = yield* c.create(create);
+            const second = yield* c.create(create);
+            const slot = yield* c.authorizeCredentialIssue(session.id, 1, role);
+            const next = yield* c.authorizeCredentialIssue(second.session.id, 1, role);
+            const g = {
+              sessionId: session.id,
+              generation: 1,
+              role,
+              credentialName: "identity",
+              serviceAccount: "synthetic/runner",
+              kind: "projected",
+              audience: "test",
+              expirationSeconds: 600,
+              credentialFile: "/synthetic/file",
+              oauthClientId: "synthetic-client",
+              issuedAt: 10000,
+              expiresAt: 20000,
+            } as const;
+            return {
+              g,
+              key: slot.reservationId,
+              other: {
+                id: second.session.id,
+                generation: 1,
+                role: g.role,
+                reservationId: next.reservationId,
+              },
+            };
+          }),
+        );
+        yield* connect(
+          Effect.gen(function* () {
+            const c = yield* open;
+            const claims = c.credentialClaims;
+            if (!claims) return yield* Effect.die("missing claims");
+            expect(yield* Effect.isFailure(claims.begin({ ...g, generation: 2 }, key))).toBe(true);
+            expect(yield* Effect.isFailure(claims.begin(g, other.reservationId))).toBe(true);
+            yield* claims.begin(g, key);
+            yield* claims.prepare(g, key, "pending");
+            const sql = yield* SqlClient.SqlClient;
+            expect(
+              yield* Effect.isFailure(
+                sql.withTransaction(c.registerCredentialIdentity(issuedRegistration(key, g))),
+              ),
+            ).toBe(true);
+            expect(
+              yield* Effect.isFailure(
+                c.registerCredentialIdentity(issuedRegistration(key, { ...g, expiresAt: 22000 })),
+              ),
+            ).toBe(true);
+            const distinct = {
+              ...other,
+              credentialName: g.credentialName,
+              serviceAccount: "other",
+              oauthClientId: "other",
+              credentialFile: "other",
+            };
+            for (const field of ["serviceAccount", "oauthClientId", "credentialFile"] as const) {
+              const peer = yield* c.create(create);
+              const id = peer.session.id;
+              const { reservationId } = yield* c.authorizeCredentialIssue(id, 1, role);
+              const candidate = { ...distinct, id, reservationId, [field]: g[field] };
+              expect(yield* Effect.isFailure(c.registerCredentialIdentity(candidate))).toBe(true);
+              expect(yield* c.isCredentialIdentityRegistered(id, 1, role)).toBe(false);
+              yield* c.releaseCredentialIssue(candidate);
+            }
+            yield* c.registerCredentialIdentity(distinct);
+            yield* c.registerCredentialIdentity(issuedRegistration(key, g));
+          }),
+        );
+        yield* connect(
+          Effect.gen(function* () {
+            const c = yield* open;
+            const claims = c.credentialClaims;
+            if (!claims) return yield* Effect.die("missing claims");
+            expect(yield* claims.outcome(g, key)).toBe("committed");
+            expect(
+              yield* Effect.isFailure(c.registerCredentialIdentity(issuedRegistration(key, g))),
+            ).toBe(true);
+            expect(yield* c.isCredentialIdentityRegistered(other.id, 1, role)).toBe(true);
+          }),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "refuses stopped claims and retains uncertain issuance beyond the reservation deadline",
+  () =>
+    withController((now) =>
+      Effect.gen(function* () {
+        const c = yield* makePreviewSessionController(() => now.value);
+        const claims = c.credentialClaims;
+        if (!claims) return yield* Effect.die("missing claims");
+        const role = "sheet-workflows-runner";
+        const reserve = Effect.gen(function* () {
+          const { session, ownerIdentity, supervisorIdentity } = yield* c.create({
+            owner: "owner",
+            checkout: "/checkout",
+            requestedRevision: "rev",
+            manifests: { [role]: "runner" },
+          });
+          const { reservationId } = yield* c.authorizeCredentialIssue(session.id, 1, role);
+          const grant = {
+            sessionId: session.id,
+            generation: 1,
+            role,
+            credentialName: "test",
+            serviceAccount: "synthetic/" + session.id,
+            kind: "projected",
+            audience: "test",
+            expirationSeconds: 600,
+            credentialFile: "/synthetic/file",
+            oauthClientId: "synthetic-client",
+            issuedAt: now.value,
+            expiresAt: now.value + 600000,
+          } as const;
+          return {
+            grant,
+            reservationId,
+            supervisorIdentity,
+            stop: c.stop(session.id, ownerIdentity, 1),
+          };
+        });
+        const stopped = yield* reserve;
+        yield* stopped.stop;
+        expect(yield* Effect.isFailure(claims.begin(stopped.grant, stopped.reservationId))).toBe(
+          true,
+        );
+        const mid = yield* reserve;
+        yield* claims.begin(mid.grant, mid.reservationId);
+        yield* mid.stop;
+        expect(
+          yield* Effect.isFailure(claims.prepare(mid.grant, mid.reservationId, "compensating")),
+        ).toBe(true);
+        const { grant, reservationId, supervisorIdentity } = yield* reserve;
+        yield* claims.begin(grant, reservationId);
+        yield* claims.prepare(grant, reservationId, "pending");
+        for (let tick = 0; tick < 10; tick++) {
+          now.value += 60000;
+          yield* c.heartbeat(grant.sessionId, supervisorIdentity, 1);
+        }
+        expect(
+          yield* Effect.isFailure(
+            c.registerCredentialIdentity(issuedRegistration(reservationId, grant)),
+          ),
+        ).toBe(true);
+        expect(yield* claims.outcome(grant, reservationId)).toBe("unresolved");
+        expect(yield* Effect.isFailure(c.authorizeCredentialIssue(grant.sessionId, 1, role))).toBe(
+          true,
+        );
+      }),
+    ),
 );

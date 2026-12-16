@@ -1,3 +1,4 @@
+import { credentialClaims } from "./runner-cleanup";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Context, Duration, Effect, Layer, Match, Predicate, Schema, Scope } from "effect";
 import * as Cause from "effect/Cause";
@@ -280,6 +281,7 @@ export interface PreviewSessionControllerApi {
     generation: number,
     role: ConnectedPreviewRole,
   ) => Effect.Effect<PreviewSession, ControllerError>;
+  readonly credentialClaims?: ReturnType<typeof credentialClaims>["api"];
   readonly authorizeCredentialIssue: (
     id: string,
     generation: number,
@@ -1049,7 +1051,10 @@ export const makePreviewSessionController = (now: () => number) =>
         return yield* decodeRow(rows[0]);
       });
 
+    const claims = credentialClaims(sql, now, sessionError);
+    yield* claims.initialize;
     const api: PreviewSessionControllerApi = {
+      credentialClaims: claims.api,
       watchFences: <E>(id: string, fence: Effect.Effect<void, E, never>) =>
         Effect.acquireRelease(
           Effect.sync(() => {
@@ -1284,6 +1289,11 @@ export const makePreviewSessionController = (now: () => number) =>
               yield* sql`SELECT 1 FROM preview_session_workload_identities WHERE session_id=${id} AND generation=${generation} AND role=${role}`;
             if (registered.length > 0)
               return yield* Effect.fail(sessionError("workload-identity-already-bound"));
+            yield* claims.retireUnstarted(id, generation, role, time);
+            const open =
+              yield* sql`SELECT 1 FROM preview_credential_creation_receipts WHERE session_id=${id} AND generation=${generation} AND role=${role} AND state NOT IN ('committed','reconciled') LIMIT 1`;
+            if (open.length)
+              return yield* Effect.fail(sessionError("workload-identity-issuance-in-progress"));
             const reservationId = randomBytes(32).toString("base64url");
             const reserved =
               yield* sql`INSERT INTO preview_session_credential_issuances (session_id, generation, role, reservation_id, expires_at) VALUES (${id}, ${generation}, ${role}, ${reservationId}, ${time + previewCredentialIssueReservationMs}) ON CONFLICT(session_id, generation, role) DO UPDATE SET reservation_id=excluded.reservation_id, expires_at=excluded.expires_at WHERE preview_session_credential_issuances.expires_at <= ${time} RETURNING reservation_id`;
@@ -1293,49 +1303,55 @@ export const makePreviewSessionController = (now: () => number) =>
           }),
         ),
       releaseCredentialIssue: ({ id, generation, role, reservationId }) =>
-        sql`DELETE FROM preview_session_credential_issuances WHERE session_id=${id} AND generation=${generation} AND role=${role} AND reservation_id=${reservationId}`.pipe(
+        sql`DELETE FROM preview_session_credential_issuances WHERE session_id=${id} AND generation=${generation} AND role=${role} AND reservation_id=${reservationId} AND NOT EXISTS(SELECT 1 FROM preview_credential_creation_receipts WHERE reservation_id=${reservationId} AND state NOT IN ('committed','reconciled'))`.pipe(
           Effect.asVoid,
         ),
-      registerCredentialIdentity: ({
-        id,
-        generation,
-        role,
-        reservationId,
-        credentialName,
-        serviceAccount,
-        oauthClientId,
-        credentialFile,
-      }) =>
-        sessionTransaction(id, generation, (session) =>
-          Effect.gen(function* () {
-            if (session.manifests[role] === undefined)
-              return yield* Effect.fail(sessionError("role-not-selected"));
-            const reservations =
-              yield* sql`SELECT reservation_id FROM preview_session_credential_issuances WHERE session_id=${id} AND generation=${generation} AND role=${role} AND reservation_id=${reservationId} AND expires_at > ${now()}`;
-            if (reservations.length !== 1)
-              return yield* Effect.fail(sessionError("workload-identity-issuance-not-reserved"));
-            const existing =
-              yield* sql`SELECT credential_name, service_account, oauth_client_id, credential_file FROM preview_session_workload_identities WHERE session_id=${id} AND generation=${generation} AND role=${role}`;
-            if (existing.length > 0) {
-              const row = yield* Effect.try({
-                try: () =>
-                  Schema.decodeUnknownSync(workloadCredentialIdentityRowSchema)(existing[0]),
-                catch: () => sessionError("invalid-workload-identity-row"),
-              });
-              if (
-                row.credential_name !== credentialName ||
-                row.service_account !== serviceAccount ||
-                row.oauth_client_id !== oauthClientId ||
-                row.credential_file !== credentialFile
-              )
-                return yield* Effect.fail(sessionError("workload-identity-already-bound"));
+      registerCredentialIdentity: (input) => {
+        const {
+          id,
+          generation,
+          role,
+          reservationId,
+          credentialName,
+          serviceAccount,
+          oauthClientId,
+          credentialFile,
+        } = input;
+        return Effect.andThen(
+          claims.standalone,
+          sessionTransaction(id, generation, (session) =>
+            Effect.gen(function* () {
+              if (session.manifests[role] === undefined)
+                return yield* Effect.fail(sessionError("role-not-selected"));
+              yield* claims.commit(input);
+              const reservations =
+                yield* sql`SELECT reservation_id FROM preview_session_credential_issuances WHERE session_id=${id} AND generation=${generation} AND role=${role} AND reservation_id=${reservationId} AND expires_at > ${now()}`;
+              if (reservations.length !== 1)
+                return yield* Effect.fail(sessionError("workload-identity-issuance-not-reserved"));
+              const existing =
+                yield* sql`SELECT credential_name, service_account, oauth_client_id, credential_file FROM preview_session_workload_identities WHERE session_id=${id} AND generation=${generation} AND role=${role}`;
+              if (existing.length > 0) {
+                const row = yield* Effect.try({
+                  try: () =>
+                    Schema.decodeUnknownSync(workloadCredentialIdentityRowSchema)(existing[0]),
+                  catch: () => sessionError("invalid-workload-identity-row"),
+                });
+                if (
+                  row.credential_name !== credentialName ||
+                  row.service_account !== serviceAccount ||
+                  row.oauth_client_id !== oauthClientId ||
+                  row.credential_file !== credentialFile
+                )
+                  return yield* Effect.fail(sessionError("workload-identity-already-bound"));
+                yield* sql`DELETE FROM preview_session_credential_issuances WHERE session_id=${id} AND generation=${generation} AND role=${role} AND reservation_id=${reservationId}`;
+                return;
+              }
+              yield* sql`INSERT INTO preview_session_workload_identities (session_id, generation, role, credential_name, service_account, oauth_client_id, credential_file) VALUES (${id}, ${generation}, ${role}, ${credentialName}, ${serviceAccount}, ${oauthClientId}, ${credentialFile})`;
               yield* sql`DELETE FROM preview_session_credential_issuances WHERE session_id=${id} AND generation=${generation} AND role=${role} AND reservation_id=${reservationId}`;
-              return;
-            }
-            yield* sql`INSERT INTO preview_session_workload_identities (session_id, generation, role, credential_name, service_account, oauth_client_id, credential_file) VALUES (${id}, ${generation}, ${role}, ${credentialName}, ${serviceAccount}, ${oauthClientId}, ${credentialFile})`;
-            yield* sql`DELETE FROM preview_session_credential_issuances WHERE session_id=${id} AND generation=${generation} AND role=${role} AND reservation_id=${reservationId}`;
-          }),
-        ),
+            }),
+          ),
+        );
+      },
       authorizeWorkload: (id, generation, role, oauthClientId) =>
         Effect.gen(function* () {
           const snapshot = yield* validSnapshot(id, undefined, generation);
