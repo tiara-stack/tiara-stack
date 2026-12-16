@@ -285,6 +285,7 @@ export class PreviewRelayProviderError extends Schema.TaggedErrorClass<PreviewRe
 ) {}
 
 export interface PreviewRelayPlatformClient {
+  readonly listenerIdentity?: (port: number) => string;
   readonly createServiceAndRelayWorkload: (input: {
     readonly config: PreviewRelayProviderConfig;
     readonly identity: PreviewRelayIdentity;
@@ -618,6 +619,14 @@ const parseAttachmentResourceId = (
   if (port === undefined || !leaseNameMatchesPort(segments.leaseName, segments.portText))
     return undefined;
   return { ...segments, port };
+};
+
+// The service name is part of the receipt, but not the listener lease.
+export const relayListenerKey = (id: string) => {
+  const parsed = parseAttachmentResourceId(id);
+  return parsed?.kind === "attachment" && parsed.namespace && parsed.serviceName
+    ? parsed.namespace + "/" + parsed.leaseName
+    : undefined;
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -1442,6 +1451,7 @@ export const makeConfiguredPreviewRelayPlatformClient = (
     });
   };
   return {
+    listenerIdentity: (port) => listenerLeaseName(hostIdentity, port),
     createServiceAndRelayWorkload: ({ identity: _identity, manifest }) =>
       Effect.gen(function* () {
         yield* verifyTelepresenceVersion();
@@ -1633,6 +1643,11 @@ export const makeConfiguredPreviewRelayPlatformClient = (
 };
 
 export interface PreviewRelayProviderApi {
+  readonly allocationId?: (
+    identity: PreviewRelayIdentity,
+    listener: PreviewRelayHostListener,
+    kind: "service" | "attachment",
+  ) => string | undefined;
   readonly configured: boolean;
   readonly createService: (input: {
     readonly ownerToken: string;
@@ -2313,6 +2328,15 @@ export const makePreviewRelayProvider = (
   };
   return {
     configured: unavailableReason === undefined,
+    allocationId: (identity, listener, kind) => {
+      if (!config || !client) return undefined;
+      const name = relayNameFor(identity.sessionId, identity.role);
+      if (kind === "service") return config.namespace + "/service/" + name;
+      const lease = client.listenerIdentity?.(listener.port);
+      return lease
+        ? config.namespace + "/attachment/" + name + "/" + listener.port + "/" + lease
+        : undefined;
+    },
     createService: makeCreateServiceOperation(requireReady),
     attach: makeAttachOperation(requireReady),
     deleteAttachment: makeDeleteAttachmentOperation(requireReady),
@@ -2576,6 +2600,19 @@ export const makePreviewRelayResourceAdapter = (
 ): PreviewResourceAdapter => ({
   planProfile: base.planProfile,
   validateProfileAllocation: base.validateProfileAllocation,
+  allocationOwnership: (input) => {
+    const metadata = input.metadata;
+    if (!isRelayResourceMetadata(metadata))
+      return input.resource.startsWith("preview-relay-")
+        ? undefined
+        : base.allocationOwnership?.(input);
+    const id = provider.allocationId?.(
+      makeRelayAllocationIdentity(input, metadata),
+      makeRelayAllocationListener(metadata),
+      metadata.kind === "preview-relay-service" ? "service" : "attachment",
+    );
+    return id ? { id } : undefined;
+  },
   allocate: (input) => allocateRelayResource(base, provider, input),
   deleteOwned: (input) => deleteRelayResource(base, provider, input),
   proveCleanup: (input) =>

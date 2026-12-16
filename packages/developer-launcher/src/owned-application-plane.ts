@@ -11,6 +11,7 @@ import {
 } from "./synthetic-development-seed";
 import {
   previewCapacityDimensionsByGroup,
+  DeletionRefused,
   type PreviewResourceAdapter,
   type PreviewResourceMetadata,
   type CapacityDemand,
@@ -736,7 +737,11 @@ export const makeOwnedApplicationResourceAdapter = (
         const work = Effect.gen(function* () {
           yield* provider.fence(plane);
           const inventory = yield* provider.inventory(plane);
-          yield* verifyInventory(plane, inventory);
+          // This validation runs before any remove. Provider errors after
+          // submission cannot be classified as a terminal refusal here.
+          yield* verifyInventory(plane, inventory).pipe(
+            Effect.mapError((error) => new DeletionRefused(error.reason)),
+          );
           const order: Record<ApplicationInventory["objects"][number]["kind"], number> = {
             slot: 0,
             trigger: 1,
@@ -807,6 +812,10 @@ export const makeOwnedApplicationResourceAdapter = (
         input.ownedGroups.includes(ownedApplicationResource)
           ? Effect.asVoid(adapter.planProfile(input))
           : base.validateProfileAllocation(input),
+      allocationOwnership: (input) =>
+        input.resource === ownedApplicationResource
+          ? { id: "owned-application:" + input.sessionId }
+          : base.allocationOwnership?.(input),
       allocate: (input) =>
         input.resource === ownedApplicationResource
           ? allocate(input.sessionId, input.ownerToken, input.metadata)

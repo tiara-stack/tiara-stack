@@ -1,3 +1,10 @@
+import {
+  initializePhysicalClaims,
+  preclaimPhysical,
+  bindPhysical,
+  bindResolvedPhysical,
+  ownsPhysical,
+} from "./preview-resource-ownership";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import {
@@ -322,7 +329,16 @@ const allPreviewCapacityDimensions = new Set<string>(
   Object.values(previewCapacityDimensionsByGroup).flatMap((dimensions) => [...dimensions]),
 );
 
+/** Only an adapter that knows deletion was refused before any removal may
+ * return this error. Transport errors and partial requests remain unresolved. */
+export class DeletionRefused extends Error {}
+
 export interface PreviewResourceAdapter {
+  /** Resolve the canonical ID without effects, or require provider-side atomic
+   * exclusive creation by owner token when only the provider knows the ID. */
+  readonly allocationOwnership?: (
+    input: Parameters<PreviewResourceAdapter["allocate"]>[0],
+  ) => { readonly id: string } | { readonly atomicCreate: true } | undefined;
   readonly planProfile: (input: {
     readonly profile: string;
     readonly selectedRoles: readonly string[];
@@ -576,6 +592,7 @@ const PreviewAllocationCleanupRowSchema = Schema.Struct({
 });
 const PreviewCleanupAuthorizationRowSchema = Schema.Struct({
   proof_generation: Schema.Number,
+  outstanding_delete: Schema.Number,
   proof_at: Schema.NullOr(Schema.Number),
   deletion_started_at: Schema.NullOr(Schema.Number),
   resource: Schema.NullOr(Schema.String),
@@ -928,11 +945,26 @@ export const makePreviewAllocationController = (
       updated_at INTEGER NOT NULL, failure TEXT,
       PRIMARY KEY(session_id, resource)
     )`;
+      yield* initializePhysicalClaims(sql);
+      // One irreversible deletion at a time per session. A lost dispatch
+      // acknowledgement remains held, regardless of the age of the claim.
+      yield* sql`CREATE TABLE IF NOT EXISTS preview_cleanup_delete_dispatch(
+        session_id TEXT PRIMARY KEY,resource TEXT NOT NULL,owner_token TEXT NOT NULL,
+        provider_resource_id TEXT NOT NULL,claim_time INTEGER NOT NULL,generation INTEGER NOT NULL,
+        operation_id TEXT NOT NULL, revoke_pending INTEGER NOT NULL DEFAULT 0)`;
       yield* sql`CREATE TABLE IF NOT EXISTS preview_allocation_dispatch (
         session_id TEXT NOT NULL,resource TEXT NOT NULL,owner_token TEXT NOT NULL,
         state TEXT NOT NULL CHECK(state IN ('prepared','dispatched','completed','cancelled','resolved')),
         PRIMARY KEY(session_id,resource), UNIQUE(owner_token)
       )`;
+      yield* sql`CREATE TABLE IF NOT EXISTS preview_cleanup_delete_results(
+        operation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, resource TEXT NOT NULL,
+        owner_token TEXT NOT NULL, provider_resource_id TEXT NOT NULL, claim_time INTEGER NOT NULL,
+        generation INTEGER NOT NULL, outcome TEXT NOT NULL CHECK(outcome IN ('deleted','refused')), applied INTEGER NOT NULL DEFAULT 0)`;
+      // Ledger state and timestamps can repeat across two refused attempts.
+      yield* sql`CREATE TABLE IF NOT EXISTS preview_cleanup_applied_deletes(
+        session_id TEXT NOT NULL, resource TEXT NOT NULL, operation_id TEXT NOT NULL,
+        PRIMARY KEY(session_id,resource))`;
       yield* sql`CREATE TABLE IF NOT EXISTS preview_cleanup_state (
       session_id TEXT PRIMARY KEY, ended_at INTEGER NOT NULL, proof_at INTEGER,
       quarantine_reason TEXT, completed_at INTEGER
@@ -1113,6 +1145,7 @@ export const makePreviewAllocationController = (
     const dispatchAllocation = (request: Parameters<PreviewResourceAdapter["allocate"]>[0]) =>
       Effect.gen(function* () {
         const { sessionId, resource, ownerToken } = request;
+        const ownership = adapter.allocationOwnership?.(request);
         const exact = sql`session_id=${sessionId} AND resource=${resource} AND owner_token=${ownerToken}`;
         yield* sql.withTransaction(
           Effect.gen(function* () {
@@ -1125,19 +1158,26 @@ export const makePreviewAllocationController = (
             if (claimed.length !== 1)
               return yield* Effect.fail(allocationError("allocation-dispatch-refused"));
             yield* checkLaunch(sessionId);
+            if (!(yield* preclaimPhysical(sql, request, ownership)))
+              return yield* Effect.fail(allocationError("allocation-ownership-unavailable"));
           }),
         );
         // Only an actual adapter return (including a typed failure) is completion.
         const result = yield* Effect.result(Effect.suspend(() => adapter.allocate(request)));
         // Publish a known ID in the same transaction as completion. No
         // resolver can consume a successful reply before its ID is visible.
-        yield* sql.withTransaction(
+        const rejected = yield* sql.withTransaction(
           Effect.gen(function* () {
             const completed =
               yield* sql`UPDATE preview_allocation_dispatch SET state='completed' WHERE ${exact} AND state='dispatched' RETURNING resource`;
             if (completed.length !== 1)
               return yield* Effect.fail(allocationError("allocation-dispatch-raced"));
             if (Result.isFailure(result) || !result.success.trim()) return;
+            if (!(yield* bindPhysical(sql, request, result.success))) {
+              yield* sql`UPDATE preview_allocation_ledger SET state='quarantined',failure='provider-resource-binding-overlap',updated_at=${now()}
+                WHERE ${exact} AND state IN ('allocating','quarantined') AND provider_resource_id IS NULL`;
+              return allocationError("provider-resource-binding-overlap");
+            }
             const updated =
               yield* sql`UPDATE preview_allocation_ledger SET provider_resource_id=${result.success},state='owned',failure=NULL,updated_at=${now()}
             WHERE ${exact} AND state IN ('allocating','quarantined') AND provider_resource_id IS NULL RETURNING resource`;
@@ -1145,6 +1185,7 @@ export const makePreviewAllocationController = (
               return yield* Effect.fail(allocationError("allocation-ledger-write-failed"));
           }),
         );
+        if (rejected) return yield* Effect.fail(rejected);
         return yield* Effect.fromResult(result);
       });
 
@@ -1213,11 +1254,43 @@ export const makePreviewAllocationController = (
         return session;
       });
 
+    // A stale receipt never authorizes another attempt. Report only the
+    // replacement's durable, proof-bound clock without starting or extending it.
+    const recoveryWindow = (sessionId: string) =>
+      Effect.gen(function* () {
+        const [row] = yield* sql`SELECT timing.deletion_started_at, cleanup.proof_at
+          FROM preview_cleanup_delete_dispatch d
+          JOIN preview_allocation_ledger l USING(session_id,resource,owner_token,provider_resource_id)
+          JOIN preview_cleanup_proof_fences f ON f.session_id=d.session_id AND f.generation=d.generation
+          JOIN preview_cleanup_state cleanup ON cleanup.session_id=d.session_id
+          JOIN preview_cleanup_timing timing ON timing.session_id=d.session_id
+          WHERE d.session_id=${sessionId} AND l.state='deleting' AND l.updated_at=d.claim_time
+          AND timing.deletion_started_at<=d.claim_time AND cleanup.completed_at IS NULL`;
+        if (typeof row?.deletion_started_at === "number" && typeof row.proof_at === "number") {
+          const window = cleanupReportWindowFromAuthorization({
+            deletionStartedAt: row.deletion_started_at,
+            proofAt: row.proof_at,
+          });
+          if (window.state === "known") return window;
+        }
+        return { state: "unknown", deletionDeadlineAt: null } as const;
+      }).pipe(
+        Effect.catch(() => Effect.succeed({ state: "unknown", deletionDeadlineAt: null } as const)),
+      );
+
+    const sessionCleanupReport = (
+      outcome: PreviewAllocationCleanupResult["outcome"],
+      window: PreviewAllocationCleanupReportWindow = { state: "absent", deletionDeadlineAt: null },
+    ) => ({ outcome, window });
     const loadCleanupSession = (sessionId: string) =>
       Effect.gen(function* () {
         const session = yield* readRequiredSession(sessionId);
         if (session.ended_at === null)
           return yield* Effect.fail(allocationError("live-session-destruction-refused"));
+        const recovered = yield* recoverDelete(sessionId);
+        if (recovered === "stale-acknowledgement")
+          return sessionCleanupReport("waiting", yield* recoveryWindow(sessionId));
+        if (recovered === "quarantined") return sessionCleanupReport(recovered);
         const cleanups =
           yield* sql`SELECT completed_at FROM preview_cleanup_state WHERE session_id=${sessionId}`;
         const cleanupRows = yield* Effect.try({
@@ -1227,7 +1300,7 @@ export const makePreviewAllocationController = (
         });
 
         if (cleanupRows[0] !== undefined && cleanupRows[0].completed_at !== null)
-          return "cleaned" as const;
+          return sessionCleanupReport("cleaned");
         const endedAt = Number(session.ended_at);
         if (cleanups.length === 0)
           yield* sql`INSERT INTO preview_cleanup_state(session_id, ended_at, proof_at) VALUES (${sessionId}, ${endedAt}, NULL) ON CONFLICT(session_id) DO NOTHING`;
@@ -1235,9 +1308,9 @@ export const makePreviewAllocationController = (
         yield* ensureCleanupProofFence(sessionId);
         if (Number(session.unsettled) !== 0) {
           if (now() < endedAt + previewAcceptedWorkDrainMs + previewSettlementRecoveryMs)
-            return "waiting" as const;
+            return sessionCleanupReport("waiting");
           yield* sql`UPDATE preview_cleanup_state SET quarantine_reason='accepted-work-settlement-unproven' WHERE session_id=${sessionId} AND completed_at IS NULL`;
-          return "quarantined" as const;
+          return sessionCleanupReport("quarantined");
         }
         yield* sql`UPDATE preview_cleanup_state SET quarantine_reason=NULL WHERE session_id=${sessionId} AND quarantine_reason='accepted-work-settlement-unproven' AND completed_at IS NULL`;
         return { session } as const;
@@ -1247,6 +1320,7 @@ export const makePreviewAllocationController = (
       Effect.gen(function* () {
         yield* ensureCleanupProofFence(sessionId);
         const authorizationRows = yield* sql`SELECT fence.generation AS proof_generation,
+            EXISTS(SELECT 1 FROM preview_cleanup_delete_dispatch d WHERE d.session_id=fence.session_id) AS outstanding_delete,
             cleanup.proof_at AS proof_at,
             timing.deletion_started_at AS deletion_started_at,
             allocation.resource AS resource,
@@ -1336,9 +1410,28 @@ export const makePreviewAllocationController = (
           return undefined;
         }
 
-        return { ledger: ledgerResult.success, proofGeneration, proofAt, deletionStartedAt };
+        return {
+          ledger: ledgerResult.success,
+          proofGeneration,
+          proofAt,
+          deletionStartedAt,
+          outstandingDelete: authorization[0]?.outstanding_delete === 1,
+        };
       });
 
+    // Both invalidators and the final start transition take SQLite writer
+    // ownership. A failed proof after start must invalidate before release.
+    const invalidateProof = (sessionId: string, generation: number) =>
+      Effect.gen(function* () {
+        const invalidated =
+          yield* sql`UPDATE preview_cleanup_proof_fences SET generation=generation+1
+        WHERE session_id=${sessionId} AND generation=${generation}
+        AND NOT EXISTS(SELECT 1 FROM preview_cleanup_delete_dispatch WHERE session_id=${sessionId})
+        RETURNING generation`;
+        if (!invalidated.length) return false;
+        yield* sql`UPDATE preview_cleanup_state SET proof_at=NULL WHERE session_id=${sessionId}`;
+        return true;
+      });
     const verifyCleanupProof = (
       sessionId: string,
       ledger: readonly Record<string, unknown>[],
@@ -1369,13 +1462,9 @@ export const makePreviewAllocationController = (
         if (proof._tag === "Failure" || !proof.success) {
           const invalidated = yield* sql.withTransaction(
             Effect.gen(function* () {
-              const invalidated = yield* sql`UPDATE preview_cleanup_proof_fences
-                  SET generation=generation+1
-                  WHERE session_id=${sessionId} AND generation=${proofGeneration}
-                  RETURNING generation`;
-              if (invalidated.length === 0) return false;
-              yield* sql`UPDATE preview_cleanup_state SET proof_at=NULL WHERE session_id=${sessionId}`;
-              return true;
+              if (yield* invalidateProof(sessionId, proofGeneration)) return true;
+              yield* sql`UPDATE preview_cleanup_delete_dispatch SET revoke_pending=1 WHERE session_id=${sessionId} AND generation=${proofGeneration}`;
+              return false;
             }),
           );
           return invalidated
@@ -1459,21 +1548,127 @@ export const makePreviewAllocationController = (
         return yield* readDeletionClaimOutcome(sessionId, resource);
       });
 
+    // Only database acknowledgement is retryable. No adapter call may be
+    // reachable from this effect. The result survives a crash before apply.
+    const retryAcknowledgement = <A, E extends SqlError.SqlError | PreviewAllocationError>(
+      effect: Effect.Effect<A, E>,
+    ) =>
+      effect.pipe(
+        Effect.retry({
+          times: 1,
+          while: (error) => error._tag === "SqlError" && error.isRetryable,
+        }),
+      );
+    const exactResult = sql`r.operation_id=d.operation_id AND r.session_id=d.session_id AND r.resource=d.resource
+      AND r.owner_token=d.owner_token AND r.provider_resource_id=d.provider_resource_id
+      AND r.claim_time=d.claim_time AND r.generation=d.generation`;
+    const readTerminalResult = (sessionId: string, operationId: string) =>
+      Effect.gen(function* () {
+        const [receipt] =
+          yield* sql`SELECT outcome FROM preview_cleanup_delete_results WHERE session_id=${sessionId} AND operation_id=${operationId}`;
+        if (receipt?.outcome === "deleted") return false;
+        if (receipt?.outcome === "refused") return true;
+        return yield* Effect.fail(allocationError("deletion-result-invalid"));
+      });
+    const appliedDelete = (sessionId: string, operationId: string) =>
+      Effect.gen(function* () {
+        const [row] = yield* sql`SELECT r.outcome FROM preview_cleanup_delete_results r
+        JOIN preview_cleanup_applied_deletes a USING(session_id,resource,operation_id)
+        JOIN preview_allocation_ledger l USING(session_id,resource,owner_token,provider_resource_id)
+        WHERE r.operation_id=${operationId} AND r.session_id=${sessionId} AND r.applied=1
+        AND NOT EXISTS(SELECT 1 FROM preview_cleanup_delete_dispatch d WHERE d.session_id=r.session_id AND d.resource=r.resource)
+        AND ((r.outcome='deleted' AND l.state='deleted') OR
+          (r.outcome='refused' AND l.state='quarantined' AND l.failure='deletion-failed:Error'))`;
+        if (row?.outcome === "deleted") return "deleted" as const;
+        if (row?.outcome === "refused") return "quarantined" as const;
+        return "stale-acknowledgement" as const;
+      });
+    const applyDelete = (sessionId: string, operationId: string) =>
+      retryAcknowledgement(
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const [operation] = yield* sql<{
+              resource: string;
+              owner_token: string;
+              provider_resource_id: string;
+              claim_time: number;
+              generation: number;
+              revoke_pending: number;
+            }>`DELETE FROM preview_cleanup_delete_dispatch AS d
+          WHERE session_id=${sessionId} AND operation_id=${operationId}
+          AND EXISTS(SELECT 1 FROM preview_cleanup_proof_fences f WHERE f.session_id=d.session_id AND f.generation=d.generation)
+          AND EXISTS(SELECT 1 FROM preview_cleanup_delete_results r WHERE ${exactResult} AND r.applied=0 AND r.outcome IN ('deleted','refused'))
+          RETURNING resource,owner_token,provider_resource_id,claim_time,generation,revoke_pending`;
+            if (!operation) return yield* appliedDelete(sessionId, operationId);
+            const failed = yield* readTerminalResult(sessionId, operationId);
+            const changed =
+              yield* sql`UPDATE preview_allocation_ledger SET state=${failed ? "quarantined" : "deleted"},
+          failure=${failed ? "deletion-failed:Error" : null},updated_at=${now()}
+          WHERE session_id=${sessionId} AND resource=${operation.resource} AND owner_token=${operation.owner_token}
+          AND provider_resource_id=${operation.provider_resource_id} AND state='deleting' AND updated_at=${operation.claim_time} RETURNING resource`;
+            if (!changed.length) return yield* Effect.fail(allocationError("deletion-claim-raced"));
+            yield* sql`UPDATE preview_cleanup_delete_results SET applied=1 WHERE operation_id=${operationId} AND session_id=${sessionId}`;
+            yield* sql`INSERT INTO preview_cleanup_applied_deletes VALUES(${sessionId},${operation.resource},${operationId})
+              ON CONFLICT(session_id,resource) DO UPDATE SET operation_id=excluded.operation_id`;
+            if (operation.revoke_pending === 1)
+              yield* invalidateProof(sessionId, operation.generation);
+            if (!failed) return "deleted" as const;
+            yield* sql`UPDATE preview_cleanup_state SET quarantine_reason='deletion-failed' WHERE session_id=${sessionId} AND completed_at IS NULL`;
+            return "quarantined" as const;
+          }),
+        ),
+      );
+    const recoverDelete = (sessionId: string) =>
+      Effect.gen(function* () {
+        const [row] = yield* sql<{
+          operation_id: string;
+        }>`SELECT d.operation_id FROM preview_cleanup_delete_dispatch d
+       JOIN preview_cleanup_delete_results r ON ${exactResult} WHERE d.session_id=${sessionId}`;
+        if (row) return yield* applyDelete(sessionId, row.operation_id);
+      });
+    const finishDelete = (
+      target: Parameters<PreviewResourceAdapter["deleteOwned"]>[0],
+      claimTime: number,
+      operationId: string,
+      proof: CleanupProofToken,
+      result: Result.Result<void, Error | PlatformError>,
+    ) =>
+      Effect.gen(function* () {
+        const { sessionId, resource, ownerToken, providerResourceId } = target;
+        if (Result.isFailure(result) && !(result.failure instanceof DeletionRefused))
+          return "quarantined" as const;
+        const outcome = Result.isFailure(result) ? "refused" : "deleted";
+        const recorded = yield* retryAcknowledgement(
+          Effect.suspend(
+            () => sql`INSERT INTO preview_cleanup_delete_results(operation_id,session_id,resource,owner_token,provider_resource_id,claim_time,generation,outcome)
+        SELECT operation_id,session_id,resource,owner_token,provider_resource_id,claim_time,generation,${outcome}
+        FROM preview_cleanup_delete_dispatch WHERE session_id=${sessionId} AND resource=${resource} AND operation_id=${operationId}
+        AND owner_token=${ownerToken} AND provider_resource_id=${providerResourceId} AND claim_time=${claimTime} AND generation=${proof.generation}
+        ON CONFLICT(operation_id) DO UPDATE SET outcome=excluded.outcome WHERE outcome=excluded.outcome
+        AND session_id=excluded.session_id AND resource=excluded.resource AND owner_token=excluded.owner_token
+        AND provider_resource_id=excluded.provider_resource_id AND claim_time=excluded.claim_time AND generation=excluded.generation AND applied=0 RETURNING operation_id`,
+          ),
+        );
+        if (recorded.length !== 1) return yield* appliedDelete(sessionId, operationId);
+        return yield* applyDelete(sessionId, operationId);
+      });
+    const knownPhysicalId = (id: unknown): id is string => typeof id === "string" && id !== "";
     const deleteCleanupResource = (
       sessionId: string,
       entry: Record<string, unknown>,
       timeoutMs: number,
       proof: CleanupProofToken,
+      workDeadline: number,
     ) =>
       Effect.gen(function* () {
         const resource = String(entry.resource);
         const ownerToken = String(entry.owner_token);
         const providerResourceId = entry.provider_resource_id;
-        if (typeof providerResourceId !== "string" || providerResourceId === "")
+        if (!knownPhysicalId(providerResourceId))
           return yield* quarantineUnknownCleanupResource(sessionId, resource, proof);
         const claimTime = now();
         const claimed =
-          yield* sql`UPDATE preview_allocation_ledger SET state='deleting', failure=NULL, updated_at=${claimTime} WHERE session_id=${sessionId} AND resource=${resource} AND owner_token=${ownerToken} AND provider_resource_id=${providerResourceId} AND (state IN ('owned','quarantined') OR (state='deleting' AND updated_at <= ${claimTime - validatedAdapterTimeoutMs})) AND EXISTS (
+          yield* sql`UPDATE preview_allocation_ledger SET state='deleting', failure=NULL, updated_at=${claimTime} WHERE session_id=${sessionId} AND resource=${resource} AND owner_token=${ownerToken} AND provider_resource_id=${providerResourceId} AND NOT EXISTS(SELECT 1 FROM preview_cleanup_delete_dispatch WHERE session_id=${sessionId}) AND (state IN ('owned','quarantined') OR (state='deleting' AND updated_at <= ${claimTime - validatedAdapterTimeoutMs})) AND EXISTS (
             SELECT 1 FROM preview_cleanup_state AS cleanup
             JOIN preview_cleanup_proof_fences AS fence ON fence.session_id=cleanup.session_id
             WHERE cleanup.session_id=${sessionId}
@@ -1485,26 +1680,28 @@ export const makePreviewAllocationController = (
           if (!(yield* cleanupProofIsCurrent(sessionId, proof))) return "waiting" as const;
           return yield* readDeletionClaimOutcome(sessionId, resource);
         }
-        const removed = yield* Effect.result(
-          withPreviewResourceAdapterTimeout(
-            "resource-deletion",
-            adapter.deleteOwned({ sessionId, providerResourceId, ownerToken, resource }),
-            timeoutMs,
-          ),
-        );
-        if (removed._tag === "Failure") {
-          const failureKind = removed.failure instanceof Error ? removed.failure.name : "unknown";
-          const quarantined =
-            yield* sql`UPDATE preview_allocation_ledger SET state='quarantined', failure=${`deletion-failed:${failureKind}`}, updated_at=${now()} WHERE session_id=${sessionId} AND resource=${resource} AND owner_token=${ownerToken} AND provider_resource_id=${providerResourceId} AND state='deleting' AND updated_at=${claimTime} RETURNING resource`;
-          if (quarantined.length === 0) return yield* readDeletionClaimOutcome(sessionId, resource);
-          yield* sql`UPDATE preview_cleanup_state SET quarantine_reason='deletion-failed' WHERE session_id=${sessionId}`;
+        const target = { sessionId, resource, ownerToken, providerResourceId };
+        const operationId = randomUUID();
+        if (
+          !(yield* ownsPhysical(
+            sql,
+            target,
+            providerResourceId,
+            claimTime,
+            proof,
+            () => now() < workDeadline,
+            operationId,
+          ))
+        )
           return "quarantined" as const;
-        }
-        const deleted =
-          yield* sql`UPDATE preview_allocation_ledger SET state='deleted', failure=NULL, updated_at=${now()} WHERE session_id=${sessionId} AND resource=${resource} AND owner_token=${ownerToken} AND provider_resource_id=${providerResourceId} AND state='deleting' AND updated_at=${claimTime} RETURNING resource`;
-        return deleted.length > 0
-          ? ("deleted" as const)
-          : yield* readDeletionClaimOutcome(sessionId, resource);
+        // Only the adapter's own result can consume the durable start. A
+        // controller timeout leaves the exact operation and any revocation held.
+        const observed = yield* Effect.suspend(() => adapter.deleteOwned(target)).pipe(
+          Effect.result,
+          Effect.timeoutOption(Duration.millis(timeoutMs)),
+        );
+        if (Option.isNone(observed)) return "quarantined" as const;
+        return yield* finishDelete(target, claimTime, operationId, proof, observed.value);
       });
 
     /**
@@ -1523,6 +1720,7 @@ export const makePreviewAllocationController = (
       const attemptStartedFlag = Number(attemptStarted);
       return sql`UPDATE preview_cleanup_timing
         SET deletion_started_at = CASE
+          WHEN EXISTS(SELECT 1 FROM preview_cleanup_delete_dispatch WHERE session_id=${sessionId}) THEN deletion_started_at
           WHEN deletion_started_at IS NULL
             AND NOT EXISTS (
               SELECT 1 FROM preview_allocation_ledger AS claim
@@ -1675,7 +1873,15 @@ export const makePreviewAllocationController = (
             entry,
             Math.min(validatedAdapterTimeoutMs, workWindow.budgetMs),
             proof,
+            workWindow.deletionDeadlineAt - previewCleanupReportingBudgetMs,
           );
+          if (result === "stale-acknowledgement") {
+            // Discard our own deadline before the bounded read, even if interrupted.
+            reportWindow.state = "unknown";
+            reportWindow.deletionDeadlineAt = null;
+            Object.assign(reportWindow, yield* recoveryWindow(sessionId));
+            return "waiting" as const;
+          }
           if (result !== "deleted") return result;
         }
         return "deleted" as const;
@@ -1788,15 +1994,16 @@ export const makePreviewAllocationController = (
       Effect.gen(function* () {
         if (adapter.resolveUnknown === undefined)
           return yield* Effect.fail(allocationError("provider-resolution-unavailable"));
+        const lookup = Object.freeze({
+          sessionId: input.sessionId,
+          resource: input.resource,
+          ownerToken,
+          providerIdentities,
+        });
         const response = yield* Effect.result(
           withPreviewResourceAdapterTimeout(
             "ownership-resolution",
-            adapter.resolveUnknown({
-              sessionId: input.sessionId,
-              resource: input.resource,
-              ownerToken,
-              providerIdentities,
-            }),
+            adapter.resolveUnknown(lookup),
             timeoutMs,
           ),
         );
@@ -1821,7 +2028,7 @@ export const makePreviewAllocationController = (
           return yield* Effect.fail(allocationError("provider-resolution-identity-unreserved"));
         if (!hasResolvedResourceId(evidence))
           return yield* Effect.fail(allocationError("provider-resolution-resource-id-missing"));
-        return evidence;
+        return { evidence, localRoot: verifiedLocalRoot(response.success, lookup) };
       });
 
     type ResolutionSnapshot = Effect.Success<ReturnType<typeof readUnknownAllocationTarget>>;
@@ -1879,27 +2086,55 @@ export const makePreviewAllocationController = (
         return current;
       });
 
+    const resolutionTimely = (
+      evidence: VerifiedAllocationResolution,
+      time: number,
+      deadline: number,
+    ) => time < deadline && hasFreshResolutionTimestamp(evidence, time);
+    const resolutionOutcome = (evidence: VerifiedAllocationResolution) =>
+      Match.value(evidence.result).pipe(
+        Match.when({ status: "found" }, (found) => ({
+          outcome: "found" as const,
+          providerResourceId: found.providerResourceId,
+        })),
+        Match.when({ status: "absent" }, () => ({
+          outcome: "absent" as const,
+          providerResourceId: null,
+        })),
+        Match.exhaustive,
+      );
+
+    const finishResolution = (sessionId: string, generation: number) =>
+      Effect.gen(function* () {
+        if (!(yield* invalidateProof(sessionId, generation)))
+          return yield* Effect.fail(allocationError("allocation-resolution-raced"));
+        const unresolved =
+          yield* sql`SELECT resource FROM preview_allocation_ledger WHERE session_id=${sessionId} AND (state='quarantined' OR (state IN ('allocating','deleting') AND provider_resource_id IS NULL))`;
+        if (unresolved.length === 0)
+          yield* sql`UPDATE preview_cleanup_state SET quarantine_reason=NULL WHERE session_id=${sessionId}`;
+      });
     const persistResolutionEvidence = (
       input: { readonly sessionId: string; readonly resource: string },
       snapshot: ResolutionSnapshot,
       evidence: VerifiedAllocationResolution,
       deadline: number,
+      localRoot: string | undefined,
     ) =>
       sql.withTransaction(
         Effect.gen(function* () {
           const current = yield* claimResolution(input, snapshot, evidence);
           const ownerToken = snapshot.owner_token;
-          const resolution = Match.value(evidence.result).pipe(
-            Match.when({ status: "found" }, (found) => ({
-              outcome: "found" as const,
-              providerResourceId: found.providerResourceId,
-            })),
-            Match.when({ status: "absent" }, () => ({
-              outcome: "absent" as const,
-              providerResourceId: null,
-            })),
-            Match.exhaustive,
-          );
+          const resolution = resolutionOutcome(evidence);
+          if (
+            resolution.providerResourceId !== null &&
+            !(yield* bindResolvedPhysical(
+              sql,
+              { ...input, ownerToken },
+              resolution.providerResourceId,
+              localRoot,
+            ))
+          )
+            return yield* Effect.fail(allocationError("provider-resource-binding-overlap"));
           const inserted = yield* sql`INSERT INTO preview_allocation_resolutions
             (session_id, resource, owner_token, provider, provider_identity, verified_at, outcome, provider_resource_id)
             VALUES (${input.sessionId}, ${input.resource}, ${ownerToken}, ${evidence.provider}, ${evidence.identity}, ${evidence.verifiedAt}, ${resolution.outcome}, ${resolution.providerResourceId})
@@ -1907,7 +2142,7 @@ export const makePreviewAllocationController = (
           if (inserted.length !== 1)
             return yield* Effect.fail(allocationError("allocation-resolution-raced"));
           const time = now();
-          if (time >= deadline || !hasFreshResolutionTimestamp(evidence, time))
+          if (!resolutionTimely(evidence, time, deadline))
             return yield* Effect.fail(
               allocationError("provider-resolution-evidence-mismatch-or-stale"),
             );
@@ -1918,13 +2153,7 @@ export const makePreviewAllocationController = (
             AND state=${current.state} AND updated_at=${current.updated_at} AND provider_resource_id IS NULL RETURNING resource`;
           if (updated.length !== 1)
             return yield* Effect.fail(allocationError("allocation-resolution-raced"));
-          yield* sql`UPDATE preview_cleanup_proof_fences
-            SET generation=generation+1 WHERE session_id=${input.sessionId}`;
-          yield* sql`UPDATE preview_cleanup_state SET proof_at=NULL WHERE session_id=${input.sessionId}`;
-          const unresolved =
-            yield* sql`SELECT resource FROM preview_allocation_ledger WHERE session_id=${input.sessionId} AND (state='quarantined' OR (state IN ('allocating','deleting') AND provider_resource_id IS NULL))`;
-          if (unresolved.length === 0)
-            yield* sql`UPDATE preview_cleanup_state SET quarantine_reason=NULL WHERE session_id=${input.sessionId}`;
+          yield* finishResolution(input.sessionId, snapshot.generation);
         }),
       );
 
@@ -1944,7 +2173,12 @@ export const makePreviewAllocationController = (
                 WHERE fence.session_id=${sessionId} AND fence.generation=${proof.generation}
               )
             RETURNING session_id`;
-          if (completed.length === 0) return false;
+          if (completed.length === 0) {
+            const released =
+              yield* sql`SELECT 1 FROM preview_cleanup_state WHERE session_id=${sessionId} AND completed_at IS NOT NULL
+              AND NOT EXISTS(SELECT 1 FROM preview_capacity_reservations WHERE session_id=${sessionId} AND released_at IS NULL)`;
+            return released.length === 1;
+          }
           yield* sql`UPDATE preview_capacity_reservations SET released_at=${time} WHERE session_id=${sessionId} AND released_at IS NULL`;
           return true;
         }),
@@ -1981,6 +2215,7 @@ export const makePreviewAllocationController = (
       ledger: readonly Record<string, unknown>[],
       proof: CleanupProofToken,
       priorDeletionStartedAt: number | null,
+      outstandingDelete: boolean,
       reportWindow: PreviewAllocationCleanupReportWindow,
     ) =>
       Effect.gen(function* () {
@@ -1994,6 +2229,9 @@ export const makePreviewAllocationController = (
           initialTime,
           validatedAdapterTimeoutMs,
         );
+        // A live caller may still finish. An aged dispatch remains a hold,
+        // never authority to restart the timer or submit a second deletion.
+        if (outstandingDelete) return result(freshDeletionClaim ? "waiting" : "quarantined");
         const initialWorkBudgetMs = initialDeletionWorkBudgetMs(
           priorDeletionStartedAt,
           proofStableAt,
@@ -2062,9 +2300,9 @@ export const makePreviewAllocationController = (
 
           const prepareCleanup = Effect.gen(function* () {
             const sessionState = yield* loadCleanupSession(input.sessionId);
-            if (typeof sessionState === "string") {
-              reportWindow.state = "absent";
-              return { _tag: "Outcome", outcome: sessionState } as const;
+            if ("outcome" in sessionState) {
+              Object.assign(reportWindow, sessionState.window);
+              return { _tag: "Outcome", outcome: sessionState.outcome } as const;
             }
             yield* cancelRemainingPreparations(input.sessionId);
             const authorization = yield* loadKnownCleanupLedger(
@@ -2125,6 +2363,7 @@ export const makePreviewAllocationController = (
               ledger,
               proof: proofValidation.proof,
               deletionStartedAt: authorization.deletionStartedAt,
+              outstandingDelete: authorization.outstandingDelete,
             } as const;
           });
           const prepared = yield* prepareCleanup.pipe(
@@ -2138,6 +2377,7 @@ export const makePreviewAllocationController = (
             prepared.value.ledger,
             prepared.value.proof,
             prepared.value.deletionStartedAt,
+            prepared.value.outstandingDelete,
             reportWindow,
           );
         });
@@ -2362,7 +2602,7 @@ export const makePreviewAllocationController = (
             );
             if (timeoutMs <= 0)
               return yield* Effect.fail(allocationError("cleanup-resolution-deadline-exceeded"));
-            const evidence = yield* verifyResolutionEvidence(
+            const { evidence, localRoot } = yield* verifyResolutionEvidence(
               input,
               ownerToken,
               providerIdentities,
@@ -2373,6 +2613,7 @@ export const makePreviewAllocationController = (
               snapshot,
               evidence,
               preDeletionWindow.workDeadlineAt,
+              localRoot,
             );
             return Match.value(evidence.result).pipe(
               Match.when({ status: "found" }, () => "resolved-owned" as const),
@@ -2395,9 +2636,11 @@ export const makePreviewAllocationController = (
             yield* sql`SELECT * FROM preview_allocation_ledger WHERE session_id=${sessionId} ORDER BY resource`;
           const cleanupRows =
             yield* sql`SELECT cleanup_state.*, timing.settlement_started_at, timing.deletion_started_at,
+              dispatch.resource AS unresolved_resource,
               CASE WHEN timing.session_id IS NULL THEN 0 ELSE 1 END AS has_cleanup_timing
             FROM preview_cleanup_state AS cleanup_state
             LEFT JOIN preview_cleanup_timing AS timing ON timing.session_id=cleanup_state.session_id
+            LEFT JOIN preview_cleanup_delete_dispatch dispatch ON dispatch.session_id=cleanup_state.session_id
             WHERE cleanup_state.session_id=${sessionId}`;
           const reservations = yield* Effect.try({
             try: () =>
@@ -2439,10 +2682,19 @@ export const makePreviewAllocationController = (
             allocations: allocations.map((row) => ({
               resource: String(row.resource),
               providerResourceId: row.provider_resource_id,
-              state: row.state,
-              failure: row.failure,
+              state:
+                row.resource === cleanupState?.unresolved_resource
+                  ? ("quarantined" as const)
+                  : row.state,
+              failure:
+                row.resource === cleanupState?.unresolved_resource
+                  ? "deletion-dispatch-unresolved"
+                  : row.failure,
             })),
-            cleanup: cleanupOutcome(cleanupState),
+            cleanup:
+              cleanupState?.unresolved_resource != null
+                ? ("quarantined" as const)
+                : cleanupOutcome(cleanupState),
             cleanupTiming: buildCleanupTimingStatus(
               cleanupTimingDataFromRow(cleanupState),
               observedAt,
@@ -2528,17 +2780,29 @@ const verifyLocalOwnerRecord = (
       return yield* Effect.fail(new Error("local-resource-owner-mismatch"));
   });
 
+// Delegating adapters pass both objects through. A copy, replay on another
+// lookup, or a path-only answer cannot carry this private verification.
+const localAnswers = new WeakMap<VerifiedAllocationResolution, { lookup: object; root: string }>();
+
+const verifiedLocalRoot = (answer: VerifiedAllocationResolution, lookup: object) => {
+  const proof = localAnswers.get(answer);
+  return proof?.lookup === lookup ? proof.root : undefined;
+};
+
 /** Local disposable adapter used by launcher acceptance tests, never by connected profiles. */
 export const makeLocalFilesystemPreviewResourceAdapter = (root: string): PreviewResourceAdapter => {
   const rootPath = path.resolve(root);
   const safeSegment = (value: string) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
-  return {
+  const local: PreviewResourceAdapter = {
     planProfile: () =>
       Effect.fail(new Error("local-adapter-does-not-provide-connected-profile-demand")),
     validateProfileAllocation: () =>
       Effect.fail(
         new Error("local-filesystem-adapter-does-not-allocate-connected-profile-resources"),
       ),
+    allocationOwnership: ({ sessionId, resource }) => ({
+      id: path.join(rootPath, sessionId, resource + ".owner"),
+    }),
     allocate: ({ sessionId, ownerToken, resource }) =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
@@ -2579,8 +2843,9 @@ export const makeLocalFilesystemPreviewResourceAdapter = (root: string): Preview
       }),
     proveCleanup: ({ resources }) =>
       Effect.succeed(resources.every(({ providerResourceId }) => providerResourceId !== null)),
-    resolveUnknown: ({ sessionId, resource, ownerToken, providerIdentities }) =>
+    resolveUnknown: (lookup) =>
       Effect.gen(function* () {
+        const { sessionId, resource, ownerToken, providerIdentities } = lookup;
         const fileSystem = yield* FileSystem.FileSystem;
         if (!safeSegment(sessionId) || !safeSegment(ownerToken) || !safeSegment(resource))
           return yield* Effect.fail(new Error("unsafe-local-resource-identity"));
@@ -2601,7 +2866,7 @@ export const makeLocalFilesystemPreviewResourceAdapter = (root: string): Preview
           };
         const ownerRecord = yield* fileSystem.readFileString(resourcePath);
         yield* verifyLocalOwnerRecord(ownerRecord, { sessionId, ownerToken, resource });
-        return {
+        const answer = Object.freeze({
           sessionId,
           resource,
           ownerToken,
@@ -2609,8 +2874,11 @@ export const makeLocalFilesystemPreviewResourceAdapter = (root: string): Preview
           identity: providerIdentity.identity,
           verifiedAt: Date.now(),
           allocationSettled: true,
-          result: { status: "found" as const, providerResourceId: resourcePath },
-        };
+          result: Object.freeze({ status: "found" as const, providerResourceId: resourcePath }),
+        });
+        localAnswers.set(answer, { lookup, root: rootPath });
+        return answer;
       }),
   };
+  return local;
 };

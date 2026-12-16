@@ -9687,6 +9687,7 @@ it.live("bounds the public cleanup command across gateway and allocation teardow
       {
         planProfile: () => Effect.fail(new Error("unused")),
         validateProfileAllocation: () => Effect.void,
+        allocationOwnership: () => ({ id: "owned-resource" }),
         allocate: () => Effect.succeed("owned-resource"),
         deleteOwned: () => Effect.void,
         proveCleanup: () => Effect.succeed(true),
@@ -11235,13 +11236,14 @@ it.live("gives deletion its own five-minute phase after bounded route cleanup", 
       "complete",
     );
     expect(result.previewSession?.allocations?.cleanupTiming?.deletionAttempt.status).toBe(
-      "failed",
+      "in-progress",
     );
     expect(result.previewSession?.allocations?.cleanupTiming?.deletionAttempt.elapsedMs).toBe(
       Duration.toMillis(Duration.minutes(2)),
     );
     const state = yield* f.allocations.inspect(f.created.session.id);
     expect(state.allocations[0]?.state).toBe("quarantined");
+    expect(state.allocations[0]?.failure).toBe("deletion-dispatch-unresolved");
     expect(state.reservations[0]?.releasedAt).toBe(null);
     yield* f.fileSystem.remove(f.credentialsDirectory, { recursive: true, force: true });
   }).pipe(
@@ -11347,7 +11349,8 @@ const makeCleanupReportFixture = (
       {
         planProfile: () => Effect.fail(new Error("unused")),
         validateProfileAllocation: () => Effect.void,
-        allocate: () => Effect.succeed("owned-resource"),
+        allocationOwnership: () => ({ id: `owned-resource-${created.session.id}` }),
+        allocate: () => Effect.succeed(`owned-resource-${created.session.id}`),
         deleteOwned: () => Effect.void,
         proveCleanup: () => Effect.succeed(true),
         resolveUnknown: () => Effect.fail(new Error("unused")),
@@ -11971,6 +11974,7 @@ it.live("reports the ledger state when quarantine persistence fails after cleanu
       {
         planProfile: () => Effect.fail(new Error("unused")),
         validateProfileAllocation: () => Effect.void,
+        allocationOwnership: () => ({ id: "owned-resource" }),
         allocate: () => Effect.succeed("owned-resource"),
         deleteOwned: () => Effect.void,
         proveCleanup: () => Effect.succeed(true),
