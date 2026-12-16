@@ -388,20 +388,22 @@ it.effect("does not resolve an in-flight allocation as absent", () =>
 
     finishProviderAllocation?.();
     operationSettled = true;
+    // The callback outlived the interrupted adapter. Its late return is not
+    // a durable completion or cancellation fence.
     expect(
-      yield* allocations.resolveUnknownAllocation({
-        sessionId: started.session.id,
-        resource: "runner",
-      }),
-    ).toBe("resolved-owned");
+      Exit.isFailure(
+        yield* Effect.exit(
+          allocations.resolveUnknownAllocation({
+            sessionId: started.session.id,
+            resource: "runner",
+          }),
+        ),
+      ),
+    ).toBe(true);
+    now.value += 300001;
+    expect(yield* allocations.cleanup({ sessionId: started.session.id })).toBe("quarantined");
     expect(resources.has(`${started.session.id}/runner`)).toBe(true);
-    expect(yield* allocations.cleanup({ sessionId: started.session.id })).toBe("waiting");
-    now.value += 5 * 60_000;
-    expect(yield* allocations.cleanup({ sessionId: started.session.id })).toBe("cleaned");
-    expect(resources.has(`${started.session.id}/runner`)).toBe(false);
-    expect(
-      (yield* allocations.inspect(started.session.id)).reservations[0]?.releasedAt,
-    ).not.toBeNull();
+    expect((yield* allocations.inspect(started.session.id)).reservations[0]?.releasedAt).toBeNull();
   }).pipe(
     Effect.provide(
       Layer.mergeAll(
@@ -2628,3 +2630,465 @@ it.live(
       );
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+it.live("keeps a dispatched filesystem create held across an absent read", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped();
+    const sessions = yield* makePreviewSessionController(Date.now);
+    const created = yield* sessions.create({
+      owner: "fixture",
+      checkout: root,
+      manifests: {},
+      requestedRevision: "r",
+    });
+    const sessionId = created.session.id;
+    const base = makeLocalFilesystemPreviewResourceAdapter(root);
+    const entered = yield* Deferred.make<void>();
+    const proceed = yield* Deferred.make<void>();
+    const allocations = yield* makePreviewAllocationController({
+      ...base,
+      allocate: (input) =>
+        Deferred.succeed(entered, undefined).pipe(
+          Effect.andThen(Deferred.await(proceed)),
+          Effect.andThen(base.allocate(input)),
+        ),
+    });
+    yield* allocations.observeCapacity({ ...observation, observedAt: Date.now() });
+    const create = yield* Effect.forkChild(
+      allocations.reserveAndAllocate({ sessionId, demands: demand, resources: ["runner"] }),
+    );
+    yield* Deferred.await(entered);
+    yield* sessions.stop(sessionId, created.ownerIdentity);
+    expect(
+      Exit.isFailure(
+        yield* Effect.exit(allocations.resolveUnknownAllocation({ sessionId, resource: "runner" })),
+      ),
+    ).toBe(true);
+    yield* Deferred.succeed(proceed, undefined);
+    const result = yield* Fiber.join(create);
+    expect(yield* fs.exists(result.runner!)).toBe(true);
+    const state = yield* allocations.inspect(sessionId);
+    expect(state.allocations[0]?.state).toBe("owned");
+    expect(state.reservations[0]?.releasedAt).toBeNull();
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(SqliteClient.layer({ filename: ":memory:" }), NodeServices.layer),
+    ),
+  ),
+);
+
+for (const delayed of ["found", "absent"] as const)
+  it.effect("rejects delayed allocation resolution " + delayed + " after a terminal winner", () =>
+    withAllocations((_resources, sessions, now) =>
+      Effect.gen(function* () {
+        const created = yield* sessions.create({
+          owner: "fixture",
+          checkout: "/tmp/test",
+          manifests: {},
+          requestedRevision: "r",
+        });
+        const sessionId = created.session.id;
+        const entered = yield* Deferred.make<void>();
+        const proceed = yield* Deferred.make<void>();
+        let reads = 0;
+        const allocations = yield* makePreviewAllocationController(
+          testAdapter({
+            allocate: () => Effect.fail(new Error("unknown")),
+            resolveUnknown: (input) =>
+              Effect.gen(function* () {
+                const first = ++reads === 1;
+                if (first) {
+                  yield* Deferred.succeed(entered, undefined);
+                  yield* Deferred.await(proceed);
+                }
+                const result =
+                  first === (delayed === "found")
+                    ? { status: "found" as const, providerResourceId: "physical" }
+                    : { status: "absent" as const };
+                return {
+                  ...input,
+                  ...input.providerIdentities[0]!,
+                  verifiedAt: now.value,
+                  allocationSettled: true,
+                  result,
+                };
+              }),
+          }),
+          () => now.value,
+        );
+        yield* allocations.observeCapacity({ ...observation, observedAt: now.value });
+        yield* Effect.exit(
+          allocations.reserveAndAllocate({ sessionId, demands: demand, resources: ["runner"] }),
+        );
+        yield* sessions.stop(sessionId, created.ownerIdentity);
+        const resolve = () =>
+          allocations.resolveUnknownAllocation({ sessionId, resource: "runner" });
+        const late = yield* Effect.forkChild(Effect.exit(resolve()));
+        yield* Deferred.await(entered);
+        expect(yield* resolve()).toBe(delayed === "found" ? "verified-absent" : "resolved-owned");
+        const sql = yield* SqlClient.SqlClient;
+        const snapshot =
+          () => sql`SELECT r.outcome,r.owner_token,r.verified_at,l.state,l.provider_resource_id,d.state AS dispatch,f.generation,c.released_at
+          FROM preview_allocation_resolutions r JOIN preview_allocation_ledger l USING(session_id,resource,owner_token)
+          JOIN preview_allocation_dispatch d USING(session_id,resource,owner_token)
+          JOIN preview_cleanup_proof_fences f USING(session_id) JOIN preview_capacity_reservations c USING(session_id)
+          WHERE r.session_id=${sessionId}`;
+        const winner = yield* snapshot();
+        expect(winner).toMatchObject([{ dispatch: "resolved", generation: 1, released_at: null }]);
+        yield* Deferred.succeed(proceed, undefined);
+        expect(Exit.isFailure(yield* Fiber.join(late))).toBe(true);
+        expect(Exit.isFailure(yield* Effect.exit(resolve()))).toBe(true);
+        expect((yield* allocations.inspect(sessionId)).allocations[0]?.state).toBe(
+          delayed === "found" ? "deleted" : "owned",
+        );
+        expect(yield* snapshot()).toEqual(winner);
+        expect(reads).toBe(2);
+      }),
+    ),
+  );
+
+it.effect("commits preparation before launch and fences a delayed launch after cleanup", () =>
+  withAllocations((_resources, sessions, now) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const created = yield* sessions.create({
+        owner: "fixture",
+        checkout: "local",
+        manifests: {},
+        requestedRevision: "r",
+      });
+      const sessionId = created.session.id;
+      const gate = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let calls = 0;
+      let paused = false;
+      const delayed = new Proxy(sql, {
+        get(target, key, receiver) {
+          if (key !== "withTransaction") return Reflect.get(target, key, receiver);
+          return (op: Parameters<typeof sql.withTransaction>[0]) =>
+            target.withTransaction(op).pipe(
+              Effect.tap(() =>
+                Effect.gen(function* () {
+                  if (paused) return;
+                  const rows =
+                    yield* sql`SELECT 1 FROM preview_allocation_dispatch WHERE session_id=${sessionId} AND state='prepared'`;
+                  if (rows.length) {
+                    paused = true;
+                    yield* Deferred.succeed(gate, undefined);
+                    yield* Deferred.await(release);
+                  }
+                }),
+              ),
+            );
+        },
+      });
+      const adapter = testAdapter({
+        allocate: () =>
+          Effect.sync(() => {
+            calls++;
+            return "late";
+          }),
+      });
+      const controller = yield* makePreviewAllocationController(adapter, () => now.value).pipe(
+        Effect.provideService(SqlClient.SqlClient, delayed),
+      );
+      yield* controller.observeCapacity({ ...observation, observedAt: now.value });
+      const input = { sessionId, demands: demand, resources: ["runner"] };
+      expect(
+        yield* Effect.isFailure(sql.withTransaction(controller.reserveAndAllocate(input))),
+      ).toBe(true);
+      const launch = yield* Effect.forkChild(Effect.exit(controller.reserveAndAllocate(input)));
+      yield* Deferred.await(gate);
+      yield* sessions.stop(sessionId, created.ownerIdentity);
+      const cleaner = yield* makePreviewAllocationController(adapter, () => now.value);
+      expect(yield* cleaner.cleanup({ sessionId })).toBe("waiting");
+      yield* Deferred.succeed(release, undefined);
+      expect(Exit.isFailure(yield* Fiber.join(launch))).toBe(true);
+      expect(calls).toBe(0);
+      const state = yield* cleaner.inspect(sessionId);
+      expect(state.allocations[0]?.state).toBe("not-allocated");
+      expect(state.reservations[0]?.releasedAt).toBeNull();
+      now.value += 300001;
+      expect(yield* cleaner.cleanup({ sessionId })).toBe("cleaned");
+    }),
+  ),
+);
+
+it.live("reopens an interrupted dispatch and cancels only untouched resources", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const filename = path.join(yield* fs.makeTempDirectoryScoped(), "dispatch.sqlite");
+    const connect = <A, E>(
+      op: Effect.Effect<A, E, SqlClientType.SqlClient | FileSystem.FileSystem>,
+    ) => Effect.scoped(op.pipe(Effect.provide(SqliteClient.layer({ filename }))));
+    const entered = yield* Deferred.make<void>();
+    const calls: string[] = [];
+    const adapter = testAdapter({
+      allocate: ({ resource }) =>
+        Effect.gen(function* () {
+          calls.push(resource);
+          yield* Deferred.succeed(entered, undefined);
+          return yield* Effect.never;
+        }),
+    });
+    const id = yield* connect(
+      Effect.gen(function* () {
+        const sessions = yield* makePreviewSessionController(Date.now);
+        const { session, ownerIdentity } = yield* sessions.create({
+          owner: "fixture",
+          checkout: "local",
+          manifests: {},
+          requestedRevision: "r",
+        });
+        const controller = yield* makePreviewAllocationController(adapter);
+        yield* controller.observeCapacity({ ...observation, observedAt: Date.now() });
+        const fiber = yield* Effect.forkChild(
+          controller.reserveAndAllocate({
+            sessionId: session.id,
+            demands: demand,
+            resources: ["a", "b"],
+          }),
+        );
+        yield* Deferred.await(entered);
+        yield* Fiber.interrupt(fiber);
+        yield* sessions.stop(session.id, ownerIdentity);
+        return session.id;
+      }),
+    );
+    yield* connect(
+      Effect.gen(function* () {
+        const controller = yield* makePreviewAllocationController(adapter);
+        expect(yield* controller.cleanup({ sessionId: id })).toBe("quarantined");
+        const state = yield* controller.inspect(id);
+        expect(state.allocations.map((row) => row.state)).toEqual(["quarantined", "not-allocated"]);
+        expect(state.reservations[0]?.releasedAt).toBeNull();
+        expect(
+          yield* Effect.isFailure(
+            controller.resolveUnknownAllocation({ sessionId: id, resource: "a" }),
+          ),
+        ).toBe(true);
+        expect(calls).toEqual(["a"]);
+      }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+for (const scenario of ["legacy", "deadline"] as const) {
+  it.effect("holds unknown allocation without current resolution authority: " + scenario, () =>
+    withAllocations((_resources, sessions, now) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const { session, ownerIdentity } = yield* sessions.create({
+          owner: "fixture",
+          checkout: "local",
+          manifests: {},
+          requestedRevision: "r",
+        });
+        const sessionId = session.id;
+        let reads = 0;
+        const controller = yield* makePreviewAllocationController(
+          testAdapter({
+            allocate: () => Effect.fail(new Error("lost")),
+            resolveUnknown: (input) =>
+              Effect.sync(() => {
+                reads++;
+                const verifiedAt = now.value;
+                now.value += 1000;
+                return {
+                  ...input,
+                  ...input.providerIdentities[0]!,
+                  verifiedAt,
+                  allocationSettled: true,
+                  result: { status: "absent" as const },
+                };
+              }),
+          }),
+          () => now.value,
+        );
+        yield* controller.observeCapacity({ ...observation, observedAt: now.value });
+        yield* Effect.exit(
+          controller.reserveAndAllocate({ sessionId, demands: demand, resources: ["runner"] }),
+        );
+        yield* sessions.stop(sessionId, ownerIdentity);
+        if (scenario === "legacy")
+          yield* sql`DELETE FROM preview_allocation_dispatch WHERE session_id=${sessionId}`;
+        expect(
+          yield* Effect.isFailure(
+            controller.resolveUnknownAllocation({
+              sessionId,
+              resource: "runner",
+              preDeletionDeadlineAt: now.value + 6000,
+            }),
+          ),
+        ).toBe(true);
+        expect(reads).toBe(scenario === "legacy" ? 0 : 1);
+        expect(
+          yield* sql`SELECT * FROM preview_allocation_resolutions WHERE session_id=${sessionId}`,
+        ).toEqual([]);
+        const state = yield* controller.inspect(sessionId);
+        expect(state.allocations[0]?.state).toBe("quarantined");
+        expect(state.reservations[0]?.releasedAt).toBeNull();
+      }),
+    ),
+  );
+}
+
+const resolutionState = (sql: SqlClientType.SqlClient, id: string) =>
+  Effect.gen(function* () {
+    return {
+      dispatch: yield* sql`SELECT * FROM preview_allocation_dispatch WHERE session_id=${id}`,
+      ledger: yield* sql`SELECT * FROM preview_allocation_ledger WHERE session_id=${id}`,
+      evidence: yield* sql`SELECT * FROM preview_allocation_resolutions WHERE session_id=${id}`,
+      reservations: yield* sql`SELECT * FROM preview_capacity_reservations WHERE session_id=${id}`,
+      fence: yield* sql`SELECT * FROM preview_cleanup_proof_fences WHERE session_id=${id}`,
+      cleanup: yield* sql`SELECT * FROM preview_cleanup_state WHERE session_id=${id}`,
+    };
+  });
+it.effect("does not accept an in-flight absence from an application resource name alone", () =>
+  withAllocations((_resources, sessions, now) =>
+    Effect.gen(function* () {
+      const { session, ownerIdentity } = yield* sessions.create({
+        owner: "fixture",
+        checkout: "local",
+        manifests: {},
+        requestedRevision: "r",
+      });
+      const sessionId = session.id;
+      const gate = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      const sql = yield* SqlClient.SqlClient;
+      const controller = yield* makePreviewAllocationController(
+        testAdapter({
+          allocate: ({ resource, ownerToken }) =>
+            Effect.gen(function* () {
+              expect(Option.isNone(yield* Effect.serviceOption(sql.transactionService))).toBe(true);
+              expect(
+                yield* sql`SELECT state FROM preview_allocation_dispatch WHERE session_id=${sessionId} AND resource=${resource} AND owner_token=${ownerToken}`,
+              ).toEqual([{ state: "dispatched" }]);
+              yield* Deferred.succeed(gate, undefined);
+              yield* Deferred.await(resume);
+              return "physical";
+            }),
+          resolveUnknown: (input) =>
+            Effect.succeed({
+              ...input,
+              ...input.providerIdentities[0]!,
+              verifiedAt: now.value,
+              allocationSettled: true,
+              result: { status: "absent" as const },
+            }),
+        }),
+        () => now.value,
+      );
+      yield* controller.observeCapacity({ ...observation, observedAt: now.value });
+      const resource = "application-zero";
+      const create = yield* Effect.forkChild(
+        controller.reserveAndAllocate({ sessionId, demands: demand, resources: [resource] }),
+      );
+      yield* Deferred.await(gate);
+      yield* sessions.stop(sessionId, ownerIdentity);
+      const before = yield* resolutionState(sql, sessionId);
+      expect(before.dispatch).toMatchObject([{ state: "dispatched", resource }]);
+      expect(before.ledger).toMatchObject([
+        { state: "allocating", resource, provider_resource_id: null },
+      ]);
+      expect(before.evidence).toEqual([]);
+      expect(before.reservations).toMatchObject([{ released_at: null }]);
+      const result = yield* Effect.result(
+        controller.resolveUnknownAllocation({ sessionId, resource }),
+      );
+      expect(result).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "PreviewAllocationError", reason: "provider-allocation-not-settled" },
+      });
+      expect(yield* resolutionState(sql, sessionId)).toEqual(before);
+      expect(yield* controller.cleanup({ sessionId })).toBe("quarantined");
+      yield* Deferred.succeed(resume, undefined);
+      expect(yield* Fiber.join(create)).toEqual({ [resource]: "physical" });
+      expect((yield* controller.inspect(sessionId)).reservations[0]?.releasedAt).toBeNull();
+    }),
+  ),
+);
+
+for (const scenario of ["before", "equal", "stale", "future", "initial-future"] as const) {
+  it.effect("samples resolution authority once after the evidence write: " + scenario, () =>
+    withAllocations((_resources, sessions, now) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const { session, ownerIdentity } = yield* sessions.create({
+          owner: "fixture",
+          checkout: "local",
+          manifests: {},
+          requestedRevision: "r",
+        });
+        const sessionId = session.id;
+        const start = now.value;
+        const finalTime =
+          start + { before: 99, equal: 100, stale: 101, future: -1, "initial-future": 0 }[scenario];
+        let samples = 0;
+        let armed = false;
+        let retry = false;
+        const clock = () => (armed ? finalTime + samples++ : now.value);
+        const delayed = new Proxy(sql, {
+          apply(target, receiver, args) {
+            const statement = Reflect.apply(target, receiver, args);
+            if (!statement.compile()[0].includes("INSERT INTO preview_allocation_resolutions"))
+              return statement;
+            return statement.pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  armed = !retry;
+                }),
+              ),
+            );
+          },
+        });
+        const controller = yield* makePreviewAllocationController(
+          testAdapter({
+            allocate: () => Effect.fail(new Error("lost")),
+            resolveUnknown: (input) =>
+              Effect.succeed({
+                ...input,
+                ...input.providerIdentities[0]!,
+                verifiedAt: scenario === "initial-future" && !retry ? start + 1 : now.value,
+                allocationSettled: true,
+                result: { status: "absent" as const },
+              }),
+          }),
+          clock,
+          { maximumMeasurementAgeMs: scenario === "equal" ? 150 : 99 },
+        ).pipe(Effect.provideService(SqlClient.SqlClient, delayed));
+        yield* controller.observeCapacity({ ...observation, observedAt: start });
+        yield* Effect.exit(
+          controller.reserveAndAllocate({ sessionId, demands: demand, resources: ["runner"] }),
+        );
+        yield* sessions.stop(sessionId, ownerIdentity);
+        const before = yield* resolutionState(sql, sessionId);
+        const resolve = () =>
+          controller.resolveUnknownAllocation({
+            sessionId,
+            resource: "runner",
+            preDeletionDeadlineAt: now.value + (scenario === "stale" ? 5200 : 5100),
+          });
+        const result = yield* Effect.result(resolve());
+        armed = false;
+        if (scenario === "before") {
+          expect(result).toMatchObject({ _tag: "Success", success: "verified-absent" });
+          expect((yield* resolutionState(sql, sessionId)).ledger).toMatchObject([
+            { updated_at: finalTime, state: "deleted" },
+          ]);
+        } else {
+          expect(result).toMatchObject({
+            _tag: "Failure",
+            failure: { reason: "provider-resolution-evidence-mismatch-or-stale" },
+          });
+          expect(yield* resolutionState(sql, sessionId)).toEqual(before);
+          retry = true;
+          now.value = start + 200;
+          expect(yield* resolve()).toBe("verified-absent");
+        }
+        expect(samples).toBe(scenario === "initial-future" ? 0 : 1);
+      }),
+    ),
+  );
+}

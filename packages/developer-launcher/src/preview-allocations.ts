@@ -928,6 +928,11 @@ export const makePreviewAllocationController = (
       updated_at INTEGER NOT NULL, failure TEXT,
       PRIMARY KEY(session_id, resource)
     )`;
+      yield* sql`CREATE TABLE IF NOT EXISTS preview_allocation_dispatch (
+        session_id TEXT NOT NULL,resource TEXT NOT NULL,owner_token TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('prepared','dispatched','completed','cancelled','resolved')),
+        PRIMARY KEY(session_id,resource), UNIQUE(owner_token)
+      )`;
       yield* sql`CREATE TABLE IF NOT EXISTS preview_cleanup_state (
       session_id TEXT PRIMARY KEY, ended_at INTEGER NOT NULL, proof_at INTEGER,
       quarantine_reason TEXT, completed_at INTEGER
@@ -1031,6 +1036,21 @@ export const makePreviewAllocationController = (
     const checkDemandCapacity = (demand: CapacityDemand) =>
       Effect.flatMap(readVerifiedCapacity(demand), (row) => reserveDemandCapacity(demand, row));
 
+    const standalone = Effect.gen(function* () {
+      if (Option.isSome(yield* Effect.serviceOption(sql.transactionService)))
+        return yield* Effect.fail(allocationError("allocation-requires-standalone-transaction"));
+    });
+    // Standalone capacity consumers can operate without a session store.
+    const checkLaunch = (id: string) =>
+      Effect.gen(function* () {
+        const tables =
+          yield* sql`SELECT 1 FROM sqlite_master WHERE type='table' AND name='preview_sessions'`;
+        if (!tables.length) return;
+        const stopped =
+          yield* sql`SELECT 1 FROM preview_sessions WHERE id=${id} AND (ended_at IS NOT NULL OR phase='stopping' OR lease_deadline<=${now()})`;
+        if (stopped.length)
+          return yield* Effect.fail(allocationError("allocation-dispatch-refused"));
+      });
     const reserveCapacityAndLedger = (input: {
       readonly sessionId: string;
       readonly demands: readonly CapacityDemand[];
@@ -1038,6 +1058,11 @@ export const makePreviewAllocationController = (
     }) =>
       sql.withTransaction(
         Effect.gen(function* () {
+          yield* sql`UPDATE preview_allocation_dispatch SET state=state WHERE 0`;
+          yield* checkLaunch(input.sessionId);
+          const prior =
+            yield* sql`SELECT 1 FROM preview_capacity_reservations WHERE session_id=${input.sessionId} LIMIT 1`;
+          if (prior.length) return yield* Effect.fail(allocationError("session-already-reserved"));
           const measurements = yield* Effect.forEach(input.demands, checkDemandCapacity);
           for (const [index, demand] of input.demands.entries()) {
             const measurement = measurements[index]!;
@@ -1048,14 +1073,80 @@ export const makePreviewAllocationController = (
             const ownerToken = randomUUID();
             yield* sql`INSERT INTO preview_allocation_ledger (session_id, resource, owner_token, state, updated_at)
           VALUES (${input.sessionId}, ${resource}, ${ownerToken}, 'allocating', ${now()})`;
+            yield* sql`INSERT INTO preview_allocation_dispatch VALUES(${input.sessionId},${resource},${ownerToken},'prepared')`;
           }
           const rows =
-            yield* sql`SELECT resource, owner_token FROM preview_allocation_ledger WHERE session_id=${input.sessionId} ORDER BY rowid`;
+            yield* sql`SELECT resource,owner_token FROM preview_allocation_ledger JOIN preview_allocation_dispatch USING(session_id,resource,owner_token) WHERE session_id=${input.sessionId} AND preview_allocation_dispatch.state='prepared' ORDER BY preview_allocation_ledger.rowid`;
           return yield* Schema.decodeUnknownEffect(Schema.Array(PreviewAllocationOwnerRowSchema))(
             rows,
           ).pipe(Effect.mapError(() => allocationError("allocation-owner-ledger-invalid")));
         }),
       );
+
+    // The immutable ledger owner is also the attempt id. Dispatch and
+    // cancellation compete for exactly one prepared row, never a missing row.
+    const cancelPrepared = (id: string) =>
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const cancelled = yield* sql<{
+            resource: string;
+            owner_token: string;
+          }>`UPDATE preview_allocation_dispatch SET state='cancelled'
+        WHERE session_id=${id} AND state='prepared' RETURNING resource,owner_token`;
+          for (const row of cancelled) {
+            const changed =
+              yield* sql`UPDATE preview_allocation_ledger SET state='not-allocated', failure='allocation-not-attempted', updated_at=${now()}
+          WHERE session_id=${id} AND resource=${row.resource} AND owner_token=${row.owner_token}
+          AND provider_resource_id IS NULL AND state IN ('allocating','quarantined') RETURNING resource`;
+            if (changed.length !== 1)
+              return yield* Effect.fail(allocationError("allocation-owner-ledger-invalid"));
+          }
+        }),
+      );
+    const cancelRemainingPreparations = (id: string) =>
+      Effect.gen(function* () {
+        const prepared =
+          yield* sql`SELECT 1 FROM preview_allocation_dispatch WHERE session_id=${id} AND state='prepared' LIMIT 1`;
+        if (prepared.length) yield* cancelPrepared(id);
+      });
+
+    const dispatchAllocation = (request: Parameters<PreviewResourceAdapter["allocate"]>[0]) =>
+      Effect.gen(function* () {
+        const { sessionId, resource, ownerToken } = request;
+        const exact = sql`session_id=${sessionId} AND resource=${resource} AND owner_token=${ownerToken}`;
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const claimed = yield* sql`UPDATE preview_allocation_dispatch SET state='dispatched'
+          WHERE ${exact} AND state='prepared'
+          AND EXISTS(SELECT 1 FROM preview_allocation_ledger WHERE ${exact} AND state='allocating' AND provider_resource_id IS NULL)
+          AND EXISTS(SELECT 1 FROM preview_capacity_reservations WHERE session_id=${sessionId})
+          AND NOT EXISTS(SELECT 1 FROM preview_capacity_reservations WHERE session_id=${sessionId} AND released_at IS NOT NULL)
+          RETURNING resource`;
+            if (claimed.length !== 1)
+              return yield* Effect.fail(allocationError("allocation-dispatch-refused"));
+            yield* checkLaunch(sessionId);
+          }),
+        );
+        // Only an actual adapter return (including a typed failure) is completion.
+        const result = yield* Effect.result(Effect.suspend(() => adapter.allocate(request)));
+        // Publish a known ID in the same transaction as completion. No
+        // resolver can consume a successful reply before its ID is visible.
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const completed =
+              yield* sql`UPDATE preview_allocation_dispatch SET state='completed' WHERE ${exact} AND state='dispatched' RETURNING resource`;
+            if (completed.length !== 1)
+              return yield* Effect.fail(allocationError("allocation-dispatch-raced"));
+            if (Result.isFailure(result) || !result.success.trim()) return;
+            const updated =
+              yield* sql`UPDATE preview_allocation_ledger SET provider_resource_id=${result.success},state='owned',failure=NULL,updated_at=${now()}
+            WHERE ${exact} AND state IN ('allocating','quarantined') AND provider_resource_id IS NULL RETURNING resource`;
+            if (updated.length !== 1)
+              return yield* Effect.fail(allocationError("allocation-ledger-write-failed"));
+          }),
+        );
+        return yield* Effect.fromResult(result);
+      });
 
     const allocateOneResource = (
       sessionId: string,
@@ -1069,7 +1160,7 @@ export const makePreviewAllocationController = (
         const result = yield* Effect.result(
           withPreviewResourceAdapterTimeout(
             "resource-allocation",
-            adapter.allocate({
+            dispatchAllocation({
               sessionId,
               ownerToken,
               resource,
@@ -1089,10 +1180,6 @@ export const makePreviewAllocationController = (
           yield* sql`UPDATE preview_allocation_ledger SET state='quarantined', failure='provider-resource-id-missing', updated_at=${now()} WHERE session_id=${sessionId} AND resource=${resource} AND owner_token=${ownerToken} AND state='allocating'`;
           return yield* Effect.fail(allocationError("provider-resource-id-missing"));
         }
-        const updated =
-          yield* sql`UPDATE preview_allocation_ledger SET provider_resource_id=${result.success}, state='owned', updated_at=${now()} WHERE session_id=${sessionId} AND resource=${resource} AND owner_token=${ownerToken} AND state='allocating' RETURNING resource`;
-        if (updated.length === 0)
-          return yield* Effect.fail(allocationError("allocation-ledger-write-failed"));
         return [resource, result.success] as const;
       });
 
@@ -1103,16 +1190,13 @@ export const makePreviewAllocationController = (
     ) =>
       Effect.gen(function* () {
         const allocated: (readonly [string, string])[] = [];
-        for (const [index, row] of rows.entries()) {
+        for (const row of rows) {
           const priorResources = Object.fromEntries(allocated);
           const result = yield* Effect.result(
             allocateOneResource(sessionId, row, resourceMetadata, priorResources),
           );
           if (result._tag === "Failure") {
-            for (const skipped of rows.slice(index + 1)) {
-              const resource = String(skipped.resource);
-              yield* sql`UPDATE preview_allocation_ledger SET state='not-allocated', failure='allocation-not-attempted', updated_at=${now()} WHERE session_id=${sessionId} AND resource=${resource} AND state='allocating'`;
-            }
+            yield* cancelPrepared(sessionId);
             return yield* Effect.fail(result.failure);
           }
           allocated.push(result.success);
@@ -1628,16 +1712,21 @@ export const makePreviewAllocationController = (
         const session = yield* readRequiredSession(sessionId);
         if (session.ended_at === null || Number(session.unsettled) !== 0)
           return yield* Effect.fail(allocationError("resolution-requires-ended-settled-session"));
-        const rows =
-          yield* sql`SELECT owner_token, provider_resource_id, state FROM preview_allocation_ledger WHERE session_id=${sessionId} AND resource=${resource}`;
-        const allocation = rows[0] as Record<string, unknown> | undefined;
-        if (
-          allocation === undefined ||
-          (allocation.state !== "quarantined" && allocation.state !== "allocating") ||
-          allocation.provider_resource_id !== null
-        )
-          return yield* Effect.fail(allocationError("allocation-is-not-unknown"));
-        return String(allocation.owner_token);
+        const [row] = yield* sql<{
+          dispatch: string;
+          owner_token: string;
+          state: string;
+          updated_at: number;
+          generation: number;
+        }>`SELECT d.state AS dispatch,l.owner_token,l.state,l.updated_at,COALESCE(f.generation,0) AS generation
+          FROM preview_allocation_ledger l JOIN preview_allocation_dispatch d USING(session_id,resource,owner_token)
+          LEFT JOIN preview_cleanup_proof_fences f USING(session_id)
+          WHERE l.session_id=${sessionId} AND l.resource=${resource} AND l.provider_resource_id IS NULL
+          AND l.state IN ('allocating','quarantined') AND (d.state='completed' OR (d.state='dispatched' AND l.resource='application-zero'))
+          AND NOT EXISTS(SELECT 1 FROM preview_cleanup_state WHERE session_id=${sessionId} AND completed_at IS NOT NULL)
+          AND NOT EXISTS(SELECT 1 FROM preview_capacity_reservations WHERE session_id=${sessionId} AND released_at IS NOT NULL)`;
+        if (!row) return yield* Effect.fail(allocationError("allocation-is-not-unknown"));
+        return row;
       });
 
     const readProviderIdentities = (sessionId: string) =>
@@ -1667,8 +1756,10 @@ export const makePreviewAllocationController = (
       isSafeCapacityIdentity(evidence.provider) &&
       isSafeCapacityIdentity(evidence.identity);
 
-    const hasFreshResolutionTimestamp = (evidence: VerifiedAllocationResolution) => {
-      const observedAt = now();
+    const hasFreshResolutionTimestamp = (
+      evidence: VerifiedAllocationResolution,
+      observedAt: number,
+    ) => {
       return (
         Number.isFinite(evidence.verifiedAt) &&
         evidence.verifiedAt <= observedAt &&
@@ -1719,7 +1810,7 @@ export const makePreviewAllocationController = (
         const evidence = decoded.success;
         if (
           !hasResolutionOwnerMatch(evidence, input, ownerToken) ||
-          !hasFreshResolutionTimestamp(evidence)
+          !hasFreshResolutionTimestamp(evidence, now())
         )
           return yield* Effect.fail(
             allocationError("provider-resolution-evidence-mismatch-or-stale"),
@@ -1733,14 +1824,71 @@ export const makePreviewAllocationController = (
         return evidence;
       });
 
+    type ResolutionSnapshot = Effect.Success<ReturnType<typeof readUnknownAllocationTarget>>;
+    // The owned application adapter fences the exact plane and verifies
+    // inventory before returning found, even when provisioning has not yet
+    // returned. Its durable fence cannot authorize an absent observation.
+    const verifyDispatchForResolution = (
+      snapshot: ResolutionSnapshot,
+      current: ResolutionSnapshot,
+      evidence: VerifiedAllocationResolution,
+    ) =>
+      Effect.gen(function* () {
+        if (snapshot.dispatch === "completed") {
+          if (
+            current.dispatch !== snapshot.dispatch ||
+            current.state !== snapshot.state ||
+            current.updated_at !== snapshot.updated_at
+          )
+            return yield* Effect.fail(allocationError("allocation-resolution-raced"));
+          return;
+        }
+        if (
+          evidence.resource !== "application-zero" ||
+          evidence.result.status !== "found" ||
+          evidence.result.providerResourceId !== `owned-application:${evidence.sessionId}`
+        )
+          return yield* Effect.fail(allocationError("provider-allocation-not-settled"));
+        const fenced =
+          yield* sql`SELECT 1 FROM preview_application_planes WHERE session_id=${evidence.sessionId} AND owner_token=${snapshot.owner_token} AND phase='fenced' AND released=0`;
+        if (fenced.length !== 1)
+          return yield* Effect.fail(allocationError("provider-allocation-not-settled"));
+      });
+    const claimResolution = (
+      input: { readonly sessionId: string; readonly resource: string },
+      snapshot: ResolutionSnapshot,
+      evidence: VerifiedAllocationResolution,
+    ) =>
+      Effect.gen(function* () {
+        yield* ensureCleanupProofFence(input.sessionId);
+        const current = yield* readUnknownAllocationTarget(input.sessionId, input.resource);
+        if (
+          current.owner_token !== snapshot.owner_token ||
+          current.generation !== snapshot.generation
+        )
+          return yield* Effect.fail(allocationError("allocation-resolution-raced"));
+        yield* verifyDispatchForResolution(snapshot, current, evidence);
+        const ownerToken = snapshot.owner_token;
+        const providers = yield* readProviderIdentities(input.sessionId);
+        if (!matchesReservedProviderIdentity(evidence, providers))
+          return yield* Effect.fail(allocationError("provider-resolution-identity-unreserved"));
+        const claimed =
+          yield* sql`UPDATE preview_allocation_dispatch SET state='resolved' WHERE session_id=${input.sessionId} AND resource=${input.resource} AND owner_token=${ownerToken} AND state=${current.dispatch} RETURNING resource`;
+        if (claimed.length !== 1)
+          return yield* Effect.fail(allocationError("allocation-resolution-raced"));
+        return current;
+      });
+
     const persistResolutionEvidence = (
       input: { readonly sessionId: string; readonly resource: string },
-      ownerToken: string,
+      snapshot: ResolutionSnapshot,
       evidence: VerifiedAllocationResolution,
+      deadline: number,
     ) =>
       sql.withTransaction(
         Effect.gen(function* () {
-          yield* ensureCleanupProofFence(input.sessionId);
+          const current = yield* claimResolution(input, snapshot, evidence);
+          const ownerToken = snapshot.owner_token;
           const resolution = Match.value(evidence.result).pipe(
             Match.when({ status: "found" }, (found) => ({
               outcome: "found" as const,
@@ -1752,24 +1900,23 @@ export const makePreviewAllocationController = (
             })),
             Match.exhaustive,
           );
-          yield* sql`INSERT INTO preview_allocation_resolutions
+          const inserted = yield* sql`INSERT INTO preview_allocation_resolutions
             (session_id, resource, owner_token, provider, provider_identity, verified_at, outcome, provider_resource_id)
             VALUES (${input.sessionId}, ${input.resource}, ${ownerToken}, ${evidence.provider}, ${evidence.identity}, ${evidence.verifiedAt}, ${resolution.outcome}, ${resolution.providerResourceId})
-            ON CONFLICT(session_id, resource) DO UPDATE SET owner_token=excluded.owner_token, provider=excluded.provider, provider_identity=excluded.provider_identity, verified_at=excluded.verified_at, outcome=excluded.outcome, provider_resource_id=excluded.provider_resource_id`;
-          const updated = yield* Match.value(evidence.result).pipe(
-            Match.when(
-              { status: "found" },
-              ({ providerResourceId }) =>
-                sql`UPDATE preview_allocation_ledger SET provider_resource_id=${providerResourceId}, state='owned', failure=NULL, updated_at=${now()} WHERE session_id=${input.sessionId} AND resource=${input.resource} AND owner_token=${ownerToken} AND provider_resource_id IS NULL RETURNING resource`,
-            ),
-            Match.when(
-              { status: "absent" },
-              () =>
-                sql`UPDATE preview_allocation_ledger SET state='deleted', failure='provider-verified-absent', updated_at=${now()} WHERE session_id=${input.sessionId} AND resource=${input.resource} AND owner_token=${ownerToken} AND provider_resource_id IS NULL RETURNING resource`,
-            ),
-            Match.exhaustive,
-          );
-          if (updated.length === 0)
+            ON CONFLICT(session_id,resource) DO NOTHING RETURNING resource`;
+          if (inserted.length !== 1)
+            return yield* Effect.fail(allocationError("allocation-resolution-raced"));
+          const time = now();
+          if (time >= deadline || !hasFreshResolutionTimestamp(evidence, time))
+            return yield* Effect.fail(
+              allocationError("provider-resolution-evidence-mismatch-or-stale"),
+            );
+          const updated =
+            yield* sql`UPDATE preview_allocation_ledger SET provider_resource_id=${resolution.providerResourceId},
+            state=${resolution.outcome === "found" ? "owned" : "deleted"},failure=${resolution.outcome === "found" ? null : "provider-verified-absent"},updated_at=${time}
+            WHERE session_id=${input.sessionId} AND resource=${input.resource} AND owner_token=${ownerToken}
+            AND state=${current.state} AND updated_at=${current.updated_at} AND provider_resource_id IS NULL RETURNING resource`;
+          if (updated.length !== 1)
             return yield* Effect.fail(allocationError("allocation-resolution-raced"));
           yield* sql`UPDATE preview_cleanup_proof_fences
             SET generation=generation+1 WHERE session_id=${input.sessionId}`;
@@ -1903,6 +2050,7 @@ export const makePreviewAllocationController = (
           failure: PreviewAllocationCleanupResult["failure"] = null,
         ) => makePreviewAllocationCleanupResult(outcome, reportWindow, now, failure);
         const cleanup = Effect.gen(function* () {
+          yield* standalone;
           const startedAt = now();
           const preDeletionWindow = cleanupPreDeletionWindow(
             startedAt,
@@ -1918,6 +2066,7 @@ export const makePreviewAllocationController = (
               reportWindow.state = "absent";
               return { _tag: "Outcome", outcome: sessionState } as const;
             }
+            yield* cancelRemainingPreparations(input.sessionId);
             const authorization = yield* loadKnownCleanupLedger(
               input.sessionId,
               sessionState.session,
@@ -2180,12 +2329,9 @@ export const makePreviewAllocationController = (
         }),
       reserveAndAllocate: (input) =>
         Effect.gen(function* () {
+          yield* standalone;
           const invalid = validateAllocationRequest(input);
           if (invalid !== undefined) return yield* Effect.fail(invalid);
-          const existing =
-            yield* sql`SELECT session_id FROM preview_capacity_reservations WHERE session_id=${input.sessionId} AND released_at IS NULL LIMIT 1`;
-          if (existing.length > 0)
-            return yield* Effect.fail(allocationError("session-already-reserved"));
           const rows = yield* reserveCapacityAndLedger(input);
           return yield* allocateRecordedResources(input.sessionId, rows, input.resourceMetadata);
         }),
@@ -2196,6 +2342,7 @@ export const makePreviewAllocationController = (
       cleanupWithDeadline,
       resolveUnknownAllocation: (input) =>
         Effect.gen(function* () {
+          yield* standalone;
           const startedAt = now();
           const preDeletionWindow = cleanupPreDeletionWindow(
             startedAt,
@@ -2206,7 +2353,8 @@ export const makePreviewAllocationController = (
             return yield* Effect.fail(allocationError(preDeletionWindow.error));
 
           const resolve = Effect.gen(function* () {
-            const ownerToken = yield* readUnknownAllocationTarget(input.sessionId, input.resource);
+            const snapshot = yield* readUnknownAllocationTarget(input.sessionId, input.resource);
+            const ownerToken = snapshot.owner_token;
             const providerIdentities = yield* readProviderIdentities(input.sessionId);
             const timeoutMs = Math.min(
               validatedAdapterTimeoutMs * 2,
@@ -2220,7 +2368,12 @@ export const makePreviewAllocationController = (
               providerIdentities,
               timeoutMs,
             );
-            yield* persistResolutionEvidence(input, ownerToken, evidence);
+            yield* persistResolutionEvidence(
+              input,
+              snapshot,
+              evidence,
+              preDeletionWindow.workDeadlineAt,
+            );
             return Match.value(evidence.result).pipe(
               Match.when({ status: "found" }, () => "resolved-owned" as const),
               Match.when({ status: "absent" }, () => "verified-absent" as const),
