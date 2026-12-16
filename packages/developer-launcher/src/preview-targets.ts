@@ -152,3 +152,55 @@ export const hasPhysicalWorkTarget = (sql: SqlClient.SqlClient, target: string) 
       yield* sql`SELECT 1 FROM preview_verified_targets WHERE target=${target} OR resource_id=${target} LIMIT 1`;
     return rows.length > 0;
   });
+
+// A declaration is a request only. It does not attest permissions or ownership.
+export const NamedTriggerSelection = Schema.Array(
+  Schema.Struct({
+    name: Schema.Literals(["autoCheckin", "autoRoleCleanup"]),
+    targets: Schema.NonEmptyArray(Identifier).check(
+      Schema.makeFilter((targets) =>
+        targets.includes(ownedInertSmokeTargetId) || new Set(targets).size !== targets.length
+          ? "Invalid trigger targets"
+          : undefined,
+      ),
+    ),
+  }),
+).check(
+  Schema.makeFilter((triggers) =>
+    new Set(triggers.map((t) => t.name)).size !== triggers.length
+      ? "Duplicate trigger name"
+      : undefined,
+  ),
+);
+
+export type TriggerSelection = ReadonlyArray<{
+  readonly name: (typeof NamedTriggerSelection.Type)[number]["name"];
+  readonly targets: readonly string[];
+}>;
+
+export const verifyNamedTriggerIntent = (
+  sql: SqlClient.SqlClient,
+  id: string,
+  selection: TriggerSelection,
+) =>
+  Effect.gen(function* () {
+    const triggers = yield* Schema.decodeUnknownEffect(NamedTriggerSelection)(selection).pipe(
+      Effect.mapError(() => new DevelopmentTargetError({ reason: "invalid-trigger-intent" })),
+    );
+    const [session] = yield* sql`SELECT trigger_count FROM preview_sessions WHERE id=${id}`;
+    const rows =
+      yield* sql`SELECT trigger_name,targets FROM preview_session_trigger_intents WHERE session_id=${id}`;
+    if (session?.trigger_count !== triggers.length || rows.length !== triggers.length)
+      return yield* fail("stored-trigger-intent-mismatch");
+    if (triggers.length === 0) return;
+    const allowed =
+      yield* sql`SELECT value FROM preview_session_allowed_work WHERE session_id=${id} AND kind='target'`;
+    const registered = new Set(allowed.map((row) => row.value));
+    for (const { name, targets } of triggers) {
+      const encoded = JSON.stringify([...targets].sort());
+      if (!rows.some((row) => row.trigger_name === name && row.targets === encoded))
+        return yield* fail("stored-trigger-intent-mismatch");
+      if (!targets.every((target) => registered.has(target)))
+        return yield* fail("trigger-target-not-allowed");
+    }
+  });

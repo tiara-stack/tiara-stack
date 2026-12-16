@@ -1804,3 +1804,208 @@ it.live(
       ),
     ),
 );
+
+const declaredCheckin = { name: "autoCheckin" as const, targets: ["sheet-b", "sheet-a"] };
+const declaredCleanup = { name: "autoRoleCleanup" as const, targets: ["guild"] };
+const triggerRequest = {
+  ...leaseFixture,
+  targets: ["sheet-a", "sheet-b", "guild"],
+  triggers: [declaredCheckin, declaredCleanup],
+};
+
+it.live("rejects invalid named trigger intent through direct and protocol creation", () =>
+  withController((clock) =>
+    Effect.gen(function* () {
+      const controller = yield* makePreviewSessionController(() => clock.value);
+      const sql = yield* SqlClient.SqlClient;
+      for (const triggers of [
+        [{ ...declaredCheckin, targets: [] }],
+        [declaredCheckin, declaredCheckin],
+        [{ ...declaredCheckin, targets: ["sheet-a", "sheet-a"] }],
+        [{ ...declaredCheckin, targets: ["other"] }],
+        [{ ...declaredCheckin, targets: ["smoke.echo"] }],
+      ]) {
+        const request = { ...triggerRequest, triggers };
+        expect(yield* Effect.isFailure(controller.create(request))).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            dispatchPreviewSessionProtocol(controller, { _tag: "Create", input: request }),
+          ),
+        ).toBe(true);
+      }
+      for (const triggers of [
+        [{ name: "unknown", targets: ["sheet-a"] }],
+        null,
+        [{ name: "autoCheckin", targets: [""] }],
+      ]) {
+        expect(
+          yield* Effect.isFailure(
+            dispatchPreviewSessionProtocol(controller, {
+              _tag: "Create",
+              input: { ...triggerRequest, triggers },
+            }),
+          ),
+        ).toBe(true);
+      }
+      expect(
+        yield* Effect.isFailure(controller.create({ ...leaseFixture, targets: ["smoke.echo"] })),
+      ).toBe(true);
+      expect(yield* sql`SELECT id FROM preview_sessions`).toEqual([]);
+      expect(yield* sql`SELECT value FROM preview_session_allowed_work`).toEqual([]);
+    }),
+  ),
+);
+
+it.live("keeps a protocol trigger declaration pending before any ownership transition", () =>
+  withController((clock) =>
+    Effect.gen(function* () {
+      const controller = yield* makePreviewSessionController(() => clock.value);
+      const created = yield* dispatchPreviewSessionProtocol(controller, {
+        _tag: "Create",
+        input: triggerRequest,
+      });
+      if (created._tag !== "Created") return yield* Effect.die("missing session");
+      const { id, generation } = created.session;
+      const verify = controller.verifyNamedTriggerIntent;
+      if (!verify) return yield* Effect.die("missing intent reader");
+      yield* verify(id, triggerRequest.triggers);
+      expect(
+        yield* Effect.isFailure(
+          controller.activate(
+            id,
+            generation,
+            created.supervisorIdentity,
+            triggerRequest.requestedRevision,
+          ),
+        ),
+      ).toBe(true);
+      expect(yield* Effect.isFailure(controller.admit(id, generation))).toBe(true);
+      expect(yield* controller.status(id)).toMatchObject({
+        phase: "pending",
+        unsettled: 0,
+        activeRevision: null,
+      });
+    }),
+  ),
+);
+
+it.live("rolls back the entire pending session when the second intent cannot persist", () =>
+  withController((clock) =>
+    Effect.gen(function* () {
+      const controller = yield* makePreviewSessionController(() => clock.value);
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TRIGGER reject_second_intent BEFORE INSERT ON preview_session_trigger_intents
+   WHEN NEW.trigger_name='autoRoleCleanup' BEGIN SELECT RAISE(ABORT,'synthetic conflict'); END`;
+      expect(yield* Effect.isFailure(controller.create(triggerRequest))).toBe(true);
+      expect(yield* sql`SELECT id FROM preview_sessions`).toEqual([]);
+      expect(yield* sql`SELECT value FROM preview_session_allowed_work`).toEqual([]);
+      expect(yield* sql`SELECT trigger_name FROM preview_session_trigger_intents`).toEqual([]);
+    }),
+  ),
+);
+
+it.live(
+  "checks the complete trigger selection after file reopen and refuses activation after resume",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const filename = path.join(
+          yield* fs.makeTempDirectoryScoped({ prefix: "trigger-intent-" }),
+          "controller.sqlite",
+        );
+        const connect = <A, E>(operation: Effect.Effect<A, E, SqlClientType.SqlClient>) =>
+          Effect.scoped(operation.pipe(Effect.provide(SqliteClient.layer({ filename }))));
+        let time = 1000000;
+        const open = makePreviewSessionController(() => time);
+        const { declared, ordinary } = yield* connect(
+          Effect.gen(function* () {
+            const controller = yield* open;
+            const declared = yield* controller.create(triggerRequest);
+            const ordinary = yield* controller.create({ ...triggerRequest, triggers: [] });
+            return { declared, ordinary };
+          }),
+        );
+        yield* connect(
+          Effect.gen(function* () {
+            const controller = yield* open;
+            const verify = controller.verifyNamedTriggerIntent;
+            if (!verify) return yield* Effect.die("missing intent reader");
+            const { id } = declared.session;
+            yield* verify(id, [
+              declaredCleanup,
+              { ...declaredCheckin, targets: ["sheet-a", "sheet-b"] },
+            ]);
+            yield* verify(ordinary.session.id, []);
+            for (const selection of [
+              [],
+              [declaredCheckin],
+              [declaredCleanup, declaredCleanup],
+              [declaredCleanup, { ...declaredCheckin, targets: ["sheet-b", "other"] }],
+              [declaredCleanup, { ...declaredCheckin, targets: ["sheet-a", "sheet-b", "guild"] }],
+            ]) {
+              expect(yield* Effect.isFailure(verify(id, selection))).toBe(true);
+            }
+            expect(yield* Effect.isFailure(verify("missing", []))).toBe(true);
+            expect(
+              yield* Effect.isFailure(verify(ordinary.session.id, triggerRequest.triggers)),
+            ).toBe(true);
+            expect(
+              yield* Effect.isFailure(
+                controller.activate(id, 1, declared.supervisorIdentity, "revision"),
+              ),
+            ).toBe(true);
+            expect(
+              (yield* controller.activate(
+                ordinary.session.id,
+                1,
+                ordinary.supervisorIdentity,
+                "revision",
+              )).phase,
+            ).toBe("active");
+            time += previewSupervisorLeaseMs;
+            const resumed = yield* controller.resume(id, declared.ownerIdentity);
+            yield* verify(id, triggerRequest.triggers);
+            expect(
+              yield* Effect.isFailure(
+                controller.activate(
+                  id,
+                  resumed.session.generation,
+                  resumed.supervisorIdentity,
+                  "revision",
+                ),
+              ),
+            ).toBe(true);
+            expect(yield* controller.status(id)).toMatchObject({
+              phase: "pending",
+              unsettled: 0,
+              generation: 2,
+            });
+            time = declared.session.leaseDeadline;
+            expect((yield* controller.status(id)).phase).toBe("expired");
+          }),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("upgrades an ordinary session without deriving trigger intent from its allowlist", () =>
+  withController((clock) =>
+    Effect.gen(function* () {
+      const initial = yield* makePreviewSessionController(() => clock.value);
+      const created = yield* initial.create({ ...leaseFixture, targets: ["sheet-a", "guild"] });
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DROP TABLE preview_session_trigger_intents`;
+      yield* sql`ALTER TABLE preview_sessions DROP COLUMN trigger_count`;
+      const controller = yield* makePreviewSessionController(() => clock.value);
+      const verify = controller.verifyNamedTriggerIntent;
+      if (!verify) return yield* Effect.die("missing intent reader");
+      yield* verify(created.session.id, []);
+      expect(
+        (yield* controller.activate(created.session.id, 1, created.supervisorIdentity, "revision"))
+          .phase,
+      ).toBe("active");
+    }),
+  ),
+);

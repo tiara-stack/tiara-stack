@@ -11,7 +11,13 @@ import {
   type ConnectedPreviewRole,
 } from "./types";
 import { sharedWorkflowRouteFor } from "./preview-shared-workflow";
-import { hasPhysicalWorkTarget } from "./preview-targets";
+import { ownedInertSmokeTargetId } from "sheet-workflow-contracts";
+import {
+  hasPhysicalWorkTarget,
+  NamedTriggerSelection,
+  verifyNamedTriggerIntent,
+  type TriggerSelection,
+} from "./preview-targets";
 import { isApprovedDevelopmentGatewayDomain } from "./preview-gateway-domain";
 
 export const previewSessionLeaseMs = 120_000;
@@ -57,7 +63,16 @@ export const CreatePreviewSessionSchema = Schema.Struct({
   groups: Schema.optionalKey(Schema.Array(Schema.Literals(connectedPreviewGroups))),
   endpoints: Schema.optionalKey(Schema.Array(Schema.NonEmptyString)),
   targets: Schema.optionalKey(Schema.Array(Schema.NonEmptyString)),
-});
+  triggers: Schema.optionalKey(NamedTriggerSelection),
+}).check(
+  Schema.makeFilter((input) => {
+    const allowed = new Set(input.targets);
+    if (allowed.has(ownedInertSmokeTargetId)) return "Reserved inert smoke target";
+    if (input.triggers?.some((trigger) => trigger.targets.some((target) => !allowed.has(target))))
+      return "Undeclared trigger target";
+    return undefined;
+  }),
+);
 export const SessionCredentialsSchema = Schema.Struct({
   ownerIdentity: Schema.String,
   supervisorIdentity: Schema.String,
@@ -176,6 +191,7 @@ export type CreatePreviewSession = {
   readonly groups?: readonly ConnectedPreviewGroup[];
   readonly endpoints?: readonly string[];
   readonly targets?: readonly string[];
+  readonly triggers?: TriggerSelection;
 };
 
 export type SessionCredentials = {
@@ -204,6 +220,11 @@ export interface PreviewSessionControllerApi {
     id: string,
     fence: Effect.Effect<void, E, never>,
   ) => Effect.Effect<void, never, Scope.Scope>;
+  /** Compares the complete declaration without granting permission to run. */
+  readonly verifyNamedTriggerIntent?: (
+    id: string,
+    triggers: TriggerSelection,
+  ) => Effect.Effect<void, ControllerError>;
   readonly create: (
     input: CreatePreviewSession,
   ) => Effect.Effect<SessionCredentials, ControllerError>;
@@ -634,6 +655,42 @@ export const makePreviewSessionController = (now: () => number) =>
       }),
     );
 
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        // Keep the declared count independent of the rows so missing evidence
+        // cannot turn a declared session into an ordinary one on restart.
+        yield* sql`UPDATE preview_sessions SET phase=phase WHERE 0`;
+        const columns = yield* sql`PRAGMA table_info(preview_sessions)`;
+        if (!columns.some((column) => column.name === "trigger_count"))
+          yield* sql`ALTER TABLE preview_sessions ADD COLUMN trigger_count INTEGER NOT NULL DEFAULT 0`;
+        yield* sql`CREATE TABLE IF NOT EXISTS preview_session_trigger_intents (
+          session_id TEXT NOT NULL REFERENCES preview_sessions(id), trigger_name TEXT NOT NULL,
+          targets TEXT NOT NULL, PRIMARY KEY(session_id,trigger_name)
+        )`;
+      }),
+    );
+    const insertAllowedWork = (
+      id: string,
+      kind: "group" | "endpoint" | "target",
+      values: readonly string[] = [],
+    ) =>
+      Effect.forEach(
+        new Set(values),
+        (value) =>
+          sql`INSERT INTO preview_session_allowed_work (session_id, kind, value) VALUES (${id}, ${kind}, ${value})`,
+        { concurrency: 1, discard: true },
+      );
+
+    const noTriggerIntent = sql`trigger_count=0 AND NOT EXISTS (
+      SELECT 1 FROM preview_session_trigger_intents WHERE session_id=preview_sessions.id
+    )`;
+    const checkIntent = (id: string, triggers: TriggerSelection) =>
+      verifyNamedTriggerIntent(sql, id, triggers).pipe(
+        Effect.mapError((error) =>
+          error._tag === "DevelopmentTargetError" ? sessionError(error.reason) : error,
+        ),
+      );
+
     const find = (id: string) =>
       sql`SELECT * FROM preview_sessions WHERE id = ${id}`.pipe(Effect.map((rows) => rows[0]));
     const readSession = (id: string) =>
@@ -742,6 +799,8 @@ export const makePreviewSessionController = (now: () => number) =>
               observed = snapshot;
               if (session.leaseDeadline <= now())
                 return yield* Effect.fail(sessionError("session-ended"));
+              // Pending intent is never a workload, credential or endpoint grant.
+              yield* checkIntent(id, []);
               const value = yield* operation(session);
               if (session.leaseDeadline <= now())
                 return yield* Effect.fail(sessionError("session-not-active-or-expired"));
@@ -765,7 +824,7 @@ export const makePreviewSessionController = (now: () => number) =>
           SET requested_revision=${requestedRevision}, phase='starting'
           WHERE id=${id} AND supervisor_identity_digest=${digestIdentity(supervisorIdentity)}
             AND generation=${generation} AND phase IN ('active','pending','starting') AND ended_at IS NULL
-            AND lease_deadline > ${time} RETURNING *`;
+            AND lease_deadline > ${time} AND ${noTriggerIntent} RETURNING *`;
         if (rows.length === 0) return yield* Effect.fail(sessionError("stale-supervisor"));
         return yield* decodeRow(rows[0]);
       });
@@ -819,6 +878,7 @@ export const makePreviewSessionController = (now: () => number) =>
     ) =>
       Effect.gen(function* () {
         const session = yield* valid(id, undefined, generation);
+        yield* checkIntent(id, []);
         if (session.manifests[role] === undefined)
           return yield* Effect.fail(sessionError("role-not-selected"));
         return session;
@@ -1004,22 +1064,37 @@ export const makePreviewSessionController = (now: () => number) =>
               if (listeners?.size === 0) fences.delete(id);
             }),
         ),
-      create: (input) =>
+      verifyNamedTriggerIntent: (id, triggers) => sql.withTransaction(checkIntent(id, triggers)),
+      create: (request) =>
         sql.withTransaction(
           Effect.gen(function* () {
+            const input = yield* Schema.decodeUnknownEffect(CreatePreviewSessionSchema)(
+              request,
+            ).pipe(Effect.mapError(() => sessionError("create-session-request-invalid")));
+            const triggers = input.triggers ?? [];
             const time = now();
             const id = randomUUID();
             const ownerIdentity = randomBytes(32).toString("base64url");
             const supervisorIdentity = randomBytes(32).toString("base64url");
             // Allocation IDs are written only after the allocation ledger confirms ownership.
             const resourceIds: Record<string, string> = {};
-            yield* sql`INSERT INTO preview_sessions (id, owner, checkout, resource_ids, manifests, requested_revision, phase, generation, identity_digest, supervisor_identity_digest, lease_deadline, last_renewed_at, supervisor_lease_until) VALUES (${id}, ${input.owner}, ${input.checkout}, ${JSON.stringify(resourceIds)}, ${JSON.stringify(input.manifests)}, ${input.requestedRevision}, 'pending', 1, ${digestIdentity(ownerIdentity)}, ${digestIdentity(supervisorIdentity)}, ${time + previewSessionLeaseMs}, ${time}, ${time + previewSupervisorLeaseMs})`;
-            for (const group of new Set(input.groups ?? []))
-              yield* sql`INSERT INTO preview_session_allowed_work (session_id, kind, value) VALUES (${id}, 'group', ${group})`;
-            for (const endpoint of new Set(input.endpoints ?? []))
-              yield* sql`INSERT INTO preview_session_allowed_work (session_id, kind, value) VALUES (${id}, 'endpoint', ${endpoint})`;
-            for (const target of new Set(input.targets ?? []))
-              yield* sql`INSERT INTO preview_session_allowed_work (session_id, kind, value) VALUES (${id}, 'target', ${target})`;
+            yield* sql`INSERT INTO preview_sessions (
+              id, owner, checkout, resource_ids, manifests, requested_revision, phase, generation,
+              identity_digest, supervisor_identity_digest, lease_deadline, last_renewed_at,
+              supervisor_lease_until, trigger_count
+            ) VALUES (
+              ${id}, ${input.owner}, ${input.checkout}, ${JSON.stringify(resourceIds)},
+              ${JSON.stringify(input.manifests)}, ${input.requestedRevision}, 'pending', 1,
+              ${digestIdentity(ownerIdentity)}, ${digestIdentity(supervisorIdentity)},
+              ${time + previewSessionLeaseMs}, ${time}, ${time + previewSupervisorLeaseMs}, ${triggers.length}
+            )`;
+            yield* insertAllowedWork(id, "group", input.groups);
+            yield* insertAllowedWork(id, "endpoint", input.endpoints);
+            yield* insertAllowedWork(id, "target", input.targets);
+            for (const trigger of triggers)
+              yield* sql`INSERT INTO preview_session_trigger_intents(session_id,trigger_name,targets)
+                VALUES(${id},${trigger.name},${JSON.stringify([...trigger.targets].sort())})`;
+            yield* checkIntent(id, triggers);
             return { ownerIdentity, supervisorIdentity, session: yield* valid(id) };
           }),
         ),
@@ -1111,7 +1186,7 @@ export const makePreviewSessionController = (now: () => number) =>
             return yield* Effect.fail(sessionError("requested-revision-mismatch"));
           const time = yield* checkLeaseTime(snapshot);
           const rows =
-            yield* sql`UPDATE preview_sessions SET phase='active', active_revision=${activeRevision}, supervisor_lease_until=${time + previewSupervisorLeaseMs} WHERE id=${id} AND supervisor_identity_digest=${digestIdentity(supervisorIdentity)} AND generation=${generation} AND phase IN ('pending','starting') AND ended_at IS NULL AND lease_deadline > ${time} RETURNING *`;
+            yield* sql`UPDATE preview_sessions SET phase='active', active_revision=${activeRevision}, supervisor_lease_until=${time + previewSupervisorLeaseMs} WHERE id=${id} AND supervisor_identity_digest=${digestIdentity(supervisorIdentity)} AND generation=${generation} AND phase IN ('pending','starting') AND ended_at IS NULL AND lease_deadline > ${time} AND ${noTriggerIntent} RETURNING *`;
           if (rows.length === 0) return yield* Effect.fail(sessionError("stale-supervisor"));
 
           return yield* decodeRow(rows[0]);

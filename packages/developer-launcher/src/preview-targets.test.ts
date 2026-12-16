@@ -1,3 +1,4 @@
+import { makePreviewSessionController } from "./preview-sessions";
 import { NodeServices } from "@effect/platform-node";
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
@@ -117,4 +118,87 @@ it.live(
         );
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("a verified target and exact intent never grant trigger ownership", () =>
+  Effect.gen(function* () {
+    const controller = yield* makePreviewSessionController(() => 1000);
+    const registry = yield* makeDevelopmentTargetRegistry(account);
+    yield* registry.registerVerified(sheet);
+    const trigger = { name: "autoCheckin" as const, targets: [sheet.target] };
+    const role = "sheet-workflows-runner" as const;
+    const request = {
+      owner: "owner",
+      checkout: "/synthetic",
+      requestedRevision: "rev",
+      manifests: { [role]: "runner" },
+      targets: trigger.targets,
+    };
+    const created = yield* controller.create({ ...request, triggers: [trigger] });
+    const verify = controller.verifyNamedTriggerIntent;
+    if (!verify) return yield* Effect.die("missing intent reader");
+    const { id } = created.session;
+    yield* verify(id, [trigger]);
+    expect(
+      yield* Effect.isFailure(
+        controller.requestRevision(id, 1, created.supervisorIdentity, "other"),
+      ),
+    ).toBe(true);
+    expect(
+      yield* Effect.isFailure(controller.activate(id, 1, created.supervisorIdentity, "rev")),
+    ).toBe(true);
+    expect(yield* Effect.flip(controller.authorizeCredential(id, 1, role))).toMatchObject({
+      reason: "stored-trigger-intent-mismatch",
+    });
+    const ordinary = yield* controller.create(request);
+    expect(yield* controller.authorizeCredential(ordinary.session.id, 1, role)).toMatchObject({
+      id: ordinary.session.id,
+      phase: "pending",
+    });
+    expect(yield* Effect.isFailure(controller.authorizeCredentialIssue(id, 1, role))).toBe(true);
+    const sql = yield* SqlClient.SqlClient;
+    expect(yield* sql`SELECT * FROM preview_session_credential_issuances`).toEqual([]);
+    expect(yield* sql`SELECT * FROM preview_session_work_items`).toEqual([]);
+    expect(
+      yield* sql`SELECT name FROM sqlite_schema WHERE name IN ('preview_trigger_owners','preview_trigger_target_locks','preview_trigger_work')`,
+    ).toEqual([]);
+    expect(yield* controller.status(id)).toMatchObject({
+      phase: "pending",
+      unsettled: 0,
+      requestedRevision: "rev",
+    });
+  }).pipe(
+    Effect.provide(SqliteClient.layer({ filename: ":memory:" })),
+    Effect.provide(NodeServices.layer),
+  ),
+);
+
+it.live("rejects malformed or lost declaration evidence without treating it as empty", () =>
+  Effect.gen(function* () {
+    const controller = yield* makePreviewSessionController(() => 1000);
+    const trigger = { name: "autoCheckin" as const, targets: [sheet.target] };
+    const created = yield* controller.create({
+      owner: "owner",
+      checkout: "/synthetic",
+      requestedRevision: "rev",
+      manifests: {},
+      targets: trigger.targets,
+      triggers: [trigger],
+    });
+    const verify = controller.verifyNamedTriggerIntent;
+    if (!verify) return yield* Effect.die("missing intent reader");
+    const { id } = created.session;
+    const sql = yield* SqlClient.SqlClient;
+    // Corrupt only the request record. No ownership or locks are created.
+    yield* sql`UPDATE preview_session_trigger_intents SET targets='invalid' WHERE session_id=${id}`;
+    expect(yield* Effect.isFailure(verify(id, [trigger]))).toBe(true);
+    yield* sql`DELETE FROM preview_session_trigger_intents WHERE session_id=${id}`;
+    expect(yield* Effect.isFailure(verify(id, []))).toBe(true);
+    expect(
+      yield* Effect.isFailure(controller.activate(id, 1, created.supervisorIdentity, "rev")),
+    ).toBe(true);
+  }).pipe(
+    Effect.provide(SqliteClient.layer({ filename: ":memory:" })),
+    Effect.provide(NodeServices.layer),
+  ),
 );
