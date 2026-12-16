@@ -1,6 +1,10 @@
+import {
+  closeUnreadHttpClientResponseBodyDetached,
+  withCancellableHttpClientResponseJson,
+} from "sheet-auth/http-response";
 import { previewHttpsServerLayer } from "./preview-https";
 import { timingSafeEqual } from "node:crypto";
-import { Effect, Layer, Option, Redacted, Schema } from "effect";
+import { Cause, Effect, Layer, Option, Redacted, Schema } from "effect";
 import { Headers, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http";
 import {
   HttpRouter,
@@ -419,33 +423,56 @@ export const makePreviewSessionControllerHttpClient = (options: {
     readonly body: I;
   }): Effect.Effect<O, PreviewSessionControllerHttpClientError> =>
     Effect.gen(function* () {
-      const initial = HttpClientRequest.post(`${root}${input.path}`).pipe(
-        HttpClientRequest.bearerToken(input.token),
-      );
-      const request = yield* HttpClientRequest.schemaBodyJson(input.requestSchema)(input.body)(
-        initial,
-      ).pipe(
-        Effect.mapError(
-          () => new PreviewSessionControllerHttpClientError({ reason: "request-encoding-failed" }),
-        ),
-      );
-      const response = yield* options.httpClient.execute(request).pipe(
+      const responseOperation = Effect.gen(function* () {
+        const initial = HttpClientRequest.post(`${root}${input.path}`).pipe(
+          HttpClientRequest.bearerToken(input.token),
+        );
+        const request = yield* HttpClientRequest.schemaBodyJson(input.requestSchema)(input.body)(
+          initial,
+        ).pipe(
+          Effect.mapError(
+            () =>
+              new PreviewSessionControllerHttpClientError({ reason: "request-encoding-failed" }),
+          ),
+        );
+        const response = yield* options.httpClient.execute(request).pipe(
+          Effect.mapError(
+            () =>
+              new PreviewSessionControllerHttpClientError({
+                reason: "controller-request-failed",
+              }),
+          ),
+        );
+        const ok = yield* HttpClientResponse.filterStatusOk(response).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterrupts(cause)
+              ? Effect.interrupt
+              : closeUnreadHttpClientResponseBodyDetached(response).pipe(
+                  Effect.andThen(Effect.failCause(cause)),
+                ),
+          ),
+          Effect.mapError(
+            () =>
+              new PreviewSessionControllerHttpClientError({ reason: "controller-request-denied" }),
+          ),
+        );
+        return yield* HttpClientResponse.schemaBodyJson(input.responseSchema)(
+          withCancellableHttpClientResponseJson(ok),
+        ).pipe(
+          Effect.mapError(
+            () =>
+              new PreviewSessionControllerHttpClientError({
+                reason: "invalid-controller-response",
+              }),
+          ),
+        );
+      });
+      return yield* responseOperation.pipe(
         Effect.timeout("5 seconds"),
-        Effect.mapError(
-          () =>
-            new PreviewSessionControllerHttpClientError({ reason: "controller-request-failed" }),
-        ),
-      );
-      const ok = yield* HttpClientResponse.filterStatusOk(response).pipe(
-        Effect.mapError(
-          () =>
-            new PreviewSessionControllerHttpClientError({ reason: "controller-request-denied" }),
-        ),
-      );
-      return yield* HttpClientResponse.schemaBodyJson(input.responseSchema)(ok).pipe(
-        Effect.mapError(
-          () =>
-            new PreviewSessionControllerHttpClientError({ reason: "invalid-controller-response" }),
+        Effect.mapError((error) =>
+          error instanceof PreviewSessionControllerHttpClientError
+            ? error
+            : new PreviewSessionControllerHttpClientError({ reason: "controller-request-failed" }),
         ),
       );
     });

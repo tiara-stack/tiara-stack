@@ -1,8 +1,10 @@
+import { TestClock } from "effect/testing";
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Layer, Option, Redacted } from "effect";
+import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Redacted } from "effect";
 import {
   Headers,
   HttpClient,
+  HttpClientError,
   HttpClientResponse,
   HttpRouter,
   HttpServerRequest,
@@ -312,5 +314,153 @@ describe("preview session controller HTTP routes", () => {
         expect(response.status).toBe(200);
         expect(settlementCalls).toBe(1);
       }),
+  );
+});
+describe("controller client response lifecycle", () => {
+  const makeClient = (httpClient: HttpClient.HttpClient) =>
+    makePreviewSessionControllerHttpClient({
+      controllerUrl: "https://preview-controller.dev",
+      administrationToken: Redacted.make("admin-token"),
+      workloadToken: Redacted.make("workload-token"),
+      httpClient,
+    });
+
+  const releaseCredentialIssue = {
+    id: "session-a",
+    generation: 1,
+    role: "sheet-web" as const,
+    reservationId: "reservation-a",
+  };
+  for (const stalled of [false, true]) {
+    it.effect("rejects unread responses promptly with stalled cancellation: " + stalled, () =>
+      Effect.gen(function* () {
+        let cancelled = 0;
+        let release: (() => void) | undefined;
+        const pending = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const body = new ReadableStream<Uint8Array>(
+          {
+            start(controller) {
+              controller.enqueue(new Uint8Array([1]));
+            },
+            cancel() {
+              cancelled++;
+              if (stalled) return pending;
+            },
+          },
+          { highWaterMark: 0 },
+        );
+        const client = makeClient(
+          HttpClient.make((request) =>
+            Effect.succeed(
+              HttpClientResponse.fromWeb(request, new Response(body, { status: 403 })),
+            ),
+          ),
+        );
+        const fiber = yield* Effect.forkChild(
+          Effect.flip(client.releaseCredentialIssue(releaseCredentialIssue)),
+        );
+        yield* TestClock.adjust(Duration.millis(1));
+        const prompt = fiber.pollUnsafe() !== undefined;
+        release?.();
+        expect(prompt).toBe(true);
+        expect(yield* Fiber.join(fiber)).toMatchObject({ reason: "controller-request-denied" });
+        expect(cancelled).toBe(1);
+      }),
+    );
+  }
+
+  for (const interrupt of [false, true]) {
+    it.effect(
+      "bounds a stalled body after four seconds of execution, caller interrupt: " + interrupt,
+      () =>
+        Effect.gen(function* () {
+          let calls = 0;
+          let reading = false;
+          let cancelled = false;
+          const started = yield* Deferred.make<void>();
+          const respond = yield* Deferred.make<void>();
+          const body = new ReadableStream<Uint8Array>(
+            {
+              pull() {
+                reading = true;
+                return new Promise<void>(() => undefined);
+              },
+              cancel() {
+                cancelled = true;
+              },
+            },
+            { highWaterMark: 0 },
+          );
+          const client = makeClient(
+            HttpClient.make((request) => {
+              calls++;
+              return Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Deferred.await(respond)),
+                Effect.as(HttpClientResponse.fromWeb(request, new Response(body))),
+              );
+            }),
+          );
+          const fiber = yield* Effect.forkChild(
+            client.releaseCredentialIssue(releaseCredentialIssue),
+          );
+          yield* Deferred.await(started);
+          yield* TestClock.adjust(Duration.seconds(4));
+          expect(reading).toBe(false);
+          yield* Deferred.succeed(respond, undefined);
+          yield* TestClock.adjust(Duration.millis(999));
+          expect(reading).toBe(true);
+          expect(fiber.pollUnsafe()).toBeUndefined();
+          if (interrupt) yield* Fiber.interrupt(fiber);
+          else yield* TestClock.adjust(Duration.millis(1));
+          const exit = fiber.pollUnsafe();
+          if (!exit) yield* Fiber.interrupt(fiber);
+          if (!exit || !Exit.isFailure(exit))
+            return yield* Effect.die("expected failure by deadline");
+          if (interrupt) expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+          else
+            expect(Option.getOrUndefined(Cause.findErrorOption(exit.cause))).toMatchObject({
+              reason: "controller-request-failed",
+            });
+          expect(cancelled).toBe(true);
+          expect(calls).toBe(1);
+        }),
+    );
+  }
+
+  it.effect("preserves request encoding, transport and response contracts", () =>
+    Effect.gen(function* () {
+      let calls = 0;
+      const client = makeClient(
+        HttpClient.make((request) => {
+          calls++;
+          if (calls === 1)
+            return Effect.fail(
+              new HttpClientError.HttpClientError({
+                reason: new HttpClientError.TransportError({ request }),
+              }),
+            );
+          const responses = ["{", '{"released":false}', '{"released":true}'];
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(request, new Response(responses[calls - 2])),
+          );
+        }),
+      );
+      const release = () => client.releaseCredentialIssue(releaseCredentialIssue);
+      expect(
+        yield* Effect.flip(
+          client.releaseCredentialIssue({ ...releaseCredentialIssue, reservationId: "" }),
+        ),
+      ).toMatchObject({ reason: "request-encoding-failed" });
+      expect(calls).toBe(0);
+      expect(yield* Effect.flip(release())).toMatchObject({ reason: "controller-request-failed" });
+      for (let i = 0; i < 2; i++)
+        expect(yield* Effect.flip(release())).toMatchObject({
+          reason: "invalid-controller-response",
+        });
+      yield* release();
+      expect(calls).toBe(4);
+    }),
   );
 });
