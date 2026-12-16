@@ -736,7 +736,7 @@ it("keeps inherited-site adoption evidence repository-relative and content-addre
   });
   expect(path.isAbsolute(browserShardCleanup.evidencePath)).toBe(false);
   expect(JSON.stringify(browserShardCleanupEvidence)).not.toContain("/opt/data/");
-  expect(baselineManifest.$provenance.siteCount).toBe(202);
+  expect(baselineManifest.$provenance.siteCount).toBe(199);
   expect(baselineManifest[browserShardCleanupEvidence.targetFile]).toBeUndefined();
   const runtimeSource = readFileSync(
     path.join(root, browserShardCleanupEvidence.targetFile),

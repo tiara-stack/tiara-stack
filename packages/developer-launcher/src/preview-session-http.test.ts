@@ -164,6 +164,49 @@ describe("preview session controller HTTP routes", () => {
 
   it.effect("uses separate admin and workload tokens over an HTTPS-only client", () =>
     Effect.gen(function* () {
+      const root = "https://preview-controller.dev/_internal/preview/v1";
+      const responses = [
+        {
+          path: "/credential/issue/reserve",
+          body: {
+            reservationId: "issue-reservation-a",
+            session: {
+              id: "session-a",
+              owner: "owner",
+              checkout: "/checkout",
+              resources: {},
+              manifests: { "sheet-web": "sha256:web" },
+              requestedRevision: "rev-a",
+              activeRevision: null,
+              phase: "pending",
+              generation: 1,
+              leaseDeadline: 100_000,
+              lastRenewedAt: 0,
+              supervisorLeaseUntil: 30_000,
+              unsettled: 0,
+              endedAt: null,
+            },
+          },
+        },
+        { path: "/credential/register", body: { registered: true } },
+        { path: "/credential/issue/release", body: { released: true } },
+        {
+          path: "/work/admit",
+          body: {
+            admissionId: "admission-a",
+            sessionId: "session-a",
+            generation: 1,
+            role: "sheet-web",
+            oauthClientId: "web-client-a",
+            groupId: "application-zero",
+            invocationId: "invoke-a",
+            continuationId: null,
+            endpoint: "endpoint-a",
+            target: "target-a",
+          },
+        },
+        { path: "/work/settle", body: { settled: true, admissionId: "admission-a" } },
+      ];
       const observations: Array<{
         readonly url: string;
         readonly authorization: string | undefined;
@@ -173,44 +216,11 @@ describe("preview session controller HTTP routes", () => {
           url: request.url,
           authorization: Option.getOrUndefined(Headers.get(request.headers, "authorization")),
         });
-        const responseBody = request.url.endsWith("/credential/issue/reserve") // oxlint-disable-line no-nested-ternary -- inherited master site
-          ? {
-              reservationId: "issue-reservation-a",
-              session: {
-                id: "session-a",
-                owner: "owner",
-                checkout: "/checkout",
-                resources: {},
-                manifests: { "sheet-web": "sha256:web" },
-                requestedRevision: "rev-a",
-                activeRevision: null,
-                phase: "pending",
-                generation: 1,
-                leaseDeadline: 100_000,
-                lastRenewedAt: 0,
-                supervisorLeaseUntil: 30_000,
-                unsettled: 0,
-                endedAt: null,
-              },
-            }
-          : request.url.endsWith("/credential/issue/release") // oxlint-disable-line no-nested-ternary -- inherited master site
-            ? { released: true }
-            : request.url.endsWith("/work/admit") // oxlint-disable-line no-nested-ternary -- inherited master site
-              ? {
-                  admissionId: "admission-a",
-                  sessionId: "session-a",
-                  generation: 1,
-                  role: "sheet-web",
-                  oauthClientId: "web-client-a",
-                  groupId: "application-zero",
-                  invocationId: "invoke-a",
-                  continuationId: null,
-                  endpoint: "endpoint-a",
-                  target: "target-a",
-                }
-              : request.url.endsWith("/work/settle")
-                ? { settled: true, admissionId: "admission-a" }
-                : { registered: true };
+        const expected = responses[observations.length - 1];
+        if (!expected) return Effect.die(new Error("Unexpected controller request"));
+        expect(request.method).toBe("POST");
+        expect(request.url).toBe(root + expected.path);
+        const responseBody = expected.body;
         return Effect.succeed(
           HttpClientResponse.fromWeb(
             request,
