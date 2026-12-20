@@ -1,6 +1,10 @@
 import { expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
-import type { APIChatInputApplicationCommandInteraction } from "dfx/types";
+import { handlers } from "dfx/Interactions/handlers";
+import type {
+  APIApplicationCommandAutocompleteInteraction,
+  APIChatInputApplicationCommandInteraction,
+} from "dfx/types";
 import { InteractionResponse } from "dfx-discord-utils/utils";
 import {
   ApplicationCommandType,
@@ -9,6 +13,7 @@ import {
   ChannelType,
   GuildMemberFlags,
   InteractionType,
+  InteractionResponseType,
   Locale,
   MessageFlags,
 } from "discord-api-types/v10";
@@ -29,6 +34,7 @@ import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
 import { SheetWorkflowHttpRequestContext } from "../services";
 import {
   contextAutocomplete,
+  contextAutocompleteDefinition,
   contextHandler,
   contextSelectionHandler,
   makeSearchRetries,
@@ -89,6 +95,97 @@ class Fixture extends Context.Service<Fixture, { events: unknown[]; canManage: b
   "test/context/fixture",
 ) {}
 
+const commandInteraction = (
+  channelId: string,
+  userId: string,
+  dm: boolean,
+  server: string,
+  selectedRoom: string,
+) => {
+  const ix = interaction(channelId, userId);
+  if (dm) {
+    ix.user = Option.getOrThrow(Option.fromNullishOr(ix.member?.user));
+    delete ix.guild_id;
+    delete ix.member;
+  }
+  if (server)
+    ix.data.options = [
+      { type: ApplicationCommandOptionType.String, name: "server", value: server },
+    ];
+  if (selectedRoom)
+    ix.data.options = [
+      ...(ix.data.options ?? []),
+      { type: ApplicationCommandOptionType.String, name: "room", value: selectedRoom },
+    ];
+  return ix;
+};
+
+const commandAction = (
+  handler: ReturnType<typeof contextHandler>,
+  mode: string,
+  server: string,
+  selectedRoom: string,
+  roomMenu: string,
+) =>
+  mode === "pick" || mode === "pickRoom"
+    ? contextSelectionHandler(handler).pipe(
+        Effect.provideService(Ix.MessageComponentData, {
+          custom_id: mode === "pickRoom" ? roomMenu : "context-server",
+          component_type: ComponentType.StringSelect,
+          values: [mode === "pickRoom" ? selectedRoom : server],
+        }),
+      )
+    : handler();
+
+const dispatchRoomAutocomplete = (
+  reads: Reads,
+  ix: APIChatInputApplicationCommandInteraction,
+  server: string,
+  query: string,
+) =>
+  Effect.gen(function* () {
+    const autocomplete: APIApplicationCommandAutocompleteInteraction = {
+      ...ix,
+      type: InteractionType.ApplicationCommandAutocomplete,
+      data: {
+        id: ix.data.id,
+        name: ix.data.name,
+        type: ApplicationCommandType.ChatInput,
+        options: [
+          ...(server
+            ? [
+                {
+                  type: ApplicationCommandOptionType.String,
+                  name: "server",
+                  value: server,
+                } as const,
+              ]
+            : []),
+          { type: ApplicationCommandOptionType.String, name: "room", focused: true, value: query },
+        ],
+      },
+    };
+    const definitions = Ix.builder
+      .add(contextAutocompleteDefinition(reads, "server"))
+      .add(contextAutocompleteDefinition(reads, "room"));
+    const replies: unknown[] = [];
+    const dispatch = handlers(definitions.definitions, (_, response) =>
+      Effect.sync(() => {
+        replies.push(response);
+      }),
+    );
+    yield* dispatch[InteractionType.ApplicationCommandAutocomplete](autocomplete).pipe(
+      Effect.provideService(Ix.Interaction, autocomplete),
+    );
+    expect(replies).toHaveLength(1);
+    return Schema.decodeUnknownSync(
+      Schema.Struct({
+        type: Schema.Literal(InteractionResponseType.ApplicationCommandAutocompleteResult),
+        data: Schema.Struct({ choices: Schema.Array(Schema.Unknown) }),
+      }),
+    )(replies[0]).data.choices;
+  });
+
 const invoke = (
   channelId: string,
   rows: Rooms,
@@ -99,6 +196,8 @@ const invoke = (
     revoked = false,
     dm = false,
     server = "",
+    selectedRoom = "",
+    roomMenu = "context-room",
     mode = "command",
     query = "",
     names = ["North", "North", "Secret"],
@@ -185,6 +284,7 @@ const invoke = (
           if (revoked) fixture.canManage = false;
           return nameUnavailable ? Effect.fail("private lookup error") : Effect.succeed("North");
         }),
+      channelNames: () => Effect.succeed(new Map([["201", "run-a"]])),
       conversations: (server) =>
         Effect.sync(() => {
           events.push(["rooms", server]);
@@ -192,11 +292,10 @@ const invoke = (
         }),
     };
     const handler = contextHandler(reads);
-    const ix = interaction(channelId, userId);
-    if (dm) {
-      ix.user = Option.getOrThrow(Option.fromNullishOr(ix.member?.user));
-      delete ix.guild_id;
-      delete ix.member;
+    const ix = commandInteraction(channelId, userId, dm, server, selectedRoom);
+    if (mode === "rooms") {
+      const choices = yield* dispatchRoomAutocomplete(reads, ix, server, query);
+      return [...events, choices];
     }
     if (mode === "autocomplete") {
       const result = yield* contextAutocomplete(reads, query).pipe(
@@ -205,20 +304,7 @@ const invoke = (
       events.push(result);
       return events;
     }
-    if (server)
-      ix.data.options = [
-        { type: ApplicationCommandOptionType.String, name: "server", value: server },
-      ];
-    const action =
-      mode === "pick"
-        ? contextSelectionHandler(handler).pipe(
-            Effect.provideService(Ix.MessageComponentData, {
-              custom_id: "context-server",
-              component_type: ComponentType.StringSelect,
-              values: [server],
-            }),
-          )
-        : handler();
+    const action = commandAction(handler, mode, server, selectedRoom, roomMenu);
     yield* action.pipe(Effect.provide(response), Effect.provideService(Ix.Interaction, ix));
     return events;
   }).pipe(Effect.provide(Layer.sync(Fixture, () => ({ events: [], canManage: authorized }))));
@@ -248,10 +334,16 @@ it.effect("leaves arrival, unmapped, inactive, foreign and ambiguous mappings un
       ["200", [{ ...room, workspaceId: "101" }]],
       ["200", [room, { ...room, name: "Room B" }]],
     ] as const) {
-      expect(yield* invoke(channel, rows)).toEqual([
-        ...authorizedReads,
+      const events = yield* invoke(channel, rows);
+      expect(events.slice(0, authorizedReads.length)).toEqual(authorizedReads);
+      expect(events[authorizedReads.length]).toContain(
         `Invocation server: North\nInvocation channel: <#${channel}>\nInferred room: Unresolved\nRunning channel: Unresolved\nCheck-in destination: Unresolved`,
-      ]);
+      );
+      const count = rows.filter((row) => row.running && row.workspaceId === "100").length;
+      if (count) {
+        expect(events.at(-2)).toContain("Choose a running room");
+        expect(menuChoices(events)).toHaveLength(count);
+      } else expect(events).toHaveLength(authorizedReads.length + 1);
     }
   }),
 );
@@ -316,12 +408,15 @@ const menuFrom = Schema.decodeUnknownSync(
     Schema.Struct({
       components: Schema.Array(
         Schema.Struct({
+          custom_id: Schema.String,
           options: Schema.Array(Schema.Struct({ label: Schema.String, value: Schema.String })),
         }),
       ),
     }),
   ),
 );
+const roomMenuId = (events: readonly unknown[]) =>
+  Option.getOrThrow(Option.fromNullishOr(menuFrom(events.at(-1))[0]?.components[0]?.custom_id));
 const menuChoices = (events: readonly unknown[]) =>
   menuFrom(events.at(-1)).flatMap((row) =>
     row.components.flatMap((component) => component.options),
@@ -846,5 +941,163 @@ it.effect(
       const last = Option.getOrThrow(Option.fromNullishOr(retry.at(-1)));
       const selected = yield* invoke("999", [], { names, deniedServers: [], server: last.value });
       expect(selected).toContainEqual(["authorize", "132", "400"]);
+    }),
+);
+
+const south = { ...room, workspaceId: "101", conversationId: "201", checkinConversationId: "301" };
+const names = ["North", "South"];
+const firstChoiceValue = (choices: readonly { readonly value: string }[]) =>
+  Option.getOrThrow(Option.fromNullishOr(choices[0])).value;
+const firstAutocompleteValue = (events: readonly unknown[]) =>
+  firstChoiceValue(choicesFrom(events.at(-1)));
+const southChoice = Effect.gen(function* () {
+  const events = yield* invoke("200", [], { names, mode: "autocomplete", query: "South" });
+  return firstAutocompleteValue(events);
+});
+
+it.effect("scopes room suggestions to the authorized server without sending a reply", () =>
+  Effect.gen(function* () {
+    const server = yield* southChoice;
+    const rows = [room, south, { ...south, running: false, name: "Room Archive" }];
+    const options = { names, server, mode: "rooms", query: "room" };
+    const events = yield* invoke("200", rows, options);
+    expect(events).toEqual([
+      ["authorize", "101", "400"],
+      ["observe", "400", reference],
+      ["rooms", "101"],
+      [{ name: expect.stringContaining("Room A · #run-a"), value: expect.any(String) }],
+    ]);
+    for (const invalid of [
+      { authorized: false },
+      { server: "invalid" },
+      { server: "", dm: true },
+    ]) {
+      const denied = yield* invoke("200", rows, { ...options, ...invalid });
+      expect(denied.at(-1)).toEqual([]);
+      expect(denied).not.toContainEqual(["rooms", "101"]);
+    }
+  }),
+);
+
+it.effect("switches servers privately and requires a fresh room even for a matching channel", () =>
+  Effect.gen(function* () {
+    const server = yield* southChoice;
+    const rows = [room, south];
+    for (const options of [
+      { mode: "command", dm: false },
+      { mode: "pick", dm: true },
+    ]) {
+      const prompt = yield* invoke("201", rows, { names, server, ...options });
+      expect(prompt[0]).toEqual({ flags: MessageFlags.Ephemeral });
+      expect(prompt.at(-2)).toContain("Selected server: South");
+      expect(prompt.at(-2)).toContain("Choose a running room");
+      const choices = menuChoices(prompt);
+      expect(choices).toHaveLength(1);
+      const selectedRoom = firstChoiceValue(choices);
+      const picked = {
+        names,
+        dm: options.dm,
+        mode: "pickRoom",
+        selectedRoom,
+        roomMenu: roomMenuId(prompt),
+      };
+      const result = yield* invoke("201", rows, picked);
+      expect(result.slice(0, -1)).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        ["authorize", "101", "400"],
+        ["observe", "400", reference],
+        ["rooms", "101"],
+      ]);
+      expect(result.at(-1)).toContain(
+        "Selected room: Room A\nRunning channel: <#201>\nCheck-in destination: <#301>",
+      );
+      for (const events of [
+        yield* invoke("201", rows, { ...picked, authorized: false }),
+        yield* invoke("201", [room, { ...south, checkinConversationId: "999" }], picked),
+        yield* invoke("201", rows, { ...picked, selectedRoom: "invalid" }),
+      ]) {
+        expect(events[0]).toEqual({ flags: MessageFlags.Ephemeral });
+        expect(events.at(-1)).toBe(
+          "I couldn’t access that selection. Check your selection or permissions.",
+        );
+      }
+    }
+  }),
+);
+
+it.effect("accepts explicit rooms once and never falls back to an inferred room on rejection", () =>
+  Effect.gen(function* () {
+    const other = Object.freeze({
+      ...room,
+      name: "Room B",
+      conversationId: "222",
+      checkinConversationId: null,
+    });
+    const rows = [room, other, south];
+    const suggestions = yield* invoke("200", rows, { mode: "rooms", query: "Room B" });
+    const selectedRoom = firstAutocompleteValue(suggestions);
+    const result = yield* invoke("200", rows, { selectedRoom });
+    expect(result).toEqual([
+      ...authorizedReads,
+      "Invocation server: North\nInvocation channel: <#200>\nSelected room: Room B\nRunning channel: <#222>\nCheck-in destination: <#222>",
+    ]);
+    const server = yield* southChoice;
+    const remote = yield* invoke("200", rows, { names, server, mode: "rooms" });
+    const remoteRoom = firstAutocompleteValue(remote);
+    expect(
+      (yield* invoke("200", rows, { names, server, selectedRoom: remoteRoom })).at(-1),
+    ).toContain("Selected room: Room A\nRunning channel: <#201>");
+    for (const events of [
+      yield* invoke("200", rows, { names, server, selectedRoom }),
+      yield* invoke("200", rows, { selectedRoom: remoteRoom }),
+      yield* invoke("200", rows, { selectedRoom: "Room B" }),
+      yield* invoke("200", [room, { ...other, running: false }], { selectedRoom }),
+      yield* invoke("200", [room, { ...other, name: "Renamed" }], { selectedRoom }),
+    ]) {
+      expect(events[0]).toEqual({ flags: MessageFlags.Ephemeral });
+      expect(events.at(-1)).toBe(
+        "I couldn’t access that selection. Check your selection or permissions.",
+      );
+    }
+    expect((yield* invoke("200", rows)).at(-1)).toContain("Inferred room: Room A");
+  }),
+);
+
+it.effect("accepts a private room choice after the invocation server name lookup recovers", () =>
+  Effect.gen(function* () {
+    const prompt = yield* invoke("999", [room], { nameUnavailable: true });
+    expect(prompt.at(-2)).toContain("Invocation server: 100");
+    const selectedRoom = firstChoiceValue(menuChoices(prompt));
+    const result = yield* invoke("999", [room], {
+      mode: "pickRoom",
+      selectedRoom,
+      roomMenu: roomMenuId(prompt),
+    });
+    expect(result.slice(0, -1)).toEqual([...permissionCheck, ["rooms", "100"]]);
+    expect(result.at(-1)).toContain("Selected server: North");
+    expect(result.at(-1)).toContain(
+      "Selected room: Room A\nRunning channel: <#200>\nCheck-in destination: <#300>",
+    );
+  }),
+);
+
+it.effect(
+  "rejects a valid North room submitted against a South menu before reading either server",
+  () =>
+    Effect.gen(function* () {
+      const rows = [room, south];
+      const server = yield* southChoice;
+      const prompt = yield* invoke("999", rows, { names, server });
+      const north = yield* invoke("999", rows, { names, mode: "rooms" });
+      const result = yield* invoke("999", rows, {
+        names,
+        mode: "pickRoom",
+        selectedRoom: firstAutocompleteValue(north),
+        roomMenu: roomMenuId(prompt),
+      });
+      expect(result).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        "I couldn’t access that selection. Check your selection or permissions.",
+      ]);
     }),
 );

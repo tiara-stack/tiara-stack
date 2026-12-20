@@ -28,19 +28,15 @@ type Room = Pick<
   "workspaceId" | "conversationId" | "running" | "name" | "checkinConversationId"
 >;
 
+const contextCaller = (interaction: Discord.APIInteraction) =>
+  interaction.member?.user ?? interaction.user;
+
 const denied = "I couldn’t access that selection. Check your selection or permissions.";
 
-const uniqueRunningRoom = (rows: readonly Room[], server: string, channel: string) => {
-  const matches = rows.filter(
-    (row) => row.workspaceId === server && row.running === true && row.conversationId === channel,
-  );
-  return matches.length === 1 ? matches[0] : undefined;
-};
-
-const roomDetails = (room: Room | undefined) =>
+const roomDetails = (room: Room | undefined, selected: boolean) =>
   room
     ? [
-        `Inferred room: ${room.name?.trim() || "Unnamed room"}`,
+        `${selected ? "Selected" : "Inferred"} room: ${room.name?.trim() || "Unnamed room"}`,
         `Running channel: <#${room.conversationId}>`,
         `Check-in destination: <#${room.checkinConversationId ?? room.conversationId}>`,
       ]
@@ -66,9 +62,11 @@ type Reads = {
   readonly observe: Access[1];
   readonly servers: Effect.Effect<readonly Server[], unknown>;
   readonly serverName: (server: string) => Effect.Effect<string, unknown>;
+  readonly channelNames: (server: string) => Effect.Effect<ReadonlyMap<string, string>, unknown>;
   readonly conversations: (server: string) => Effect.Effect<ReadonlyArray<Room>, unknown>;
 };
 const picker = { custom_id: "context-server" };
+const roomPicker = { custom_id: "context-room:" };
 const choiceLimit = 25;
 
 const labelPrefix = (name: string, limit: number) =>
@@ -222,72 +220,199 @@ const serverPicker = (reads: Reads) =>
     };
   });
 
-const selectedContext = (
+// A room can be offered while the invocation server's display name is unavailable.
+const roomServerKey = ({ id }: Server) => createHash("sha256").update(id).digest("hex");
+
+const resolveServer = (
   reads: Reads,
+  invocation: string | undefined,
   explicit: unknown,
-  server: string | undefined,
-  channel: string,
+  key = choiceValue,
 ) =>
   Effect.gen(function* () {
-    if (!isChoice(explicit)) return { content: denied };
-    const servers = yield* reads.servers.pipe(Effect.timeout("10 seconds"));
-    const selected = servers.find((s) => choiceValue(s) === explicit);
-    if (!selected) return { content: denied };
-    yield* requireSheetConfigurationManageAccess(reads.workflow, reads.observe, selected.id);
-    return {
-      content: [
-        server ? `Invocation channel: <#${channel}>` : "Invocation: Direct message",
-        `Selected server: ${serverLabel(selected)}`,
-        ...roomDetails(undefined),
-      ].join("\n"),
-    };
-  });
-
-const invocationContext = (reads: Reads, server: string, channel: string) =>
-  Effect.gen(function* () {
+    if (explicit !== undefined) {
+      if (!isChoice(explicit)) return;
+      const servers = yield* reads.servers.pipe(Effect.timeout("10 seconds"));
+      const selected = servers.find((s) => key(s) === explicit);
+      if (!selected) return;
+      yield* requireSheetConfigurationManageAccess(reads.workflow, reads.observe, selected.id);
+      return selected;
+    }
+    if (!invocation) return;
     const checkAccess = requireSheetConfigurationManageAccess(
       reads.workflow,
       reads.observe,
-      server,
+      invocation,
     );
     yield* checkAccess;
     const name = yield* reads
-      .serverName(server)
-      .pipe(Effect.catch(() => checkAccess.pipe(Effect.as(server))));
-    const rows = yield* reads.conversations(server);
-    return {
-      content: [
-        `Invocation server: ${name}`,
-        `Invocation channel: <#${channel}>`,
-        ...roomDetails(uniqueRunningRoom(rows, server, channel)),
-      ].join("\n"),
-    };
+      .serverName(invocation)
+      .pipe(Effect.catch(() => checkAccess.pipe(Effect.as(invocation))));
+    return { id: invocation, name };
   });
 
-const serverOption = (interaction: Discord.APIInteraction) => {
+const runningRooms = (reads: Reads, server: Server) =>
+  reads
+    .conversations(server.id)
+    .pipe(
+      Effect.map((rows) =>
+        rows.filter((row) => row.workspaceId === server.id && row.running === true),
+      ),
+    );
+
+// The server prefix lets a private menu resume without saving a default. Recheck both
+// the server and the current destination mapping before accepting any selection.
+const roomValue = (server: Server, room: Room) =>
+  roomServerKey(server) +
+  createHash("sha256")
+    .update(
+      JSON.stringify([
+        room.workspaceId,
+        room.conversationId,
+        room.name,
+        room.checkinConversationId,
+      ]),
+    )
+    .digest("hex")
+    .slice(0, 32);
+
+const roomChoices = (reads: Reads, server: Server, rows: readonly Room[], query = "") =>
+  Effect.gen(function* () {
+    const channels = yield* reads.channelNames(server.id).pipe(
+      Effect.timeout("1 second"),
+      Effect.catch(() => Effect.succeed(new Map<string, string>())),
+    );
+    const needle = query.toLowerCase();
+    const choices = [];
+    for (const row of rows) {
+      const name = row.name?.trim() || "Unnamed room";
+      const channel = channels.get(row.conversationId) ?? row.conversationId;
+      const value = roomValue(server, row);
+      const tag = value.slice(-12);
+      if (
+        ![name, channel, row.conversationId, tag].some((part) =>
+          part.toLowerCase().includes(needle),
+        )
+      )
+        continue;
+      const suffix = ` · #${labelPrefix(channel, 38)} · ${tag}`;
+      choices.push({ label: labelPrefix(name, 100 - suffix.length) + suffix, value });
+      if (choices.length === choiceLimit) break;
+    }
+    return choices;
+  });
+
+const roomAutocomplete = (reads: Reads, query: string) =>
+  Effect.gen(function* () {
+    const interaction = yield* Ix.Interaction;
+    if (!contextCaller(interaction)) return [];
+    const server = yield* resolveServer(
+      reads,
+      interaction.guild_id,
+      commandOption(interaction, "server"),
+    );
+    if (!server) return [];
+    const rows = yield* runningRooms(reads, server);
+    const choices = yield* roomChoices(reads, server, rows, query);
+    return choices.map(({ label, value }) => ({ name: label, value }));
+  }).pipe(
+    Effect.timeout("2 seconds"),
+    Effect.catch(() => Effect.succeed([])),
+  );
+
+const commandOption = (interaction: Discord.APIInteraction, name: string) => {
   if (
-    interaction.type !== InteractionType.ApplicationCommand ||
-    interaction.data.type !== ApplicationCommandType.ChatInput
+    interaction.type !== InteractionType.ApplicationCommandAutocomplete &&
+    (interaction.type !== InteractionType.ApplicationCommand ||
+      interaction.data.type !== ApplicationCommandType.ChatInput)
   )
     return undefined;
-  const option = interaction.data.options?.find((o) => o.name === "server");
+  if (!("options" in interaction.data)) return undefined;
+  const option = interaction.data.options?.find((o) => o.name === name);
   if (!option) return undefined;
   return "value" in option ? option.value : "";
 };
 
-const contextPayload = (reads: Reads, interaction: Discord.APIInteraction, picked?: string) =>
+const resolvedContext = (
+  reads: Reads,
+  server: Server,
+  invocation: string | undefined,
+  channel: string,
+  explicitServer: boolean,
+  override: unknown,
+) =>
   Effect.gen(function* () {
-    const server = interaction.guild_id;
+    const rows = yield* runningRooms(reads, server);
+    const matches = rows.filter((row) =>
+      override !== undefined
+        ? roomValue(server, row) === override
+        : server.id === invocation && row.conversationId === channel,
+    );
+    const room = matches.length === 1 ? matches[0] : undefined;
+    if (override !== undefined && !room) return { content: denied };
+    const origin = invocation ? `Invocation channel: <#${channel}>` : "Invocation: Direct message";
+    const content = [
+      ...(!explicitServer
+        ? [`Invocation server: ${server.name}`, origin]
+        : [origin, `Selected server: ${serverLabel(server)}`]),
+      ...roomDetails(room, override !== undefined),
+    ].join("\n");
+    if (room || !rows.length) return { content };
+    const options = yield* roomChoices(reads, server, rows);
+    return {
+      content: content + "\nChoose a running room for this lookup or search with /context room.",
+      components: [
+        {
+          type: ComponentType.ActionRow as const,
+          components: [
+            {
+              type: ComponentType.StringSelect as const,
+              custom_id: roomPicker.custom_id + roomServerKey(server),
+              options,
+            },
+          ],
+        },
+      ],
+    };
+  });
+
+type Picked = { server: string; room?: string };
+const contextOptions = (interaction: Discord.APIInteraction, picked?: Picked) => {
+  if (picked)
+    return {
+      explicit: picked.server,
+      override: picked.room,
+      key: picked.room === undefined ? choiceValue : roomServerKey,
+    };
+  return {
+    explicit: commandOption(interaction, "server"),
+    override: commandOption(interaction, "room"),
+    key: choiceValue,
+  };
+};
+
+const contextPayload = (reads: Reads, interaction: Discord.APIInteraction, picked?: Picked) =>
+  Effect.gen(function* () {
+    const invocation = interaction.guild_id;
     const channel = interaction.channel?.id;
-    if (!channel || !(interaction.member?.user ?? interaction.user)) return { content: denied };
-    const explicit = picked ?? serverOption(interaction);
-    if (explicit !== undefined) return yield* selectedContext(reads, explicit, server, channel);
-    if (!server) return yield* serverPicker(reads);
-    return yield* invocationContext(reads, server, channel);
+    if (!channel || !contextCaller(interaction)) return { content: denied };
+    const { explicit, override, key } = contextOptions(interaction, picked);
+    if (!invocation && explicit === undefined && override === undefined)
+      return yield* serverPicker(reads);
+    const server = yield* resolveServer(reads, invocation, explicit, key);
+    if (!server) return { content: denied };
+    return yield* resolvedContext(
+      reads,
+      server,
+      invocation,
+      channel,
+      explicit !== undefined,
+      override,
+    );
   });
 
 export const contextHandler = (reads: Reads) =>
-  Effect.fn("context")(function* (picked?: string) {
+  Effect.fn("context")(function* (picked?: Picked) {
     const response = yield* InteractionResponse;
     const interaction = yield* Ix.Interaction;
     yield* response.deferReply({ flags: MessageFlags.Ephemeral });
@@ -300,14 +425,21 @@ export const contextHandler = (reads: Reads) =>
 export const contextSelectionHandler = (handler: ReturnType<typeof contextHandler>) =>
   Effect.gen(function* () {
     const data = yield* Ix.MessageComponentData;
-    yield* handler(
-      Match.value(data).pipe(
-        Match.when({ component_type: ComponentType.StringSelect }, ({ values }) =>
-          values.length === 1 ? (values[0] ?? "") : "",
-        ),
-        Match.orElse(() => ""),
+    const value = Match.value(data).pipe(
+      Match.when({ component_type: ComponentType.StringSelect }, ({ values }) =>
+        values.length === 1 ? (values[0] ?? "") : "",
       ),
+      Match.orElse(() => ""),
     );
+    if (data.custom_id === picker.custom_id) return yield* handler({ server: value });
+    const server = data.custom_id.slice(roomPicker.custom_id.length);
+    if (
+      !data.custom_id.startsWith(roomPicker.custom_id) ||
+      !isChoice(server) ||
+      !value.startsWith(server)
+    )
+      return yield* handler({ server: "" });
+    yield* handler({ server, room: value });
   });
 
 const makeReads = Effect.gen(function* () {
@@ -330,6 +462,17 @@ const makeReads = Effect.gen(function* () {
     servers,
     observe: zero.observeAuthorizationLoadWorkspaceCapabilities,
     serverName: (server: string) => guilds.get(server).pipe(Effect.map((guild) => guild.name)),
+    channelNames: (server: string) =>
+      rest
+        .listGuildChannels(server)
+        .pipe(
+          Effect.map(
+            (channels) =>
+              new Map(
+                channels.flatMap((c) => ("name" in c && c.name ? [[c.id, c.name] as const] : [])),
+              ),
+          ),
+        ),
     conversations: zero.getWorkspaceConversations,
   };
 });
@@ -356,35 +499,51 @@ const makeContextCommand = Effect.gen(function* () {
               "Search by name. For more, type “after <last tag> <search>”. Repeat the search to resume.",
             )
             .setAutocomplete(true),
+        )
+        .addStringOption((o) =>
+          o
+            .setName("room")
+            .setDescription("Search running rooms by name or channel in the selected server")
+            .setAutocomplete(true),
         ),
     () => handler(),
   );
 });
-const makePicker = Effect.gen(function* () {
-  const component = yield* makeButton(
-    picker,
-    contextSelectionHandler(contextHandler(yield* makeReads)),
-  );
-  return makeMessageComponent(component.data, component.handler);
-});
-const makeAutocomplete = Effect.gen(function* () {
-  const reads = yield* makeReads;
-  return Ix.autocomplete(
-    Ix.option("context", "server"),
+const makePicker = (target: typeof picker) =>
+  Effect.gen(function* () {
+    const component = yield* makeButton(
+      target,
+      contextSelectionHandler(contextHandler(yield* makeReads)),
+    );
+    const registered = makeMessageComponent(component.data, component.handler);
+    return target.custom_id === roomPicker.custom_id
+      ? Ix.messageComponent(Ix.idStartsWith(roomPicker.custom_id), registered.handle)
+      : registered;
+  });
+const autocompleteHandlers = { server: contextAutocomplete, room: roomAutocomplete };
+export const contextAutocompleteDefinition = (
+  reads: Reads,
+  option: keyof typeof autocompleteHandlers,
+) =>
+  Ix.autocomplete(
+    Ix.option("context", option),
     Effect.gen(function* () {
       const query = yield* Ix.focusedOptionValue;
-      const choices = yield* contextAutocomplete(reads, String(query));
+      const choices = yield* autocompleteHandlers[option](reads, String(query));
       return Ix.response({
         type: Discord.InteractionCallbackTypes.APPLICATION_COMMAND_AUTOCOMPLETE_RESULT,
         data: { choices },
       });
     }),
   );
-});
+const makeAutocomplete = (option: keyof typeof autocompleteHandlers) =>
+  makeReads.pipe(Effect.map((reads) => contextAutocompleteDefinition(reads, option)));
 export const contextCommandLayer = Layer.mergeAll(
   registerGlobalCommandLayer(makeContextCommand),
-  registerGlobalAutocompleteLayer(makeAutocomplete),
-  registerGlobalAutocompleteLayer(makePicker),
+  registerGlobalAutocompleteLayer(makeAutocomplete("server")),
+  registerGlobalAutocompleteLayer(makeAutocomplete("room")),
+  registerGlobalAutocompleteLayer(makePicker(picker)),
+  registerGlobalAutocompleteLayer(makePicker(roomPicker)),
 ).pipe(
   Layer.provide(
     Layer.mergeAll(
