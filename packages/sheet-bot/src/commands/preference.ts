@@ -207,7 +207,6 @@ const makeDisableSubCommand = (kind: PreferenceDmKind) =>
   });
 
 const makeDmKindCommandGroup = (params: {
-  readonly groupName: string;
   readonly description: string;
   readonly kind: PreferenceDmKind;
 }) =>
@@ -219,7 +218,7 @@ const makeDmKindCommandGroup = (params: {
     return yield* CommandHelper.makeSubCommandGroup(
       (builder) =>
         builder
-          .setName(params.groupName)
+          .setName(params.kind)
           .setDescription(params.description)
           .addSubcommand(() => statusSubCommand.data)
           .addSubcommand(() => enableSubCommand.data)
@@ -278,40 +277,22 @@ const makeClientSubCommand = Effect.gen(function* () {
   );
 });
 
-const makeDmCommandGroup = Effect.gen(function* () {
-  const clientSubCommand = yield* makeClientSubCommand;
-
-  return yield* CommandHelper.makeSubCommandGroup(
-    (builder) =>
-      builder
-        .setName("dm")
-        .setDescription("Configure shared DM delivery settings")
-        .addSubcommand(() => clientSubCommand.data),
-    (command) =>
-      command.subCommands({
-        client: clientSubCommand.handler,
-      }),
-  );
-});
-
-const makePreferenceCommand = Effect.gen(function* () {
+export const makePreferenceCommand = Effect.gen(function* () {
   const checkinDmCommandGroup = yield* makeDmKindCommandGroup({
-    groupName: "checkin-dm",
     description: "Configure check-in DM reminders",
     kind: "checkin",
   });
   const monitorDmCommandGroup = yield* makeDmKindCommandGroup({
-    groupName: "monitor-dm",
     description: "Configure monitor DM pings",
     kind: "monitor",
   });
-  const dmCommandGroup = yield* makeDmCommandGroup;
+  const clientSubCommand = yield* makeClientSubCommand;
 
   return yield* CommandHelper.makeCommand(
     (builder) =>
       builder
-        .setName("preference")
-        .setDescription("Configure personal Sheet preferences")
+        .setName("dm")
+        .setDescription("Configure personal DM preferences")
         .setIntegrationTypes(
           ApplicationIntegrationType.GuildInstall,
           ApplicationIntegrationType.UserInstall,
@@ -323,12 +304,12 @@ const makePreferenceCommand = Effect.gen(function* () {
         )
         .addSubcommandGroup(() => checkinDmCommandGroup.data)
         .addSubcommandGroup(() => monitorDmCommandGroup.data)
-        .addSubcommandGroup(() => dmCommandGroup.data),
+        .addSubcommand(() => clientSubCommand.data),
     (command) =>
       command.subCommands({
-        "checkin-dm": checkinDmCommandGroup.handler,
-        "monitor-dm": monitorDmCommandGroup.handler,
-        dm: dmCommandGroup.handler,
+        checkin: checkinDmCommandGroup.handler,
+        monitor: monitorDmCommandGroup.handler,
+        client: clientSubCommand.handler,
       }),
   );
 });

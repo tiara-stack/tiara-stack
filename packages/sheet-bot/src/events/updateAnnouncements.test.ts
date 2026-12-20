@@ -32,7 +32,7 @@ describe("makeUpdateAnnouncementWorkflowRequests", () => {
       "https://host/sheetweb/docs/tiarabot/monitors/post-schedule",
     );
     expect(pathPrefixedAnnouncements[7]?.description).toContain("/slot remove");
-    expect(pathPrefixedAnnouncements[8]?.description).toContain("/feature_flag");
+    expect(pathPrefixedAnnouncements[8]?.description).toContain("/feature.");
     expect(pathPrefixedAnnouncements[8]?.description).toContain(
       "https://host/sheetweb/docs/tiarabot/command-reference",
     );

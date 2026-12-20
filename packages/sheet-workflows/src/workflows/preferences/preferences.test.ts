@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Cause, ConfigProvider, Effect, Exit, Option, Schema } from "effect";
+import { Cause, ConfigProvider, Deferred, Effect, Exit, Option, Schema } from "effect";
 import {
   type AcceptedWorkflowInvocation,
   type WorkflowInvocationStore,
@@ -316,6 +316,106 @@ describe("preferences write-and-delivery Workflow Definition slice", () => {
       ]);
     }),
   );
+
+  const enabledMessages = {
+    checkin: {
+      headline: "Check-in DM reminders are enabled.",
+      details:
+        "Platform: discord\nDefault client: discord-main\nCheck-in reminders: enabled\nMonitor pings: disabled",
+    },
+    monitor: {
+      headline: "Monitor DM pings are enabled.",
+      details:
+        "Platform: discord\nDefault client: discord-main\nCheck-in reminders: disabled\nMonitor pings: enabled",
+    },
+  } as const;
+
+  for (const kind of ["checkin", "monitor"] as const) {
+    it.effect(
+      `delivers the visible ${kind} status and preference confirmations to the original interaction`,
+      () =>
+        Effect.gen(function* () {
+          const base = makeTrustedSheetPersistenceMock();
+          const preferences = { ...base.preferences, upsertUserPlatformConfig: () => Effect.void };
+          const operations = yield* makeOperations(
+            preferences,
+            makeBot(() => Effect.die("unexpected delivery")),
+          );
+          const confirm = (
+            state: Parameters<typeof operations.deliver>[1],
+            expected: string,
+            status = false,
+          ) =>
+            Effect.gen(function* () {
+              const sent = yield* Deferred.make<unknown>();
+              const delivery = yield* makeOperations(
+                preferences,
+                makeBot(({ payload }) =>
+                  Deferred.succeed(sent, payload).pipe(
+                    Effect.as({
+                      deliveryKey: payload.deliveryKey,
+                      operation: "respond" as const,
+                      target: {
+                        _tag: "Response" as const,
+                        responseReference: payload.responseReference,
+                      },
+                    }),
+                  ),
+                ),
+              );
+              const deliveryKey = status
+                ? makePreferencesDeliveryKey(PreferencesDeliverStatus, invocationId)
+                : makePreferencesDeliveryKey(PreferencesUpdateAndDeliver, invocationId);
+              yield* delivery.deliver(
+                { responseReference },
+                state,
+                deliveryKey,
+                status
+                  ? preferenceStatusHeadline(kind, state)
+                  : "Notification preferences updated.",
+                "policy",
+                { recoveryRequired: false },
+              );
+              expect(yield* Deferred.await(sent)).toEqual({
+                responseReference,
+                deliveryKey,
+                message: { content: expected, allowedMentions: "none" },
+              });
+            });
+          const initial = {
+            platform: "discord",
+            checkinDmEnabled: false,
+            monitorDmEnabled: false,
+            defaultClientId: null,
+          };
+          const selected = yield* operations.update(
+            principal,
+            { responseReference, platform: "discord", defaultClientId: "discord-main" },
+            initial,
+            "policy",
+          );
+          const disabled =
+            "Platform: discord\nDefault client: discord-main\nCheck-in reminders: disabled\nMonitor pings: disabled";
+          yield* confirm(selected, "Notification preferences updated.\n" + disabled);
+          const enabled = yield* operations.update(
+            principal,
+            { responseReference, platform: "discord", [kind + "DmEnabled"]: true },
+            selected,
+            "policy",
+          );
+          const { details, headline } = enabledMessages[kind];
+          yield* confirm(enabled, "Notification preferences updated.\n" + details);
+          yield* confirm(enabled, headline + "\n" + details, true);
+          const off = yield* operations.update(
+            principal,
+            { responseReference, platform: "discord", [kind + "DmEnabled"]: false },
+            enabled,
+            "policy",
+          );
+          yield* confirm(off, "Notification preferences updated.\n" + disabled);
+        }),
+    );
+  }
 
   it.effect("maps typed delivery receipts and retries ambiguity with the same Delivery Key", () =>
     Effect.gen(function* () {

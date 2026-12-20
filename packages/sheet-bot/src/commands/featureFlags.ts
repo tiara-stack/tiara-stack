@@ -75,7 +75,7 @@ const makeToggleSubCommand = (enabled: boolean) =>
           )
           .addStringOption((option) =>
             option
-              .setName("server_id")
+              .setName("server")
               .setDescription("The server to change the feature flag for")
               .setRequired(true),
           ),
@@ -83,9 +83,17 @@ const makeToggleSubCommand = (enabled: boolean) =>
         const response = yield* InteractionResponse;
         yield* response.deferReply({ flags: MessageFlags.Ephemeral });
 
-        const serverId = yield* requireString(command.optionValue("server_id"), "server ID");
-        const guildId = yield* resolveGuildId(Option.some(serverId));
-        const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(guildId);
+        const serverId = command.optionValueOptional("server");
+        const guildId = Option.isSome(serverId)
+          ? yield* resolveGuildId(serverId).pipe(Effect.option)
+          : Option.none();
+        if (Option.isNone(guildId)) {
+          yield* response.editReply({
+            payload: { content: "Provide a valid server ID to change a feature flag." },
+          });
+          return;
+        }
+        const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(guildId.value);
         const flagName = yield* Schema.decodeUnknownEffect(FeatureFlagName)(
           yield* requireString(command.optionValue("flag_name"), "feature flag name"),
         );
@@ -99,14 +107,14 @@ const makeToggleSubCommand = (enabled: boolean) =>
     );
   });
 
-const makeFeatureFlagCommand = Effect.gen(function* () {
+export const makeFeatureFlagCommand = Effect.gen(function* () {
   const enableSubCommand = yield* makeToggleSubCommand(true);
   const disableSubCommand = yield* makeToggleSubCommand(false);
 
   return yield* CommandHelper.makeCommand(
     (builder) =>
       builder
-        .setName("feature_flag")
+        .setName("feature")
         .setDescription("Enable or disable a server feature flag")
         .addSubcommand(() => enableSubCommand.data)
         .addSubcommand(() => disableSubCommand.data)

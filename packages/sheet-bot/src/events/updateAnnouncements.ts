@@ -106,7 +106,7 @@ export const makeUpdateAnnouncements = (sheetWebBaseUrl: URL = defaultSheetWebBa
       id: "feature-flag-command-2026-09-06",
       publishedAt: "2026-09-06T00:00:00.000Z",
       title: "Bot owner feature-flag controls",
-      description: `The TiaraBot owner can now enable or disable a server feature flag with /feature_flag. After the workflow commits the change, TiaraBot posts the resulting announcement in the target server. Read the TiaraDocs command reference for details: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/command-reference")}`,
+      description: `The TiaraBot owner can now enable or disable a server feature flag with /feature. After the workflow commits the change, TiaraBot posts the resulting announcement in the target server. Read the TiaraDocs command reference for details: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/command-reference")}`,
       color: 0x33ccbb,
     },
     {
