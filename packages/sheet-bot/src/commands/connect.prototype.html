@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Which spreadsheet is live?</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #f5f6f2;
+      color: #202d2a;
+      font: 15px/1.48 system-ui;
+    }
+    main {
+      max-width: 780px;
+      margin: auto;
+      padding: 20px;
+    }
+    h1,
+    h2,
+    p {
+      margin: 0 0 9px;
+    }
+    h1 {
+      font-size: 25px;
+      letter-spacing: -0.7px;
+    }
+    h2 {
+      font-size: 18px;
+    }
+    small,
+    header {
+      color: #45665e;
+      font-weight: 650;
+    }
+    header {
+      font-size: 11px;
+      letter-spacing: 1.4px;
+    }
+    section {
+      background: white;
+      border: 1px solid #d8dfdb;
+      border-radius: 13px;
+      padding: 17px;
+      margin: 12px 0;
+    }
+    button {
+      font: inherit;
+      font-size: 14px;
+      cursor: pointer;
+      background: white;
+      color: #17493e;
+      border: 1px solid #bdd0c9;
+      border-radius: 7px;
+      padding: 7px 11px;
+      margin: 3px 4px 3px 0;
+    }
+    button:hover {
+      background: #ebf6f1;
+    }
+    button.on {
+      background: #146551;
+      color: white;
+      border-color: #146551;
+    }
+    button:disabled {
+      opacity: 0.53;
+      cursor: default;
+    }
+    article {
+      background: #edf5ef;
+      padding: 12px;
+      border-radius: 8px;
+      margin: 9px 0;
+    }
+    nav {
+      margin: 6px 0;
+    }
+    #reply {
+      min-height: 112px;
+    }
+    summary {
+      cursor: pointer;
+    }
+    details {
+      margin-top: 10px;
+    }
+    b {
+      font-weight: 650;
+    }
+    code {
+      font-size: 13px;
+    }
+    aside {
+      margin: 8px 0;
+      color: #405650;
+    }
+  </style>
+  <main>
+    <header>TIARABOT &nbsp; / &nbsp; INTERACTIVE PROTOTYPE &nbsp; · &nbsp; SAMPLE DATA</header>
+    <h1>Which spreadsheet is live?</h1>
+    <p>
+      Can you tell what North uses today and what would happen to its ranges if you connected a
+      different file? Try the private chat flow. All changes stay in this demo.
+    </p>
+    <nav id="cases"></nav>
+    <section>
+      <small id="origin">South › #staff &nbsp; → &nbsp; North · Workspace-wide · Only you</small>
+      <nav id="commands"></nav>
+      <div id="reply" aria-live="polite"></div>
+      <div id="actions"></div>
+      <details>
+        <summary>Compare entry points</summary>
+        <p>
+          <code>/sheet status</code> leads with what’s live and the next action.
+          <code>/sheet list</code> leads with the inventory. <code>/sheet connect</code> skips
+          straight to file selection where editing is allowed. Try each above. Switching commands
+          drops the private preview.
+        </p>
+      </details>
+    </section>
+    <div id="guide"></div>
+  </main>
+  <script>
+    const oldFile = "Event schedule · …7K2A",
+      newFile = "Event schedule · …9P4B";
+    const cases = [
+      [
+        "Pending",
+        "An organizer changed the start time. Replace the file without losing that edit or publishing it.",
+        ["Replace spreadsheet", "Paste new link", "Save to draft", "Review all changes"],
+      ],
+      [
+        "New workspace",
+        "Connect a first file. Watch when other editors can see it.",
+        ["Connect spreadsheet", "Paste new link", "Save to draft"],
+      ],
+      [
+        "Live",
+        "The files share a title. Compare the IDs and inspect both affected ranges before backing out.",
+        ["Replace spreadsheet", "Paste new link", "Cancel"],
+      ],
+      [
+        "Legacy",
+        "Try connecting while legacy settings are in use.",
+        ["/sheet connect", "Open dashboard"],
+      ],
+      [
+        "Access denied",
+        "Try a file the bot cannot read. Simulate sharing it, then retry.",
+        ["Replace spreadsheet", "Try restricted file", "Retry after sharing", "Cancel"],
+      ],
+      [
+        "Wrong server",
+        "The bot cannot verify the target. No workspace details should appear.",
+        ["/sheet status", "Select North"],
+      ],
+    ];
+    function start(i) {
+      return { i, screen: "status", draft: false, unknown: i === 5 };
+    }
+    function move(s, a) {
+      if (s.unknown) return a === "Select North" ? { ...s, unknown: false } : s;
+      if (a === "/sheet list") return { ...s, screen: "list" };
+      if (a === "/sheet status" || a === "Cancel")
+        return { ...s, screen: a === "Cancel" ? "cancel" : "status" };
+      if (s.i === 3) return { ...s, screen: a === "Open dashboard" ? "dashboard" : "legacy" };
+      if (a === "Save to draft" && s.screen === "preview")
+        return { ...s, draft: true, screen: "saved" };
+      return {
+        ...s,
+        screen:
+          {
+            "Try restricted file": "denied",
+            "Paste new link": "preview",
+            "Retry after sharing": "preview",
+            "Use current ID": "same",
+            "Review all changes": "review",
+            "Configure ranges": "ranges",
+            "Show full IDs": "ids",
+          }[a] || "choose",
+      };
+    }
+    function view(s) {
+      if (s.unknown)
+        return [
+          "I couldn’t access that selection.",
+          "Check your selection or permissions.",
+          ["Select North"],
+        ];
+      const first = s.i === 1,
+        legacy = s.i === 3,
+        pending = s.i === 0;
+      const live = first
+        ? "No active configuration"
+        : legacy
+          ? "Legacy settings · Winter event · …3R2C"
+          : oldFile + " · Revision 8";
+      const time = pending ? "Event start &nbsp; 09:00 → 10:00 UTC" : "";
+      const draft = s.draft
+        ? newFile +
+          " · " +
+          (pending ? "Checkpoint 13" : "Checkpoint 1") +
+          (pending ? " · Start 10:00 UTC" : "")
+        : pending
+          ? "Checkpoint 12 · " + time
+          : "No pending changes";
+      const impact = first
+        ? "Setup incomplete. Add required ranges and event details before publishing."
+        : "<b>2 ranges need review</b><br>Room A › Day 2 · Fill — Schedule!D2:D25 fits. Both tabs have ID 0. Confirm the range belongs here.<br>User IDs — People!A2:A80 has no matching tab. Choose a replacement.<br>Keep other settings. Neither range will silently switch files.";
+      const entry = first ? "Connect spreadsheet" : "Replace spreadsheet";
+      const status = legacy
+        ? ["Open dashboard"]
+        : s.draft
+          ? ["Review all changes", "Configure ranges"]
+          : [entry, ...(pending ? ["Review all changes"] : [])];
+      const current =
+        "<article><b>Live</b> &nbsp; " +
+        live +
+        "<br><b>Shared draft</b> &nbsp; " +
+        draft +
+        "</article>";
+      const file =
+        "<b>" +
+        newFile +
+        "</b> · Google Sheets read access verified at 14:05 UTC<br>Tabs include Schedule and Roster. Cell contents haven’t been checked.";
+      const preview = first ? "No file → " + newFile : oldFile + " → " + newFile;
+      switch (s.screen) {
+        case "list":
+          return [
+            "North · Configuration list",
+            (first
+              ? "No revisions"
+              : legacy
+                ? "Legacy source · No eligible revision"
+                : "Saved revisions · 8 (active), 7, 6") +
+              "<br>" +
+              draft +
+              "<br>" +
+              live,
+            status,
+          ];
+        case "dashboard":
+          return [
+            "Dashboard handoff",
+            "Import and review legacy settings there. This demo stops at the handoff." + current,
+            [],
+          ];
+        case "choose":
+          return [
+            entry + " · North",
+            current +
+              "Paste a Google Sheets link or spreadsheet ID. This checks the file privately. Nothing is saved." +
+              (s.draft ? "<br>The new file is already staged." : ""),
+            s.draft
+              ? ["Use current ID", "Cancel"]
+              : [
+                  "Paste new link",
+                  ...(first ? [] : ["Use current ID"]),
+                  "Try restricted file",
+                  "Cancel",
+                ],
+          ];
+        case "same":
+          return [
+            "Already selected",
+            current + "The ID matches the selected file. Nothing changed.",
+            status,
+          ];
+        case "denied":
+          return [
+            "Couldn’t verify this file",
+            current +
+              "Check the link and share the file with the bot’s Google account as a viewer. Nothing changed.",
+            ["Retry after sharing", "Cancel"],
+          ];
+        case "preview":
+        case "ids":
+          return [
+            "North · Private preview",
+            preview +
+              "<article>" +
+              file +
+              (s.screen === "ids"
+                ? "<br>New · <code>demoNorthEvent9P4B</code>" +
+                  (first ? "" : "<br>Live · <code>demoNorthEvent7K2A</code>")
+                : "") +
+              "</article>" +
+              impact +
+              "<aside>" +
+              (pending ? "Keep the pending start change from 09:00 to 10:00 UTC. " : "") +
+              "Saving updates the shared draft only. " +
+              (first ? "Nothing goes live." : "…7K2A stays live.") +
+              "</aside>",
+            ["Save to draft", ...(s.screen === "ids" ? [] : ["Show full IDs"]), "Cancel"],
+          ];
+        case "review":
+          return [
+            "North · All changes from live",
+            current +
+              [time, s.draft ? preview + "<br>" + impact : ""].filter(Boolean).join("<br>") +
+              (s.draft
+                ? "<p>Publication blocked until setup and checks pass.</p>"
+                : "<p>Review ends here in this demo.</p>"),
+            s.draft ? ["Configure ranges"] : ["Replace spreadsheet"],
+          ];
+        case "ranges":
+          return [
+            "North · Continue setup",
+            current + impact + "<p>Range editing continues in a separate flow.</p>",
+            ["Review all changes"],
+          ];
+        default:
+          return [
+            { saved: "Shared draft saved", cancel: "Preview cancelled · Nothing written" }[
+              s.screen
+            ] ||
+              "North · " +
+                (legacy
+                  ? "Read-only legacy source"
+                  : s.draft || pending
+                    ? "Pending changes"
+                    : first
+                      ? "Setup needed"
+                      : "Active configuration"),
+            current +
+              (legacy
+                ? "Import and review in the dashboard. No eligible revision to activate."
+                : s.draft
+                  ? impact
+                  : first
+                    ? "Connect a spreadsheet to begin."
+                    : pending
+                      ? "Only the 09:00 start is live."
+                      : "Room A › Day 2 uses Schedule!D2:D25."),
+            status,
+          ];
+      }
+    }
+  </script>
+  <script>
+    let state = start(0),
+      step = 0;
+    const el = (id) => document.getElementById(id);
+    function button(label, fn, on = false, disabled = false) {
+      const b = document.createElement("button");
+      b.textContent = label;
+      b.onclick = fn;
+      b.className = on ? "on" : "";
+      b.disabled = disabled;
+      return b;
+    }
+    function reset(i) {
+      state = start(i);
+      step = 0;
+      draw();
+    }
+    function act(a) {
+      const path = cases[state.i][2];
+      if (path[step] === a) step++;
+      else if (a !== "Show full IDs") step = -1;
+      state = move(state, a);
+      draw();
+    }
+    function draw() {
+      el("origin").textContent = state.unknown
+        ? "South › #staff · Only you"
+        : "South › #staff → North · Workspace-wide · Only you";
+      const [title, body, actions] = view(state),
+        [name, hint, path] = cases[state.i];
+      el("cases").replaceChildren(
+        ...cases.map(([n], i) => button(n, () => reset(i), state.i === i)),
+      );
+      el("commands").replaceChildren(
+        ...["/sheet status", "/sheet list", "/sheet connect"].map((a) => button(a, () => act(a))),
+      );
+      el("reply").innerHTML = "<h2>" + title + "</h2>" + body;
+      el("actions").replaceChildren(...actions.map((a, i) => button(a, () => act(a), i === 0)));
+      el("guide").innerHTML =
+        "<header>" +
+        (step < 0
+          ? "FREE PLAY"
+          : step === path.length
+            ? "WALKTHROUGH COMPLETE"
+            : "GUIDED WALKTHROUGH") +
+        "</header><p>" +
+        hint +
+        "</p>";
+      el("guide").append(
+        ...path.map((a, i) =>
+          button((i < step ? "✓ " : i + 1 + ". ") + a, () => act(a), step === i, step !== i),
+        ),
+        button("Restart", () => reset(state.i)),
+      );
+    }
+    draw();
+  </script>
+</html>
