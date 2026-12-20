@@ -3,6 +3,7 @@ import { Layer, Logger } from "effect";
 import { dotEnvConfigProviderLayer } from "typhoon-core/config";
 import { channelCommandLayer } from "./commands/channel";
 import { checkinCommandLayer } from "./commands/checkin";
+import { contextCommandLayer } from "./commands/context";
 import { featureFlagCommandLayer } from "./commands/featureFlags";
 import { fillersCommandLayer } from "./commands/fillers";
 import { kickCommandLayer } from "./commands/kick";
@@ -30,6 +31,7 @@ import { TracesLive } from "./traces";
 const botLayer = Layer.mergeAll(
   channelCommandLayer,
   checkinCommandLayer,
+  contextCommandLayer,
   featureFlagCommandLayer,
   fillersCommandLayer,
   kickCommandLayer,
