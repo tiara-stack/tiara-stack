@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TiaraBot · Reply prototype</title>
+  <style>
+    body {
+      font: 15px/1.5 var(--font-sans, system-ui);
+      max-width: 740px;
+      margin: 12px auto;
+      color: var(--foreground, #202c34);
+    }
+    small,
+    dt,
+    h2 {
+      font-size: 12px;
+      font-weight: 650;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+    }
+    small,
+    dt {
+      color: var(--muted-foreground, #596873);
+    }
+    h2 {
+      margin: 18px 0 6px;
+    }
+    p {
+      margin: 6px 0 12px;
+    }
+    article {
+      border-radius: var(--radius, 12px);
+      background: var(--secondary, #eef6f5);
+      padding: 16px;
+    }
+    #copy {
+      font-size: 18px;
+      font-weight: 550;
+      white-space: pre-line;
+    }
+    dl {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+      gap: 10px;
+      margin: 12px 0;
+    }
+    dd {
+      margin: 2px 0;
+    }
+    button {
+      font: inherit;
+      font-size: 14px;
+      color: inherit;
+      cursor: pointer;
+      border: 1px solid var(--border, #bccacb);
+      border-radius: 8px;
+      background: transparent;
+      padding: 6px 10px;
+      margin: 2px 4px 2px 0;
+    }
+    button:hover {
+      border-color: currentColor;
+    }
+    button[aria-pressed="true"],
+    button.next {
+      background: var(--primary, #176457);
+      color: var(--primary-foreground, white);
+    }
+    button:disabled {
+      opacity: 0.53;
+      cursor: default;
+    }
+    label {
+      float: right;
+      font-size: 13px;
+    }
+  </style>
+  <main>
+    <small>TiaraBot / Throwaway prototype</small>
+    <p>
+      From South › #staff, can you tell what changed in North, who saw it and what to do next? Try
+      the reply alone before checking the simulation details.
+    </p>
+    <article aria-live="polite">
+      <label><input type="checkbox" id="extra" /> More context</label>
+      <small id="audience"></small>
+      <p id="copy"></p>
+      <div id="actions"></div>
+    </article>
+    <details open>
+      <summary>Simulation details</summary>
+      <dl id="facts"></dl>
+    </details>
+    <h2>Explore outcomes</h2>
+    <div id="free"></div>
+    <h2>Walkthroughs</h2>
+    <nav></nav>
+    <p id="hint"></p>
+    <div id="steps"></div>
+  </main>
+  <script>
+    const room = "North › Room A",
+      range = room + " · Day 2 schedule range",
+      channel = "North › #arrival";
+    const states = {
+      live: [
+        range + " is live.",
+        "Saved and activated. Only you see this receipt.",
+        "Active",
+        "None",
+        {},
+      ],
+      partial: [
+        "Saved " + range + ". Activation failed. The previous range is still live.",
+        "Retry checks this revision again without saving another copy.",
+        "Saved only",
+        "None",
+        { "Retry activation": "live" },
+      ],
+      wrong: [
+        "You reviewed North › Room A, but Room B is now selected. Nothing changed.",
+        "Review the correction again after switching rooms.",
+        "Stopped",
+        "None",
+        { "Review Room A": "review" },
+      ],
+      review: [
+        range + " · Apply the reviewed correction?",
+        "This saves the correction and makes it live.",
+        "Awaiting approval",
+        "None",
+        { "Apply now": "live", Cancel: "cancel" },
+      ],
+      cancel: ["Cancelled. Nothing changed.", "", "Cancelled", "None", {}],
+      unknown: [
+        "Choose a room in North to see its Day 2 schedule.",
+        "Your choice runs the lookup immediately.",
+        "Room unknown",
+        "None",
+        { "Room A · #run-a": "lookup" },
+      ],
+      lookup: [
+        room + " · Day 2 schedule\n10:00 – Opening session",
+        "Only you can see this schedule.",
+        "Lookup complete",
+        "None",
+        {},
+      ],
+      denied: [
+        "I couldn’t access that selection. Check your selection or permissions.",
+        "",
+        "Access unverified",
+        "None",
+        {},
+      ],
+      queued: [
+        "Check-in queued for " + room + " → #arrival. If this reply expires, open My requests.",
+        "Request 42 · Check progress without sending again.",
+        "Queued",
+        "Pending",
+        { "Check status": "pending" },
+      ],
+      pending: [
+        "Still waiting to send the check-in for " + room + " → #arrival.",
+        "Request 42 · Find it later in My requests.",
+        "Queued",
+        "Pending",
+        { "Check status": "pending" },
+      ],
+      sent: [
+        "Sent the check-in for " + room + " to #arrival.",
+        "Request 42 · Only the check-in was posted publicly.",
+        "Sent",
+        channel,
+        {},
+      ],
+      failed: [
+        "Check-in for " + room + " failed before posting to #arrival.",
+        "Nothing was sent. Review the destination before trying again.",
+        "Failed",
+        "None",
+        { Retry: "confirm" },
+      ],
+      confirm: [
+        "Send a check-in for " + room + " to North › #arrival?",
+        "Everyone in #arrival can see the check-in.",
+        "Awaiting approval",
+        "None",
+        { "Confirm send": "queued", Cancel: "cancel" },
+      ],
+      uncertain: [
+        "Couldn’t verify delivery to #arrival for " + room + ". Check status. Don’t resend.",
+        "Request 42 · The check-in may already be there.",
+        "Uncertain",
+        "Unknown",
+        { "Check status": "uncertain" },
+      ],
+      expired: [
+        "The original reply has expired.",
+        "No new message appears here.",
+        "Queued",
+        "Pending",
+        { "Open My requests": "waiting" },
+      ],
+      late: [
+        "The original reply has expired.",
+        "No new message appears here.",
+        "Sent",
+        channel,
+        { "Open My requests": "history" },
+      ],
+      waiting: [
+        "42 · Check-in queued for " + room + " → #arrival.",
+        "Access checked again.",
+        "Queued",
+        "Pending",
+        { "Check status": "waiting" },
+      ],
+      history: [
+        "42 · Sent the check-in for " + room + " to #arrival.",
+        "Requested from South › #staff. Access checked again.",
+        "Sent",
+        channel,
+        {},
+      ],
+    };
+    const cases = [
+      [
+        "Correction",
+        "You confirmed a Day 2 correction. What can you safely retry?",
+        "partial",
+        "live",
+      ],
+      [
+        "Wrong room",
+        "The reviewed correction and selected room disagree. Can you fix it without applying it by accident?",
+        "wrong",
+        "review",
+        "live",
+      ],
+      [
+        "Lookup",
+        "Compare a missing room after access checks with a private denial before the target is known.",
+        "unknown",
+        "lookup",
+        "denied",
+      ],
+      [
+        "Delivery",
+        "You confirmed a public check-in from another server. Watch the private receipt change.",
+        "queued",
+        "pending",
+        "sent",
+      ],
+      [
+        "Late result",
+        "Let the interaction expire. The bot finishes in the background. Recover the result privately.",
+        "queued",
+        "expired",
+        "late",
+        "history",
+      ],
+      [
+        "Failure",
+        "Compare a definite failure with a timeout after submission. Can you accidentally post twice?",
+        "failed",
+        "confirm",
+        "queued",
+        "uncertain",
+        "sent",
+      ],
+    ];
+    const jumps = {
+      live: "Activate",
+      partial: "Activation fails",
+      wrong: "Wrong room",
+      unknown: "Missing room",
+      denied: "Access denied",
+      queued: "Queue check-in",
+      sent: "Delivery confirmed",
+      failed: "Post fails",
+      uncertain: "Timeout",
+      expired: "Reply expires",
+      late: "Finish in background",
+      lookup: "Choose Room A",
+      review: "Review Room A",
+      confirm: "Retry",
+      pending: "Check status",
+      history: "Open My requests",
+    };
+    function view(key, extra) {
+      const [copy, detail, status, output, actions] = states[key];
+      const hidden = ["expired", "late"].includes(key);
+      return {
+        copy: copy + (extra && detail ? "\n" + detail : ""),
+        actions,
+        audience: hidden
+          ? "Simulation"
+          : ["history", "waiting"].includes(key)
+            ? "My requests · Private"
+            : "Only you",
+        facts: {
+          From: "South › #staff",
+          Room: ["unknown", "denied", "cancel"].includes(key)
+            ? "Unverified"
+            : key === "wrong"
+              ? "North › B vs A"
+              : room + " · #run-a",
+          Outcome: status,
+          "Public post": output,
+        },
+      };
+    }
+  </script>
+  <script>
+    const el = (id) => document.getElementById(id);
+    let tab = 0,
+      step = 0,
+      key = "partial";
+    function button(parent, title, click) {
+      const b = document.createElement("button");
+      b.textContent = title;
+      b.onclick = click;
+      parent.append(b);
+      return b;
+    }
+    function go(next) {
+      const route = cases[tab];
+      if (next === route[step + 3]) step++;
+      else if (next !== key) step = route.slice(2).indexOf(next);
+      key = next;
+      render();
+    }
+    function render() {
+      const v = view(key, el("extra").checked);
+      el("copy").textContent = v.copy;
+      el("audience").textContent = v.audience;
+      el("facts").innerHTML = Object.entries(v.facts)
+        .map(([k, t]) => "<div><dt>" + k + "</dt><dd>" + t + "</dd></div>")
+        .join("");
+      el("actions").replaceChildren();
+      for (const [label, next] of Object.entries(v.actions))
+        button(el("actions"), label, () => go(next)).className = "next";
+      const nav = document.querySelector("nav");
+      nav.replaceChildren();
+      cases.forEach(([label, , start], i) =>
+        button(nav, label, () => {
+          tab = i;
+          step = 0;
+          key = start;
+          render();
+        }).setAttribute("aria-pressed", i === tab),
+      );
+      const [, hint, ...route] = cases[tab];
+      el("hint").textContent = hint;
+      el("steps").replaceChildren();
+      route.forEach((k, i) => {
+        const b = button(
+          el("steps"),
+          i +
+            1 +
+            " · " +
+            (route[i - 1] === "review"
+              ? "Apply now"
+              : route[i - 1] === "confirm"
+                ? "Confirm send"
+                : route[i - 1] === "partial"
+                  ? "Retry activation"
+                  : jumps[k]),
+          () => {
+            step = i;
+            key = k;
+            render();
+          },
+        );
+        b.disabled = i > step + 1;
+        b.setAttribute("aria-pressed", step === i);
+      });
+    }
+    for (const [k, name] of Object.entries(jumps).slice(0, 10))
+      button(el("free"), name, () => go(k));
+    el("extra").onchange = render;
+    render();
+  </script>
+</html>
