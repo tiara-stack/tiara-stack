@@ -109,3 +109,5 @@ export const slotButtonLayer = Layer.effectDiscard(
     ),
   ),
 );
+
+export { makeSlotButton };

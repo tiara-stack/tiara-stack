@@ -20,6 +20,7 @@ import {
   RoomOrdersSend,
   ServicesDeliverStatus,
   SlotsOpen,
+  SlotsDeliverList,
   SlotsRefreshButton,
   TeamSubmissionsDecide,
   TeamSubmissionsProcess,
@@ -1182,7 +1183,11 @@ export const readOnlyWorkflowAuthorizationLayer = Layer.effect(
         Match.when(Predicate.isUndefined, () =>
           workspaceCapabilities(principal, workspaceId).pipe(
             Effect.filterOrFail(
-              (capabilities) => hasRequiredCapabilityPolicy(policy, capabilities),
+              (capabilities) =>
+                hasRequiredCapabilityPolicy(policy, capabilities) &&
+                (contract.identity !== SlotsDeliverList.identity ||
+                  stringFieldFromInput(input, "messageType") === "ephemeral" ||
+                  capabilities.monitor),
               unauthorized,
             ),
             Effect.asVoid,

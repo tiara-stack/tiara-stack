@@ -1,11 +1,7 @@
-import { MessageFlags } from "discord-api-types/v10";
-import { Effect, Layer, Schema } from "effect";
-import { WorkspaceId } from "sheet-workflow-contracts/values";
-import {
-  CommandHelper,
-  InteractionResponse,
-  type CommandInteractionResponseContext,
-} from "dfx-discord-utils/utils";
+import { ApplicationIntegrationType, InteractionContextType } from "discord-api-types/v10";
+import { Effect, Layer } from "effect";
+
+import { CommandHelper, type CommandInteractionResponseContext } from "dfx-discord-utils/utils";
 import { prefixedUnstorageLayer } from "../discord/cache";
 import {
   BotCapabilityStore,
@@ -16,11 +12,11 @@ import {
 import {
   makeInteractionResponseReferenceInput,
   requireNumber,
-  resolveGuildId,
+  beginServerCommand,
+  serverOption,
   resolveTargetUserIdentity,
-  serverIdOption,
 } from "../utils/commandHelpers";
-import { registerSingleSubCommandLayer } from "../utils/registerGlobalCommandLayer";
+import { registerGlobalCommandLayer } from "../utils/registerGlobalCommandLayer";
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 
 const scheduleEnqueueRejectedMessage = "I couldn't start the schedule lookup. Please try again.";
@@ -51,14 +47,23 @@ export const enqueueSchedule = Effect.fn("schedule.enqueueWorkflow")(function* (
   });
 });
 
-const makeListSubCommand = Effect.gen(function* () {
+export const makeScheduleCommand = Effect.gen(function* () {
   const workflowClient = yield* SheetWorkflowHttpClient;
   const capabilityStore = yield* BotCapabilityStore;
 
-  return yield* CommandHelper.makeSubCommand(
+  return yield* CommandHelper.makeCommand(
     (builder) =>
       builder
-        .setName("list")
+        .setName("schedule")
+        .setIntegrationTypes(
+          ApplicationIntegrationType.GuildInstall,
+          ApplicationIntegrationType.UserInstall,
+        )
+        .setContexts(
+          InteractionContextType.BotDM,
+          InteractionContextType.Guild,
+          InteractionContextType.PrivateChannel,
+        )
         .setDescription("Get your schedule (fill/overfill/standby) for a day")
         .addNumberOption((option) =>
           option.setName("day").setDescription("The day to get the schedule for").setRequired(true),
@@ -66,13 +71,9 @@ const makeListSubCommand = Effect.gen(function* () {
         .addUserOption((option) =>
           option.setName("user").setDescription("The user to get the schedule for"),
         )
-        .addStringOption(serverIdOption("The server to get the schedule for")),
+        .addStringOption(serverOption),
     Effect.fn("schedule.list")(function* (command) {
-      const response = yield* InteractionResponse;
-      yield* response.deferReply({ flags: MessageFlags.Ephemeral });
-
-      const guildId = yield* resolveGuildId(command.optionValueOptional("server_id"));
-      const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(guildId);
+      const { response, workspaceId } = yield* beginServerCommand(command);
       const day = yield* requireNumber(command.optionValue("day"), "day");
       const targetUser = yield* resolveTargetUserIdentity(command.optionUserValueOptional("user"));
 
@@ -86,12 +87,7 @@ const makeListSubCommand = Effect.gen(function* () {
   );
 });
 
-export const scheduleCommandLayer = registerSingleSubCommandLayer({
-  commandName: "schedule",
-  commandDescription: "Schedule commands",
-  subCommandName: "list",
-  makeSubCommand: makeListSubCommand,
-}).pipe(
+export const scheduleCommandLayer = registerGlobalCommandLayer(makeScheduleCommand).pipe(
   Layer.provide(
     Layer.mergeAll(
       SheetWorkflowHttpClient.layer,

@@ -482,7 +482,7 @@ const runDeferredCommand = <Command, A, E, R>(
     yield* runCommand(response, action(command, response));
   });
 
-export const requireSheetConfigurationManageAccess = (
+export const loadInteractionWorkspaceCapabilities = (
   workflowClient: SheetConfigurationAuthorizationClient,
   observe: AuthorizationLoadWorkspaceCapabilitiesObserver,
   workspaceId: string,
@@ -537,15 +537,29 @@ export const requireSheetConfigurationManageAccess = (
           ),
         ),
       );
-      if (!capabilities.capabilities.includes("manage")) {
-        return yield* Effect.fail(
-          new SheetCommandError({
-            message: "You aren't allowed to manage Sheet Configuration in that server.",
-          }),
-        );
-      }
+      return capabilities;
     }),
   )();
+
+export const requireSheetConfigurationManageAccess = (
+  workflowClient: SheetConfigurationAuthorizationClient,
+  observe: AuthorizationLoadWorkspaceCapabilitiesObserver,
+  workspaceId: string,
+) =>
+  Effect.gen(function* () {
+    const capabilities = yield* loadInteractionWorkspaceCapabilities(
+      workflowClient,
+      observe,
+      workspaceId,
+    );
+    if (!capabilities.capabilities.includes("manage")) {
+      return yield* Effect.fail(
+        new SheetCommandError({
+          message: "You aren't allowed to manage Sheet Configuration in that server.",
+        }),
+      );
+    }
+  });
 
 const loadOwnedConfigurationState = (
   client: SheetConfigurationZeroClient,

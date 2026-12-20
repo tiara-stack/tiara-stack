@@ -4,7 +4,6 @@ import {
   MessageFlags,
 } from "discord-api-types/v10";
 import { Effect, Layer, Option, Schema } from "effect";
-import { WorkspaceId } from "sheet-workflow-contracts/values";
 import {
   CommandHelper,
   InteractionResponse,
@@ -14,6 +13,7 @@ import { prefixedUnstorageLayer } from "../discord/cache";
 import {
   BotCapabilityStore,
   SheetWorkflowHttpClient,
+  SheetZeroClient,
   type BotCapabilityStoreShape,
   type SheetWorkflowHttpClientShape,
   type SlotsDeliverListInput,
@@ -24,9 +24,12 @@ import {
   makeResponseReferenceInput,
   requiredDayOption,
   resolveChannelId,
-  resolveGuildId,
-  serverIdOption,
+  beginServerCommand,
+  serverOption,
+  resolveWorkspaceId,
+  resolveInteractionWorkspaceId,
 } from "../utils/commandHelpers";
+import { loadInteractionWorkspaceCapabilities } from "./sheet";
 import { registerGlobalCommandLayer } from "../utils/registerGlobalCommandLayer";
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 
@@ -109,7 +112,20 @@ export const enqueueSlotButtonRemoval = Effect.fn("slot.enqueueButtonRemovalWork
   });
 });
 
+const slotVisibility = Schema.Literals(["public", "private"]);
+const messageTypes = {
+  public: "persistent",
+  private: "ephemeral",
+} satisfies Record<typeof slotVisibility.Type, SlotListWorkflowInput["messageType"]>;
+
+const sharingErrors = {
+  unverified: "I couldn’t verify your monitor access. Please try again or choose private.",
+  denied:
+    "Only monitors can share slots in the selected server. Run this command there or choose private.",
+} satisfies Record<"unverified" | "denied", string>;
+
 const makeListSubCommand = Effect.gen(function* () {
+  const zero = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
   const capabilityStore = yield* BotCapabilityStore;
 
@@ -119,34 +135,65 @@ const makeListSubCommand = Effect.gen(function* () {
         .setName("list")
         .setDescription("Get the open slots for the day")
         .addNumberOption(requiredDayOption("The day to get the slots for"))
-        .addStringOption(serverIdOption("The server to get the teams for"))
+        .addStringOption(serverOption)
         .addStringOption((option) =>
           option
-            .setName("message_type")
-            .setDescription("The type of message to send")
-            .addChoices(
-              { name: "persistent", value: "persistent" },
-              { name: "ephemeral", value: "ephemeral" },
-            ),
+            .setName("visibility")
+            .setDescription("Who can see the list (default private)")
+            .addChoices({ name: "public", value: "public" }, { name: "private", value: "private" }),
         ),
     Effect.fn("slot.list")(function* (command) {
       const response = yield* InteractionResponse;
 
-      const messageType = yield* Schema.decodeUnknownEffect(
-        Schema.Literals(["persistent", "ephemeral"]),
-      )(Option.getOrElse(command.optionValueOptional("message_type"), () => "ephemeral"));
+      const visibility = yield* Schema.decodeUnknownEffect(slotVisibility)(
+        Option.getOrElse(command.optionValueOptional("visibility"), () => "private"),
+      );
 
-      const isEphemeral = messageType === "ephemeral";
-      yield* response.deferReply({ flags: isEphemeral ? MessageFlags.Ephemeral : undefined });
-
-      const guildId = yield* resolveGuildId(command.optionValueOptional("server_id"));
-      const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(guildId);
+      if (visibility === "private") {
+        yield* response.deferReply({ flags: MessageFlags.Ephemeral });
+      }
+      const selected = yield* Effect.option(
+        resolveWorkspaceId(command.optionValueOptional("server")),
+      );
+      if (Option.isNone(selected)) {
+        if (visibility === "public") yield* response.deferReply({ flags: MessageFlags.Ephemeral });
+        return yield* response.editReply({
+          payload: { content: "Choose a valid server or run this command in a server." },
+        });
+      }
+      const workspaceId = selected.value;
+      if (visibility === "public") {
+        const local = yield* resolveInteractionWorkspaceId;
+        const access =
+          local !== workspaceId
+            ? "denied"
+            : yield* loadInteractionWorkspaceCapabilities(
+                workflowClient,
+                zero.observeAuthorizationLoadWorkspaceCapabilities,
+                workspaceId,
+              ).pipe(
+                Effect.map((result) =>
+                  result.workspaceId === workspaceId && result.capabilities.includes("monitor")
+                    ? ("allowed" as const)
+                    : ("denied" as const),
+                ),
+                Effect.timeout("2 seconds"),
+                Effect.catch(() => Effect.succeed("unverified" as const)),
+              );
+        if (access !== "allowed") {
+          yield* response.deferReply({ flags: MessageFlags.Ephemeral });
+          return yield* response.editReply({
+            payload: { content: sharingErrors[access] },
+          });
+        }
+        yield* response.deferReply({});
+      }
       const day = command.optionValue("day");
 
       yield* enqueueSlotList(response, workflowClient, capabilityStore, {
         workspaceId,
         day,
-        messageType,
+        messageType: messageTypes[visibility],
       });
     }),
   );
@@ -162,13 +209,9 @@ const makeButtonSubCommand = Effect.gen(function* () {
         .setName("button")
         .setDescription("Show the button to get the open slots")
         .addNumberOption(requiredDayOption("The day to get the slots for"))
-        .addStringOption(serverIdOption("The server to get the teams for")),
+        .addStringOption(serverOption),
     Effect.fn("slot.button")(function* (command) {
-      const response = yield* InteractionResponse;
-      yield* response.deferReply({ flags: MessageFlags.Ephemeral });
-
-      const guildId = yield* resolveGuildId(command.optionValueOptional("server_id"));
-      const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(guildId);
+      const { response, workspaceId } = yield* beginServerCommand(command);
 
       const day = command.optionValue("day");
       const channelId = yield* resolveChannelId(Option.none());
@@ -190,13 +233,9 @@ const makeRemoveSubCommand = Effect.gen(function* () {
       builder
         .setName("remove")
         .setDescription("Remove the sticky slot button from this channel")
-        .addStringOption(serverIdOption("The server to remove the slot button from")),
+        .addStringOption(serverOption),
     Effect.fn("slot.remove")(function* (command) {
-      const response = yield* InteractionResponse;
-      yield* response.deferReply({ flags: MessageFlags.Ephemeral });
-
-      const guildId = yield* resolveGuildId(command.optionValueOptional("server_id"));
-      const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(guildId);
+      const { response, workspaceId } = yield* beginServerCommand(command);
       const channelId = yield* resolveChannelId(Option.none());
       yield* enqueueSlotButtonRemoval(response, workflowClient, capabilityStore, {
         workspaceId,
@@ -206,7 +245,7 @@ const makeRemoveSubCommand = Effect.gen(function* () {
   );
 });
 
-const makeSlotCommand = Effect.gen(function* () {
+export const makeSlotCommand = Effect.gen(function* () {
   const listSubCommand = yield* makeListSubCommand;
   const buttonSubCommand = yield* makeButtonSubCommand;
   const removeSubCommand = yield* makeRemoveSubCommand;
@@ -241,6 +280,7 @@ export const slotCommandLayer = registerGlobalCommandLayer(makeSlotCommand).pipe
   Layer.provide(
     Layer.mergeAll(
       SheetWorkflowHttpClient.layer,
+      SheetZeroClient.layer,
       BotCapabilityStore.layer.pipe(Layer.provide(prefixedUnstorageLayer)),
     ),
   ),

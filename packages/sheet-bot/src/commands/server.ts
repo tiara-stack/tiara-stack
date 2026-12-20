@@ -12,7 +12,6 @@ import {
   makeForkedMessageComponentHandler,
   provideInteractionResponse,
   provideInteractionToken,
-  type StringOptionBuilder,
 } from "dfx-discord-utils/utils";
 import { ClearServerChannelId, clearServerChannelPrefix } from "sheet-bot-api";
 import { discordGatewayLayer } from "../discord/gateway";
@@ -28,6 +27,8 @@ import {
   type WorkspacesUpdateConfigAndDeliverInput,
 } from "../services";
 import {
+  beginServerCommand,
+  serverOption,
   deferEphemeralReply,
   requireResolvedId,
   resolveWorkspaceId,
@@ -45,18 +46,6 @@ type ServerServices = {
 };
 type WorkspaceId = WorkspacesDeliverConfigInput["workspaceId"];
 type Destination = NonNullable<WorkspacesDeliverConfigInput["inspectChannel"]>;
-
-const serverOption = (option: StringOptionBuilder) =>
-  option.setName("server").setDescription("Target server ID (defaults to this server)");
-
-const beginServerCommand = (command: {
-  optionValueOptional(name: "server"): Option.Option<string>;
-}) =>
-  Effect.gen(function* () {
-    const response = yield* deferEphemeralReply;
-    const workspaceId = yield* resolveWorkspaceId(command.optionValueOptional("server"));
-    return { response, workspaceId };
-  });
 
 const makeServerWorkflowOptions = (services: ServerServices, workspaceId: WorkspaceId) =>
   Effect.gen(function* () {

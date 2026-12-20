@@ -1,5 +1,6 @@
+import { ApplicationIntegrationType, InteractionContextType } from "discord-api-types/v10";
 import { Effect, Layer } from "effect";
-import { CommandHelper, InteractionResponse } from "dfx-discord-utils/utils";
+import { CommandHelper } from "dfx-discord-utils/utils";
 import { prefixedUnstorageLayer } from "../discord/cache";
 import {
   BotCapabilityStore,
@@ -7,12 +8,11 @@ import {
   type TeamsDeliverListInput,
 } from "../services";
 import {
-  decodeWorkflowWorkspaceId,
-  resolveGuildId,
+  beginServerCommand,
+  serverOption,
   resolveTargetUserIdentity,
-  serverIdOption,
 } from "../utils/commandHelpers";
-import { registerSingleSubCommandLayer } from "../utils/registerGlobalCommandLayer";
+import { registerGlobalCommandLayer } from "../utils/registerGlobalCommandLayer";
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 
 const teamRejectedMessage = "I couldn't load the team list. Please try again.";
@@ -20,25 +20,30 @@ const teamUnauthorizedMessage = "You aren't allowed to view that user's teams.";
 const teamPendingMessage =
   "The team list is still processing. I'll update this message when it finishes.";
 
-const makeListSubCommand = Effect.gen(function* () {
+export const makeTeamCommand = Effect.gen(function* () {
   const workflowClient = yield* SheetWorkflowHttpClient;
   const capabilityStore = yield* BotCapabilityStore;
 
-  return yield* CommandHelper.makeSubCommand(
+  return yield* CommandHelper.makeCommand(
     (builder) =>
       builder
-        .setName("list")
+        .setName("team")
+        .setIntegrationTypes(
+          ApplicationIntegrationType.GuildInstall,
+          ApplicationIntegrationType.UserInstall,
+        )
+        .setContexts(
+          InteractionContextType.BotDM,
+          InteractionContextType.Guild,
+          InteractionContextType.PrivateChannel,
+        )
         .setDescription("Get the teams for a user")
         .addUserOption((option) =>
           option.setName("user").setDescription("The user to get the teams for"),
         )
-        .addStringOption(serverIdOption("The server to get the teams for")),
+        .addStringOption(serverOption),
     Effect.fn("team.list")(function* (command) {
-      const response = yield* InteractionResponse;
-      yield* response.deferReply();
-
-      const guildId = yield* resolveGuildId(command.optionValueOptional("server_id"));
-      const workspaceId = yield* decodeWorkflowWorkspaceId(guildId);
+      const { response, workspaceId } = yield* beginServerCommand(command);
       const targetUser = yield* resolveTargetUserIdentity(command.optionUserValueOptional("user"));
 
       yield* enqueueSheetWorkflow({
@@ -62,12 +67,7 @@ const makeListSubCommand = Effect.gen(function* () {
   );
 });
 
-export const teamCommandLayer = registerSingleSubCommandLayer({
-  commandName: "team",
-  commandDescription: "Team commands",
-  subCommandName: "list",
-  makeSubCommand: makeListSubCommand,
-}).pipe(
+export const teamCommandLayer = registerGlobalCommandLayer(makeTeamCommand).pipe(
   Layer.provide(
     Layer.mergeAll(
       SheetWorkflowHttpClient.layer,

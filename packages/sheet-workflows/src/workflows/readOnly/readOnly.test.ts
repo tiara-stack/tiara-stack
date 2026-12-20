@@ -39,6 +39,7 @@ import {
   RoomOrdersNavigate,
   RoomOrdersPinTentative,
   RoomOrdersSend,
+  SlotsDeliverList,
   SchedulesDeliverUserSchedule,
   ServicesDeliverStatus,
   SheetSnapshotDeclaredFailure,
@@ -733,6 +734,10 @@ describe("read-only Sheet Workflow Definition slice", () => {
         ),
       );
 
+      yield* monitorAuthorization.authorize(SlotsDeliverList, principal, {
+        workspaceId: "workspace-1",
+        messageType: "persistent",
+      });
       for (const contract of [TeamsDeliverList, SchedulesDeliverUserSchedule]) {
         yield* selfAuthorization.authorize(contract, principal, {
           workspaceId: "workspace-1",
@@ -1064,6 +1069,18 @@ describe("read-only Sheet Workflow Definition slice", () => {
       const authorization = yield* authorizationWithBot(
         makeAuthorizationBotClient(() =>
           Effect.succeed({ userId: accountId, roleIds: ["member-role"] }),
+        ),
+      );
+      yield* authorization.authorize(SlotsDeliverList, principal, {
+        workspaceId: "workspace-1",
+        messageType: "ephemeral",
+      });
+      expectUnauthorized(
+        yield* Effect.exit(
+          authorization.authorize(SlotsDeliverList, principal, {
+            workspaceId: "workspace-1",
+            messageType: "persistent",
+          }),
         ),
       );
       for (const contract of [TeamsDeliverList, SchedulesDeliverUserSchedule]) {
