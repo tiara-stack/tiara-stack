@@ -4,19 +4,40 @@ import type { APIChatInputApplicationCommandInteraction } from "dfx/types";
 import { InteractionResponse } from "dfx-discord-utils/utils";
 import {
   ApplicationCommandType,
+  ApplicationCommandOptionType,
+  ComponentType,
   ChannelType,
   GuildMemberFlags,
   InteractionType,
   Locale,
   MessageFlags,
 } from "discord-api-types/v10";
-import { Context, Effect, Layer, Option, Schema, Stream } from "effect";
+import { TestClock } from "effect/testing";
+import {
+  type Cache,
+  Context,
+  Deferred,
+  Effect,
+  Fiber,
+  Layer,
+  Option,
+  Schema,
+  Stream,
+} from "effect";
 import { AuthorizationLoadWorkspaceCapabilities } from "sheet-workflow-contracts";
 import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
 import { SheetWorkflowHttpRequestContext } from "../services";
-import { contextHandler } from "./context";
+import {
+  contextAutocomplete,
+  contextHandler,
+  contextSelectionHandler,
+  makeSearchRetries,
+} from "./context";
 
-const interaction = (channelId: string): APIChatInputApplicationCommandInteraction => ({
+const interaction = (
+  channelId: string,
+  userId: string,
+): APIChatInputApplicationCommandInteraction => ({
   id: "123456789012345678",
   application_id: "application-1",
   type: InteractionType.ApplicationCommand,
@@ -24,7 +45,7 @@ const interaction = (channelId: string): APIChatInputApplicationCommandInteracti
   guild_id: "100",
   member: {
     user: {
-      id: "400",
+      id: userId,
       username: "monitor",
       discriminator: "0001",
       global_name: null,
@@ -71,7 +92,26 @@ class Fixture extends Context.Service<Fixture, { events: unknown[]; canManage: b
 const invoke = (
   channelId: string,
   rows: Rooms,
-  { authorized = true, nameUnavailable = false, revoked = false } = {},
+  {
+    authorized = true,
+    userId = "400",
+    nameUnavailable = false,
+    revoked = false,
+    dm = false,
+    server = "",
+    mode = "command",
+    query = "",
+    names = ["North", "North", "Secret"],
+    ids = Array<string>(),
+    stalled = Array<string>(),
+    checkDelayMs = 0,
+    checkDelays = new Map<string, number>(),
+    directoryReady = Effect.void,
+    stallDirectory = false,
+    stallObservation = false,
+    deniedServers = ["102"],
+  } = {},
+  retries?: Cache.Cache<string, string>,
 ) =>
   Effect.gen(function* () {
     const fixture = yield* Fixture;
@@ -85,16 +125,36 @@ const invoke = (
       editReply: ({ payload }) =>
         Effect.sync(() => {
           events.push(payload.content);
+          if (payload.components) events.push(payload.components);
         }),
     });
-    const handler = contextHandler({
+    const targets = new Map<unknown, string>();
+    const reads: Reads = {
+      retries: retries ?? (yield* makeSearchRetries),
+      servers: stallDirectory
+        ? Effect.never.pipe(
+            Effect.onInterrupt(() =>
+              Effect.sync(() => {
+                events.push("directory cancelled");
+              }),
+            ),
+          )
+        : Effect.gen(function* () {
+            yield* directoryReady;
+            return names.map((name, i) => ({ id: ids[i] ?? String(100 + i), name }));
+          }),
       workflow: {
         authorizationLoadWorkspaceCapabilities: {
           enqueue: ({ workspaceId }) =>
             Effect.gen(function* () {
+              const run = { ...reference };
+              targets.set(run, workspaceId);
               const caller = yield* Effect.serviceOption(SheetWorkflowHttpRequestContext);
               events.push(["authorize", workspaceId, Option.getOrThrow(caller).discordUserId]);
-              return reference;
+              const delay = checkDelays.get(workspaceId) ?? checkDelayMs;
+              if (delay > 0) yield* Effect.sleep(delay);
+              if (stalled.includes(workspaceId)) yield* Effect.never;
+              return run;
             }),
           get: () => Stream.never,
           list: () => Stream.never,
@@ -102,9 +162,12 @@ const invoke = (
       },
       observe: (user, observed) => {
         events.push(["observe", user, observed]);
+        if (stallObservation) return Stream.never;
+        const target = targets.get(observed);
         const value = Schema.decodeUnknownSync(AuthorizationLoadWorkspaceCapabilities.success)({
-          workspaceId: "100",
-          capabilities: fixture.canManage ? ["manage"] : ["member"],
+          workspaceId: target,
+          capabilities:
+            !deniedServers.includes(String(target)) && fixture.canManage ? ["manage"] : ["member"],
         });
         const now = new Date(0);
         return Stream.succeed(
@@ -127,11 +190,36 @@ const invoke = (
           events.push(["rooms", server]);
           return rows;
         }),
-    });
-    yield* handler().pipe(
-      Effect.provide(response),
-      Effect.provideService(Ix.Interaction, interaction(channelId)),
-    );
+    };
+    const handler = contextHandler(reads);
+    const ix = interaction(channelId, userId);
+    if (dm) {
+      ix.user = Option.getOrThrow(Option.fromNullishOr(ix.member?.user));
+      delete ix.guild_id;
+      delete ix.member;
+    }
+    if (mode === "autocomplete") {
+      const result = yield* contextAutocomplete(reads, query).pipe(
+        Effect.provideService(Ix.Interaction, ix),
+      );
+      events.push(result);
+      return events;
+    }
+    if (server)
+      ix.data.options = [
+        { type: ApplicationCommandOptionType.String, name: "server", value: server },
+      ];
+    const action =
+      mode === "pick"
+        ? contextSelectionHandler(handler).pipe(
+            Effect.provideService(Ix.MessageComponentData, {
+              custom_id: "context-server",
+              component_type: ComponentType.StringSelect,
+              values: [server],
+            }),
+          )
+        : handler();
+    yield* action.pipe(Effect.provide(response), Effect.provideService(Ix.Interaction, ix));
     return events;
   }).pipe(Effect.provide(Layer.sync(Fixture, () => ({ events: [], canManage: authorized }))));
 
@@ -218,4 +306,545 @@ it.effect("stops before reading rooms if access was revoked during the name look
       "I couldn’t access that selection. Check your selection or permissions.",
     ]);
   }),
+);
+
+const choicesFrom = Schema.decodeUnknownSync(
+  Schema.Array(Schema.Struct({ name: Schema.String, value: Schema.String })),
+);
+const menuFrom = Schema.decodeUnknownSync(
+  Schema.Array(
+    Schema.Struct({
+      components: Schema.Array(
+        Schema.Struct({
+          options: Schema.Array(Schema.Struct({ label: Schema.String, value: Schema.String })),
+        }),
+      ),
+    }),
+  ),
+);
+const menuChoices = (events: readonly unknown[]) =>
+  menuFrom(events.at(-1)).flatMap((row) =>
+    row.components.flatMap((component) => component.options),
+  );
+
+it.effect("offers only authorized, distinct private choices in DMs and rechecks selections", () =>
+  Effect.gen(function* () {
+    const events = yield* invoke("999", [room], { dm: true });
+    expect(events[0]).toEqual({ flags: MessageFlags.Ephemeral });
+    const choices = menuChoices(events);
+    expect(choices).toHaveLength(2);
+    expect(new Set(choices.map((c) => c.label)).size).toBe(2);
+    expect(choices.map((c) => c.value)).not.toContain("100");
+    expect(events).not.toContainEqual(["rooms", "100"]);
+    const choice = Option.getOrThrow(Option.fromNullishOr(choices[1]));
+    const options = { dm: true, mode: "pick", server: choice.value };
+    const selected = yield* invoke("999", [room], options);
+    expect(selected.slice(0, 2)).toEqual([
+      { flags: MessageFlags.Ephemeral },
+      ["authorize", "101", "400"],
+    ]);
+    const revoked = yield* invoke("999", [room], { ...options, authorized: false });
+    expect(revoked.at(-1)).toBe(
+      "I couldn’t access that selection. Check your selection or permissions.",
+    );
+    expect(revoked).not.toContainEqual(["rooms", "101"]);
+    expect(selected.at(-1)).toContain(
+      `Selected server: ${choice.label}\nInferred room: Unresolved`,
+    );
+  }),
+);
+
+it.effect("overrides a mapped invocation for one action and never falls back", () =>
+  Effect.gen(function* () {
+    const events = yield* invoke("200", [], { mode: "autocomplete" });
+    const choice = Option.getOrThrow(Option.fromNullishOr(choicesFrom(events.at(-1))[1]));
+    const result = yield* invoke("200", [room], { server: choice.value });
+    expect(result.at(-1)).toContain(`Selected server: ${choice.name}\nInferred room: Unresolved`);
+    expect(result).not.toContainEqual(["rooms", "100"]);
+    for (const data of [
+      { server: "101" },
+      { server: "invalid" },
+      { server: choice.value, authorized: false },
+      { server: choice.value, names: ["North", "Renamed"] },
+    ]) {
+      const deniedEvents = yield* invoke("200", [room], data);
+      expect(deniedEvents.at(-1)).toBe(
+        "I couldn’t access that selection. Check your selection or permissions.",
+      );
+      expect(deniedEvents).not.toContainEqual(["rooms", "100"]);
+    }
+    expect((yield* invoke("200", [room])).at(-1)).toContain("Inferred room: Room A");
+  }),
+);
+
+it.effect("keeps authorized labels distinct through collisions and Unicode truncation", () =>
+  Effect.gen(function* () {
+    const long = "A".repeat(100);
+    const prefix = "a".repeat(71);
+    const emoji = prefix + "😀xyz";
+    const events = yield* invoke("200", [], {
+      mode: "autocomplete",
+      names: [
+        "Team",
+        "Team",
+        "Secret",
+        "Team (1)",
+        long,
+        long,
+        long.slice(0, 96) + " (1)",
+        emoji,
+        emoji,
+      ],
+    });
+    const labels = choicesFrom(events.at(-1)).map((choice) => choice.name);
+    expect(new Set(labels).size).toBe(8);
+    expect(labels.every((label) => label.length <= 100 && !/[\uD800-\uDFFF]/u.test(label))).toBe(
+      true,
+    );
+    expect(labels.filter((label) => label.startsWith(prefix + " · "))).toHaveLength(2);
+    expect(labels.some((label) => label.includes("Secret"))).toBe(false);
+  }),
+);
+
+const completeBy = (
+  action: ReturnType<typeof invoke>,
+  deadline: "2 seconds" | "10 seconds" | "30 seconds" | "60 seconds",
+) =>
+  Effect.gen(function* () {
+    const fiber = yield* Effect.forkChild(action);
+    yield* TestClock.adjust(deadline);
+    expect(fiber.pollUnsafe()).toBeDefined();
+    return yield* Fiber.join(fiber);
+  });
+
+it.effect("stops at 25 authorized choices and keeps completed results at the deadline", () =>
+  Effect.gen(function* () {
+    const events = yield* invoke("200", [], {
+      mode: "autocomplete",
+      deniedServers: [],
+      names: Array.from({ length: 40 }, (_, i) => "Server " + i),
+    });
+    expect(events.at(-1)).toHaveLength(25);
+    expect(events).not.toContainEqual(["authorize", "125", "400"]);
+    const partial = yield* completeBy(
+      invoke("200", [], { mode: "autocomplete", stalled: ["101"] }),
+      "2 seconds",
+    );
+    const choices = choicesFrom(partial.at(-1));
+    expect(choices.map((c) => c.name)).toEqual([expect.stringMatching(/^North · /)]);
+  }),
+);
+
+it.effect("returns completed private DM choices when another server stalls", () =>
+  Effect.gen(function* () {
+    const events = yield* completeBy(
+      invoke("999", [], { dm: true, stalled: ["101"] }),
+      "10 seconds",
+    );
+    expect(events[0]).toEqual({ flags: MessageFlags.Ephemeral });
+    expect(menuChoices(events).map((c) => c.label)).toEqual([expect.stringMatching(/^North · /)]);
+  }),
+);
+
+it.effect("continues to later servers when an early authorization stalls", () =>
+  Effect.gen(function* () {
+    const options = {
+      dm: true,
+      stalled: ["100"],
+      names: ["Slow", "North", "Secret", "East", "West", "A", "B", "C", "Later"],
+    };
+    const picker = yield* Effect.forkChild(invoke("999", [], options));
+    const autocomplete = yield* Effect.forkChild(
+      invoke("999", [], { ...options, mode: "autocomplete" }),
+    );
+    yield* TestClock.adjust("10 seconds");
+    const labels = menuChoices(yield* Fiber.join(picker)).map((c) => c.label);
+    expect(labels.map((label) => label.split(" · ")[0])).toEqual([
+      "North",
+      "East",
+      "West",
+      "A",
+      "B",
+      "C",
+      "Later",
+    ]);
+    expect(choicesFrom((yield* Fiber.join(autocomplete)).at(-1)).map((c) => c.name)).toEqual(
+      labels,
+    );
+  }),
+);
+
+const displayedTag = (label: string | undefined) => {
+  const tag = Option.getOrThrow(Option.fromNullishOr(label?.split(" · ").at(-1)));
+  expect(tag).toMatch(/^[a-f0-9]{12}$/);
+  return tag;
+};
+
+it.effect(
+  "pages authorized matches and can resume after a verified choice without scanning earlier matches",
+  () =>
+    Effect.gen(function* () {
+      const names = Array.from({ length: 27 }, () => "North");
+      const options = { dm: true, mode: "autocomplete", names };
+      const first = choicesFrom((yield* invoke("999", [], options)).at(-1));
+      expect(first).toHaveLength(25);
+      const tag = displayedTag(first.at(-1)?.name);
+      const picker = yield* invoke("999", [], { dm: true, names });
+      expect(picker.at(-2)).toContain(`after ${tag}`);
+      const query = `after ${tag} North`;
+      const page = yield* completeBy(
+        invoke("999", [], { ...options, query, stalled: ["100"], checkDelayMs: 300 }),
+        "2 seconds",
+      );
+      expect(page).not.toContainEqual(["authorize", "100", "400"]);
+      const second = choicesFrom(page.at(-1));
+      expect(second).toHaveLength(1);
+      const target = Option.getOrThrow(Option.fromNullishOr(second[0]));
+      const next = { ...options, query };
+      const continued = yield* invoke("999", [], next);
+      expect(continued.at(-1)).toEqual(second);
+      expect(continued).not.toContainEqual(["authorize", "100", "400"]);
+      expect((yield* invoke("999", [], { ...next, deniedServers: ["102", "125"] })).at(-1)).toEqual(
+        [],
+      );
+      const selected = yield* invoke("999", [], {
+        dm: true,
+        names,
+        server: target.value,
+      });
+      expect(selected).toContainEqual(["authorize", "126", "400"]);
+      expect(selected.at(-1)).toContain(`Selected server: ${target.name}`);
+    }),
+);
+
+it.effect("preserves a collision-safe choice when a peer stalls at confirmation", () =>
+  Effect.gen(function* () {
+    const names = ["Alpha (1)", "Alpha", "Secret", "Alpha"];
+    const choices = choicesFrom(
+      (yield* invoke("999", [], { dm: true, mode: "autocomplete", names })).at(-1),
+    );
+    expect(new Set(choices.map((c) => c.name)).size).toBe(3);
+    const target = Option.getOrThrow(Option.fromNullishOr(choices[1]));
+    const events = yield* completeBy(
+      invoke("999", [], {
+        dm: true,
+        mode: "pick",
+        names,
+        server: target.value,
+        stalled: ["103"],
+      }),
+      "10 seconds",
+    );
+    expect(events.at(-1)).toContain(`Selected server: ${target.name}`);
+    expect(events).not.toContainEqual(["authorize", "103", "400"]);
+  }),
+);
+
+it.effect("finds a managed server beyond an inaccessible first directory page in DMs", () =>
+  Effect.gen(function* () {
+    const names = Array.from({ length: 26 }, (_, i) => "Server " + i);
+    const deniedServers = names.slice(0, 25).map((_, i) => String(100 + i));
+    const events = yield* invoke("999", [], { dm: true, names, deniedServers });
+    expect(menuChoices(events).map((c) => c.label)).toEqual([
+      expect.stringMatching(/^Server 25 · /),
+    ]);
+  }),
+);
+
+it.effect(
+  "hidden same-name and colliding servers cannot change choices, searches or page boundaries",
+  () =>
+    Effect.gen(function* () {
+      const names = Array.from({ length: 27 }, () => "North");
+      const ids = names.map((_, i) => String(200 + i));
+      const base = { dm: true, names, ids, deniedServers: ["500", "501", "502"] };
+      const hidden = {
+        ...base,
+        names: ["North", "North (1)", ...names, "North"],
+        ids: ["500", "501", ...ids, "502"],
+      };
+      const picker = yield* invoke("999", [], base);
+      const tag = displayedTag(menuChoices(picker).at(-1)?.label);
+      for (const query of ["North", "North (1)", `after ${tag} North`]) {
+        const before = yield* invoke("999", [], { ...base, mode: "autocomplete", query });
+        const after = yield* invoke("999", [], { ...hidden, mode: "autocomplete", query });
+        expect(after.at(-1)).toEqual(before.at(-1));
+      }
+      expect((yield* invoke("999", [], hidden)).at(-1)).toEqual(picker.at(-1));
+      const target = Option.getOrThrow(Option.fromNullishOr(menuChoices(picker)[0]));
+      const confirmation = yield* invoke("999", [], {
+        ...hidden,
+        mode: "pick",
+        server: target.value,
+      });
+      expect(confirmation.at(-1)).toContain(`Selected server: ${target.label}`);
+      expect(confirmation).toContainEqual(["authorize", "200", "400"]);
+    }),
+);
+
+it.effect("stalled hidden matches cannot serialize the final slot on a page", () =>
+  Effect.gen(function* () {
+    const names = Array.from({ length: 26 }, () => "North");
+    const ids = names.map((_, i) => String(200 + i));
+    const options = { mode: "autocomplete", names, ids };
+    const before = choicesFrom((yield* invoke("999", [], options)).at(-1));
+    const hidden = {
+      ...options,
+      names: [...names, "North", "North"],
+      ids: [...ids.slice(0, 24), "500", "501", ...ids.slice(24)],
+      stalled: ["500", "501"],
+    };
+    const page = yield* completeBy(invoke("999", [], hidden), "2 seconds");
+    expect(page.at(-1)).toEqual(before);
+    const tag = displayedTag(before[23]?.name);
+    const query = `after ${tag} North`;
+    const expected = yield* invoke("999", [], { ...options, query });
+    const actual = yield* completeBy(invoke("999", [], { ...hidden, query }), "2 seconds");
+    expect(actual.at(-1)).toEqual(expected.at(-1));
+  }),
+);
+
+for (const mode of ["command", "pick"]) {
+  it.effect(
+    `cancels a stalled ${mode} directory lookup and denies privately without fallback`,
+    () =>
+      Effect.gen(function* () {
+        const picker = yield* invoke("999", [], { dm: true });
+        const choice = Option.getOrThrow(Option.fromNullishOr(menuChoices(picker)[1]));
+        const events = yield* completeBy(
+          invoke("200", [room], {
+            dm: mode === "pick",
+            mode,
+            server: choice.value,
+            stallDirectory: true,
+          }),
+          "10 seconds",
+        );
+        expect(events).toEqual([
+          { flags: MessageFlags.Ephemeral },
+          "directory cancelled",
+          "I couldn’t access that selection. Check your selection or permissions.",
+        ]);
+      }),
+  );
+
+  it.effect(`denies a stalled ${mode} authorization at the workflow deadlines`, () =>
+    Effect.gen(function* () {
+      const picker = yield* invoke("999", [], { dm: true });
+      const choice = Option.getOrThrow(Option.fromNullishOr(menuChoices(picker)[1]));
+      const options = { dm: mode === "pick", mode, server: choice.value };
+      const enqueue = yield* completeBy(
+        invoke("200", [room], { ...options, stalled: ["101"] }),
+        "30 seconds",
+      );
+      const observation = yield* completeBy(
+        invoke("200", [room], { ...options, stallObservation: true }),
+        "60 seconds",
+      );
+      const start = [{ flags: MessageFlags.Ephemeral }, ["authorize", "101", "400"]];
+      const denial = "I couldn’t access that selection. Check your selection or permissions.";
+      expect(enqueue).toEqual([...start, denial]);
+      expect(observation).toEqual([...start, ["observe", "400", reference], denial]);
+    }),
+  );
+}
+
+it.effect(
+  "retries a verified continuation past slow denials without exposing hidden positions",
+  () =>
+    Effect.gen(function* () {
+      const retries = yield* makeSearchRetries;
+      const names = Array.from({ length: 66 }, () => "North");
+      const deniedServers = Array.from({ length: 40 }, (_, i) => String(125 + i));
+      const options = { mode: "autocomplete", names, deniedServers, checkDelayMs: 300 };
+      const first = yield* completeBy(invoke("999", [], options, retries), "2 seconds");
+      const tag = displayedTag(choicesFrom(first.at(-1)).at(-1)?.name);
+      const next = { ...options, query: `after ${tag} North` };
+      const partial = yield* completeBy(invoke("999", [], next, retries), "2 seconds");
+      expect(partial.at(-1)).toEqual([]);
+      const other = yield* completeBy(
+        invoke("999", [], { ...next, userId: "401" }, retries),
+        "2 seconds",
+      );
+      expect(other.at(-1)).toEqual([]);
+      expect(other).toContainEqual(["authorize", "125", "401"]);
+      const revoked = yield* invoke(
+        "999",
+        [],
+        { ...next, userId: "401", checkDelayMs: 0, deniedServers: [...deniedServers, "124"] },
+        retries,
+      );
+      expect(revoked.at(-1)).toEqual([]);
+      expect(revoked).not.toContainEqual(["authorize", "165", "401"]);
+      const resumed = yield* completeBy(invoke("999", [], next, retries), "2 seconds");
+      expect(resumed).toContainEqual(["authorize", "124", "400"]);
+      expect(resumed.at(-1)).toHaveLength(1);
+      const choice = Option.getOrThrow(Option.fromNullishOr(choicesFrom(resumed.at(-1))[0]));
+      const selected = yield* invoke("999", [], { names, deniedServers, server: choice.value });
+      expect(selected).toContainEqual(["authorize", "165", "400"]);
+    }),
+);
+
+const delayedSearch = (
+  options: NonNullable<Parameters<typeof invoke>[2]>,
+  retries: Cache.Cache<string, string>,
+  directoryMs: number,
+) =>
+  Effect.gen(function* () {
+    const directory = yield* Deferred.make<void>();
+    const fiber = yield* Effect.forkChild(
+      invoke("999", [], { ...options, directoryReady: Deferred.await(directory) }, retries),
+    );
+    yield* TestClock.adjust(directoryMs);
+    yield* Deferred.succeed(directory, undefined);
+    yield* TestClock.adjust(2000 - directoryMs);
+    return yield* Fiber.join(fiber);
+  });
+
+it.effect("rotates past interrupted checks on an empty retry and revisits them on wraparound", () =>
+  Effect.gen(function* () {
+    const retries = yield* makeSearchRetries;
+    const names = Array.from({ length: 9 }, () => "North");
+    const deniedServers = Array.from({ length: 8 }, (_, i) => String(100 + i));
+    const options = {
+      mode: "autocomplete",
+      names,
+      deniedServers,
+      stalled: deniedServers,
+    };
+    const run = (query = "North") => delayedSearch({ ...options, query }, retries, 1200);
+    const first = yield* run();
+    expect(first.at(-1)).toEqual([]);
+    expect(first).not.toContainEqual(["authorize", "108", "400"]);
+    expect((yield* run("Nor")).at(-1)).toEqual([]);
+    yield* TestClock.adjust("61 seconds");
+    expect((yield* run()).at(-1)).toEqual([]);
+    const retry = yield* run();
+    expect(retry.at(-1)).toHaveLength(1);
+    expect(retry).toContainEqual(["authorize", "108", "400"]);
+    expect(retry).toContainEqual(["authorize", "100", "400"]);
+  }),
+);
+
+it.effect("resumes interrupted checks before unattempted matches after partial progress", () =>
+  Effect.gen(function* () {
+    const retries = yield* makeSearchRetries;
+    const names = Array.from({ length: 32 }, () => "North");
+    const deniedServers = names.map((_, index) => String(100 + index)).filter((id) => id !== "108");
+    const options = { mode: "autocomplete", names, deniedServers, checkDelayMs: 800 };
+    const first = yield* delayedSearch(options, retries, 600);
+    expect(first).toContainEqual(["authorize", "108", "400"]);
+    expect(first.at(-1)).toEqual([]);
+    const retry = yield* delayedSearch(options, retries, 600);
+    expect(retry.at(-1)).toHaveLength(1);
+    const choice = Option.getOrThrow(Option.fromNullishOr(choicesFrom(retry.at(-1))[0]));
+    const selected = yield* invoke("999", [], { names, deniedServers, server: choice.value });
+    expect(selected).toContainEqual(["authorize", "108", "400"]);
+  }),
+);
+
+it.effect("retries an interrupted approval before a faster visible match", () =>
+  Effect.gen(function* () {
+    const retries = yield* makeSearchRetries;
+    const names = Array.from({ length: 10 }, () => "North");
+    const deniedServers = names.slice(0, 8).map((_, i) => String(100 + i));
+    const options = {
+      mode: "autocomplete",
+      names,
+      deniedServers,
+      checkDelayMs: 800,
+      checkDelays: new Map([
+        ["108", 700],
+        ["109", 100],
+      ]),
+    };
+    const first = choicesFrom((yield* delayedSearch(options, retries, 800)).at(-1));
+    expect(first).toHaveLength(1);
+    const retry = choicesFrom((yield* delayedSearch(options, retries, 800)).at(-1));
+    expect(retry).toHaveLength(2);
+    expect(retry[1]).toEqual(first[0]);
+    const choice = Option.getOrThrow(Option.fromNullishOr(retry[0]));
+    const selected = yield* invoke("999", [], { names, deniedServers, server: choice.value });
+    expect(selected).toContainEqual(["authorize", "108", "400"]);
+  }),
+);
+
+it.effect(
+  "advances through incomplete pages when rechecking the anchor consumes the remaining time",
+  () =>
+    Effect.gen(function* () {
+      const retries = yield* makeSearchRetries;
+      const names = Array.from({ length: 26 }, () => "North");
+      const options = { mode: "autocomplete", names, deniedServers: [], checkDelayMs: 500 };
+      const search = (query = "North") => delayedSearch({ ...options, query }, retries, 1200);
+      const first = choicesFrom((yield* search()).at(-1));
+      expect(first).toHaveLength(8);
+      const tag = displayedTag(first.at(-1)?.name);
+      const continuation = yield* search(`after ${tag} North`);
+      expect(continuation).toContainEqual(["authorize", "107", "400"]);
+      expect(continuation.at(-1)).toEqual([]);
+      const seen = new Set(first.map((choice) => choice.value));
+      for (let retry = 0; retry < 3; retry++) {
+        const choices = choicesFrom((yield* search()).at(-1));
+        for (const choice of choices) seen.add(choice.value);
+      }
+      expect(seen.size).toBe(26);
+    }),
+);
+
+it.effect(
+  "keeps a completed retry on a full page even when earlier matches finish out of order",
+  () =>
+    Effect.gen(function* () {
+      const retries = yield* makeSearchRetries;
+      const names = Array.from({ length: 26 }, () => "North");
+      const options = {
+        mode: "autocomplete",
+        names,
+        deniedServers: [],
+        checkDelayMs: 190,
+        checkDelays: new Map([["125", 720]]),
+      };
+      const search = (query = "North") => delayedSearch({ ...options, query }, retries, 1160);
+      const first = choicesFrom((yield* search()).at(-1));
+      expect(first).toHaveLength(25);
+      const tag = displayedTag(first.at(-1)?.name);
+      expect((yield* search(`after ${tag} North`)).at(-1)).toEqual([]);
+      const retry = choicesFrom((yield* search()).at(-1));
+      expect(retry).toHaveLength(25);
+      expect(retry.slice(0, 24)).toEqual(first.slice(0, 24));
+      const last = Option.getOrThrow(Option.fromNullishOr(retry.at(-1)));
+      const selected = yield* invoke("999", [], { names, deniedServers: [], server: last.value });
+      expect(selected).toContainEqual(["authorize", "125", "400"]);
+    }),
+);
+
+it.effect(
+  "resumes past a full page when a verified continuation cannot finish the last match",
+  () =>
+    Effect.gen(function* () {
+      const retries = yield* makeSearchRetries;
+      const names = Array.from({ length: 33 }, () => "North");
+      const options = {
+        mode: "autocomplete",
+        names,
+        deniedServers: [],
+        checkDelayMs: 100,
+        checkDelays: new Map([["132", 800]]),
+      };
+      const search = (query = "North") => delayedSearch({ ...options, query }, retries, 1160);
+      const firstEvents = yield* search();
+      const first = choicesFrom(firstEvents.at(-1));
+      expect(first).toHaveLength(25);
+      expect(firstEvents).not.toContainEqual(["authorize", "132", "400"]);
+      const tag = displayedTag(first.at(-1)?.name);
+      const continued = choicesFrom((yield* search(`after ${tag} North`)).at(-1));
+      expect(continued).toHaveLength(7);
+      const retry = choicesFrom((yield* search()).at(-1));
+      expect(retry).toHaveLength(25);
+      expect(new Set([...first, ...retry].map((choice) => choice.value)).size).toBe(33);
+      const last = Option.getOrThrow(Option.fromNullishOr(retry.at(-1)));
+      const selected = yield* invoke("999", [], { names, deniedServers: [], server: last.value });
+      expect(selected).toContainEqual(["authorize", "132", "400"]);
+    }),
 );
