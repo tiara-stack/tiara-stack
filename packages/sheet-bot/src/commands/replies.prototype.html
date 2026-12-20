@@ -154,15 +154,17 @@
         {},
       ],
       queued: [
-        "Check-in queued for " + room + " → #arrival. If this reply expires, open My requests.",
-        "Request 42 · Check progress without sending again.",
+        "Request 42 · Check-in queued for " +
+          room +
+          " → #arrival. Later, open My requests or look up 42.",
+        "Check progress without sending again.",
         "Queued",
         "Pending",
         { "Check status": "pending" },
       ],
       pending: [
-        "Still waiting to send the check-in for " + room + " → #arrival.",
-        "Request 42 · Find it later in My requests.",
+        "Request 42 · Still waiting to send the check-in for " + room + " → #arrival.",
+        "Open My requests or look up 42.",
         "Queued",
         "Pending",
         { "Check status": "pending" },
@@ -189,8 +191,10 @@
         { "Confirm send": "queued", Cancel: "cancel" },
       ],
       uncertain: [
-        "Couldn’t verify delivery to #arrival for " + room + ". Check status. Don’t resend.",
-        "Request 42 · The check-in may already be there.",
+        "Request 42 · Couldn’t verify delivery to #arrival for " +
+          room +
+          ". Check status. Don’t resend.",
+        "The check-in may already be there.",
         "Uncertain",
         "Unknown",
         { "Check status": "uncertain" },
@@ -254,7 +258,7 @@
       ],
       [
         "Late result",
-        "Let the interaction expire. The bot finishes in the background. Recover the result privately.",
+        "Let the interaction expire. The bot finishes in the background. Browse My requests or enter 42 to recover the same private result.",
         "queued",
         "expired",
         "late",
@@ -341,6 +345,17 @@
       el("actions").replaceChildren();
       for (const [label, next] of Object.entries(v.actions))
         button(el("actions"), label, () => go(next)).className = "next";
+      if (key === "expired" || key === "late") {
+        const form = document.createElement("form");
+        form.innerHTML =
+          '<label style="float:none">Request number <input name="request" inputmode="numeric" size="6" required></label> <button>Look up</button><div role="status"></div>';
+        form.onsubmit = (event) => {
+          event.preventDefault();
+          if (form.elements.request.value.trim() === "42") go(v.actions["Open My requests"]);
+          else form.querySelector("[role=status]").textContent = states.denied[0];
+        };
+        el("actions").append(form);
+      }
       const nav = document.querySelector("nav");
       nav.replaceChildren();
       cases.forEach(([label, , start], i) =>
