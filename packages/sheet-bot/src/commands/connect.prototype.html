@@ -125,11 +125,19 @@
   <script>
     const oldFile = "Event schedule · …7K2A",
       newFile = "Event schedule · …9P4B";
+    const matches = ["Fill · Schedule!D2:D25", "Hours · Schedule!A2:A25"];
+    const confirmRange = (range) => "Confirm " + range;
     const cases = [
       [
         "Pending",
         "An organizer changed the start time. Replace the file without losing that edit or publishing it.",
-        ["Replace spreadsheet", "Paste new link", "Save to draft", "Review all changes"],
+        [
+          "Replace spreadsheet",
+          "Paste new link",
+          ...matches.map(confirmRange),
+          "Save to draft",
+          "Review all changes",
+        ],
       ],
       [
         "New workspace",
@@ -138,8 +146,8 @@
       ],
       [
         "Live",
-        "The files share a title. Compare the IDs and inspect both affected ranges before backing out.",
-        ["Replace spreadsheet", "Paste new link", "Cancel"],
+        "The files share a title. Compare the IDs and confirm one range before backing out.",
+        ["Replace spreadsheet", "Paste new link", confirmRange(matches[0]), "Cancel"],
       ],
       [
         "Legacy",
@@ -158,15 +166,24 @@
       ],
     ];
     function start(i) {
-      return { i, screen: "status", draft: false, unknown: i === 5 };
+      return { i, screen: "status", draft: false, confirmed: [], unknown: i === 5 };
     }
     function move(s, a) {
       if (s.unknown) return a === "Select North" ? { ...s, unknown: false } : s;
+      if (!s.draft && (a.startsWith("/sheet") || a === "Cancel")) s = { ...s, confirmed: [] };
+      const range = matches.find((r) => a === confirmRange(r));
+      if (
+        range &&
+        s.i !== 1 &&
+        ["preview", "ids"].includes(s.screen) &&
+        !s.confirmed.includes(range)
+      )
+        return { ...s, confirmed: [...s.confirmed, range] };
       if (a === "/sheet list") return { ...s, screen: "list" };
       if (a === "/sheet status" || a === "Cancel")
         return { ...s, screen: a === "Cancel" ? "cancel" : "status" };
       if (s.i === 3) return { ...s, screen: a === "Open dashboard" ? "dashboard" : "legacy" };
-      if (a === "Save to draft" && s.screen === "preview")
+      if (a === "Save to draft" && ["preview", "ids"].includes(s.screen))
         return { ...s, draft: true, screen: "saved" };
       return {
         ...s,
@@ -206,9 +223,16 @@
         : pending
           ? "Checkpoint 12 · " + time
           : "No pending changes";
+      const remaining = first
+        ? []
+        : matches.filter((r) => !s.confirmed.includes(r)).map(confirmRange);
       const impact = first
         ? "Setup incomplete. Add required ranges and event details before publishing."
-        : "<b>2 ranges need review</b><br>Room A › Day 2 · Fill — Schedule!D2:D25 fits. Both tabs have ID 0. Confirm the range belongs here.<br>User IDs — People!A2:A80 has no matching tab. Choose a replacement.<br>Keep other settings. Neither range will silently switch files.";
+        : `<b>Room A › Day 2 · ${s.confirmed.length} of 2 matches confirmed</b><br>
+          Both ranges fit on tab 0 in the new file. Confirm each separately.<br>
+          ${matches.map((r) => r + " — " + (s.confirmed.includes(r) ? "Confirmed" : "Needs confirmation")).join("<br>")}
+          <br>User IDs · People!A2:A80 — Missing tab. Choose a replacement.
+          <br>Unconfirmed ranges stay unresolved. Publication is blocked.`;
       const entry = first ? "Connect spreadsheet" : "Replace spreadsheet";
       const status = legacy
         ? ["Open dashboard"]
@@ -293,7 +317,12 @@
               "Saving updates the shared draft only. " +
               (first ? "Nothing goes live." : "…7K2A stays live.") +
               "</aside>",
-            ["Save to draft", ...(s.screen === "ids" ? [] : ["Show full IDs"]), "Cancel"],
+            [
+              ...remaining,
+              "Save to draft",
+              ...(s.screen === "ids" ? [] : ["Show full IDs"]),
+              "Cancel",
+            ],
           ];
         case "review":
           return [
