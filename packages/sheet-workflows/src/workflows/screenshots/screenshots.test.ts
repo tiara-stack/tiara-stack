@@ -125,7 +125,24 @@ const captureOperations = (options: {
           return new Uint8Array([1, 2, 3, 4]);
         }),
     }),
-    Effect.provideService(SheetBotDeliveryClient, { get: () => bot }),
+    Effect.provideService(SheetBotDeliveryClient, {
+      get: () => ({
+        ...bot,
+        delivery: {
+          ...bot.delivery,
+          respond: (request) => {
+            expect(request.payload).toMatchObject({
+              responseReference,
+              message: {
+                content: [{ type: "text", text: "Server workspace-1 · alpha · Day 2" }],
+                allowedMentions: "none",
+              },
+            });
+            return bot.delivery.respond(request);
+          },
+        },
+      }),
+    }),
     Effect.provideService(ReadOnlyWorkflowAuthorization, makeAuthorization(options.authorize)),
     Effect.provide(
       ConfigProvider.layer(

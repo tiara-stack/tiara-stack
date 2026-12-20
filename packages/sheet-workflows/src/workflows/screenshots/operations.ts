@@ -286,6 +286,13 @@ export const screenshotCaptureOperationsLayer = Layer.effect(
               deliveryKey,
               workspace: workspaceRefFrom(client, input.workspaceId),
               message: {
+                content: [
+                  {
+                    type: "text",
+                    text: `Server ${input.workspaceId} · ${input.conversationName} · Day ${input.day}`,
+                  },
+                ],
+                allowedMentions: "none",
                 files: [
                   {
                     name: screenshotFilename,

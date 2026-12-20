@@ -1,0 +1,581 @@
+import { expect, it } from "@effect/vitest";
+import { Discord, DiscordREST, Ix } from "dfx";
+import { InteractionResponse, provideInteractionToken } from "dfx-discord-utils/utils";
+import {
+  ComponentType,
+  MessageFlags,
+  MessageType,
+  InteractionType,
+  type APIMessageComponentInteraction,
+} from "discord-api-types/v10";
+import { ConfigProvider, Deferred, Effect, Exit, Fiber, Layer, Option, Schema } from "effect";
+import { WorkspaceId } from "sheet-workflow-contracts/values";
+import { interaction } from "./commandFixture";
+import { ResponseReference } from "sheet-bot-api";
+import { ScreenshotsCaptureAndDeliver } from "sheet-workflow-contracts";
+import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
+import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http";
+import { enqueueScreenshot, makeScreenshotHandler, makeScreenshotPicker } from "./screenshot";
+
+const workspaceId = Schema.decodeSync(WorkspaceId)("100000000000000001");
+const request = { workspaceId, day: 2 };
+const room = { workspaceId, conversationId: "200", name: "Room A", running: true };
+const deniedReply = {
+  content: "I couldn’t access that selection. Check your selection or permissions.",
+};
+const fixture = Effect.gen(function* () {
+  // Share the transcript across a command and its follow-ups, never across tests.
+  const captures: (typeof request & { conversationName: string })[] = [];
+  const readStarted = yield* Deferred.make<void>();
+  const resumeRead = yield* Deferred.make<void>();
+  const events: unknown[] = [];
+  let publication: Effect.Effect<void, unknown> = Effect.void;
+  const publishWith = (effect: Effect.Effect<void, unknown>) => {
+    publication = effect;
+  };
+  const state = {
+    uncertainCapture: false,
+    pauseRead: false,
+    readFailed: false,
+    allowed: true,
+    rooms: [room],
+    server: Option.none<string>(),
+  };
+  const handler = yield* makeScreenshotHandler({
+    authorize: (server) =>
+      Effect.sync(() => {
+        events.push(server);
+        return state.allowed;
+      }),
+    conversations: () =>
+      Effect.gen(function* () {
+        if (state.readFailed) return yield* Effect.fail(new Error("room lookup unavailable"));
+        if (state.pauseRead) {
+          yield* Deferred.succeed(readStarted, undefined);
+          yield* Deferred.await(resumeRead);
+        }
+        return state.rooms;
+      }),
+    capture: (input) =>
+      Effect.gen(function* () {
+        captures.push(input);
+        events.push(input);
+        if (state.uncertainCapture) return yield* Effect.fail(new Error("unknown enqueue outcome"));
+      }),
+  });
+  const response = Layer.mock(InteractionResponse, {
+    deferReply: (flags) =>
+      Effect.sync(() => {
+        events.push(flags);
+        return true;
+      }),
+    editReply: ({ payload }) =>
+      Effect.gen(function* () {
+        events.push(payload);
+        if (payload.components) yield* publication;
+      }),
+  });
+  const run = (channel: string, pick?: { custom_id: string; value: string }, user = "400") =>
+    (pick
+      ? handler.select.pipe(
+          Effect.provideService(Ix.MessageComponentData, {
+            custom_id: pick.custom_id,
+            component_type: ComponentType.StringSelect,
+            values: [pick.value],
+          }),
+        )
+      : handler.submit({
+          optionValue: () => request.day,
+          optionValueOptional: (name) => (name === "server_id" ? state.server : Option.none()),
+        })
+    ).pipe(
+      Effect.provideService(Ix.Interaction, {
+        ...interaction(channel, user, "screenshot"),
+        id: String(events.length + 1),
+        guild_id: pick ? "101" : workspaceId,
+      }),
+      Effect.provide(response),
+    );
+  return { events, state, run, captures, readStarted, resumeRead, publishWith };
+});
+const privateReply = { flags: MessageFlags.Ephemeral };
+const page = (payload: unknown) => {
+  const data = Schema.decodeUnknownSync(
+    Schema.Struct({
+      content: Schema.String,
+      components: Schema.Array(
+        Schema.Struct({
+          components: Schema.Array(
+            Schema.Struct({
+              custom_id: Schema.String,
+              options: Schema.Array(
+                Schema.Struct({
+                  label: Schema.String,
+                  value: Schema.String,
+                  description: Schema.optional(Schema.String),
+                }),
+              ),
+            }),
+          ),
+        }),
+      ),
+    }),
+  )(payload);
+  expect(data.content).toContain("complete");
+  expect(data.content).not.toContain("channel_name");
+  const select = data.components[0]!.components[0]!;
+  expect(select.options.length).toBeLessThanOrEqual(25);
+  return select;
+};
+const menu = (payload: unknown) => {
+  const select = page(payload);
+  const option = select.options[0]!;
+  expect(option.label).toContain("Room A");
+  return { custom_id: select.custom_id, value: option.value };
+};
+it.effect("captures Day 2 privately in the running channel", () =>
+  Effect.gen(function* () {
+    const { events, run } = yield* fixture;
+    yield* run("200");
+    expect(events).toEqual([privateReply, workspaceId, { ...request, conversationName: "Room A" }]);
+  }),
+);
+it.effect("rechecks a caller-owned room choice, refreshes stale options and completes once", () =>
+  Effect.gen(function* () {
+    const { events, state, run, captures } = yield* fixture;
+    yield* run("300");
+    expect(events).toEqual([privateReply, workspaceId, expect.anything()]);
+    const pick = menu(events.at(-1));
+    yield* run("300", pick, "401");
+    expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("selection") });
+    state.rooms = [{ ...room, conversationId: "201" }];
+    yield* run("300", pick);
+    expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("no longer valid") });
+    const fresh = menu(events.at(-1));
+    expect(fresh.custom_id).not.toBe(pick.custom_id);
+    yield* run("300", fresh);
+    expect(events.slice(-3)).toEqual([
+      privateReply,
+      workspaceId,
+      { ...request, conversationName: "Room A" },
+    ]);
+    yield* run("300", fresh);
+    expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("selection") });
+    expect(captures).toHaveLength(1);
+  }),
+);
+it.effect("denies a revoked monitor without capturing or showing rooms", () =>
+  Effect.gen(function* () {
+    const { events, state, run } = yield* fixture;
+    yield* run("999");
+    state.allowed = false;
+    yield* run("999", menu(events.at(-1)));
+    expect(events.slice(3)).toEqual([privateReply, workspaceId, deniedReply]);
+  }),
+);
+
+const manyRooms = Array.from({ length: 51 }, (_, i) => ({
+  ...room,
+  conversationId: String(500 + i),
+  name: "Room " + (i + 1),
+}));
+const choose = (payload: unknown, label: string) => {
+  const select = page(payload);
+  const option = select.options.find((o) => o.label === label);
+  expect(option).toBeDefined();
+  return { custom_id: select.custom_id, value: option!.value };
+};
+it.effect("navigates privately in both directions and completes only the current page once", () =>
+  Effect.gen(function* () {
+    const { events, state, run, captures } = yield* fixture;
+    state.rooms = manyRooms;
+    yield* run("300");
+    const first = events.at(-1);
+    const next = choose(first, "Next page");
+    yield* run("300", next, "401");
+    expect(events.slice(-2)).toEqual([
+      privateReply,
+      expect.objectContaining({ content: expect.stringContaining("selection") }),
+    ]);
+    yield* run("300", next);
+    const second = events.at(-1);
+    yield* run("300", choose(first, "Room 1"));
+    expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("selection") });
+    yield* run("300", choose(second, "Previous page"));
+    yield* run("300", choose(events.at(-1), "Next page"));
+    yield* run("300", choose(events.at(-1), "Next page"));
+    const last = choose(events.at(-1), "Room 51");
+    yield* run("300", last);
+    expect(events.slice(-3)).toEqual([
+      privateReply,
+      workspaceId,
+      { ...request, conversationName: "Room 51" },
+    ]);
+    yield* run("300", last);
+    expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("selection") });
+    expect(captures).toEqual([{ ...request, conversationName: "Room 51" }]);
+    expect(events.filter((e) => e === workspaceId)).toHaveLength(6);
+  }),
+);
+it.effect("rechecks access before showing another page", () =>
+  Effect.gen(function* () {
+    const { events, state, run } = yield* fixture;
+    state.rooms = manyRooms;
+    yield* run("300");
+    state.allowed = false;
+    yield* run("300", choose(events.at(-1), "Next page"));
+    expect(events.slice(3)).toEqual([privateReply, workspaceId, deniedReply]);
+  }),
+);
+it.effect("refreshes the overflow page on a remap without completing a stale pick", () =>
+  Effect.gen(function* () {
+    const { events, state, run, captures } = yield* fixture;
+    state.rooms = manyRooms.slice(0, 26);
+    yield* run("300");
+    yield* run("300", choose(events.at(-1), "Next page"));
+    const last = choose(events.at(-1), "Room 26");
+    state.rooms = state.rooms.map((r) =>
+      r.name === "Room 26" ? { ...r, conversationId: "777" } : r,
+    );
+    yield* run("300", last);
+    expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("no longer valid") });
+    const fresh = choose(events.at(-1), "Room 26");
+    yield* run("300", { ...fresh, value: last.value });
+    expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("selection") });
+    expect(captures).toHaveLength(0);
+    yield* run("300", fresh);
+    expect(events.slice(-3)).toEqual([
+      privateReply,
+      workspaceId,
+      { ...request, conversationName: "Room 26" },
+    ]);
+  }),
+);
+
+it.effect("uses an explicit remote server instead of inferring from the local channel", () =>
+  Effect.gen(function* () {
+    const { events, state, run } = yield* fixture;
+    const remote = Schema.decodeSync(WorkspaceId)("100000000000000002");
+    state.server = Option.some(remote);
+    state.rooms = [{ ...room, workspaceId: remote }];
+    yield* run("200");
+    expect(events).toEqual([privateReply, remote, expect.anything()]);
+    yield* run("200", menu(events.at(-1)));
+    expect(events.slice(3)).toEqual([
+      privateReply,
+      remote,
+      { workspaceId: remote, day: 2, conversationName: "Room A" },
+    ]);
+  }),
+);
+
+it.effect("allows retry after a room read failure and consumes the recovered pick once", () =>
+  Effect.gen(function* () {
+    const { events, state, run, captures } = yield* fixture;
+    yield* run("300");
+    const pick = menu(events.at(-1));
+    state.readFailed = true;
+    yield* run("300", pick);
+    expect(events.slice(3)).toEqual([privateReply, workspaceId, deniedReply]);
+    state.readFailed = false;
+    yield* run("300", pick);
+    expect(events.slice(-3)).toEqual([
+      privateReply,
+      workspaceId,
+      { ...request, conversationName: "Room A" },
+    ]);
+    yield* run("300", pick);
+    expect(events.slice(-2)).toEqual([
+      privateReply,
+      expect.objectContaining({ content: expect.stringContaining("selection") }),
+    ]);
+    expect(captures).toHaveLength(1);
+  }),
+);
+
+it.effect(
+  "only one overlapping selection may capture, even when the earlier read finishes last",
+  () =>
+    Effect.gen(function* () {
+      const { events, state, run, captures, readStarted, resumeRead } = yield* fixture;
+      yield* run("300");
+      const pick = menu(events.at(-1));
+      state.pauseRead = true;
+      const slower = yield* run("300", pick).pipe(Effect.forkChild);
+      yield* Deferred.await(readStarted);
+      state.pauseRead = false;
+      yield* run("300", pick);
+      yield* Deferred.succeed(resumeRead, undefined);
+      yield* Fiber.join(slower);
+      expect(events.at(-1)).toEqual(deniedReply);
+      expect(captures).toEqual([{ ...request, conversationName: "Room A" }]);
+    }),
+);
+
+const pickerInteraction = (pick: ReturnType<typeof menu>) => {
+  const original = interaction("300", "400", "screenshot");
+  return {
+    ...original,
+    id: "123456789012345679",
+    token: "follow-up-token",
+    guild_id: workspaceId,
+    type: InteractionType.MessageComponent,
+    data: {
+      component_type: ComponentType.StringSelect,
+      custom_id: pick.custom_id,
+      values: [pick.value],
+    },
+    message: {
+      id: "123456789012345680",
+      channel_id: original.channel_id,
+      author: {
+        id: "123456789012345681",
+        username: "TiaraBot",
+        discriminator: "0001",
+        global_name: null,
+        avatar: null,
+        bot: true,
+      },
+      flags: MessageFlags.Ephemeral,
+      type: MessageType.Default,
+      timestamp: "2026-01-01T00:00:00Z",
+      edited_timestamp: null,
+      content: "Choose a room",
+      tts: false,
+      mention_everyone: false,
+      mentions: [],
+      mention_roles: [],
+      attachments: [],
+      embeds: [],
+      pinned: false,
+    },
+  } satisfies APIMessageComponentInteraction;
+};
+
+it.effect("routes the registered picker to the follow-up’s private response reference", () =>
+  Effect.gen(function* () {
+    const issued: unknown[] = [];
+    const enqueued = yield* Deferred.make<unknown>();
+    const reference = Schema.decodeSync(ResponseReference)("picker-reference");
+    const handler = yield* makeScreenshotHandler({
+      authorize: () => Effect.succeed(true),
+      conversations: () => Effect.succeed([room]),
+      capture: (input) =>
+        Effect.flatMap(InteractionResponse, (response) =>
+          enqueueScreenshot(
+            response,
+            {
+              enqueueScreenshotsCaptureAndDeliver: (payload) =>
+                Deferred.succeed(enqueued, payload).pipe(
+                  Effect.as({
+                    invocationId: workflowInvocationIdFromString(
+                      "123e4567-e89b-42d3-a456-426614174000",
+                    ),
+                    contractIdentity: ScreenshotsCaptureAndDeliver.identity,
+                    wireVersion: ScreenshotsCaptureAndDeliver.wireVersion,
+                  }),
+                ),
+            },
+            {
+              issueResponseReference: (details) =>
+                Effect.sync(() => {
+                  issued.push(details);
+                  return reference;
+                }),
+            },
+            input,
+          ),
+        ),
+    });
+    const prompt = yield* Deferred.make<unknown>();
+    yield* handler.submit({ optionValue: () => 2, optionValueOptional: () => Option.none() }).pipe(
+      provideInteractionToken,
+      Effect.provideService(Ix.Interaction, {
+        ...interaction("300", "400", "screenshot"),
+        guild_id: workspaceId,
+      }),
+      Effect.provide(
+        Layer.mock(InteractionResponse, {
+          deferReply: () => Effect.succeed(true),
+          editReply: ({ payload }) => Deferred.succeed(prompt, payload),
+        }),
+      ),
+    );
+    const click = pickerInteraction(menu(yield* Deferred.await(prompt)));
+    const picker = yield* makeScreenshotPicker(handler);
+    expect(picker.predicate(click.data.custom_id)).toBe(true);
+    const initial = yield* picker.handle.pipe(
+      Effect.provideService(Ix.Interaction, click),
+      Effect.provideService(Ix.MessageComponentData, click.data),
+    );
+    expect(initial).toMatchObject({ type: 5, data: privateReply });
+    expect(yield* Deferred.await(enqueued)).toEqual({
+      ...request,
+      conversationName: "Room A",
+      responseReference: reference,
+    });
+    expect(issued).toEqual([
+      expect.objectContaining({
+        interactionToken: click.token,
+        workspaceId,
+        permittedOperations: ["respond"],
+      }),
+    ]);
+  }).pipe(
+    Effect.provide(
+      ConfigProvider.layer(ConfigProvider.fromUnknown({ SHEET_BOT_CLIENT_ID: "discord-main" })),
+    ),
+    Effect.provide(
+      Layer.mock(DiscordREST, {
+        httpClient: HttpClient.make(() => Effect.die("Unexpected Discord request")),
+        withFormData: () => () => Effect.die("Unexpected form"),
+        withFiles: () => () => Effect.die("Unexpected files"),
+      }),
+    ),
+  ),
+);
+
+it.effect(
+  "completes a duplicate-name choice only while its selected channel still maps to that name",
+  () =>
+    Effect.gen(function* () {
+      const { events, state, run, captures } = yield* fixture;
+      const other = { ...room, conversationId: "201", name: " Room A " };
+      state.rooms = [room, other];
+      yield* run("300");
+      const first = page(events.at(-1));
+      const selected = first.options[1]!;
+      state.rooms = [room, { ...other, name: "Room B" }, { ...room, conversationId: "202" }];
+      yield* run("300", { custom_id: first.custom_id, value: selected.value });
+      expect(captures).toHaveLength(0);
+      expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("no longer valid") });
+      yield* run("300", menu(events.at(-1)));
+      expect(captures).toEqual([{ ...request, conversationName: "Room A" }]);
+      expect(first.options.map((o) => o.description)).toEqual([
+        "Running channel ID 200",
+        "Running channel ID 201",
+      ]);
+    }),
+);
+
+const rejectedPage = Effect.fail(
+  Discord.DiscordRestError(
+    "ErrorResponse",
+    { message: "Invalid form body", code: 50035 },
+    HttpClientResponse.fromWeb(
+      HttpClientRequest.patch("https://discord.invalid"),
+      new Response(null, { status: 400 }),
+    ),
+  ),
+);
+
+it.effect("keeps navigation exclusive until rejection and lets only the owner retry", () =>
+  Effect.gen(function* () {
+    const { events, state, run, captures, publishWith } = yield* fixture;
+    state.rooms = manyRooms;
+    yield* run("300");
+    const first = events.at(-1);
+    const next = choose(first, "Next page");
+    const started = yield* Deferred.make<void>();
+    const resume = yield* Deferred.make<void>();
+    publishWith(
+      Deferred.succeed(started, undefined).pipe(
+        Effect.andThen(Deferred.await(resume)),
+        Effect.andThen(rejectedPage),
+      ),
+    );
+    const publishing = yield* run("300", next).pipe(Effect.exit, Effect.forkChild);
+    yield* Deferred.await(started);
+    const failedPick = choose(events.at(-1), "Room 24");
+    yield* run("300", choose(first, "Room 1"));
+    expect(events.at(-1)).toEqual(deniedReply);
+    yield* run("300", failedPick);
+    expect(events.at(-1)).toEqual(deniedReply);
+    yield* Deferred.succeed(resume, undefined);
+    expect(Exit.isFailure(yield* Fiber.join(publishing))).toBe(true);
+    publishWith(Effect.void);
+    yield* run("300", failedPick);
+    expect(events.at(-1)).toEqual(deniedReply);
+    yield* run("300", next, "401");
+    expect(events.at(-1)).toEqual(deniedReply);
+    state.allowed = false;
+    yield* run("300", next);
+    expect(events.slice(-3)).toEqual([privateReply, workspaceId, deniedReply]);
+    state.allowed = true;
+    yield* run("300", next);
+    const pick = choose(events.at(-1), "Room 24");
+    yield* run("300", next);
+    expect(events.at(-1)).toEqual(deniedReply);
+    yield* run("300", pick);
+    expect(captures).toEqual([{ ...request, conversationName: "Room 24" }]);
+  }),
+);
+
+it.effect("retries a rejected stale-room refresh against the latest mapping", () =>
+  Effect.gen(function* () {
+    const { events, state, run, captures, publishWith } = yield* fixture;
+    yield* run("300");
+    const stale = menu(events.at(-1));
+    state.rooms = [{ ...room, name: "Room B" }];
+    publishWith(rejectedPage);
+    expect(Exit.isFailure(yield* Effect.exit(run("300", stale)))).toBe(true);
+    const rejected = choose(events.at(-1), "Room B");
+    publishWith(Effect.void);
+    state.rooms = [{ ...room, name: "Room C" }];
+    yield* run("300", stale);
+    const fresh = choose(events.at(-1), "Room C");
+    expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("no longer valid") });
+    yield* run("300", rejected);
+    expect(events.at(-1)).toEqual(deniedReply);
+    yield* run("300", stale);
+    expect(events.at(-1)).toEqual(deniedReply);
+    yield* run("300", fresh);
+    expect(captures).toEqual([{ ...request, conversationName: "Room C" }]);
+  }),
+);
+
+it.effect("never reopens a picker after an uncertain edit or capture", () =>
+  Effect.gen(function* () {
+    const { events, state, run, captures, publishWith } = yield* fixture;
+    state.rooms = manyRooms;
+    yield* run("300");
+    const first = events.at(-1);
+    publishWith(Effect.fail(new Error("connection lost")));
+    expect(Exit.isFailure(yield* Effect.exit(run("300", choose(first, "Next page"))))).toBe(true);
+    const possible = choose(events.at(-1), "Room 24");
+    yield* run("300", choose(first, "Room 1"));
+    expect(events.at(-1)).toEqual(deniedReply);
+    state.uncertainCapture = true;
+    expect(Exit.isFailure(yield* Effect.exit(run("300", possible)))).toBe(true);
+    yield* run("300", possible);
+    expect(events.at(-1)).toEqual(deniedReply);
+    expect(captures).toEqual([{ ...request, conversationName: "Room 24" }]);
+  }),
+);
+
+it.effect("allows backward navigation to retry after a Discord rate limit", () =>
+  Effect.gen(function* () {
+    const { events, state, run, captures, publishWith } = yield* fixture;
+    state.rooms = manyRooms;
+    yield* run("300");
+    yield* run("300", choose(events.at(-1), "Next page"));
+    const back = choose(events.at(-1), "Previous page");
+    publishWith(
+      Effect.fail(
+        Discord.DiscordRestError(
+          "RatelimitedResponse",
+          { message: "Rate limited", retry_after: 1, global: false },
+          HttpClientResponse.fromWeb(
+            HttpClientRequest.patch("https://discord.invalid"),
+            new Response(null, { status: 429 }),
+          ),
+        ),
+      ),
+    );
+    expect(Exit.isFailure(yield* Effect.exit(run("300", back)))).toBe(true);
+    publishWith(Effect.void);
+    yield* run("300", back);
+    yield* run("300", choose(events.at(-1), "Room 1"));
+    expect(captures).toEqual([{ ...request, conversationName: "Room 1" }]);
+  }),
+);

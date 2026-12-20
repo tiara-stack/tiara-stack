@@ -10,11 +10,8 @@ import {
   ApplicationCommandType,
   ApplicationCommandOptionType,
   ComponentType,
-  ChannelType,
-  GuildMemberFlags,
   InteractionType,
   InteractionResponseType,
-  Locale,
   MessageFlags,
 } from "discord-api-types/v10";
 import { TestClock } from "effect/testing";
@@ -32,6 +29,7 @@ import {
 import { AuthorizationLoadWorkspaceCapabilities } from "sheet-workflow-contracts";
 import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
 import { SheetWorkflowHttpRequestContext } from "../services";
+import { interaction } from "./commandFixture";
 import {
   contextAutocomplete,
   contextAutocompleteDefinition,
@@ -39,41 +37,6 @@ import {
   contextSelectionHandler,
   makeSearchRetries,
 } from "./context";
-
-const interaction = (
-  channelId: string,
-  userId: string,
-): APIChatInputApplicationCommandInteraction => ({
-  id: "123456789012345678",
-  application_id: "application-1",
-  type: InteractionType.ApplicationCommand,
-  data: { id: "command-1", name: "context", type: ApplicationCommandType.ChatInput },
-  guild_id: "100",
-  member: {
-    user: {
-      id: userId,
-      username: "monitor",
-      discriminator: "0001",
-      global_name: null,
-      avatar: null,
-    },
-    roles: [],
-    permissions: "0",
-    joined_at: null,
-    flags: GuildMemberFlags.CompletedOnboarding,
-    deaf: false,
-    mute: false,
-  },
-  channel_id: channelId,
-  channel: { id: channelId, type: ChannelType.GuildText },
-  token: "interaction-token",
-  version: 1,
-  app_permissions: "0",
-  locale: Locale.EnglishUS,
-  entitlements: [],
-  authorizing_integration_owners: {},
-  attachment_size_limit: 8_000_000,
-});
 
 const room = {
   workspaceId: "100",
