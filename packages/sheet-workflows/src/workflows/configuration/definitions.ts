@@ -102,7 +102,7 @@ const WorkspacesDeliverConfigResponseAction = makeAction({
           execution.state,
           makeConfigurationDeliveryKey(WorkspacesDeliverConfig, execution.invocationId, "response"),
           WorkspacesDeliverConfig.authorizationPolicy.policy,
-          { recoveryRequired: false },
+          { recoveryRequired: false, inspectChannel: input.inspectChannel },
         ),
       );
     }),

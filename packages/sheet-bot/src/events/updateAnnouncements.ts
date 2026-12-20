@@ -134,7 +134,7 @@ export const makeUpdateAnnouncements = (sheetWebBaseUrl: URL = defaultSheetWebBa
       id: "announcement-channel-2026-09-10",
       publishedAt: "2026-09-10T00:00:00.000Z",
       title: "Choose an update-announcement channel",
-      description: `Server managers can now choose where TiaraBot posts product and service updates with /server set announcement_channel. Use /server unset announcement_channel to restore the existing system-channel, #general, then first-sendable-channel routing. The update-announcements flag still controls delivery, so setting a channel does not enable the feed. Read the TiaraDocs guide: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/monitors/update-announcements")}`,
+      description: `Server managers can now choose where TiaraBot posts product and service updates with /server announcement-channel. Run it without a channel and select Clear to restore the existing system-channel, #general, then first-sendable-channel routing. The update-announcements flag still controls delivery, so setting a channel does not enable the feed. Read the TiaraDocs guide: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/monitors/update-announcements")}`,
       color: 0x33ccbb,
     },
   ] as const satisfies ReadonlyArray<UpdateAnnouncementSource>;

@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Option, Schema } from "effect";
 import { ConversationRef, MessageRef, SemanticFileIdentity, WorkspaceRef } from "./references";
 
 export const BotTimestampStyle = Schema.Literals([
@@ -112,6 +112,43 @@ export const BotMessageActionRow = Schema.Struct({
   components: Schema.Array(BotActionButton),
 });
 export type BotMessageActionRow = Schema.Schema.Type<typeof BotMessageActionRow>;
+
+export const ServerChannelDestination = Schema.Literals(["monitor", "announcement"]);
+export const clearServerChannelPrefix = "server:clear:";
+export const ClearServerChannelId = Schema.TemplateLiteralParser([
+  clearServerChannelPrefix,
+  ServerChannelDestination,
+  ":",
+  Schema.String.check(Schema.isPattern(/^\d{17,20}$/)),
+]);
+
+export const serverChannelControls = (
+  workspaceId: string,
+  destination: typeof ServerChannelDestination.Type,
+  currentChannel: string | null,
+): ReadonlyArray<BotMessageActionRow> => {
+  const actionId = Schema.encodeOption(ClearServerChannelId)([
+    clearServerChannelPrefix,
+    destination,
+    ":",
+    workspaceId,
+  ]);
+  if (Option.isNone(actionId)) return [];
+  return [
+    {
+      type: "actionRow",
+      components: [
+        {
+          type: "button",
+          label: `Clear ${destination} channel`,
+          style: "danger",
+          actionId: actionId.value,
+          disabled: currentChannel === null,
+        },
+      ],
+    },
+  ];
+};
 
 export const BotMessageEmbed = Schema.Struct({
   title: Schema.optional(BotText),

@@ -55,12 +55,8 @@ describe("makeUpdateAnnouncementWorkflowRequests", () => {
     expect(pathPrefixedAnnouncements[11]?.description).toContain(
       "https://host/sheetweb/docs/tiarabot/command-reference",
     );
-    expect(pathPrefixedAnnouncements[12]?.description).toContain(
-      "/server set announcement_channel",
-    );
-    expect(pathPrefixedAnnouncements[12]?.description).toContain(
-      "/server unset announcement_channel",
-    );
+    expect(pathPrefixedAnnouncements[12]?.description).toContain("/server announcement-channel");
+    expect(pathPrefixedAnnouncements[12]?.description).toContain("select Clear");
     expect(pathPrefixedAnnouncements[12]?.description).toContain(
       "https://host/sheetweb/docs/tiarabot/monitors/update-announcements",
     );

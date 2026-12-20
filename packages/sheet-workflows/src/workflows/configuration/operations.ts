@@ -1,6 +1,7 @@
 import { Context, Data, Effect, Layer, Option, Predicate, Schema } from "effect";
 import {
   type BotOutboundMessage,
+  serverChannelControls,
   type BotPermissionOverwrite,
   type BotConversation,
   type ClientRef,
@@ -25,6 +26,7 @@ import {
   InteractiveDeclaredFailure,
   type ConversationsSetLockdownInput,
   type ConversationsUpdateConfigAndDeliverInput,
+  type WorkspacesDeliverConfigInput,
   type WorkspacesSetMonitorRoleAndDeliverInput,
   type WorkspacesUpdateConfigAndDeliverInput,
 } from "sheet-workflow-contracts";
@@ -125,7 +127,10 @@ interface ConfigurationWorkflowOperationsShape {
     state: WorkspaceConfigurationState,
     deliveryKey: typeof DeliveryKey.Type,
     policy: string,
-    options: { readonly recoveryRequired: boolean },
+    options: {
+      readonly recoveryRequired: boolean;
+      readonly inspectChannel?: WorkspacesDeliverConfigInput["inspectChannel"];
+    },
   ) => ConfigurationResult<DeliveryReceipt>;
   readonly deliverMonitorRole: (
     input: WorkspacesSetMonitorRoleAndDeliverInput,
@@ -197,7 +202,17 @@ const workspaceDisplayName = (state: Pick<WorkspaceConfigurationState, "workspac
 const workspaceConfigMessage = (
   client: ClientRef,
   state: WorkspaceConfigurationState,
+  inspectChannel: WorkspacesDeliverConfigInput["inspectChannel"],
 ): BotOutboundMessage => ({
+  ...(inspectChannel === undefined
+    ? {}
+    : {
+        components: serverChannelControls(
+          state.workspaceId,
+          inspectChannel,
+          state[`${inspectChannel}ConversationId`],
+        ),
+      }),
   embeds: [
     makeEmbed({
       title: [MessageText.text("Config for "), ...workspaceDisplayName(state)],
@@ -744,11 +759,11 @@ export const configurationWorkflowOperationsLayer = Layer.effect(
         state,
         deliveryKey,
         policy,
-        { recoveryRequired },
+        { recoveryRequired, inspectChannel },
       ) =>
         respond({
           responseReference,
-          message: workspaceConfigMessage(client, state),
+          message: workspaceConfigMessage(client, state, inspectChannel),
           deliveryKey,
           policy,
           operation: "workspaces.config.respond",

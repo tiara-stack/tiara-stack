@@ -817,7 +817,7 @@ describe("workspace and conversation configuration Workflow Definition slice", (
     }),
   );
 
-  it.effect("renders legacy configuration messages and materializes only typed failures", () =>
+  it.effect("renders configuration messages and scoped Clear controls", () =>
     Effect.gen(function* () {
       const messages: Array<unknown> = [];
       const bot = makeBot({
@@ -836,10 +836,10 @@ describe("workspace and conversation configuration Workflow Definition slice", (
       const operations = yield* makeOperations(baseWorkspaces(), bot);
       yield* operations.deliverWorkspaceConfig(
         responseReference,
-        workspaceState,
+        { ...workspaceState, workspaceId: "123456789012345682" },
         Schema.decodeUnknownSync(DeliveryKey)("workspace-response"),
         "policy",
-        { recoveryRequired: false },
+        { recoveryRequired: false, inspectChannel: "monitor" },
       );
       yield* operations.deliverConversationConfig(
         responseReference,
@@ -850,6 +850,20 @@ describe("workspace and conversation configuration Workflow Definition slice", (
       );
       expect(messages).toEqual([
         {
+          components: [
+            {
+              type: "actionRow",
+              components: [
+                {
+                  type: "button",
+                  style: "danger",
+                  label: "Clear monitor channel",
+                  actionId: "server:clear:monitor:123456789012345682",
+                  disabled: false,
+                },
+              ],
+            },
+          ],
           embeds: [
             {
               title: "Config for Test \\*Workspace\\*",
@@ -874,16 +888,57 @@ describe("workspace and conversation configuration Workflow Definition slice", (
         },
       ]);
 
-      const declared = { _tag: "ResourceNotFound", resource: "conversation-config" } as const;
-      expect(
-        materializeConfigurationWorkflowFailure(
-          ConfigurationSheetWorkflows[0]!,
-          Cause.fail(declared),
-        ),
-      ).toEqual({ _tag: "Declared", error: declared });
-      expect(
-        materializeConfigurationWorkflowFailure(ConfigurationSheetWorkflows[0]!, Cause.die("boom")),
-      ).toEqual({ _tag: "System", code: "UnexpectedFailure", retryable: false });
+      yield* operations.deliverWorkspaceConfig(
+        responseReference,
+        { ...workspaceState, workspaceId: "123456789012345682", announcementConversationId: null },
+        Schema.decodeUnknownSync(DeliveryKey)("empty-announcement"),
+        "policy",
+        { recoveryRequired: false, inspectChannel: "announcement" },
+      );
+      expect(messages[2]).toMatchObject({
+        components: [
+          {
+            components: [
+              {
+                label: "Clear announcement channel",
+                actionId: "server:clear:announcement:123456789012345682",
+                disabled: true,
+              },
+            ],
+          },
+        ],
+      });
+
+      yield* operations.deliverWorkspaceConfig(
+        responseReference,
+        { ...workspaceState, workspaceId: "123456789012345682", monitorConversationId: null },
+        Schema.decodeUnknownSync(DeliveryKey)("cleared-monitor"),
+        "policy",
+        { recoveryRequired: true },
+      );
+      expect(messages[3]).toMatchObject({
+        embeds: [
+          {
+            description: expect.stringContaining(
+              "Monitor channel: None\nAnnouncement channel: #announcement-1",
+            ),
+          },
+        ],
+      });
+      expect(messages[3]).not.toHaveProperty("components");
     }),
   );
+
+  it("materializes only typed configuration failures", () => {
+    const declared = { _tag: "ResourceNotFound", resource: "conversation-config" } as const;
+    expect(
+      materializeConfigurationWorkflowFailure(
+        ConfigurationSheetWorkflows[0]!,
+        Cause.fail(declared),
+      ),
+    ).toEqual({ _tag: "Declared", error: declared });
+    expect(
+      materializeConfigurationWorkflowFailure(ConfigurationSheetWorkflows[0]!, Cause.die("boom")),
+    ).toEqual({ _tag: "System", code: "UnexpectedFailure", retryable: false });
+  });
 });

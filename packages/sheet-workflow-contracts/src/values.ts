@@ -1,5 +1,10 @@
 import { Schema } from "effect";
-import { DeliveryReceipt, MessageRef, ResponseReference } from "sheet-bot-api";
+import {
+  DeliveryReceipt,
+  MessageRef,
+  ResponseReference,
+  ServerChannelDestination,
+} from "sheet-bot-api";
 import {
   SheetConfigurationDiagnostic,
   SheetConfigurationRevision,
@@ -951,6 +956,7 @@ export const PreferencesDeliverySuccess = Schema.Struct({
 export type PreferencesDeliverySuccess = Schema.Schema.Type<typeof PreferencesDeliverySuccess>;
 
 export const WorkspacesDeliverConfigInput = Schema.Struct({
+  inspectChannel: Schema.optional(ServerChannelDestination),
   ...WorkspaceFields,
   ...ResponseFields,
 });
