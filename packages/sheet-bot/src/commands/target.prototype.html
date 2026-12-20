@@ -132,7 +132,9 @@
           reply: "Server changed. Choose a room in " + a + ".",
         };
       }
-      if (Object.hasOwn(rooms[s.server], a))
+      if (s.server && Object.hasOwn(rooms[s.server], a) && s.pane === "Lookup")
+        return act({ ...next, room: a, stale: false }, "Run");
+      if (s.server && Object.hasOwn(rooms[s.server], a))
         return { ...next, room: a, stale: false, reply: "Selected " + s.server + " › " + a + "." };
       if (a === "Denied")
         return {
@@ -165,8 +167,8 @@
       if (!r)
         return {
           ...next,
-          pane: "Choose",
-          reply: "Choose a room in " + s.server + " for Day 2. No screenshot taken.",
+          pane: "Lookup",
+          reply: "Choose a room in " + s.server + " to see its Day 2 screenshot immediately.",
         };
       return {
         ...next,
@@ -185,8 +187,8 @@
       [
         "Missing mapping",
         "South #staff",
-        "Get a screenshot from a staff channel. Try the private picker.",
-        ["Run", "Room B", "Run"],
+        "Get a screenshot from a staff channel. Choose a room to finish the lookup immediately.",
+        ["Run", "Room B"],
       ],
       [
         "Same name",
@@ -239,7 +241,7 @@
       const choices =
         s.pane === "Server"
           ? Object.keys(rooms)
-          : ["Room", "Choose"].includes(s.pane)
+          : ["Room", "Choose", "Lookup"].includes(s.pane)
             ? Object.keys(rooms[s.server])
             : [];
       document.querySelector("main").innerHTML =
@@ -267,11 +269,11 @@
           ? "<p><b>" +
             (s.pane === "Server"
               ? "Select server"
-              : s.pane === "Choose"
+              : ["Choose", "Lookup"].includes(s.pane)
                 ? "Choose a room · " + s.server
                 : "Room suggestions · " + s.server) +
             "</b></p>" +
-            (s.pane === "Choose"
+            (["Choose", "Lookup"].includes(s.pane)
               ? ""
               : '<input aria-label="Filter choices" placeholder="Type to filter…">') +
             '<div id="choices">' +
