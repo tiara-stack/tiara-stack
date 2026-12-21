@@ -151,6 +151,28 @@ export const selectLegacyScreenshotSchedule = (
   return undefined;
 };
 
+// Mirror capture's first matching row when a legacy sheet repeats a room and day.
+export const legacyScreenshotRooms = (rows: ReadonlyArray<ReadonlyArray<unknown>>, day: number) => {
+  const seen = new Set<string>();
+  const rooms: string[] = [];
+  for (const row of rows) {
+    const channel = cellText(row[legacyScheduleColumns.channel]);
+    if (
+      !channel ||
+      seen.has(channel) ||
+      parseLegacyNumber(cellText(row[legacyScheduleColumns.day])) !== day
+    )
+      continue;
+    seen.add(channel);
+    if (
+      Schema.is(SheetTitle)(cellText(row[legacyScheduleColumns.sheet])) &&
+      Schema.is(ScreenshotRange)(cellText(row[legacyScheduleColumns.screenshotRange]))
+    )
+      rooms.push(channel);
+  }
+  return rooms;
+};
+
 const gidForSheet = (
   tabs: ReadonlyArray<WebConfigurationSheetTab>,
   sheetTitle: string,

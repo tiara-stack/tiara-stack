@@ -1,3 +1,5 @@
+import { enqueueChannelFillers, makeFillersHandler } from "./fillers";
+import { lookupReads, makeRoomPicker, scheduleRooms } from "./scheduleRooms";
 import { expect, it } from "@effect/vitest";
 import { Discord, DiscordREST, Ix } from "dfx";
 import { InteractionResponse, provideInteractionToken } from "dfx-discord-utils/utils";
@@ -8,14 +10,30 @@ import {
   InteractionType,
   type APIMessageComponentInteraction,
 } from "discord-api-types/v10";
-import { ConfigProvider, Deferred, Effect, Exit, Fiber, Layer, Option, Schema } from "effect";
+import {
+  ConfigProvider,
+  Context,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Option,
+  Stream,
+  Schema,
+} from "effect";
 import { WorkspaceId } from "sheet-workflow-contracts/values";
 import { interaction } from "./commandFixture";
 import { ResponseReference } from "sheet-bot-api";
-import { ScreenshotsCaptureAndDeliver } from "sheet-workflow-contracts";
+import { SheetWorkflowHttpClient, SheetZeroClient } from "../services";
+import {
+  SchedulesDeliverChannelFillers,
+  SchedulesLoadRooms,
+  ScreenshotsCaptureAndDeliver,
+} from "sheet-workflow-contracts";
 import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http";
-import { enqueueScreenshot, makeScreenshotHandler, makeScreenshotPicker } from "./screenshot";
+import { enqueueScreenshot, makeScreenshotHandler } from "./screenshot";
 
 const workspaceId = Schema.decodeSync(WorkspaceId)("100000000000000001");
 const request = { workspaceId, day: 2 };
@@ -39,7 +57,9 @@ const fixture = Effect.gen(function* () {
     readFailed: false,
     allowed: true,
     rooms: [room],
+    scheduled: false,
     server: Option.none<string>(),
+    explicit: Option.none<string>(),
   };
   const handler = yield* makeScreenshotHandler({
     authorize: (server) =>
@@ -47,16 +67,20 @@ const fixture = Effect.gen(function* () {
         events.push(server);
         return state.allowed;
       }),
-    conversations: () =>
+    conversations: (server, { day }) =>
       Effect.gen(function* () {
         if (state.readFailed) return yield* Effect.fail(new Error("room lookup unavailable"));
         if (state.pauseRead) {
           yield* Deferred.succeed(readStarted, undefined);
           yield* Deferred.await(resumeRead);
         }
+        if (state.scheduled) {
+          expect(day).toBe(2);
+          return scheduleRooms(server, state.rooms, ["Room A"]);
+        }
         return state.rooms;
       }),
-    capture: (input) =>
+    deliver: (input) =>
       Effect.gen(function* () {
         captures.push(input);
         events.push(input);
@@ -86,7 +110,7 @@ const fixture = Effect.gen(function* () {
         )
       : handler.submit({
           optionValue: () => request.day,
-          optionValueOptional: (name) => (name === "server_id" ? state.server : Option.none()),
+          optionValueOptional: (name) => ({ server: state.server, room: state.explicit })[name],
         })
     ).pipe(
       Effect.provideService(Ix.Interaction, {
@@ -352,89 +376,144 @@ const pickerInteraction = (pick: ReturnType<typeof menu>) => {
   } satisfies APIMessageComponentInteraction;
 };
 
-it.effect("routes the registered picker to the follow-up’s private response reference", () =>
-  Effect.gen(function* () {
-    const issued: unknown[] = [];
-    const enqueued = yield* Deferred.make<unknown>();
-    const reference = Schema.decodeSync(ResponseReference)("picker-reference");
-    const handler = yield* makeScreenshotHandler({
-      authorize: () => Effect.succeed(true),
-      conversations: () => Effect.succeed([room]),
-      capture: (input) =>
-        Effect.flatMap(InteractionResponse, (response) =>
-          enqueueScreenshot(
-            response,
-            {
-              enqueueScreenshotsCaptureAndDeliver: (payload) =>
-                Deferred.succeed(enqueued, payload).pipe(
-                  Effect.as({
-                    invocationId: workflowInvocationIdFromString(
-                      "123e4567-e89b-42d3-a456-426614174000",
-                    ),
-                    contractIdentity: ScreenshotsCaptureAndDeliver.identity,
-                    wireVersion: ScreenshotsCaptureAndDeliver.wireVersion,
-                  }),
-                ),
-            },
-            {
-              issueResponseReference: (details) =>
-                Effect.sync(() => {
-                  issued.push(details);
-                  return reference;
-                }),
-            },
-            input,
-          ),
-        ),
-    });
-    const prompt = yield* Deferred.make<unknown>();
-    yield* handler.submit({ optionValue: () => 2, optionValueOptional: () => Option.none() }).pipe(
-      provideInteractionToken,
-      Effect.provideService(Ix.Interaction, {
-        ...interaction("300", "400", "screenshot"),
-        guild_id: workspaceId,
+class LookupTranscript extends Context.Service<
+  LookupTranscript,
+  { events: unknown[]; discovery: "rooms" | "wrongServer" | "missing" | "empty"; issued: unknown[] }
+>()("test/LookupTranscript") {}
+const transcriptLayer = Layer.sync(LookupTranscript, () => ({
+  events: [],
+  discovery: "rooms" as const,
+  issued: [],
+}));
+const recordReplies = (events: unknown[]) =>
+  Layer.mock(InteractionResponse, {
+    deferReply: (flags) =>
+      Effect.sync(() => {
+        events.push(flags);
+        return true;
       }),
-      Effect.provide(
-        Layer.mock(InteractionResponse, {
-          deferReply: () => Effect.succeed(true),
-          editReply: ({ payload }) => Deferred.succeed(prompt, payload),
-        }),
-      ),
-    );
-    const click = pickerInteraction(menu(yield* Deferred.await(prompt)));
-    const picker = yield* makeScreenshotPicker(handler);
-    expect(picker.predicate(click.data.custom_id)).toBe(true);
-    const initial = yield* picker.handle.pipe(
-      Effect.provideService(Ix.Interaction, click),
-      Effect.provideService(Ix.MessageComponentData, click.data),
-    );
-    expect(initial).toMatchObject({ type: 5, data: privateReply });
-    expect(yield* Deferred.await(enqueued)).toEqual({
-      ...request,
-      conversationName: "Room A",
-      responseReference: reference,
-    });
-    expect(issued).toEqual([
-      expect.objectContaining({
-        interactionToken: click.token,
-        workspaceId,
-        permittedOperations: ["respond"],
+    editReply: ({ payload }) =>
+      Effect.sync(() => {
+        events.push(payload);
       }),
-    ]);
-  }).pipe(
-    Effect.provide(
-      ConfigProvider.layer(ConfigProvider.fromUnknown({ SHEET_BOT_CLIENT_ID: "discord-main" })),
-    ),
-    Effect.provide(
-      Layer.mock(DiscordREST, {
-        httpClient: HttpClient.make(() => Effect.die("Unexpected Discord request")),
-        withFormData: () => () => Effect.die("Unexpected form"),
-        withFiles: () => () => Effect.die("Unexpected files"),
-      }),
-    ),
-  ),
-);
+  });
 
+for (const command of ["screenshot", "fillers"] as const) {
+  it.effect(
+    `routes the registered ${command} picker only to the authorized follow-up’s private response`,
+    () =>
+      Effect.gen(function* () {
+        const { events, issued } = yield* LookupTranscript;
+        const enqueued = yield* Deferred.make<unknown>();
+        const reference = Schema.decodeSync(ResponseReference)("picker-reference");
+        const store: Parameters<typeof enqueueScreenshot>[2] = {
+          issueResponseReference: (details) =>
+            Effect.sync(() => {
+              issued.push(details);
+              return reference;
+            }),
+        };
+        const invocationId = workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174000");
+        const reads = {
+          authorize: () => Effect.succeed(true),
+          conversations: () => Effect.succeed(scheduleRooms(workspaceId, [], ["Room A"])),
+        };
+        const recordEnqueue =
+          <Identity extends string, Version extends string>(contract: {
+            readonly identity: Identity;
+            readonly wireVersion: Version;
+          }) =>
+          (payload: unknown) =>
+            Deferred.succeed(enqueued, payload).pipe(
+              Effect.as({
+                invocationId,
+                contractIdentity: contract.identity,
+                wireVersion: contract.wireVersion,
+              }),
+            );
+        const workflow = {
+          enqueueScreenshotsCaptureAndDeliver: recordEnqueue(ScreenshotsCaptureAndDeliver),
+          enqueueSchedulesDeliverChannelFillers: recordEnqueue(SchedulesDeliverChannelFillers),
+        };
+        const handler = yield* {
+          screenshot: () =>
+            makeScreenshotHandler({
+              ...reads,
+              deliver: (input) =>
+                Effect.flatMap(InteractionResponse, (response) =>
+                  enqueueScreenshot(response, workflow, store, input),
+                ),
+            }),
+          fillers: () =>
+            makeFillersHandler({
+              ...reads,
+              deliver: (input) =>
+                Effect.flatMap(InteractionResponse, (response) =>
+                  enqueueChannelFillers(response, workflow, store, input),
+                ),
+            }),
+        }[command]();
+        const args = { day: 2, start_hour: 4, end_hour: 8 };
+        yield* handler
+          .submit({
+            optionValue: (key: keyof typeof args) => args[key],
+            optionValueOptional: () => Option.none(),
+          })
+          .pipe(
+            provideInteractionToken,
+            Effect.provideService(Ix.Interaction, {
+              ...interaction("300", "400", command),
+              guild_id: workspaceId,
+            }),
+            Effect.provide(recordReplies(events)),
+          );
+        expect(events[0]).toEqual(privateReply);
+        const click = pickerInteraction(menu(events.at(-1)));
+        const picker = yield* makeRoomPicker(handler);
+        expect(picker.predicate(click.data.custom_id)).toBe(true);
+        yield* handler.select.pipe(
+          provideInteractionToken,
+          Effect.provideService(Ix.Interaction, interaction("300", "401", command)),
+          Effect.provideService(Ix.MessageComponentData, click.data),
+          Effect.provide(recordReplies(events)),
+        );
+        expect(events.slice(-2)).toEqual([privateReply, deniedReply]);
+        expect(issued).toEqual([]);
+        expect(yield* Deferred.isDone(enqueued)).toBe(false);
+        const initial = yield* picker.handle.pipe(
+          Effect.provideService(Ix.Interaction, click),
+          Effect.provideService(Ix.MessageComponentData, click.data),
+        );
+        expect(initial).toMatchObject({ type: 5, data: privateReply });
+        expect(yield* Deferred.await(enqueued)).toEqual({
+          ...{ screenshot: request, fillers: { workspaceId, startHour: 4, finishHour: 8 } }[
+            command
+          ],
+          conversationName: "Room A",
+          responseReference: reference,
+        });
+        expect(issued).toEqual([
+          expect.objectContaining({
+            interactionToken: click.token,
+            workspaceId,
+            permittedOperations: ["respond"],
+          }),
+        ]);
+      }).pipe(
+        Effect.provide(transcriptLayer),
+        Effect.provide(
+          ConfigProvider.layer(ConfigProvider.fromUnknown({ SHEET_BOT_CLIENT_ID: "discord-main" })),
+        ),
+        Effect.provide(
+          Layer.mock(DiscordREST, {
+            httpClient: HttpClient.make(() => Effect.die("Unexpected Discord request")),
+            withFormData: () => () => Effect.die("Unexpected form"),
+            withFiles: () => () => Effect.die("Unexpected files"),
+          }),
+        ),
+      ),
+  );
+}
 it.effect(
   "completes a duplicate-name choice only while its selected channel still maps to that name",
   () =>
@@ -578,4 +657,207 @@ it.effect("allows backward navigation to retry after a Discord rate limit", () =
     yield* run("300", choose(events.at(-1), "Room 1"));
     expect(captures).toEqual([{ ...request, conversationName: "Room 1" }]);
   }),
+);
+
+it.effect("offers an unmapped scheduled room and accepts its explicit name privately", () =>
+  Effect.gen(function* () {
+    const { events, state, run, captures } = yield* fixture;
+    state.rooms = [];
+    state.scheduled = true;
+    yield* run("300");
+    expect(page(events.at(-1)).options.map((o) => o.label)).toEqual(["Room A"]);
+    const pick = menu(events.at(-1));
+    yield* run("300", pick);
+    state.explicit = Option.some("Room A");
+    yield* run("300");
+    expect(events.slice(-3)).toEqual([
+      privateReply,
+      workspaceId,
+      { ...request, conversationName: "Room A" },
+    ]);
+    expect(captures).toHaveLength(2);
+  }),
+);
+
+it.effect("keeps a remote filler selection private and enqueues its inclusive hours once", () =>
+  Effect.gen(function* () {
+    const { events } = yield* LookupTranscript;
+    const handler = yield* makeFillersHandler({
+      authorize: (server) => Effect.succeed(server === workspaceId),
+      conversations: (server, params) => {
+        expect(params.startHour).toBe(4);
+        expect(params.finishHour).toBe(8);
+        return Effect.succeed(scheduleRooms(server, [], ["Room A", "Room B"]));
+      },
+      deliver: (input) => Effect.sync(() => events.push(input)),
+    });
+    const submit = (start: number, explicit?: string) =>
+      handler.submit({
+        optionValue: (key) => ({ start_hour: start, end_hour: 8 })[key],
+        optionValueOptional: (key) =>
+          ({ server: Option.some(workspaceId), room: Option.fromNullishOr(explicit) })[key],
+      });
+    yield* Effect.gen(function* () {
+      yield* submit(9);
+      expect(events).toEqual([privateReply, deniedReply]);
+      yield* submit(4);
+      expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("4–8") });
+      expect(page(events.at(-1)).options.map((o) => o.label)).toEqual(["Room A", "Room B"]);
+      const pick = menu(events.at(-1));
+      const select = handler.select.pipe(
+        Effect.provideService(Ix.MessageComponentData, {
+          custom_id: pick.custom_id,
+          component_type: ComponentType.StringSelect,
+          values: [pick.value],
+        }),
+      );
+      yield* select;
+      yield* select;
+      const input = { workspaceId, conversationName: "Room A", startHour: 4, finishHour: 8 };
+      expect(events.slice(4)).toEqual([privateReply, input, privateReply, deniedReply]);
+      yield* submit(4, "Room A");
+      expect(events.slice(-2)).toEqual([privateReply, input]);
+    }).pipe(
+      Effect.provideService(Ix.Interaction, interaction("300", "400", "fillers")),
+      Effect.provide(recordReplies(events)),
+    );
+  }).pipe(Effect.provide(transcriptLayer)),
+);
+
+it.effect(
+  "keeps discovery owner-bound and distinguishes unavailable, unconfigured and empty schedules privately",
+  () =>
+    Effect.gen(function* () {
+      const ref = {
+        invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174000"),
+        contractIdentity: SchedulesLoadRooms.identity,
+        wireVersion: SchedulesLoadRooms.wireVersion,
+      };
+      const transcript = yield* LookupTranscript;
+      const { events } = transcript;
+      const unused = {
+        enqueue: () => Effect.die("Unexpected enqueue"),
+        get: () => Stream.never,
+        list: () => Stream.never,
+      };
+      const reads = yield* lookupReads.pipe(
+        Effect.provide(
+          Layer.merge(
+            Layer.mock(SheetWorkflowHttpClient, {
+              checkinMessagesLoad: unused,
+              checkinMessagesSave: unused,
+              authorizationLoadWorkspaceCapabilities: unused,
+              enqueueSchedulesLoadRooms: (input) =>
+                Effect.sync(() => {
+                  events.push(input);
+                  return ref;
+                }),
+            }),
+            Layer.mock(SheetZeroClient, {
+              observeSchedulesLoadRooms: (owner, reference) => {
+                expect(reference).toEqual(ref);
+                expect(owner).toBe("400");
+                const now = new Date(0);
+                if (transcript.discovery === "missing")
+                  return Stream.succeed(
+                    Option.some({
+                      reference: ref,
+                      submittedAt: now,
+                      updatedAt: now,
+                      result: {
+                        _tag: "Failure" as const,
+                        completedAt: now,
+                        failure: {
+                          _tag: "Declared" as const,
+                          error: {
+                            _tag: "ConfigurationMissing" as const,
+                            configuration: "workspace.sheetConfiguration",
+                          },
+                        },
+                      },
+                    }),
+                  );
+                const value = Schema.decodeUnknownSync(SchedulesLoadRooms.success)(
+                  {
+                    rooms: { workspaceId, rooms: ["Room A"] },
+                    wrongServer: { workspaceId: "100000000000000002", rooms: ["Private room"] },
+                    empty: { workspaceId, rooms: [] },
+                  }[transcript.discovery],
+                );
+                return Stream.succeed(
+                  Option.some({
+                    reference: ref,
+                    result: { _tag: "Success" as const, value, completedAt: now },
+                    submittedAt: now,
+                    updatedAt: now,
+                  }),
+                );
+              },
+              getWorkspaceConversations: () => Effect.succeed([]),
+            }),
+          ),
+        ),
+      );
+      const deps = {
+        authorize: () => Effect.succeed(true),
+        conversations: reads.conversations,
+        deliver: () => Effect.die("Unexpected delivery"),
+      };
+      const screenshot = yield* makeScreenshotHandler(deps);
+      const fillers = yield* makeFillersHandler(deps);
+      const optionValueOptional = (name: "server" | "room") =>
+        ({ server: Option.some(workspaceId), room: Option.none<string>() })[name];
+      yield* Effect.gen(function* () {
+        yield* screenshot.submit({ optionValue: () => 2, optionValueOptional });
+        expect(events.slice(0, 2)).toEqual([privateReply, { workspaceId, query: { day: 2 } }]);
+        expect(page(events.at(-1)).options.map((o) => o.label)).toEqual(["Room A"]);
+        yield* fillers.submit({
+          optionValue: (key) => ({ start_hour: 4, end_hour: 8 })[key],
+          optionValueOptional,
+        });
+        expect(events.slice(3, 5)).toEqual([
+          privateReply,
+          { workspaceId, query: { startHour: 4, finishHour: 8 } },
+        ]);
+        const pick = menu(events.at(-1));
+        transcript.discovery = "wrongServer";
+        yield* fillers.select.pipe(
+          Effect.provideService(Ix.MessageComponentData, {
+            custom_id: pick.custom_id,
+            component_type: ComponentType.StringSelect,
+            values: [pick.value],
+          }),
+        );
+        expect(events.slice(6)).toEqual([
+          privateReply,
+          { workspaceId, query: { startHour: 4, finishHour: 8 } },
+          deniedReply,
+        ]);
+
+        for (const submit of [
+          screenshot.submit({ optionValue: () => 2, optionValueOptional }),
+          fillers.submit({
+            optionValue: (key) => ({ start_hour: 4, end_hour: 8 })[key],
+            optionValueOptional,
+          }),
+        ]) {
+          transcript.discovery = "missing";
+          yield* submit;
+          expect(events.at(-3)).toEqual(privateReply);
+          expect(events.at(-1)).toEqual({
+            content:
+              "No active schedule is configured for this server. Ask a manager to configure the sheet.",
+          });
+          transcript.discovery = "empty";
+          yield* submit;
+          expect(events.at(-3)).toEqual(privateReply);
+          expect(events.at(-1)).toMatchObject({
+            content: expect.stringContaining("No scheduled rooms are available"),
+          });
+        }
+      }).pipe(
+        Effect.provideService(Ix.Interaction, interaction("300", "400")),
+        Effect.provide(recordReplies(events)),
+      );
+    }).pipe(Effect.provide(transcriptLayer)),
 );

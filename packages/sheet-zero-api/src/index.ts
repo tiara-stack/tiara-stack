@@ -1,5 +1,6 @@
 export { api } from "./api";
 export {
+  makeSchedulesLoadRoomsZeroObserver,
   makeAuthorizationLoadWorkspaceCapabilitiesZeroObserver,
   makeCheckinMessagesLoadZeroObserver,
   makeCheckinMessagesSaveZeroObserver,
@@ -7,6 +8,7 @@ export {
   makeWorkflowZeroObserver,
   workflowObservationUnavailable,
   workflowObservationUnauthorized,
+  type SchedulesLoadRoomsZeroObserver,
   type AuthorizationLoadWorkspaceCapabilitiesZeroObserver,
   type CheckinMessagesLoadZeroObserver,
   type CheckinMessagesSaveZeroObserver,

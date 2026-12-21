@@ -27,12 +27,14 @@ import {
   type ServicePrincipalGatewayIdentity,
 } from "sheet-auth/identity/server";
 import {
+  makeSchedulesLoadRoomsZeroObserver,
   makeAuthorizationLoadWorkspaceCapabilitiesZeroObserver,
   makeCheckinMessagesLoadZeroObserver,
   makeCheckinMessagesSaveZeroObserver,
   makeSheetClient,
   mutators,
   schema,
+  type SchedulesLoadRoomsZeroObserver,
   type AuthorizationLoadWorkspaceCapabilitiesZeroObserver,
   type CheckinMessagesLoadZeroObserver,
   type CheckinMessagesSaveZeroObserver,
@@ -143,6 +145,8 @@ type CheckinMessagesLoadReference = Parameters<CheckinMessagesLoadZeroObserver["
 type CheckinMessagesLoadObservation = ReturnType<CheckinMessagesLoadZeroObserver["get"]>;
 type CheckinMessagesSaveReference = Parameters<CheckinMessagesSaveZeroObserver["get"]>[0];
 type CheckinMessagesSaveObservation = ReturnType<CheckinMessagesSaveZeroObserver["get"]>;
+type SchedulesLoadRoomsReference = Parameters<SchedulesLoadRoomsZeroObserver["get"]>[0];
+type SchedulesLoadRoomsObservation = ReturnType<SchedulesLoadRoomsZeroObserver["get"]>;
 type AuthorizationLoadWorkspaceCapabilitiesReference = Parameters<
   AuthorizationLoadWorkspaceCapabilitiesZeroObserver["get"]
 >[0];
@@ -445,6 +449,7 @@ const makeServiceObservationAuth = (options: {
 interface ObservationConnection {
   readonly checkinMessagesLoadObserver: CheckinMessagesLoadZeroObserver;
   readonly checkinMessagesSaveObserver: CheckinMessagesSaveZeroObserver;
+  readonly schedulesLoadRoomsObserver: SchedulesLoadRoomsZeroObserver;
   readonly authorizationLoadWorkspaceCapabilitiesObserver: AuthorizationLoadWorkspaceCapabilitiesZeroObserver;
   readonly permanentAuthorizationFailure: Stream.Stream<never, unknown>;
 }
@@ -518,6 +523,7 @@ const makeObservationConnectionCache = (options: {
         const observers = yield* Effect.all({
           checkinMessagesLoadObserver: makeCheckinMessagesLoadZeroObserver(executor),
           checkinMessagesSaveObserver: makeCheckinMessagesSaveZeroObserver(executor),
+          schedulesLoadRoomsObserver: makeSchedulesLoadRoomsZeroObserver(executor),
           authorizationLoadWorkspaceCapabilitiesObserver:
             makeAuthorizationLoadWorkspaceCapabilitiesZeroObserver(executor),
         });
@@ -593,6 +599,16 @@ const observeCheckinMessagesSave = (
     connection.checkinMessagesSaveObserver.get(reference),
   );
 
+const observeSchedulesLoadRooms = (
+  observationConnections: ObservationConnectionCache,
+  server: string,
+  audience: string,
+  principalInput: SheetZeroObservationPrincipalInput,
+  reference: SchedulesLoadRoomsReference,
+): SchedulesLoadRoomsObservation =>
+  observeWorkflow(observationConnections, server, audience, principalInput, (connection) =>
+    connection.schedulesLoadRoomsObserver.get(reference),
+  );
 const observeAuthorizationLoadWorkspaceCapabilities = (
   observationConnections: ObservationConnectionCache,
   server: string,
@@ -708,6 +724,10 @@ interface SheetZeroClientShape {
     principal: SheetZeroObservationPrincipalInput,
     reference: CheckinMessagesSaveReference,
   ) => CheckinMessagesSaveObservation;
+  readonly observeSchedulesLoadRooms: (
+    principal: SheetZeroObservationPrincipalInput,
+    reference: SchedulesLoadRoomsReference,
+  ) => SchedulesLoadRoomsObservation;
   readonly observeAuthorizationLoadWorkspaceCapabilities: (
     principal: SheetZeroObservationPrincipalInput,
     reference: AuthorizationLoadWorkspaceCapabilitiesReference,
@@ -767,6 +787,14 @@ export class SheetZeroClient extends Context.Service<SheetZeroClient, SheetZeroC
           ),
         observeCheckinMessagesSave: (principal, reference) =>
           observeCheckinMessagesSave(
+            observationConnections,
+            observationConfig.server,
+            observationConfig.audience,
+            principal,
+            reference,
+          ),
+        observeSchedulesLoadRooms: (principal, reference) =>
+          observeSchedulesLoadRooms(
             observationConnections,
             observationConfig.server,
             observationConfig.audience,

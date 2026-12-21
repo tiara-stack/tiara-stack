@@ -554,6 +554,7 @@ const makeProtectedEnqueue = <Enqueue extends RawWorkflowEnqueue>(
 };
 
 export interface SheetWorkflowHttpClientShape {
+  readonly enqueueSchedulesLoadRooms: SheetWorkflowHttpClients["schedules"]["loadRooms"]["enqueue"];
   readonly authorizationLoadWorkspaceCapabilities: AuthorizationLoadWorkspaceCapabilitiesWorkflow;
   readonly enqueueServicesDeliverStatus: ProtectedWorkflowEnqueue<ServicesDeliverStatusEnqueue>;
   readonly enqueueSchedulesDeliverUserSchedule: ProtectedWorkflowEnqueue<SchedulesDeliverUserScheduleEnqueue>;
@@ -600,6 +601,7 @@ export const makeSheetWorkflowHttpClientShape = (
   clients: SheetWorkflowHttpClients,
   serviceClients: SheetWorkflowHttpClients,
 ): SheetWorkflowHttpClientShape => ({
+  enqueueSchedulesLoadRooms: clients.schedules.loadRooms.enqueue,
   authorizationLoadWorkspaceCapabilities: clients.authorization.loadWorkspaceCapabilities,
   enqueueServicesDeliverStatus: makeProtectedEnqueue(clients.services.deliverStatus.enqueue),
   enqueueSchedulesDeliverUserSchedule: makeProtectedEnqueue(

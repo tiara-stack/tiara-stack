@@ -16,6 +16,7 @@ import {
 } from "effect-zero-workflow/contract/transport";
 import {
   AuthorizationLoadWorkspaceCapabilities,
+  SchedulesLoadRooms,
   CheckinMessagesLoad,
   CheckinMessagesSave,
 } from "sheet-workflow-contracts";
@@ -48,6 +49,7 @@ export type WorkflowZeroObserver<Contract extends SheetWorkflowZeroObservationCo
 
 export type CheckinMessagesLoadZeroObserver = WorkflowZeroObserver<typeof CheckinMessagesLoad>;
 export type CheckinMessagesSaveZeroObserver = WorkflowZeroObserver<typeof CheckinMessagesSave>;
+export type SchedulesLoadRoomsZeroObserver = WorkflowZeroObserver<typeof SchedulesLoadRooms>;
 export type AuthorizationLoadWorkspaceCapabilitiesZeroObserver = WorkflowZeroObserver<
   typeof AuthorizationLoadWorkspaceCapabilities
 >;
@@ -123,6 +125,11 @@ export const makeCheckinMessagesSaveZeroObserver = <Context>(
   zeroClient: ZeroClient.ZeroClientExecutor<Schema, Context>,
 ): Effect.Effect<CheckinMessagesSaveZeroObserver> =>
   makeWorkflowZeroObserver(CheckinMessagesSave, zeroClient);
+
+export const makeSchedulesLoadRoomsZeroObserver = <Context>(
+  zeroClient: ZeroClient.ZeroClientExecutor<Schema, Context>,
+): Effect.Effect<SchedulesLoadRoomsZeroObserver> =>
+  makeWorkflowZeroObserver(SchedulesLoadRooms, zeroClient);
 
 export const makeAuthorizationLoadWorkspaceCapabilitiesZeroObserver = <Context>(
   zeroClient: ZeroClient.ZeroClientExecutor<Schema, Context>,

@@ -4,6 +4,7 @@ import { ZeroApiEndpoint } from "typhoon-zero/zeroApi";
 import { InvocationId, workflowContractKey } from "effect-zero-workflow/contract";
 import {
   AuthorizationLoadWorkspaceCapabilities,
+  SchedulesLoadRooms,
   CheckinMessagesLoad,
   CheckinMessagesSave,
   SheetWorkflowContractCatalog,
@@ -47,6 +48,7 @@ describe("sheet Workflow Contract Zero clients", () => {
       workflowContractZeroGroupIdentifier(CheckinMessagesLoad),
       workflowContractZeroGroupIdentifier(CheckinMessagesSave),
       workflowContractZeroGroupIdentifier(AuthorizationLoadWorkspaceCapabilities),
+      workflowContractZeroGroupIdentifier(SchedulesLoadRooms),
     ];
 
     const clientQueries =

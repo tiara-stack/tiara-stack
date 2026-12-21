@@ -1144,6 +1144,23 @@ export type SchedulesDeliverUserScheduleSuccess = Schema.Schema.Type<
 >;
 
 const ScheduleHour = Schema.Int;
+export const ScheduleRoomQuery = Schema.Union([
+  Schema.Struct({ day: Schema.Number }),
+  Schema.Struct({ startHour: ScheduleHour, finishHour: ScheduleHour }).check(
+    Schema.makeFilter(({ startHour, finishHour }) =>
+      startHour <= finishHour ? undefined : "Invalid hour range",
+    ),
+  ),
+]);
+export const SchedulesLoadRoomsInput = Schema.Struct({
+  ...WorkspaceFields,
+  query: ScheduleRoomQuery,
+});
+export type SchedulesLoadRoomsInput = typeof SchedulesLoadRoomsInput.Type;
+export const SchedulesLoadRoomsSuccess = Schema.Struct({
+  ...WorkspaceFields,
+  rooms: Schema.Array(Schema.NonEmptyString),
+});
 
 export const SchedulesDeliverChannelFillersInput = Schema.Struct({
   ...WorkspaceFields,

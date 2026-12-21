@@ -30,6 +30,7 @@ const approvedIntentInventory = [
   "sheetConfiguration.discardDraft",
   "sheetConfiguration.scheduleTimeReferencePreview",
   "sheetConfiguration.scheduleTimeReferenceApply",
+  "schedules.loadRooms",
   "schedules.loadWorkspace",
   "checkinMessages.load",
   "checkinMessages.save",

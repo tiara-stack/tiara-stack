@@ -1,4 +1,4 @@
-import { Effect, Layer, Option, Predicate } from "effect";
+import { Effect, Layer, Option } from "effect";
 import { DeliveryKey, ResponseReference, type BotOutboundMessage } from "sheet-bot-api";
 import { TrustedSheetPersistence } from "sheet-zero-server/persistence";
 import { WorkspaceId } from "sheet-workflow-contracts";
@@ -115,48 +115,14 @@ export const scheduleWorkflowOperationsLayer = Layer.effect(
     const loadChannelFillers: ScheduleWorkflowOperations["Service"]["loadChannelFillers"] = (
       input,
     ) =>
-      Effect.gen(function* () {
-        const conversation = yield* persistence.workspaces
-          .getWorkspaceConversationByName({
-            workspaceId: input.workspaceId,
-            conversationName: input.conversationName,
-            running: true,
-          })
-          .pipe(
-            Effect.timeout("30 seconds"),
-            Effect.mapError((cause) =>
-              operationError("schedules.deliverChannelFillers.resolveConversation", cause),
-            ),
-            Effect.flatMap(
-              Option.match({
-                onNone: () =>
-                  Effect.fail(
-                    interactiveResourceNotFound("running conversation", input.conversationName),
-                  ),
-                onSome: Effect.succeed,
-              }),
-            ),
-          );
-        if (
-          conversation.workspaceId !== input.workspaceId ||
-          conversation.running !== true ||
-          Predicate.isNull(conversation.name) ||
-          conversation.name !== input.conversationName ||
-          Predicate.isNotNull(conversation.deletedAt)
-        ) {
-          return yield* Effect.fail(
-            interactiveResourceNotFound("running conversation", input.conversationName),
-          );
-        }
-        return yield* loadScheduleView(
-          persistence,
-          input.workspaceId,
-          "schedules.deliverChannelFillers",
-          "schedules.deliverChannelFillers.load",
-          "The schedule provider rejected the channel filler read",
-          (spreadsheetId, configuration) => provider.loadAll(spreadsheetId, configuration),
-        );
-      });
+      loadScheduleView(
+        persistence,
+        input.workspaceId,
+        "schedules.deliverChannelFillers",
+        "schedules.deliverChannelFillers.load",
+        "The schedule provider rejected the channel filler read",
+        (spreadsheetId, configuration) => provider.loadAll(spreadsheetId, configuration),
+      );
 
     const respond: ScheduleWorkflowOperations["Service"]["respond"] = (
       input,

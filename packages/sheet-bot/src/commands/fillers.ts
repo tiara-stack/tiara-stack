@@ -1,5 +1,9 @@
 import { MembersCache } from "dfx-discord-utils/discord/cache";
-import { CommandHelper, type CommandInteractionResponseContext } from "dfx-discord-utils/utils";
+import {
+  CommandHelper,
+  InteractionResponse,
+  type CommandInteractionResponseContext,
+} from "dfx-discord-utils/utils";
 import { Effect, Layer, Schema } from "effect";
 import {
   BotCapabilityStore,
@@ -11,16 +15,16 @@ import {
 import { prefixedUnstorageLayer } from "../discord/cache";
 import { discordConfigLayer } from "../discord/config";
 import {
-  deferEphemeralReply,
-  requireNumber,
-  requireString,
-  resolveWorkspaceId,
-  serverIdOption,
-} from "../utils/commandHelpers";
-import { channelNameOption, makeChannelNameAutocomplete } from "../utils/channelNameAutocomplete";
+  makeRoomAutocomplete,
+  makeRoomHandler,
+  makeRoomPicker,
+  lookupReads,
+  type LookupDeps,
+} from "./scheduleRooms";
+import { ApplicationIntegrationType, InteractionContextType } from "discord-api-types/v10";
 import {
+  registerGlobalCommandLayer,
   registerGlobalAutocompleteLayer,
-  registerSingleSubCommandLayer,
 } from "../utils/registerGlobalCommandLayer";
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 
@@ -62,54 +66,57 @@ const HourRange = Schema.Struct({
   ),
 );
 
-const makeListSubCommand = Effect.gen(function* () {
-  const workflowClient = yield* SheetWorkflowHttpClient;
-  const capabilityStore = yield* BotCapabilityStore;
-
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("list")
-        .setDescription("List unique fillers for a running channel and hour range")
-        .addStringOption((option) =>
-          channelNameOption("The name of the running channel")(option).setRequired(true),
-        )
-        .addIntegerOption((option) =>
-          option.setName("start_hour").setDescription("The first schedule hour").setRequired(true),
-        )
-        .addIntegerOption((option) =>
-          option.setName("finish_hour").setDescription("The last schedule hour").setRequired(true),
-        )
-        .addStringOption(serverIdOption("The server to get the fillers for")),
-    Effect.fn("fillers.list")(function* (command) {
-      const response = yield* deferEphemeralReply;
-      const workspaceId = yield* resolveWorkspaceId(command.optionValueOptional("server_id"));
-      const conversationName = yield* requireString(
-        command.optionValue("channel_name"),
-        "channel name",
-      );
-      const startHour = yield* requireNumber(command.optionValue("start_hour"), "start hour");
-      const finishHour = yield* requireNumber(command.optionValue("finish_hour"), "finish hour");
-      const hours = yield* Schema.decodeUnknownEffect(HourRange)({ startHour, finishHour });
-
-      yield* enqueueChannelFillers(response, workflowClient, capabilityStore, {
-        workspaceId,
-        conversationName,
-        startHour: hours.startHour,
-        finishHour: hours.finishHour,
-      });
+export const makeFillersHandler = <R, A>(deps: LookupDeps<typeof HourRange.Type, R, A>) =>
+  makeRoomHandler(deps, "fillers", (read: (key: "start_hour" | "end_hour") => number) =>
+    Schema.decodeUnknownEffect(HourRange)({
+      startHour: read("start_hour"),
+      finishHour: read("end_hour"),
     }),
   );
-});
-
-export const fillersCommandLayer = Layer.merge(
-  registerSingleSubCommandLayer({
-    commandName: "fillers",
-    commandDescription: "Filler commands",
-    subCommandName: "list",
-    makeSubCommand: makeListSubCommand,
+export const fillersCommandLayer = Layer.unwrap(
+  Effect.gen(function* () {
+    const workflow = yield* SheetWorkflowHttpClient;
+    const store = yield* BotCapabilityStore;
+    const handler = yield* makeFillersHandler({
+      ...(yield* lookupReads),
+      deliver: (input) =>
+        Effect.flatMap(InteractionResponse, (response) =>
+          enqueueChannelFillers(response, workflow, store, input),
+        ),
+    });
+    return Layer.mergeAll(
+      registerGlobalCommandLayer(
+        CommandHelper.makeCommand(
+          (builder) =>
+            builder
+              .setName("fillers")
+              .setDescription("List unique fillers for a scheduled room")
+              .setIntegrationTypes(
+                ApplicationIntegrationType.GuildInstall,
+                ApplicationIntegrationType.UserInstall,
+              )
+              .setContexts(
+                InteractionContextType.BotDM,
+                InteractionContextType.Guild,
+                InteractionContextType.PrivateChannel,
+              )
+              .addIntegerOption((o) =>
+                o.setName("start_hour").setDescription("First schedule hour").setRequired(true),
+              )
+              .addIntegerOption((o) =>
+                o.setName("end_hour").setDescription("Last schedule hour").setRequired(true),
+              )
+              .addStringOption((o) =>
+                o.setName("room").setAutocomplete(true).setDescription("Scheduled room"),
+              )
+              .addStringOption((o) => o.setName("server").setDescription("Target server ID")),
+          handler.submit,
+        ),
+      ),
+      registerGlobalAutocompleteLayer(makeRoomPicker(handler)),
+      registerGlobalAutocompleteLayer(makeRoomAutocomplete("fillers")),
+    );
   }),
-  registerGlobalAutocompleteLayer(makeChannelNameAutocomplete("fillers")),
 ).pipe(
   Layer.provide(
     Layer.mergeAll(

@@ -20,6 +20,7 @@ import {
   DiscordLoadWorkspaceChannels,
   DiscordLoadWorkspaceRoles,
   NotificationsLoadSupportedClients,
+  SchedulesLoadRooms,
   SchedulesLoadWorkspace,
   SheetsDescribe,
   SheetsReadSnapshot,
@@ -131,6 +132,9 @@ const AuthorizationLoadWorkspaceCapabilitiesDefinition = makeDefinition(
     dataSource.loadWorkspaceCapabilities(principal, input.workspaceId),
 );
 
+const SchedulesLoadRoomsDefinition = makeDefinition(SchedulesLoadRooms, (dataSource, { input }) =>
+  dataSource.loadRooms(input),
+);
 const SchedulesLoadWorkspaceDefinition = makeDefinition(
   SchedulesLoadWorkspace,
   (dataSource, { input }) => dataSource.loadWorkspaceSchedules(input.workspaceId),
@@ -156,6 +160,7 @@ export const ReadOnlySheetWorkflowDefinitions = Object.freeze([
   AuthorizationLoadWorkspaceCapabilitiesDefinition,
   SheetsDescribeDefinition,
   SheetsReadSnapshotDefinition,
+  SchedulesLoadRoomsDefinition,
   SchedulesLoadWorkspaceDefinition,
   NotificationsLoadSupportedClientsDefinition,
 ]);
@@ -182,7 +187,9 @@ export const readOnlySheetWorkflowLayers = Layer.mergeAll(
   SheetsDescribeDefinition.workflowLayer,
   SheetsReadSnapshotDefinition.action.toLayer(),
   SheetsReadSnapshotDefinition.workflowLayer,
+  SchedulesLoadRoomsDefinition.action.toLayer(),
   SchedulesLoadWorkspaceDefinition.action.toLayer(),
+  SchedulesLoadRoomsDefinition.workflowLayer,
   SchedulesLoadWorkspaceDefinition.workflowLayer,
   NotificationsLoadSupportedClientsDefinition.action.toLayer(),
   NotificationsLoadSupportedClientsDefinition.workflowLayer,

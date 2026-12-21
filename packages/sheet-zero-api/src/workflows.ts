@@ -19,6 +19,7 @@ import type {
 } from "effect-zero-workflow/contract/transport";
 import {
   AuthorizationLoadWorkspaceCapabilities,
+  SchedulesLoadRooms,
   CheckinMessagesLoad,
   CheckinMessagesSave,
   SheetWorkflowContractCatalog,
@@ -56,6 +57,7 @@ export const SheetWorkflowZeroObservationContracts = Object.freeze([
   CheckinMessagesLoad,
   CheckinMessagesSave,
   AuthorizationLoadWorkspaceCapabilities,
+  SchedulesLoadRooms,
 ] as const);
 export type SheetWorkflowZeroObservationContract =
   (typeof SheetWorkflowZeroObservationContracts)[number];

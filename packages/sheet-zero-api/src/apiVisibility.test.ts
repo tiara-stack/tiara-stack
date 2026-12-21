@@ -134,6 +134,7 @@ const expectedCatalog = {
   ],
   "workflow:checkinMessages%2Eload:v:1": ["query:public:get", "query:public:list"],
   "workflow:checkinMessages%2Esave:v:1": ["query:public:get", "query:public:list"],
+  "workflow:schedules%2EloadRooms:v:1": ["query:public:get", "query:public:list"],
   "workflow:authorization%2EloadWorkspaceCapabilities:v:1": [
     "query:public:get",
     "query:public:list",
@@ -174,8 +175,8 @@ const catalogNames = (
 describe("Sheet Zero API visibility", () => {
   it("preserves the exhaustive procedure catalog and visibility split", () => {
     expect(projectCatalog()).toEqual(expectedCatalog);
-    expect(catalog).toHaveLength(95);
-    expect(catalog.filter(({ visibility }) => visibility === "public")).toHaveLength(75);
+    expect(catalog).toHaveLength(97);
+    expect(catalog.filter(({ visibility }) => visibility === "public")).toHaveLength(77);
     expect(catalog.filter(({ visibility }) => visibility === "service")).toHaveLength(17);
     expect(catalog.filter(({ visibility }) => visibility === "internal")).toHaveLength(3);
   });
@@ -200,6 +201,8 @@ describe("Sheet Zero API visibility", () => {
       "workflow:checkinMessages%2Eload:v:1.list",
       "workflow:checkinMessages%2Esave:v:1.get",
       "workflow:checkinMessages%2Esave:v:1.list",
+      "workflow:schedules%2EloadRooms:v:1.get",
+      "workflow:schedules%2EloadRooms:v:1.list",
     ];
     expect(registryNames(clientWorkflowObservationQueries).sort()).toEqual(expected);
     expect(registryNames(workflowObservationServerQueries).sort()).toEqual(expected);
@@ -208,7 +211,7 @@ describe("Sheet Zero API visibility", () => {
       Object.values(SheetWorkflowZeroObservationApi.groups).flatMap((group) =>
         Object.values(group.endpoints).map(({ kind }) => kind),
       ),
-    ).toEqual(["query", "query", "query", "query", "query", "query"]);
+    ).toEqual(expected.map(() => "query"));
   });
 });
 

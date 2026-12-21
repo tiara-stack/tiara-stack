@@ -1,3 +1,6 @@
+import { SchedulesLoadRooms } from "sheet-workflow-contracts";
+import { fillerRooms } from "./scheduleRooms";
+import { legacyScreenshotRooms } from "../screenshots/sourceProvider";
 import {
   Cause,
   ConfigProvider,
@@ -253,9 +256,117 @@ const expectUnauthorized = <A, E>(
   }
 };
 
+const emptySheetFixture = () => {
+  const configuration = Schema.decodeUnknownSync(WebSheetConfiguration)({
+    schemaVersion: 1,
+    spreadsheetId: "candidate-sheet",
+    users: {
+      userIds: {
+        sheetId: 0,
+        startRow: 0,
+        endRow: "sheet-end",
+        startColumn: 0,
+        endColumn: 1,
+      },
+      userSheetNames: {
+        sheetId: 0,
+        startRow: 0,
+        endRow: "sheet-end",
+        startColumn: 1,
+        endColumn: 2,
+      },
+    },
+    teams: [],
+    event: { startTimeEpochMs: 0 },
+    schedules: [],
+    runners: [],
+  });
+  const persistedConfiguration = Schema.encodeSync(WebSheetConfiguration)(configuration);
+  const configurationRow = {
+    workspaceId: "workspace-1",
+    source: { kind: "owned", revisionId: null },
+    legacyBinding: null,
+    draftVersion: 1,
+    baseRevisionId: null,
+    baselineDigest: null,
+    draft: persistedConfiguration,
+    diagnostics: [],
+    activeRevisionId: null,
+    updatedBy: null,
+    createdAt: 0,
+    updatedAt: 0,
+    deletedAt: null,
+  };
+  return { configurationRow, persistedConfiguration };
+};
+
+it.effect("distinguishes missing room configuration from an active empty schedule", () =>
+  Effect.gen(function* () {
+    const workspaceId = Schema.decodeUnknownSync(WorkspaceId)("workspace-1");
+    const base = makeTrustedSheetPersistenceMock();
+    const { configurationRow, persistedConfiguration } = emptySheetFixture();
+    const config = base.sheetConfiguration;
+    if (!config) return yield* Effect.die("Missing configuration fixture");
+    const read = (revisionId: string | null) =>
+      Effect.gen(function* () {
+        const source = yield* ReadOnlyWorkflowDataSource;
+        return yield* source.loadRooms({ workspaceId, query: { day: 2 } });
+      }).pipe(
+        Effect.provide(readOnlyWorkflowDataSourceLayer),
+        Effect.provide(SheetSnapshotProvider.testLayer(makeSnapshotProvider([]))),
+        Effect.provide(
+          SheetBotCacheClient.testLayer({
+            get: () => makeAuthorizationBotClient(() => Effect.die("unused")),
+          }),
+        ),
+        Effect.provide(SheetDataProvider.testLayer(makeDataProvider())),
+        Effect.provide(
+          TrustedSheetPersistence.testLayer({
+            ...base,
+            sheetConfiguration: {
+              ...config,
+              getSheetConfiguration: () =>
+                Effect.succeed(
+                  Option.some({
+                    ...configurationRow,
+                    activeRevisionId: revisionId,
+                    source: { kind: "owned", revisionId },
+                  }),
+                ),
+              getSheetConfigurationRevisionById: ({ revisionId }) =>
+                Effect.succeed(
+                  Option.some({
+                    workspaceId,
+                    revisionId,
+                    spreadsheetId: "candidate-sheet",
+                    configuration: persistedConfiguration,
+                    createdBy: "tester",
+                    createdAt: 0,
+                    updatedAt: 0,
+                    deletedAt: null,
+                  }),
+                ),
+            },
+          }),
+        ),
+        Effect.provide(allowAuthorizationLayer),
+        Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({}))),
+      );
+    const exit = yield* Effect.exit(read(null));
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      expect(Cause.hasDies(exit.cause)).toBe(false);
+      expect(Option.getOrThrow(Cause.findErrorOption(exit.cause))).toEqual({
+        _tag: "ConfigurationMissing",
+        configuration: "workspace.sheetConfiguration",
+      });
+    }
+    expect(yield* read("active")).toEqual({ workspaceId, rooms: [] });
+  }),
+);
 describe("read-only Sheet Workflow Definition slice", () => {
-  it("registers exactly the eight pinned published definitions", () => {
-    expect(ReadOnlySheetWorkflowContracts).toHaveLength(8);
+  it("registers exactly the nine pinned published definitions", () => {
+    expect(ReadOnlySheetWorkflowContracts).toHaveLength(9);
     expect(
       ReadOnlySheetWorkflowDefinitions.map(({ contract, workflow }) => ({
         contract: workflowContractKey(contract),
@@ -267,7 +378,7 @@ describe("read-only Sheet Workflow Definition slice", () => {
         workflow: workflowContractKey(contract),
       })),
     );
-    expect(ReadOnlySheetWorkflows).toHaveLength(8);
+    expect(ReadOnlySheetWorkflows).toHaveLength(9);
     expect(
       ReadOnlySheetWorkflowRegistrations.every(
         ({ definitionVersion }) => definitionVersion === "1",
@@ -293,8 +404,8 @@ describe("read-only Sheet Workflow Definition slice", () => {
 
   it("mounts only selected generated enqueue/get/list procedures", () => {
     const groups = makeReadOnlySheetWorkflowZeroGroups(() => Promise.resolve());
-    expect(groups).toHaveLength(8);
-    expect(groups.flatMap(({ endpoints }) => Object.keys(endpoints))).toHaveLength(24);
+    expect(groups).toHaveLength(9);
+    expect(groups.flatMap(({ endpoints }) => Object.keys(endpoints))).toHaveLength(27);
     expect(groups.map(({ identifier }) => identifier)).toEqual(
       ReadOnlySheetWorkflowContracts.map(workflowContractZeroGroupIdentifier),
     );
@@ -430,46 +541,7 @@ describe("read-only Sheet Workflow Definition slice", () => {
   it.effect("uses a persisted draft spreadsheet for a pre-activation preview", () => {
     const calls: Array<string> = [];
     const policies: Array<string> = [];
-    const configuration = Schema.decodeUnknownSync(WebSheetConfiguration)({
-      schemaVersion: 1,
-      spreadsheetId: "candidate-sheet",
-      users: {
-        userIds: {
-          sheetId: 0,
-          startRow: 0,
-          endRow: "sheet-end",
-          startColumn: 0,
-          endColumn: 1,
-        },
-        userSheetNames: {
-          sheetId: 0,
-          startRow: 0,
-          endRow: "sheet-end",
-          startColumn: 1,
-          endColumn: 2,
-        },
-      },
-      teams: [],
-      event: { startTimeEpochMs: 0 },
-      schedules: [],
-      runners: [],
-    });
-    const persistedConfiguration = Schema.encodeSync(WebSheetConfiguration)(configuration);
-    const configurationRow = {
-      workspaceId: "workspace-1",
-      source: { kind: "owned", revisionId: null },
-      legacyBinding: null,
-      draftVersion: 1,
-      baseRevisionId: null,
-      baselineDigest: null,
-      draft: persistedConfiguration,
-      diagnostics: [],
-      activeRevisionId: null,
-      updatedBy: null,
-      createdAt: 0,
-      updatedAt: 0,
-      deletedAt: null,
-    };
+    const { configurationRow } = emptySheetFixture();
     const basePersistence = makeTrustedSheetPersistenceMock();
     const configurationPersistence: NonNullable<
       TrustedSheetPersistenceShape["sheetConfiguration"]
@@ -677,6 +749,13 @@ describe("read-only Sheet Workflow Definition slice", () => {
       );
       const ordinaryAuthorization = yield* authorizationWithBot(
         makeAuthorizationBotClient(() => Effect.succeed({ userId: accountId, roleIds: [] })),
+      );
+      const roomsInput = { workspaceId: "workspace-1", query: { day: 2 } };
+      yield* monitorAuthorization.authorize(SchedulesLoadRooms, principal, roomsInput);
+      expectUnauthorized(
+        yield* Effect.exit(
+          ordinaryAuthorization.authorize(SchedulesLoadRooms, principal, roomsInput),
+        ),
       );
       const loadInput = { workspaceId: "workspace-1", conversationName: "running" };
       const saveInput = {
@@ -1588,4 +1667,50 @@ describe("read-only Sheet Workflow Definition slice", () => {
       materializeReadOnlyWorkflowFailure(ReadOnlySheetWorkflows[0]!, Cause.die("provider")),
     ).toEqual({ _tag: "System", code: "UnexpectedFailure", retryable: false });
   });
+});
+
+it("offers legacy screenshot rooms only for the requested day with a usable first range", () => {
+  const row = (name: string, day: number, range: string) => [
+    name,
+    day,
+    "Tab",
+    ...Array<string>(7).fill(""),
+    range,
+  ];
+  expect(
+    legacyScreenshotRooms(
+      [
+        row("Room A", 2, "A2:B3"),
+        row("Room A", 2, "A2:B3"),
+        row("Other", 1, "A1"),
+        row("Missing", 2, ""),
+        row("Missing", 2, "A1"),
+        row("Invalid", 2, "#REF!"),
+      ],
+      2,
+    ),
+  ).toEqual(["Room A"]);
+});
+it("limits room discovery to inclusive non-break hours without disclosing assignment details", () => {
+  const row = (channel: string, hour: number | null, rest = false) => ({
+    channel,
+    hour,
+    break: rest,
+    fills: ["private"],
+  });
+  expect(
+    fillerRooms(
+      [
+        row("Early", 3),
+        row("First", 4),
+        row("First", 5),
+        row("Last", 8),
+        row("Late", 9),
+        row("Break", 6, true),
+        row("Blank", null),
+      ],
+      4,
+      8,
+    ),
+  ).toEqual(["First", "Last"]);
 });

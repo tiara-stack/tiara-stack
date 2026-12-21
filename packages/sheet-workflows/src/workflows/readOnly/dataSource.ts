@@ -3,6 +3,7 @@ import type { EffectivePrincipal } from "sheet-auth/identity";
 import type { BotCollectionCursor } from "sheet-bot-api";
 import { WebSheetConfiguration } from "sheet-domain";
 import {
+  ConfigurationMissing,
   SheetSnapshotDeclaredFailure,
   type DataAcquisitionDeclaredFailure,
   type DiscordLoadProfileSuccess,
@@ -20,6 +21,7 @@ import {
 } from "sheet-workflow-contracts";
 import { TrustedSheetPersistence } from "sheet-zero-server/persistence";
 import { config } from "@/config";
+import { loadScheduleRooms } from "./scheduleRooms";
 import { SheetDataProvider } from "@/services/sheetDataProvider";
 import { SheetBotCacheClient } from "@/services/sheetBotCacheClient";
 import { ReadOnlyWorkflowAuthorization } from "./authorization";
@@ -64,6 +66,9 @@ interface ReadOnlyWorkflowDataSourceShape {
     principal: EffectivePrincipal,
     workspaceId: WorkspaceId,
   ) => ReadResult<WorkspaceCapabilities>;
+  readonly loadRooms: (
+    input: Parameters<typeof loadScheduleRooms>[1],
+  ) => ReadResult<Effect.Success<ReturnType<typeof loadScheduleRooms>>>;
   readonly loadWorkspaceSchedules: (
     workspaceId: WorkspaceId,
   ) => ReadResult<SchedulesLoadWorkspaceSuccess>;
@@ -380,6 +385,19 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
       loadWorkspaceCapabilities,
       loadWorkspaceChannels,
       loadWorkspaceRoles,
+      loadRooms: (input) =>
+        loadScheduleRooms(persistence, input).pipe(
+          Effect.mapError((error) =>
+            Schema.is(ConfigurationMissing)(error)
+              ? error
+              : {
+                  _tag: "ExternalOperationRejected" as const,
+                  operation: "schedules.loadRooms",
+                  code: "ProviderRejected",
+                  message: "Could not load scheduled rooms",
+                },
+          ),
+        ),
       loadWorkspaceSchedules,
       describeSheets,
       readSheetSnapshot,

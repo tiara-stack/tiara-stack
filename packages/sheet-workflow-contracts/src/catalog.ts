@@ -196,6 +196,12 @@ export const SheetConfigurationScheduleTimeReferenceApply = interactive(
   policy(["user"], ["workspace.manage"], "workspace", { resourceField: "workspaceId" }),
 );
 
+export const SchedulesLoadRooms = dataAcquisition(
+  "schedules.loadRooms",
+  Values.SchedulesLoadRoomsInput,
+  Values.SchedulesLoadRoomsSuccess,
+  policy(["user"], ["workspace.monitor"], "workspace", { resourceField: "workspaceId" }),
+);
 export const SchedulesLoadWorkspace = dataAcquisition(
   "schedules.loadWorkspace",
   Values.WorkspaceInput,
@@ -548,6 +554,7 @@ export const SheetWorkflowContracts = Object.freeze({
     scheduleTimeReferenceApply: SheetConfigurationScheduleTimeReferenceApply,
   }),
   schedules: Object.freeze({
+    loadRooms: SchedulesLoadRooms,
     loadWorkspace: SchedulesLoadWorkspace,
     deliverUserSchedule: SchedulesDeliverUserSchedule,
     deliverChannelFillers: SchedulesDeliverChannelFillers,
@@ -621,6 +628,7 @@ export const SheetWorkflowContractCatalog = defineWorkflowContractCatalog(
   SheetConfigurationDiscardDraft,
   SheetConfigurationScheduleTimeReferencePreview,
   SheetConfigurationScheduleTimeReferenceApply,
+  SchedulesLoadRooms,
   SchedulesLoadWorkspace,
   CheckinMessagesLoad,
   CheckinMessagesSave,
