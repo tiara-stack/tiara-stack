@@ -500,7 +500,9 @@ describe("member cleanup serialized body", () => {
         discoverTargets: () => Effect.succeed({ memberIds: ["member-a", "member-b"] }),
         completedRemoval: ({ memberId }) =>
           Effect.succeed(
-            memberId === "member-a" ? Option.some(removalReceipt(memberId)) : Option.none(),
+            memberId === "member-a"
+              ? Option.some(Exit.succeed(removalReceipt(memberId)))
+              : Option.none(),
           ),
         removeRole: ({ memberId }) =>
           Effect.sync(() => {
@@ -527,6 +529,56 @@ describe("member cleanup serialized body", () => {
       ]);
     }),
   );
+
+  for (const hasSuccess of [true, false]) {
+    it.effect(
+      `preserves recorded legacy failures with ${hasSuccess ? "partial" : "no"} success and skips outstanding work`,
+      () =>
+        Effect.gen(function* () {
+          const replies: unknown[] = [];
+          const starts: string[] = [];
+          const failure = Exit.fail({
+            _tag: "DeliveryRejected" as const,
+            operation: "members.kick.remove-member-role",
+            message: "rejected",
+            recoveryRequired: false,
+          });
+          const run = makeMembersKickSerializedWorkflowBody({
+            loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
+            discoverTargets: () => Effect.succeed({ memberIds: ["pending", "failed", "other"] }),
+            completedRemoval: ({ memberId }) => {
+              if (memberId === "failed") return Effect.succeed(Option.some(failure));
+              if (hasSuccess && memberId === "other")
+                return Effect.succeed(Option.some(Exit.succeed(removalReceipt(memberId))));
+              return Effect.succeed(Option.none());
+            },
+            removeRole: ({ memberId }) =>
+              Effect.sync(() => {
+                starts.push(memberId);
+                return removalReceipt(memberId);
+              }),
+            respond: ({ message, recoveryRequired }) =>
+              Effect.sync(() => {
+                replies.push({ content: message.content, recoveryRequired });
+                return responseReceipt;
+              }),
+            removalConcurrency: 1,
+          });
+          const error = yield* Effect.flip(run(execution));
+          expect(starts).toEqual([]);
+          expect(error).toMatchObject({ _tag: "DeliveryRejected", recoveryRequired: hasSuccess });
+          expect(replies).toEqual([
+            {
+              recoveryRequired: hasSuccess,
+              content: expect.arrayContaining([
+                { type: "text", text: "; 1 role removal(s) failed" },
+                ...(hasSuccess ? [{ type: "userMention", userId: "other" }] : []),
+              ]),
+            },
+          ]);
+        }),
+    );
+  }
 
   it.effect("blocks an independently resumed legacy removal without approval", () =>
     Effect.gen(function* () {

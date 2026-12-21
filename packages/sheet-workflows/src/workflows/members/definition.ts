@@ -222,6 +222,8 @@ const respondIfUser = <RRespond>(
       }))
     : Effect.succeed({ attempted: false as const });
 
+type RemovalExit = Exit.Exit<typeof SetMemberRoleReceipt.Type, DeclaredFailure>;
+
 // Polling the original action ID reads the journal without starting a new removal.
 const completedRemoval = Effect.fnUntraced(function* (
   execution: typeof MemberKickRemovalExecution.Type,
@@ -229,7 +231,7 @@ const completedRemoval = Effect.fnUntraced(function* (
   const workflow = RemoveMemberRoleAction.workflow;
   const result = yield* workflow.poll(yield* workflow.executionId(execution));
   if (Option.isNone(result) || result.value._tag !== "Complete") return Option.none();
-  return Exit.isSuccess(result.value.exit) ? Option.some(result.value.exit.value) : Option.none();
+  return Option.some(result.value.exit);
 });
 
 export const makeMembersKickSerializedWorkflowBody = <
@@ -247,7 +249,7 @@ export const makeMembersKickSerializedWorkflowBody = <
   ) => Effect.Effect<typeof MemberKickTargets.Type, DeclaredFailure, RDiscover>;
   readonly completedRemoval: (
     execution: typeof MemberKickRemovalExecution.Type,
-  ) => Effect.Effect<Option.Option<typeof SetMemberRoleReceipt.Type>, never, RCompleted>;
+  ) => Effect.Effect<Option.Option<RemovalExit>, never, RCompleted>;
   readonly removeRole: (
     execution: typeof MemberKickRemovalExecution.Type,
   ) => Effect.Effect<typeof SetMemberRoleReceipt.Type, DeclaredFailure, RRemove>;
@@ -277,6 +279,7 @@ export const makeMembersKickSerializedWorkflowBody = <
     const targets = schedule.scheduleFound
       ? yield* actions.discoverTargets({ ...execution, schedule })
       : { memberIds: [] };
+    let recorded: ReadonlyArray<{ memberId: string; exit: RemovalExit }> | undefined;
     if (execution.principal.kind === "user") {
       const review = {
         room: context.conversationName,
@@ -287,48 +290,49 @@ export const makeMembersKickSerializedWorkflowBody = <
       };
       if (input.preview) return { ...publicResult(context, "empty", [], []), review };
       if (!Equal.equals(input.reviewed, review)) {
-        // Earlier wire-v1 invocations may have journaled successes before approval existed.
-        const completed =
+        // Older invocations may have finished only some actions. Never start missing ones.
+        recorded =
           input.reviewed === undefined
             ? Arr.getSomes(
                 yield* Effect.forEach(
                   targets.memberIds,
-                  (memberId) => actions.completedRemoval({ ...execution, memberId }),
+                  (memberId) =>
+                    actions
+                      .completedRemoval({ ...execution, memberId })
+                      .pipe(Effect.map(Option.map((exit) => ({ memberId, exit })))),
                   { concurrency: actions.removalConcurrency },
                 ),
               )
             : [];
-        const removed = completed.map((receipt) => receipt.target.userId);
-        const receipt = yield* actions.respond({
-          ...execution,
-          message:
-            removed.length > 0
-              ? makeMemberKickResultMessage(context, removed, 0)
-              : {
-                  content:
-                    "Cleanup details changed or approval is missing. No new removals started. Review /kick manual again.",
-                  allowedMentions: "none",
-                },
-          recoveryRequired: removed.length > 0,
-        });
-        return publicResult(context, removed.length > 0 ? "removed" : "empty", removed, [
-          ...completed,
-          receipt,
-        ]);
+        if (recorded.length === 0) {
+          const receipt = yield* actions.respond({
+            ...execution,
+            message: {
+              content:
+                "Cleanup details changed or approval is missing. No new removals started. Review /kick manual again.",
+              allowedMentions: "none",
+            },
+            recoveryRequired: false,
+          });
+          return publicResult(context, "empty", [], [receipt]);
+        }
       }
     }
-    const removalExits = yield* Effect.forEach(
-      targets.memberIds,
-      (memberId) => Effect.exit(actions.removeRole({ ...execution, memberId })),
-      { concurrency: actions.removalConcurrency },
-    );
-    const removedMemberIds = targets.memberIds.filter((_, index) =>
-      Exit.isSuccess(removalExits[index]!),
-    );
-    const failedCount = removalExits.length - removedMemberIds.length;
-    const removalReceipts = removalExits.flatMap((exit) =>
+    const removals =
+      recorded ??
+      (yield* Effect.forEach(
+        targets.memberIds,
+        (memberId) =>
+          Effect.exit(actions.removeRole({ ...execution, memberId })).pipe(
+            Effect.map((exit) => ({ memberId, exit })),
+          ),
+        { concurrency: actions.removalConcurrency },
+      ));
+    const removalReceipts = removals.flatMap(({ exit }) =>
       Exit.isSuccess(exit) ? [exit.value] : [],
     );
+    const removedMemberIds = removalReceipts.map((receipt) => receipt.target.userId);
+    const failedCount = removals.length - removalReceipts.length;
     const message = responseMessageFor(
       context,
       schedule.scheduleFound,
@@ -348,8 +352,8 @@ export const makeMembersKickSerializedWorkflowBody = <
           workspaceId: context.workspaceId,
           runningConversationId: context.runningConversationId,
           removedMemberIds,
-          dispositions: removalExits.map((exit, index) => ({
-            memberId: targets.memberIds[index],
+          dispositions: removals.map(({ exit, memberId }) => ({
+            memberId,
             status: Exit.isSuccess(exit) ? "confirmed" : "failed",
             ...(Exit.isFailure(exit) ? { failureTag: failureFrom(exit)?._tag ?? "Defect" } : {}),
           })),
