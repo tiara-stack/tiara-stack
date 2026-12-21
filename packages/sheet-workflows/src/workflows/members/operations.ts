@@ -1,4 +1,4 @@
-import { DateTime, Effect, Layer, Match, Option, Predicate, Schema } from "effect";
+import { Clock, DateTime, Effect, Equal, Layer, Match, Option, Predicate, Schema } from "effect";
 import {
   maximumBotCollectionPageSize,
   type BotCollectionCursor,
@@ -513,39 +513,110 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
         }
       });
 
+    const validateCurrentSchedule = Effect.fnUntraced(function* (
+      execution: Parameters<typeof loadSchedule>[0],
+      memberId: string,
+      hourOverride: number | undefined,
+      review: NonNullable<MembersKickInput["reviewed"]>,
+    ) {
+      const { context } = execution;
+      const current =
+        hourOverride === undefined
+          ? yield* resolve({ ...execution, acceptedAt: yield* Clock.currentTimeMillis })
+          : { status: "ready", hour: hourOverride };
+      if (
+        current.status !== "ready" ||
+        current.hour !== context.hour ||
+        review.hour !== current.hour
+      ) {
+        return yield* Effect.fail(
+          interactiveInvalidRequest(
+            "MemberKickHourChanged",
+            "The cleanup hour changed. Review /kick manual again.",
+          ),
+        );
+      }
+      const schedule = yield* loadSchedule(execution);
+      if (
+        !schedule.scheduleFound ||
+        schedule.scheduledMemberIds.includes(memberId) ||
+        !Equal.equals(schedule.scheduledMemberIds, review.scheduledMemberIds)
+      ) {
+        return yield* Effect.fail(
+          interactiveInvalidRequest(
+            "MemberKickScheduleChanged",
+            "The schedule changed. Review /kick manual again.",
+          ),
+        );
+      }
+    });
+
+    // Durable discovery and schedule actions can both have finished before recovery.
+    // Refresh at the delivery boundary without rerunning any completed removal.
+    const validateManualRemoval = Effect.fnUntraced(function* (
+      execution: Parameters<typeof loadSchedule>[0],
+      memberId: string,
+      roleId: string,
+    ) {
+      const { context } = execution;
+      const input = yield* decodeMemberKickInput(execution.input);
+      const review = input.reviewed;
+      if (!review?.memberIds.includes(memberId)) {
+        return yield* Effect.fail(
+          interactiveInvalidRequest(
+            "MemberKickApprovalMissing",
+            "Review /kick manual before removing this role.",
+          ),
+        );
+      }
+      yield* validateCurrentSchedule(execution, memberId, input.hour, review);
+      const member = yield* cache
+        .get()
+        .cache.getMember({
+          params: { ...client, workspaceId: context.workspaceId, userId: memberId },
+        })
+        .pipe(
+          Effect.timeout("30 seconds"),
+          Effect.mapError(
+            mapBotCacheFailure(
+              MembersKick.authorizationPolicy.policy,
+              "workspace member",
+              removeOperation,
+              operationError,
+            ),
+          ),
+        );
+      if (
+        review.room !== context.conversationName ||
+        review.roleId !== roleId ||
+        member.userId !== memberId ||
+        !member.roleIds.includes(roleId) ||
+        !(yield* roomStillMatches(context, removeOperation))
+      ) {
+        return yield* Effect.fail(
+          interactiveInvalidRequest(
+            "MemberKickAssignmentChanged",
+            "The running room or lockdown role changed. Review /kick manual again.",
+          ),
+        );
+      }
+    });
+
     const removeRole: typeof MemberKickWorkflowOperations.Service.removeRole = (
       execution,
       memberId,
       deliveryKey,
     ) =>
       Effect.gen(function* () {
-        yield* reauthorize(execution, removeOperation);
         const { context } = execution;
         if (Predicate.isNull(context.roleId)) {
           return yield* Effect.fail(
             operationError(removeOperation, "Resolved member cleanup role is missing"),
           );
         }
-        // An outstanding wire-v1 action can resume independently of its parent review gate.
-        if (execution.principal.kind === "user") {
-          const input = yield* decodeMemberKickInput(execution.input);
-          if (!input.reviewed?.memberIds.includes(memberId)) {
-            return yield* Effect.fail(
-              interactiveInvalidRequest(
-                "MemberKickApprovalMissing",
-                "Review /kick manual before removing this role.",
-              ),
-            );
-          }
-          if (!(yield* roomStillMatches(context, removeOperation))) {
-            return yield* Effect.fail(
-              interactiveInvalidRequest(
-                "MemberKickAssignmentChanged",
-                "The running room or lockdown role changed. Review /kick manual again.",
-              ),
-            );
-          }
-        }
+        if (execution.principal.kind === "user")
+          yield* validateManualRemoval(execution, memberId, context.roleId);
+        yield* reauthorize(execution, removeOperation);
         const receipt = yield* delivery
           .get()
           .delivery.setMemberRole({

@@ -73,6 +73,7 @@ const approved = (memberIds: string[], scheduledMemberIds: string[] = []) => ({
   ...execution,
   input: {
     ...input,
+    hour: 3,
     reviewed: { room: "alpha", hour: 3, roleId: "cleanup-role", memberIds, scheduledMemberIds },
   },
 });
@@ -109,6 +110,7 @@ const makeResolutionOperations = (
   },
   deliveries: unknown[] = [],
   roleHolders = ["member-a"],
+  schedule = { scheduleFound: true, scheduledMemberIds: Array<string>() },
 ) => {
   const basePersistence = makeTrustedSheetPersistenceMock();
   const persistence: TrustedSheetPersistenceShape = {
@@ -176,6 +178,11 @@ const makeResolutionOperations = (
         }),
     },
     cache: {
+      getMember: ({ params }: { params: { userId: string } }) =>
+        Effect.succeed({
+          userId: params.userId,
+          roleIds: roleHolders.includes(params.userId) ? ["cleanup-role"] : [],
+        }),
       listMembers: () =>
         Effect.succeed({
           items: roleHolders.map((userId) => ({ userId, roleIds: ["cleanup-role"] })),
@@ -187,7 +194,8 @@ const makeResolutionOperations = (
     Effect.provideService(TrustedSheetPersistence, persistence),
     Effect.provideService(MemberKickProvider, {
       loadEventStart: () => Effect.succeed(Date.UTC(2026, 0, 1, 8, 30)),
-      loadSchedule: () => Effect.die("unused"),
+      loadSchedule: () =>
+        Effect.sync(() => ({ ...schedule, scheduledMemberIds: [...schedule.scheduledMemberIds] })),
     }),
     Effect.provideService(SheetBotCacheClient, { get: () => bot }),
     Effect.provideService(SheetBotDeliveryClient, { get: () => bot }),
@@ -433,6 +441,59 @@ describe("member cleanup serialized body", () => {
   );
 
   it.effect(
+    "rejects a replayed removal when a previously discovered member becomes scheduled",
+    () =>
+      Effect.gen(function* () {
+        const deliveries: unknown[] = [];
+        const schedule = { scheduleFound: true, scheduledMemberIds: Array<string>() };
+        const operations = yield* makeResolutionOperations(
+          undefined,
+          deliveries,
+          ["member-a"],
+          schedule,
+        );
+        const request = approved(["member-a"]);
+        const cached = yield* operations.loadSchedule(request);
+        const discovered = yield* operations.discoverTargets(request, cached);
+        expect(discovered.memberIds).toEqual(["member-a"]);
+        schedule.scheduledMemberIds.push("member-a");
+        const replies: unknown[] = [];
+        const replay = makeMembersKickSerializedWorkflowBody({
+          loadSchedule: () => Effect.succeed(cached),
+          discoverTargets: () => Effect.succeed(discovered),
+          completedRemoval: () => Effect.succeed(Option.none()),
+          removeRole: (action) =>
+            preserveInteractiveDeclaredFailure(
+              operations.removeRole(
+                action,
+                action.memberId,
+                makeMemberKickRemovalDeliveryKey(invocationId, action.memberId),
+              ),
+            ),
+          respond: ({ message, recoveryRequired }) =>
+            Effect.sync(() => {
+              replies.push({ message, recoveryRequired });
+              return responseReceipt;
+            }),
+          removalConcurrency: 1,
+        });
+        const result = yield* Effect.exit(replay(request));
+        expect(deliveries).toEqual([]);
+        expect(Exit.isFailure(result)).toBe(true);
+        expect(replies).toMatchObject([
+          {
+            recoveryRequired: false,
+            message: {
+              content: expect.arrayContaining([
+                { type: "text", text: "; 1 role removal(s) failed" },
+              ]),
+            },
+          },
+        ]);
+      }),
+  );
+
+  it.effect(
     "rejects outstanding manual removals when replay reuses discovery from an old assignment",
     () =>
       Effect.gen(function* () {
@@ -596,6 +657,41 @@ describe("member cleanup serialized body", () => {
     }),
   );
 
+  it.effect(
+    "rejects a missing schedule, a different roster, a lost role and a changed implicit hour before delivery",
+    () =>
+      Effect.gen(function* () {
+        const schedule = { scheduleFound: false, scheduledMemberIds: Array<string>() };
+        const deliveries: unknown[] = [];
+        const holders = ["member-a"];
+        const operations = yield* makeResolutionOperations(
+          undefined,
+          deliveries,
+          holders,
+          schedule,
+        );
+        const request = approved([...holders]);
+        const remove = (input: typeof execution.input) =>
+          operations
+            .removeRole(
+              { ...request, input },
+              "member-a",
+              makeMemberKickRemovalDeliveryKey(invocationId, "member-a"),
+            )
+            .pipe(Effect.flip);
+        expect(yield* remove(request.input)).toMatchObject({ code: "MemberKickScheduleChanged" });
+        schedule.scheduleFound = true;
+        schedule.scheduledMemberIds.push("member-b");
+        expect(yield* remove(request.input)).toMatchObject({ code: "MemberKickScheduleChanged" });
+        schedule.scheduledMemberIds.pop();
+        expect(yield* remove({ ...request.input, hour: undefined })).toMatchObject({
+          code: "MemberKickHourChanged",
+        });
+        holders.pop();
+        expect(yield* remove(request.input)).toMatchObject({ code: "MemberKickAssignmentChanged" });
+        expect(deliveries).toEqual([]);
+      }),
+  );
   it.effect("delivers an unchanged manual removal with its original delivery key", () =>
     Effect.gen(function* () {
       const deliveries: unknown[] = [];

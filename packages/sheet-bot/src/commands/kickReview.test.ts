@@ -172,7 +172,15 @@ it.effect("privately reviews North from South, then submits once for the reviewe
         },
       },
     ]);
-    expect(events[2]).toEqual(ephemeral);
+    expect(events.slice(2, 4)).toEqual([
+      ephemeral,
+      { content: expect.stringContaining("unavailable") },
+    ]);
+    expect(events.slice(4)).toEqual([
+      ephemeral,
+      ephemeral,
+      { content: expect.stringContaining("unavailable") },
+    ]);
   }),
 );
 type Fixture = Effect.Success<typeof fixture>;
