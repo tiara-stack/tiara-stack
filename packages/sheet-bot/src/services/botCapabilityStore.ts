@@ -22,7 +22,9 @@ import {
   DeliveryKey,
   DeliveryReceipt,
   type SendMessageInput,
-  type SendMessageReceipt,
+  SendMessageReceipt,
+  type SetMemberRoleInput,
+  SetMemberRoleReceipt,
   ResponseReference,
   type ClientRef as ClientRefType,
   type DeliveryReceipt as DeliveryReceiptType,
@@ -363,6 +365,9 @@ export interface BotCapabilityStoreShape {
   readonly findSentMessage: (
     input: SendMessageInput,
   ) => Effect.Effect<SendMessageReceipt | null, BotDependencyUnavailable | BotRequestRejected>;
+  readonly findMemberRoleReceipt: (
+    input: SetMemberRoleInput,
+  ) => Effect.Effect<SetMemberRoleReceipt | null, BotDependencyUnavailable | BotRequestRejected>;
   readonly inspectDelivery: (
     deliveryKey: DeliveryKey,
   ) => Effect.Effect<DeliveryReconciliationInspection, BotDependencyUnavailable>;
@@ -1041,32 +1046,34 @@ export const makeBotCapabilityStore = Effect.gen(function* () {
     });
 
   // Read only. Unlike executeDelivery this cannot reserve a missing or retryable key.
-  const findSentMessage = Effect.fn("BotCapabilityStore.findSentMessage")(function* (
-    input: SendMessageInput,
-  ) {
-    const entry = yield* readDeliveryRecord(input.deliveryKey);
-    if (!entry) return null;
-    const { record } = entry;
-    const inputHash = yield* sha256(stableJson(input));
-    if (record.operation !== "sendMessage" || record.inputHash !== inputHash)
-      return yield* new BotRequestRejected({
-        message: "Delivery Key is bound to a different operation or input",
-      });
-    if (record.state === "retryable") return null;
-    if (record.state !== "completed") return yield* unavailable("Delivery outcome is unresolved");
-    if (
-      record.receipt.operation !== "sendMessage" ||
-      record.receipt.deliveryKey !== input.deliveryKey
-    )
-      return yield* unavailable("Stored message receipt does not match the delivery");
-    return record.receipt;
-  });
+  const findCompleted = <A extends DeliveryReceiptType>(
+    input: SendMessageInput | SetMemberRoleInput,
+    operation: A["operation"],
+    matches: (value: unknown) => value is A,
+  ) =>
+    Effect.gen(function* () {
+      const entry = yield* readDeliveryRecord(input.deliveryKey);
+      if (!entry) return null;
+      const { record } = entry;
+      const inputHash = yield* sha256(stableJson(input));
+      if (record.operation !== operation || record.inputHash !== inputHash)
+        return yield* new BotRequestRejected({
+          message: "Delivery Key is bound to a different operation or input",
+        });
+      if (record.state === "retryable") return null;
+      if (record.state !== "completed") return yield* unavailable("Delivery outcome is unresolved");
+      if (!matches(record.receipt) || record.receipt.deliveryKey !== input.deliveryKey)
+        return yield* unavailable("Stored receipt does not match the delivery");
+      return record.receipt;
+    });
 
   return {
     issueResponseReference,
     resolveResponseReference,
     executeDelivery,
-    findSentMessage,
+    findSentMessage: (input) => findCompleted(input, "sendMessage", Schema.is(SendMessageReceipt)),
+    findMemberRoleReceipt: (input) =>
+      findCompleted(input, "setMemberRole", Schema.is(SetMemberRoleReceipt)),
     inspectDelivery,
     reconcileDelivery,
     backfillDeliveryReservationIndex,

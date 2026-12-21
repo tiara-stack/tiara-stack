@@ -111,6 +111,7 @@ const makeResolutionOperations = (
   deliveries: unknown[] = [],
   roleHolders = ["member-a"],
   schedule = { scheduleFound: true, scheduledMemberIds: Array<string>() },
+  loseResponse = false,
 ) => {
   const basePersistence = makeTrustedSheetPersistenceMock();
   const persistence: TrustedSheetPersistenceShape = {
@@ -169,12 +170,17 @@ const makeResolutionOperations = (
 
   const bot =
     {} /* oxlint-disable typescript/no-unsafe-type-assertion -- inherited master site */ as SheetBotHttpClient /* oxlint-enable typescript/no-unsafe-type-assertion -- inherited master site */;
+  const receipts = new Map<string, SetMemberRoleReceipt>();
   Object.assign(bot, {
     delivery: {
+      findMemberRoleReceipt: ({ payload }: { payload: { deliveryKey: string } }) =>
+        Effect.sync(() => receipts.get(payload.deliveryKey) ?? null),
       setMemberRole: ({ payload }: { payload: { userId: string } }) =>
-        Effect.sync(() => {
+        Effect.suspend(() => {
           deliveries.push(payload);
-          return removalReceipt(payload.userId);
+          const receipt = removalReceipt(payload.userId);
+          receipts.set(receipt.deliveryKey, receipt);
+          return loseResponse ? Effect.fail(new Error("response lost")) : Effect.succeed(receipt);
         }),
     },
     cache: {
@@ -692,6 +698,32 @@ describe("member cleanup serialized body", () => {
         expect(deliveries).toEqual([]);
       }),
   );
+  it.effect(
+    "recovers the bot receipt after losing a removal result without repeating the mutation",
+    () =>
+      Effect.gen(function* () {
+        const deliveries: unknown[] = [];
+        const holders = ["member-a"];
+        const operations = yield* makeResolutionOperations(
+          undefined,
+          deliveries,
+          holders,
+          undefined,
+          true,
+        );
+        const request = approved([...holders]);
+        const key = makeMemberKickRemovalDeliveryKey(invocationId, "member-a");
+        expect(yield* operations.removeRole(request, "member-a", key)).toEqual(
+          removalReceipt("member-a"),
+        );
+        holders.pop();
+        expect(yield* operations.removeRole(request, "member-a", key)).toEqual(
+          removalReceipt("member-a"),
+        );
+        expect(deliveries).toHaveLength(1);
+      }),
+  );
+
   it.effect("delivers an unchanged manual removal with its original delivery key", () =>
     Effect.gen(function* () {
       const deliveries: unknown[] = [];

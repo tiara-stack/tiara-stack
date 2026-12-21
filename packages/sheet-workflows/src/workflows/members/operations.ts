@@ -614,33 +614,52 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
             operationError(removeOperation, "Resolved member cleanup role is missing"),
           );
         }
-        if (execution.principal.kind === "user")
-          yield* validateManualRemoval(execution, memberId, context.roleId);
-        yield* reauthorize(execution, removeOperation);
-        const receipt = yield* delivery
-          .get()
-          .delivery.setMemberRole({
-            payload: {
-              workspace: workspaceRefFrom(client, context.workspaceId),
-              userId: memberId,
-              roleId: context.roleId,
-              present: false,
-              deliveryKey,
-            },
-          })
-          .pipe(
-            Effect.timeout("30 seconds"),
-            Effect.mapError(
-              mapDeliveryFailure(
-                MembersKick.authorizationPolicy.policy,
-                removeOperation,
-                "member role",
-                false,
-                "The member role removal was rejected",
-                operationError,
-              ),
+        const payload = {
+          workspace: workspaceRefFrom(client, context.workspaceId),
+          userId: memberId,
+          roleId: context.roleId,
+          present: false,
+          deliveryKey,
+        };
+        const manual = execution.principal.kind === "user";
+        const mapError = mapDeliveryFailure(
+          MembersKick.authorizationPolicy.policy,
+          removeOperation,
+          "member role",
+          false,
+          "The member role removal was rejected",
+          operationError,
+        );
+        // A delivery can commit before the durable action records its result. Only a
+        // read-only lookup is safe until the current membership has been checked.
+        const lookup = () =>
+          reauthorize(execution, removeOperation).pipe(
+            Effect.andThen(() =>
+              delivery
+                .get()
+                .delivery.findMemberRoleReceipt({ payload })
+                .pipe(Effect.timeout("30 seconds"), Effect.mapError(mapError)),
             ),
           );
+        let receipt = manual ? yield* lookup() : null;
+        if (receipt === null) {
+          if (manual) yield* validateManualRemoval(execution, memberId, context.roleId);
+          yield* reauthorize(execution, removeOperation);
+          receipt = yield* delivery
+            .get()
+            .delivery.setMemberRole({ payload })
+            .pipe(
+              Effect.timeout("30 seconds"),
+              Effect.mapError(mapError),
+              Effect.catch((error) =>
+                Effect.gen(function* () {
+                  const recovered = manual ? yield* lookup() : null;
+                  if (!recovered) return yield* Effect.fail(error);
+                  return recovered;
+                }),
+              ),
+            );
+        }
         return validateRoleReceipt(receipt, {
           clientId,
           workspaceId: context.workspaceId,

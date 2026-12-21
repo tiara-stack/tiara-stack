@@ -120,6 +120,59 @@ it.effect(
     ),
 );
 
+it.effect(
+  "looks up an exact role delivery without reserving the key or repeating the Discord change",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* makeBotCapabilityStore;
+      const removed: unknown[] = [];
+      const http = yield* makeDeliveryHttpClient(
+        Layer.mock(DiscordREST, {
+          ...noDiscordRequests,
+          deleteGuildMemberRole: (guild, user, role) =>
+            Effect.sync(() => {
+              removed.push([guild, user, role]);
+            }),
+        }),
+        store,
+      );
+      const deliveryKey = Schema.decodeUnknownSync(DeliveryKey)("role-receipt-1");
+      const payload = {
+        workspace: { client, workspaceId: "guild-1" },
+        deliveryKey,
+        userId: "member-a",
+        roleId: "cleanup",
+        present: false,
+      };
+      const lookup = () => http.delivery.findMemberRoleReceipt({ payload });
+      expect(yield* lookup()).toBeNull();
+      expect(yield* store.inspectDelivery(deliveryKey)).toMatchObject({ outcome: "notFound" });
+      const receipt = yield* http.delivery.setMemberRole({ payload });
+      expect(yield* lookup()).toEqual(receipt);
+      for (const change of [
+        { present: true },
+        { roleId: "other" },
+        { userId: "other" },
+        { workspace: { client, workspaceId: "guild-2" } },
+      ]) {
+        const error = yield* Effect.flip(
+          http.delivery.findMemberRoleReceipt({ payload: { ...payload, ...change } }),
+        );
+        expect(error).toMatchObject({ _tag: "BotRequestRejected" });
+      }
+      expect(removed).toEqual([["guild-1", "member-a", "cleanup"]]);
+    }).pipe(
+      Effect.provide(Unstorage.memoryLayer),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            SHEET_BOT_CAPABILITY_ENCRYPTION_SECRET: "test-sheet-bot-capability-encryption-secret",
+          }),
+        ),
+      ),
+    ),
+);
+
 describe("discordInteractionMessageToRef", () => {
   it("uses guild_id when Discord includes it", () => {
     expect(
