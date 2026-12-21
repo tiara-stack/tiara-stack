@@ -1,3 +1,4 @@
+import { reviewOrder } from "./helpers";
 import { Cause, Clock, DateTime, Duration, Effect, Exit, Layer, Option, Predicate } from "effect";
 import {
   buildRoomOrderContent,
@@ -83,7 +84,7 @@ const recordMatches = (
     row.clientId === publication.message.conversation.workspace.client.clientId &&
     row.messageId === publication.message.messageId &&
     row.workspaceId === draft.context.workspaceId &&
-    row.conversationId === publication.message.conversation.conversationId &&
+    row.conversationId === draft.runningConversationId &&
     row.createdByUserId === draft.context.creatorAccountId &&
     row.hour === draft.hour &&
     row.rank === draft.rank &&
@@ -230,6 +231,7 @@ export const roomOrderCreateOperationsLayer = Layer.effect(
         if (
           conversation.workspaceId !== context.workspaceId ||
           conversation.running !== true ||
+          (conversationName !== undefined && conversation.name?.trim() !== conversationName) ||
           Predicate.isNotNull(conversation.deletedAt) ||
           Predicate.isNull(conversation.name) ||
           conversation.name.trim().length === 0
@@ -341,7 +343,11 @@ export const roomOrderCreateOperationsLayer = Layer.effect(
           previousMonitorHistoryKnown: monitorHandoff.previousMonitorHistoryKnown,
           entries,
           generatingMessage: generatingRoomOrderMessage(content),
-          finalMessage: roomOrderDraftMessage(content, range, 0),
+          finalMessage: roomOrderDraftMessage(
+            reviewOrder(content, context.workspaceId, conversation.conversationId),
+            range,
+            0,
+          ),
         };
       });
 
@@ -458,7 +464,7 @@ export const roomOrderCreateOperationsLayer = Layer.effect(
             tentative: false,
             monitor: draft.monitor,
             workspaceId: draft.context.workspaceId,
-            conversationId: publication.message.conversation.conversationId,
+            conversationId: draft.runningConversationId,
             createdByUserId: draft.context.creatorAccountId,
           },
           entries: draft.entries,

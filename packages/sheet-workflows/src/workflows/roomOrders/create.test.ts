@@ -40,7 +40,7 @@ const input = Schema.decodeUnknownSync(RoomOrdersCreate.input)({
   workspaceId,
   responseReference,
   conversationId: "running-1",
-  conversationName: "ignored-by-id-precedence",
+  conversationName: "Run One",
   hour: 2,
 });
 const execution = { invocationId, principal, input };
@@ -331,7 +331,7 @@ describe("room-order creation Workflow Definition slice", () => {
     }),
   );
 
-  it.effect("uses ID precedence and derives explicit and legacy-default hours", () => {
+  it.effect("verifies room selectors and derives explicit and default hours", () => {
     const base = makeTrustedSheetPersistenceMock();
     const calls: Array<unknown> = [];
     const persistence = {
@@ -427,6 +427,14 @@ describe("room-order creation Workflow Definition slice", () => {
         fills: ["Rin"],
         monitor: "Luka",
       });
+      expect(result.finalMessage.content).toContainEqual(
+        expect.objectContaining({ text: expect.stringContaining("channel running-1") }),
+      );
+      expect(
+        yield* Effect.isFailure(
+          operations.loadDraft(context, { ...input, conversationName: "Other" }),
+        ),
+      ).toBe(true);
       expect(result.entries).toHaveLength(1);
       const invalidOperations = yield* makeOperations(persistence, {
         ...provider,
@@ -569,7 +577,7 @@ describe("room-order creation Workflow Definition slice", () => {
           tentative: false,
           monitor: "Luka",
           workspaceId,
-          conversationId: "response-conversation",
+          conversationId: "running-1",
           createdByUserId: principal.discordAccount.accountId,
           sendClaimId: null,
           sendClaimedAt: null,

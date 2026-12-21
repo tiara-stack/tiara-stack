@@ -330,7 +330,7 @@ const roomAutocomplete = (reads: Reads, query: string) =>
     Effect.catch(() => Effect.succeed([])),
   );
 
-const commandOption = (interaction: Discord.APIInteraction, name: string) => {
+export const commandOption = (interaction: Discord.APIInteraction, name: string) => {
   if (
     interaction.type !== InteractionType.ApplicationCommandAutocomplete &&
     (interaction.type !== InteractionType.ApplicationCommand ||
@@ -534,9 +534,10 @@ const autocompleteHandlers = { server: contextAutocomplete, room: roomAutocomple
 export const contextAutocompleteDefinition = (
   reads: Reads,
   option: keyof typeof autocompleteHandlers,
+  command = "context",
 ) =>
   Ix.autocomplete(
-    Ix.option("context", option),
+    Ix.option(command, option),
     Effect.gen(function* () {
       const query = yield* Ix.focusedOptionValue;
       const choices = yield* autocompleteHandlers[option](reads, String(query));
