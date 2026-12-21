@@ -24,6 +24,7 @@ import {
 import {
   makePreviewAllocationController,
   previewCapacityDimensionsByGroup,
+  previewOwnedResourceDeletionMs,
   type CapacityDemand,
   type PreviewResourceAdapter,
 } from "./preview-allocations";
@@ -89,6 +90,7 @@ const fixture = (
     demands?: readonly CapacityDemand[];
     fenceBarrier?: ProviderBarrier;
     allocationBarrier?: ProviderBarrier & { readonly stage: "provision" | "migrate" };
+    emptyInventoryBarrier?: ProviderBarrier;
     removeBarrier?: ProviderBarrier;
     removeFailure?: boolean;
     seedBindingsMissing?: boolean;
@@ -105,6 +107,7 @@ const fixture = (
     const inventory = new Map<string, ApplicationInventory["objects"][number][]>();
     const rows = new Map<string, Map<string, string>>();
     const running = new Set<string>();
+    const observations: ApplicationInventory[] = [];
     const events: string[] = [];
     const seedRows = new Map<string, SyntheticDevelopmentSeed>();
     const shared = new Map([["shared", "unchanged"]]);
@@ -290,15 +293,25 @@ const fixture = (
           yield* waitForProviderReply(options.fenceBarrier);
         }),
       inventory: (plane) =>
-        Effect.sync(() => ({
-          server: plane.server,
-          database: plane.database,
-          app: plane.app,
-          ownerToken: plane.ownerToken,
-          operationsTerminal: terminationProved,
-          writersTerminated: terminationProved,
-          objects: inventory.get(plane.sessionId) ?? [],
-        })),
+        Effect.sync(() => {
+          const snapshot = {
+            server: plane.server,
+            database: plane.database,
+            app: plane.app,
+            ownerToken: plane.ownerToken,
+            operationsTerminal: terminationProved,
+            writersTerminated: terminationProved,
+            objects: [...(inventory.get(plane.sessionId) ?? [])],
+          };
+          observations.push(snapshot);
+          return snapshot;
+        }).pipe(
+          Effect.tap((snapshot) =>
+            snapshot.objects.length === 0
+              ? waitForProviderReply(options.emptyInventoryBarrier)
+              : Effect.void,
+          ),
+        ),
       remove: (plane, object) =>
         Effect.gen(function* () {
           yield* waitForProviderReply(options.removeBarrier);
@@ -383,6 +396,10 @@ const fixture = (
         }),
       planes,
       inventory,
+      observations,
+      nextDeletionWindow: () => {
+        time += previewOwnedResourceDeletionMs + 1;
+      },
       rows,
       shared,
       events,
@@ -850,15 +867,39 @@ it.effect("serializes unknown plane resolution and refuses released owner record
 it.effect("quarantines active backends and foreign ownership, retaining all reservations", () =>
   withTest(
     Effect.gen(function* () {
-      const f = yield* fixture();
+      const emptyInventoryBarrier = yield* makeProviderBarrier;
+      const f = yield* fixture({ emptyInventoryBarrier });
       const a = yield* f.create();
       yield* f.start(a.session.id);
       yield* f.sessions.stop(a.session.id, a.ownerIdentity);
+      const sessionId = a.session.id;
+      const sql = yield* SqlClient.SqlClient;
+      const names = () =>
+        sql`SELECT name FROM preview_application_names WHERE session_id=${sessionId} ORDER BY name`;
+      const reservations = () =>
+        f.allocations.inspect(sessionId).pipe(Effect.map((status) => status.reservations));
+      const held = yield* reservations();
+      const reservedNames = yield* names();
+      const objects = f.inventory.get(sessionId)!;
+      const owned = [...objects];
+      expect(owned.length).toBeGreaterThan(0);
+      expect(reservedNames.length).toBeGreaterThan(0);
+      expect(held.length).toBeGreaterThan(0);
+      expect(held.every((r) => r.releasedAt === null)).toBe(true);
+      const removals = () => f.events.filter((e) => e.startsWith("remove:"));
+      const checkHold = Effect.gen(function* () {
+        expect(yield* f.cleanup({ sessionId })).toBe("quarantined");
+        expect(removals()).toEqual([]);
+        expect(yield* names()).toEqual(reservedNames);
+        expect(yield* reservations()).toEqual(held);
+      });
       f.setTermination(false);
-      expect(yield* f.cleanup({ sessionId: a.session.id })).toBe("quarantined");
-      expect(f.events.some((e) => e.startsWith("remove:"))).toBe(false);
+      yield* checkHold;
+      expect(f.observations).toMatchObject([
+        { operationsTerminal: false, writersTerminated: false, objects: owned },
+      ]);
       f.setTermination(true);
-      const objects = f.inventory.get(a.session.id)!;
+      f.nextDeletionWindow();
       const foreign = {
         kind: "slot" as const,
         name: "another_app_0_slot",
@@ -867,20 +908,33 @@ it.effect("quarantines active backends and foreign ownership, retaining all rese
         active: true,
       };
       objects.push(foreign);
-      expect(yield* f.cleanup({ sessionId: a.session.id })).toBe("quarantined");
-      expect(f.events.some((e) => e.startsWith("remove:"))).toBe(false);
-      expect(
-        (yield* f.allocations.inspect(a.session.id)).reservations.every(
-          (r) => r.releasedAt === null,
-        ),
-      ).toBe(true);
-      const sql = yield* SqlClient.SqlClient;
-      expect(
-        (yield* sql`SELECT name FROM preview_application_names WHERE session_id=${a.session.id}`)
-          .length,
-      ).toBeGreaterThan(0);
-      objects.pop();
-      expect(yield* f.cleanup({ sessionId: a.session.id })).toBe("cleaned");
+      yield* checkHold;
+      expect(f.observations).toHaveLength(2);
+      expect(f.observations[1]).toMatchObject({
+        operationsTerminal: true,
+        writersTerminated: true,
+        objects: [...owned, foreign],
+      });
+      expect(objects.pop()).toBe(foreign);
+      f.nextDeletionWindow();
+      const recovery = yield* Effect.forkChild(f.cleanup({ sessionId }));
+      yield* Deferred.await(emptyInventoryBarrier.entered);
+      expect(yield* names()).toEqual(reservedNames);
+      expect(yield* reservations()).toEqual(held);
+      yield* Deferred.succeed(emptyInventoryBarrier.release, undefined);
+      expect(yield* Fiber.join(recovery)).toBe("cleaned");
+      expect(f.observations.slice(2)).toMatchObject([
+        { operationsTerminal: true, writersTerminated: true, objects: owned },
+        { operationsTerminal: true, writersTerminated: true, objects: [] },
+      ]);
+      const expected = owned.map((o) => "remove:" + o.kind + ":" + o.name).sort();
+      expect(removals().sort()).toEqual(expected);
+      expect(f.inventory.get(sessionId)).toEqual([]);
+      expect(yield* names()).toEqual([]);
+      expect(yield* reservations()).toEqual(
+        held.map((r) => ({ ...r, releasedAt: expect.any(Number) })),
+      );
+      expect(f.shared).toEqual(new Map([["shared", "unchanged"]]));
     }),
   ),
 );
