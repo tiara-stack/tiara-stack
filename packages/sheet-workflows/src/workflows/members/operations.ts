@@ -401,7 +401,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
           );
       });
 
-    const roomStillMatches = (context: MemberKickContext) =>
+    const roomStillMatches = (context: MemberKickContext, operation: string) =>
       persistence.workspaces
         .getWorkspaceConversationById({
           workspaceId: context.workspaceId,
@@ -410,7 +410,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
         })
         .pipe(
           Effect.timeout("30 seconds"),
-          Effect.mapError((cause) => operationError(`${discoverOperation}.conversation`, cause)),
+          Effect.mapError((cause) => operationError(`${operation}.conversation`, cause)),
           Effect.map(
             Option.exists(
               (room) =>
@@ -495,7 +495,10 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
           }
           if (Predicate.isUndefined(page.nextCursor)) {
             // Resolution precedes the entity queue. Validate the assignment again after paging.
-            if (execution.principal.kind === "user" && !(yield* roomStillMatches(context))) {
+            if (
+              execution.principal.kind === "user" &&
+              !(yield* roomStillMatches(context, discoverOperation))
+            ) {
               return { memberIds: [] };
             }
             return { memberIds: canonicalSort(targetIds) };
@@ -521,6 +524,18 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
         if (Predicate.isNull(context.roleId)) {
           return yield* Effect.fail(
             operationError(removeOperation, "Resolved member cleanup role is missing"),
+          );
+        }
+        // Discovery may have completed before a restart. Only outstanding actions reach delivery.
+        if (
+          execution.principal.kind === "user" &&
+          !(yield* roomStillMatches(context, removeOperation))
+        ) {
+          return yield* Effect.fail(
+            interactiveInvalidRequest(
+              "MemberKickAssignmentChanged",
+              "The running room or lockdown role changed. Review /kick manual again.",
+            ),
           );
         }
         const receipt = yield* delivery
