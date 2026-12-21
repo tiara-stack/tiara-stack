@@ -95,7 +95,7 @@ export const physicalChannels = (
       : [],
   );
 
-const makeServices = (command: "room" | "lockdown") =>
+const makeServices = (command: "room" | "lockdown" | "checkin") =>
   Effect.gen(function* () {
     const base = yield* makeReads;
     const reads =
@@ -105,7 +105,15 @@ const makeServices = (command: "room" | "lockdown") =>
             ...base,
             requireAccess: (server: string) =>
               loadInteractionWorkspaceCapabilities(base.workflow, base.observe, server).pipe(
-                Effect.flatMap((result) => requireLockdownAccess(server, result)),
+                Effect.flatMap((result) =>
+                  command === "checkin"
+                    ? Effect.filterOrFail(
+                        Effect.succeed(result),
+                        (r) => r.workspaceId === server && r.capabilities.includes("monitor"),
+                        () => new Error(denied),
+                      ).pipe(Effect.asVoid)
+                    : requireLockdownAccess(server, result),
+                ),
               ),
           };
     const rest = yield* DiscordREST;
@@ -122,7 +130,11 @@ const makeServices = (command: "room" | "lockdown") =>
       channels: (server: string) =>
         rest
           .listGuildChannels(server)
-          .pipe(Effect.map((rows) => physicalChannels(command, server, rows))),
+          .pipe(
+            Effect.map((rows) =>
+              physicalChannels(command === "checkin" ? "room" : command, server, rows),
+            ),
+          ),
       roles: (server: string) =>
         rest
           .listGuildRoles(server)
@@ -140,6 +152,7 @@ const makeServices = (command: "room" | "lockdown") =>
     };
   });
 
+export const checkinServices = makeServices("checkin");
 const services = makeServices("room");
 const lockdownServices = makeServices("lockdown");
 const options = Effect.gen(function* () {
@@ -463,7 +476,7 @@ type SearchServices = Services & Pick<Effect.Success<typeof services>, "search" 
 export const roomAutocompleteDefinition = (
   svc: SearchServices,
   key: "room" | "server" | "channel" | "checkin_channel" | "role",
-  command: "room" | "lockdown" = "room",
+  command: "room" | "lockdown" | "checkin" = "room",
 ) =>
   Ix.autocomplete(
     Ix.option(command, key),
@@ -474,7 +487,13 @@ export const roomAutocompleteDefinition = (
         const server = yield* svc.resolve((yield* options)("server"));
         if (!server) return [];
         if (key === "room") {
-          const items = yield* roomChoices(svc, server, yield* scopedRooms(svc, server), query);
+          const rows = yield* scopedRooms(svc, server);
+          const items = yield* roomChoices(
+            svc,
+            server,
+            command === "checkin" ? rows.filter((r) => r.running) : rows,
+            query,
+          );
           return items.map(({ label, value }) => ({ name: label, value }));
         }
         const items = yield* (key === "role" ? svc.roles : svc.channels)(server.id);

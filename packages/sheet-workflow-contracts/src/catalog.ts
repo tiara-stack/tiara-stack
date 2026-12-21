@@ -242,7 +242,7 @@ export const CheckinsOpen = interactive(
   "checkins.open",
   Values.CheckinsOpenInput,
   Values.CheckinsOpenSuccess,
-  policy(["user", "service"], ["workspace.member"], "workspace", {
+  policy(["user", "service"], ["workspace.monitor"], "workspace", {
     resourceField: "workspaceId",
     serviceRule: "auto-checkin",
   }),

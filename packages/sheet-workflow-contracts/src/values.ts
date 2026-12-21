@@ -706,7 +706,17 @@ export type NotificationsLoadSupportedClientsSuccess = Schema.Schema.Type<
   typeof NotificationsLoadSupportedClientsSuccess
 >;
 
+export const CheckinReview = Schema.Struct({
+  room: Schema.String,
+  runningConversationId: Identifier,
+  checkinConversationId: Identifier,
+  hour: Schema.Number,
+  roster: Schema.String,
+});
+export type CheckinReview = typeof CheckinReview.Type;
+
 export const CheckinsOpenInput = Schema.Struct({
+  reviewed: Schema.optional(CheckinReview),
   ...WorkspaceFields,
   responseReference: Schema.optional(ResponseReference),
   conversationId: Schema.optional(Schema.String),
@@ -1154,10 +1164,17 @@ export const ScheduleRoomQuery = Schema.Union([
 ]);
 export const SchedulesLoadRoomsInput = Schema.Struct({
   ...WorkspaceFields,
-  query: ScheduleRoomQuery,
+  query: Schema.Union([
+    ScheduleRoomQuery,
+    Schema.Struct({
+      runningConversationId: Identifier,
+      hour: Schema.optional(Schema.Number),
+    }),
+  ]),
 });
 export type SchedulesLoadRoomsInput = typeof SchedulesLoadRoomsInput.Type;
 export const SchedulesLoadRoomsSuccess = Schema.Struct({
+  checkin: Schema.optional(CheckinReview),
   ...WorkspaceFields,
   rooms: Schema.Array(Schema.NonEmptyString),
 });

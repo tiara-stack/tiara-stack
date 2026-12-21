@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Cause, ConfigProvider, Effect, Exit, Option, Schema } from "effect";
+import { WorkflowInvocationUnauthorized } from "effect-zero-workflow/contract/transport";
 import { InvocationId } from "effect-zero-workflow/contract";
 import { messageRefFrom, type SheetBotHttpClient } from "sheet-bot-api";
 import { EffectivePrincipal } from "sheet-auth/identity";
@@ -130,6 +131,7 @@ const makeOperations = (
   persistence: TrustedSheetPersistenceShape,
   handlers: Record<string, unknown>,
   dataProvider: SheetDataProvider["Service"] = makeDataProvider(),
+  authorization: ReadOnlyWorkflowAuthorization["Service"] = makeRecordingWorkflowAuthorization([]),
 ) =>
   Effect.gen(function* () {
     return yield* CheckinsOpenWorkflowOperations;
@@ -142,7 +144,7 @@ const makeOperations = (
         get: () => makeDeliveryBot(handlers),
       }),
     ),
-    Effect.provide(ReadOnlyWorkflowAuthorization.testLayer(makeRecordingWorkflowAuthorization([]))),
+    Effect.provide(ReadOnlyWorkflowAuthorization.testLayer(authorization)),
     Effect.provide(
       ConfigProvider.layer(ConfigProvider.fromUnknown({ SHEET_BOT_CLIENT_ID: client.clientId })),
     ),
@@ -271,7 +273,227 @@ const preferenceRow = (userId: string) => ({
   deletedAt: null,
 });
 
+const reviewed = {
+  room: "main",
+  hour: 3,
+  runningConversationId: "running-1",
+  checkinConversationId: "checkin-1",
+  roster: "initial",
+};
+const reviewedRequest = (review = reviewed) => ({
+  invocationId,
+  principal: Schema.decodeUnknownSync(EffectivePrincipal)({
+    kind: "user",
+    userId: "user-1",
+    discordAccount: { accountId: "discord-user-1" },
+  }),
+  input: Schema.decodeUnknownSync(CheckinsOpen.input)({
+    workspaceId,
+    conversationId: review.runningConversationId,
+    responseReference: "response-open-1",
+    reviewed: review,
+  }),
+});
+
+const expectFailure = <A, E>(effect: Effect.Effect<A, E>, expected: object) =>
+  Effect.gen(function* () {
+    const exit = yield* Effect.exit(effect);
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit))
+      expect(Option.getOrThrow(Cause.findErrorOption(exit.cause))).toMatchObject(expected);
+  });
+const stale = { _tag: "InvalidRequest", code: "CheckinChanged" };
+const revoked = { _tag: "AuthorizationRevoked" };
+
 describe("CheckinsOpen workflow operations", () => {
+  it.effect(
+    "rejects changed previews and names the verified destination in the private receipt",
+    () =>
+      Effect.gen(function* () {
+        const operations = yield* makeOperations(
+          basePersistence(),
+          {},
+          makeDataProvider({
+            generateCheckin: () =>
+              Effect.succeed({ ...makeExecution().context.generated, review: reviewed }),
+          }),
+        );
+        const resolve = (hour: number) =>
+          operations.resolve(reviewedRequest({ ...reviewed, hour }));
+        yield* expectFailure(resolve(4), stale);
+        const result = yield* resolve(3);
+        expect(result.primaryMessage.embeds?.[0]?.description).toContainEqual(
+          expect.objectContaining({
+            type: "conversationMention",
+            conversation: expect.objectContaining({ conversationId: "checkin-1" }),
+          }),
+        );
+      }),
+  );
+
+  it.effect("rechecks access and delivery state after waiting for the room queue", () =>
+    Effect.gen(function* () {
+      let current = reviewed;
+      let allowed = true;
+      let newParticipants = true;
+      const responses: unknown[] = [];
+      const sent = sendReceipt("deliver-checkin", "checkin-1");
+      const deliveries: unknown[] = [];
+      const base = basePersistence();
+      const operations = yield* makeOperations(
+        {
+          ...base,
+          checkinState: { ...base.checkinState, persistMessageCheckin: () => Effect.void },
+        },
+        {
+          findSentMessage: () => Effect.succeed(null),
+          respond: (request: unknown) =>
+            Effect.sync(() => {
+              responses.push(request);
+              return {
+                deliveryKey: makeCheckinsOpenDeliveryKey(invocationId, "deliver-primary"),
+                operation: "respond",
+                target: {
+                  _tag: "Response",
+                  responseReference: "response-open-1",
+                  message: messageRefFrom(client, workspaceId, "running-1", "summary-1"),
+                },
+              };
+            }),
+          sendMessage: (request: unknown) =>
+            Effect.sync(() => {
+              deliveries.push(request);
+              return sent;
+            }),
+        },
+        makeDataProvider({
+          generateCheckin: () =>
+            Effect.succeed({
+              ...makeExecution().context.generated,
+              initialMessage: newParticipants ? [text("opening check-in")] : null,
+              review: current,
+              checkinConversationId: current.checkinConversationId,
+            }),
+        }),
+        {
+          ...makeRecordingWorkflowAuthorization([]),
+          authorize: () =>
+            allowed
+              ? Effect.void
+              : Effect.fail(new WorkflowInvocationUnauthorized({ message: "revoked" })),
+        },
+      );
+      const request = reviewedRequest();
+      const context = yield* operations.resolve(request);
+      newParticipants = false;
+      const empty = yield* operations.resolve(request);
+      const summary = (snapshot: typeof context) =>
+        operations.deliverPrimary(
+          { ...request, context: snapshot },
+          makeCheckinsOpenDeliveryKey(invocationId, "deliver-primary"),
+          makeCheckinsOpenDeliveryKey(invocationId, "finalize-primary"),
+          makeCheckinsOpenDeliveryKey(invocationId, "cleanup-checkin", "monitor"),
+        );
+      const deliver = () =>
+        operations.deliverCheckin(
+          { ...request, context },
+          makeCheckinsOpenDeliveryKey(invocationId, "deliver-checkin"),
+          makeCheckinsOpenDeliveryKey(invocationId, "cleanup-checkin"),
+        );
+      allowed = false;
+      yield* expectFailure(deliver(), revoked);
+      yield* expectFailure(summary(empty), revoked);
+      allowed = true;
+      for (const patch of [
+        { checkinConversationId: "other" },
+        { hour: 4 },
+        { roster: "changed" },
+        { room: "other" },
+      ]) {
+        current = { ...reviewed, ...patch };
+        yield* expectFailure(deliver(), stale);
+        yield* expectFailure(summary(empty), stale);
+      }
+      expect(deliveries).toEqual([]);
+      current = reviewed;
+      expect(responses).toEqual([]);
+      yield* summary(empty);
+      expect(responses).toHaveLength(1);
+      newParticipants = true;
+      yield* deliver();
+      expect(deliveries).toHaveLength(1);
+      allowed = false;
+      yield* expectFailure(summary(context), revoked);
+      expect(responses).toHaveLength(1);
+      allowed = true;
+      current = { ...reviewed, roster: "changed after delivery" };
+      yield* summary(context);
+      expect(responses).toHaveLength(2);
+      expect(deliveries).toHaveLength(1);
+    }),
+  );
+
+  it.effect(
+    "recovers an accepted check-in after a lost response and changed roster without resending",
+    () =>
+      Effect.gen(function* () {
+        let roster = reviewed.roster;
+        const requests: unknown[] = [];
+        const lookups: unknown[] = [];
+        const persisted: PersistCheckinInput[] = [];
+        const sent = sendReceipt("deliver-checkin", "checkin-1");
+        const base = basePersistence();
+        const operations = yield* makeOperations(
+          {
+            ...base,
+            checkinState: {
+              ...base.checkinState,
+              persistMessageCheckin: (value) =>
+                Effect.sync(() => {
+                  persisted.push(value);
+                }),
+            },
+          },
+          {
+            sendMessage: (request: unknown) =>
+              Effect.gen(function* () {
+                requests.push(request);
+                return yield* Effect.fail(new Error("response lost after acceptance"));
+              }),
+            findSentMessage: (request: unknown) =>
+              Effect.sync(() => {
+                lookups.push(request);
+                return sent;
+              }),
+          },
+          makeDataProvider({
+            generateCheckin: () =>
+              Effect.succeed({
+                ...makeExecution().context.generated,
+                review: { ...reviewed, roster },
+              }),
+          }),
+        );
+        const request = reviewedRequest();
+        const context = yield* operations.resolve(request);
+        const deliver = () =>
+          operations.deliverCheckin(
+            { ...request, context },
+            sent.deliveryKey,
+            makeCheckinsOpenDeliveryKey(invocationId, "cleanup-checkin"),
+          );
+        yield* expectFailure(deliver(), { _tag: "DeliveryRejected", recoveryRequired: true });
+        expect(persisted).toEqual([]);
+        roster = "changed";
+        expect((yield* deliver()).receipt).toEqual(sent);
+        expect(requests).toHaveLength(1);
+        expect(lookups).toEqual(requests);
+        expect(persisted).toMatchObject([
+          { messageId: "message-1", data: { conversationId: "checkin-1", hour: 3 } },
+        ]);
+      }),
+  );
+
   it.effect("resolves and materializes the generated check-in context", () =>
     Effect.gen(function* () {
       const execution = makeExecution();

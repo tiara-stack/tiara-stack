@@ -1,12 +1,14 @@
+import { Interaction } from "dfx-discord-utils";
+import { targetingLayer } from "./context";
+import { checkinServices, roomAutocompleteDefinition } from "./room";
+import { makeRoomPicker } from "./scheduleRooms";
+import { makeSendHandler } from "./checkinSend";
+import { terminalRunFromSubscription } from "../utils/workflowObservation";
 import { Effect, Layer, Option, Schema, pipe } from "effect";
 import { Ix } from "dfx/index";
 import { MembersCache } from "dfx-discord-utils/discord/cache";
 import { InteractionsRegistry } from "dfx/gateway";
-import {
-  ApplicationIntegrationType,
-  InteractionContextType,
-  MessageFlags,
-} from "discord-api-types/v10";
+import { ApplicationIntegrationType, InteractionContextType } from "discord-api-types/v10";
 import { WorkspaceId } from "sheet-workflow-contracts/values";
 import { discordGatewayLayer } from "../discord/gateway";
 import { discordConfigLayer } from "../discord/config";
@@ -24,6 +26,7 @@ import {
   type CheckinsTestAutoInput,
   type SheetWorkflowHttpClientShape,
   SheetZeroClient,
+  SheetWorkflowHttpRequestContext,
 } from "../services";
 import { discordApplicationLayer } from "../discord/application";
 import {
@@ -32,7 +35,7 @@ import {
   resolveGuildId,
 } from "../utils/commandHelpers";
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
-import { channelNameOption, makeChannelNameAutocomplete } from "../utils/channelNameAutocomplete";
+import { makeChannelNameAutocomplete } from "../utils/channelNameAutocomplete";
 import { registerGlobalAutocompleteLayer } from "../utils/registerGlobalCommandLayer";
 import {
   makeSavedMessageEditButtonDefinition,
@@ -98,64 +101,62 @@ export const enqueueCheckinTestAuto = Effect.fn("checkin.testAutoEnqueueWorkflow
   });
 });
 
+const previewQuery = (runningConversationId: string, hour: number | undefined) =>
+  hour === undefined ? { runningConversationId } : { runningConversationId, hour };
+
 const makeManualSubCommand = Effect.gen(function* () {
   const workflowClient = yield* SheetWorkflowHttpClient;
   const capabilityStore = yield* BotCapabilityStore;
 
+  const zero = yield* SheetZeroClient;
+  const handler = yield* makeSendHandler({
+    ...(yield* checkinServices),
+    review: (workspaceId, runningConversationId, hour) =>
+      SheetWorkflowHttpRequestContext.asInteractionUser(() =>
+        Effect.gen(function* () {
+          const ref = yield* workflowClient.enqueueSchedulesLoadRooms({
+            workspaceId,
+            query: previewQuery(runningConversationId, hour),
+          });
+          const user = yield* Interaction.user();
+          const { result } = yield* terminalRunFromSubscription(() =>
+            zero.observeSchedulesLoadRooms(user.id, ref),
+          );
+          if (
+            result._tag !== "Success" ||
+            result.value.workspaceId !== workspaceId ||
+            !result.value.checkin
+          )
+            return yield* Effect.fail(new Error("Check-in preview unavailable"));
+          return result.value.checkin;
+        }),
+      )(),
+    send: (input) =>
+      Effect.flatMap(InteractionResponse, (response) =>
+        enqueueCheckin(response, workflowClient, capabilityStore, input),
+      ),
+  });
+  const registry = yield* InteractionsRegistry;
+  const button = yield* makeRoomPicker(handler);
+  yield* registry.register(Ix.builder.add(button).catchAllCause(Effect.log));
   return yield* CommandHelper.makeSubCommand(
     (builder) =>
       builder
-        .setName("manual")
-        .setDescription("Manually check in users")
-        .addStringOption(channelNameOption("The name of the running channel"))
-        .addNumberOption((option) =>
-          option.setName("hour").setDescription("The hour to check in users for"),
+        .setName("send")
+        .setDescription("Send a check-in to a running room")
+        .addStringOption((o) =>
+          o.setName("server").setDescription("Search servers by name").setAutocomplete(true),
         )
-        .addStringOption((option) =>
-          option.setName("server_id").setDescription("The server to check in users for"),
+        .addStringOption((o) =>
+          o.setName("room").setDescription("Choose a running room").setAutocomplete(true),
         )
-        .addStringOption((option) =>
-          option
+        .addNumberOption((o) => o.setName("hour").setDescription("The hour to check in users for"))
+        .addStringOption((o) =>
+          o
             .setName("template")
             .setDescription("Optional Handlebars template for the check-in message"),
         ),
-    // The manual check-in command retains the shared interaction setup shape used by schedule.list.
-    // fallow-ignore-next-line code-duplication
-    Effect.fn("checkin.manual")(function* (command) {
-      const response = yield* InteractionResponse;
-      yield* response.deferReply({ flags: MessageFlags.Ephemeral });
-
-      const guildId = yield* resolveGuildId(command.optionValueOptional("server_id"));
-      const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(guildId);
-      const templateOption = command.optionValueOptional("template");
-
-      const channelNameValueOption = command.optionValueOptional("channel_name");
-      const interactionChannelId = Option.isSome(channelNameValueOption)
-        ? undefined
-        : yield* resolveChannelId(Option.none());
-      yield* enqueueCheckin(response, workflowClient, capabilityStore, {
-        workspaceId,
-        ...(Option.isSome(channelNameValueOption)
-          ? { conversationName: channelNameValueOption.value }
-          : {
-              conversationId: interactionChannelId,
-            }),
-        ...pipe(
-          command.optionValueOptional("hour"),
-          Option.match({
-            onSome: (hour) => ({ hour }),
-            onNone: () => ({}),
-          }),
-        ),
-        ...pipe(
-          templateOption,
-          Option.match({
-            onSome: (template) => ({ template }),
-            onNone: () => ({}),
-          }),
-        ),
-      });
-    }),
+    (command) => handler.submit(command),
   );
 });
 
@@ -221,7 +222,7 @@ const makeCheckinCommand = Effect.gen(function* () {
         .addSubcommand(() => testAutoSubCommand.data),
     (command) =>
       command.subCommands({
-        manual: manualSubCommand.handler,
+        send: manualSubCommand.handler,
         saved: savedMessageSubCommand.handler,
         test_auto: testAutoSubCommand.handler,
       }),
@@ -237,7 +238,7 @@ const makeGlobalCheckinCommand = Effect.gen(function* () {
   );
 });
 
-export const checkinCommandLayer = Layer.merge(
+export const checkinCommandLayer = Layer.mergeAll(
   Layer.effectDiscard(
     Effect.gen(function* () {
       const registry = yield* InteractionsRegistry;
@@ -260,13 +261,17 @@ export const checkinCommandLayer = Layer.merge(
     }),
   ),
   registerGlobalAutocompleteLayer(makeChannelNameAutocomplete("checkin")),
+  ...(["server", "room"] as const).map((key) =>
+    registerGlobalAutocompleteLayer(
+      checkinServices.pipe(Effect.map((svc) => roomAutocompleteDefinition(svc, key, "checkin"))),
+    ),
+  ),
 ).pipe(
   Layer.provide(
     Layer.mergeAll(
       discordGatewayLayer,
       discordApplicationLayer,
-      SheetWorkflowHttpClient.layer,
-      SheetZeroClient.layer,
+      targetingLayer,
       MembersCache.layer.pipe(Layer.provide([prefixedUnstorageLayer, discordConfigLayer])),
       prefixedUnstorageLayer,
       BotCapabilityStore.layer.pipe(Layer.provide(prefixedUnstorageLayer)),

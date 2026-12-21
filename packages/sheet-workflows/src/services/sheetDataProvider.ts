@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   Context,
   Data,
@@ -24,6 +25,7 @@ import {
 } from "sheet-domain";
 import { scheduleTimeReferenceMetadataFromLegacy } from "sheet-domain/compatibility";
 import {
+  CheckinReview,
   SpreadsheetId,
   type SchedulesLoadWorkspaceSuccess,
   type WorkspaceId,
@@ -58,6 +60,7 @@ import {
 } from "@/workflows/shared/scheduleTime";
 
 export const CheckinGeneration = Schema.Struct({
+  review: Schema.optional(CheckinReview),
   hour: Schema.Number,
   runningConversationId: Schema.String,
   checkinConversationId: Schema.String,
@@ -225,7 +228,7 @@ type RoomOrderGenerationInput = {
   readonly healNeeded?: number | undefined;
 };
 
-interface SheetDataProviderShape {
+export interface SheetDataProviderShape {
   readonly generateCheckin: (
     input: CheckinGenerationInput,
   ) => Effect.Effect<CheckinGeneration, SheetDataProviderError>;
@@ -633,15 +636,33 @@ export const makeSheetDataProvider = (
       const monitorUserId = current?.monitor?.accountId ?? null;
       const previousMonitorUserId = previous?.monitor?.accountId ?? null;
       const monitorFailureMessage = getMonitorFailureMessage(current);
+      const empty = Math.max(5 - (current?.fills.length ?? 0) - (current?.overfillCount ?? 0), 0);
       const monitorCheckinMessage = makeMonitorCheckinMessage({
         initialMessage,
-        empty: Math.max(5 - (current?.fills.length ?? 0) - (current?.overfillCount ?? 0), 0),
+        empty,
         out: movement.out,
         stay: movement.stay,
         in: movement.in,
         lookupFailedMessage,
       });
       return {
+        review: {
+          room: conversation.name,
+          runningConversationId: conversation.id,
+          checkinConversationId: conversation.checkinConversationId ?? conversation.id,
+          hour,
+          roster: createHash("sha256")
+            .update(
+              JSON.stringify([
+                view.eventStartEpochMs,
+                conversation.roleId,
+                previousParticipants,
+                participants,
+                empty,
+              ]),
+            )
+            .digest("hex"),
+        },
         hour,
         runningConversationId: conversation.id,
         checkinConversationId: conversation.checkinConversationId ?? conversation.id,

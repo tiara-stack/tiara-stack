@@ -1,12 +1,29 @@
 import { describe, expect, it } from "@effect/vitest";
 import { NodeFileSystem, NodeHttpPlatform, NodePath } from "@effect/platform-node";
-import { DiscordREST } from "dfx";
+import { DiscordREST, Ix } from "dfx";
+import { InteractionResponse, provideInteractionToken } from "dfx-discord-utils/utils";
+import { ComponentType, MessageFlags } from "discord-api-types/v10";
+import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
+import { enqueueCheckin } from "./commands/checkin";
+import { makeSendHandler } from "./commands/checkinSend";
+import { roomValue } from "./commands/context";
+import { interaction } from "./commands/commandFixture";
 import type * as Discord from "dfx/types";
 import { Cause, ConfigProvider, Context, Effect, Exit, Layer, Option, Schema } from "effect";
 import * as Etag from "effect/unstable/http/Etag";
 import { HttpApiTest } from "effect/unstable/httpapi";
-import { DeliveryKey, ResponseReference, SemanticFileIdentity } from "sheet-bot-api";
-import { lockdownReply } from "sheet-workflow-contracts";
+import {
+  conversationRefFrom,
+  DeliveryKey,
+  ResponseReference,
+  SemanticFileIdentity,
+} from "sheet-bot-api";
+import {
+  CheckinsOpen,
+  lockdownReply,
+  manualCheckinReceipt,
+  type CheckinsOpenInput,
+} from "sheet-workflow-contracts";
 import * as HttpClient from "effect/unstable/http/HttpClient";
 import { SheetBotApi } from "sheet-bot-api/http";
 import {
@@ -15,9 +32,17 @@ import {
   validateResponseWorkspaceBinding,
 } from "./http";
 import { deliveryStoreInput } from "./services/botDeliveryBinding";
-import { BotCapabilityStore } from "./services/botCapabilityStore";
+import { Unstorage } from "dfx-discord-utils/discord/cache";
+import { BotCapabilityStore, makeBotCapabilityStore } from "./services/botCapabilityStore";
 
 const client = { platform: "discord", clientId: "discord-main" } as const;
+
+const unexpected = () => Effect.die("Unexpected Discord request");
+const noDiscordRequests = {
+  httpClient: HttpClient.make(unexpected),
+  withFormData: () => unexpected,
+  withFiles: () => unexpected,
+};
 
 const makeDeliveryHttpClient = (
   rest: Layer.Layer<DiscordREST>,
@@ -36,6 +61,60 @@ const makeDeliveryHttpClient = (
     Effect.provide(Etag.layer),
     Effect.scoped,
   );
+
+it.effect(
+  "only returns an existing send receipt for the exact delivery without contacting Discord",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* makeBotCapabilityStore;
+      const http = yield* makeDeliveryHttpClient(Layer.mock(DiscordREST, noDiscordRequests), store);
+      const conversation = {
+        workspace: { client, workspaceId: "guild-1" },
+        conversationId: "channel-1",
+      };
+      const deliveryKey = Schema.decodeUnknownSync(DeliveryKey)("receipt-1");
+      const payload = {
+        deliveryKey,
+        conversation,
+        message: { content: [{ type: "text" as const, text: "reviewed" }] },
+      };
+      const receipt = {
+        deliveryKey,
+        operation: "sendMessage" as const,
+        target: { _tag: "Message" as const, message: { conversation, messageId: "accepted" } },
+      };
+      const lookup = () => http.delivery.findSentMessage({ payload });
+      expect(yield* lookup()).toBeNull();
+      expect(yield* store.inspectDelivery(deliveryKey)).toMatchObject({ outcome: "notFound" });
+      yield* store.executeDelivery({
+        operation: "sendMessage",
+        deliveryKey,
+        encodedInput: payload,
+        effect: Effect.succeed(receipt),
+        isDefinitiveFailure: () => false,
+      });
+      expect(yield* lookup()).toEqual(receipt);
+      for (const mismatch of [
+        { ...payload, message: { content: [] } },
+        { ...payload, conversation: { ...conversation, conversationId: "other" } },
+      ]) {
+        const exit = yield* Effect.exit(http.delivery.findSentMessage({ payload: mismatch }));
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit))
+          expect(Cause.squash(exit.cause)).toMatchObject({ _tag: "BotRequestRejected" });
+      }
+      expect(yield* lookup()).toEqual(receipt);
+    }).pipe(
+      Effect.provide(Unstorage.memoryLayer),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            SHEET_BOT_CAPABILITY_ENCRYPTION_SECRET: "test-sheet-bot-capability-encryption-secret",
+          }),
+        ),
+      ),
+    ),
+);
 
 describe("discordInteractionMessageToRef", () => {
   it("uses guild_id when Discord includes it", () => {
@@ -142,49 +221,204 @@ describe("discordInteractionMessageToRef", () => {
   );
 });
 
+const recordPrivateEdits = (edits: unknown[]) =>
+  Layer.mock(DiscordREST, {
+    ...noDiscordRequests,
+    updateOriginalWebhookMessage: (application, token, edit) =>
+      Effect.sync(() => {
+        edits.push([application, token, edit]);
+        return {
+          id: "message-1",
+          channel_id: "channel-1",
+          type: 0,
+          content: "",
+          mentions: [],
+          mention_roles: [],
+          attachments: [],
+          embeds: [],
+          timestamp: "2026-01-01T00:00:00Z",
+          edited_timestamp: null,
+          flags: 64,
+          components: [],
+          pinned: false,
+          mention_everyone: false,
+          tts: false,
+          author: {
+            id: "bot",
+            username: "bot",
+            avatar: null,
+            discriminator: "0",
+            public_flags: 0,
+            flags: 0,
+            global_name: null,
+            primary_guild: null,
+          },
+        };
+      }),
+  });
+
+class CheckinTranscript extends Context.Service<
+  CheckinTranscript,
+  { edits: unknown[]; replies: unknown[]; queued: CheckinsOpenInput[] }
+>()("test/CheckinTranscript") {}
+
+it.effect(
+  "routes the check-in receipt to the private confirmation in South and identifies North’s destination",
+  () =>
+    Effect.gen(function* () {
+      const server = { id: "123456789012345680", name: "North" };
+      const room = {
+        workspaceId: server.id,
+        conversationId: "200",
+        name: "Room A",
+        running: true,
+        roleId: null,
+        checkinConversationId: "300",
+      };
+      const { edits, replies, queued } = yield* CheckinTranscript;
+      const store = yield* makeBotCapabilityStore;
+      const http = yield* makeDeliveryHttpClient(recordPrivateEdits(edits), store);
+      const response = Layer.mock(InteractionResponse, {
+        deferReply: (flags) =>
+          Effect.sync(() => {
+            replies.push(flags);
+            return true;
+          }),
+        editReply: ({ payload }) =>
+          Effect.sync(() => {
+            replies.push(payload);
+          }),
+      });
+      const workflow = {
+        enqueueCheckinsOpen: (request: CheckinsOpenInput) =>
+          Effect.sync(() => {
+            queued.push(request);
+            return {
+              invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174000"),
+              contractIdentity: CheckinsOpen.identity,
+              wireVersion: CheckinsOpen.wireVersion,
+            };
+          }),
+      };
+      const handler = yield* makeSendHandler({
+        resolve: () => Effect.succeed(server),
+        rooms: () => Effect.succeed([room]),
+        channels: () =>
+          Effect.succeed([
+            { id: "200", name: "running" },
+            { id: "300", name: "arrival" },
+          ]),
+        review: () =>
+          Effect.succeed({
+            room: "Room A",
+            runningConversationId: "200",
+            checkinConversationId: "300",
+            hour: 3,
+            roster: "first",
+          }),
+        send: (input) =>
+          Effect.flatMap(InteractionResponse, (response) =>
+            enqueueCheckin(response, workflow, store, input),
+          ),
+      });
+      const south = interaction("500", "400", "checkin");
+      yield* handler
+        .submit({
+          optionValueOptional: (key) =>
+            Option.fromNullishOr(
+              {
+                server: "north",
+                room: roomValue(server, room),
+                hour: undefined,
+                template: undefined,
+              }[key],
+            ),
+        })
+        .pipe(
+          provideInteractionToken,
+          Effect.provideService(Ix.Interaction, south),
+          Effect.provide(response),
+        );
+      expect(edits).toEqual([]);
+      expect(queued).toEqual([]);
+      const preview = Schema.decodeUnknownSync(
+        Schema.Struct({
+          components: Schema.Array(
+            Schema.Struct({
+              components: Schema.Array(Schema.Struct({ custom_id: Schema.String })),
+            }),
+          ),
+        }),
+      )(replies[1]);
+      yield* handler.select.pipe(
+        provideInteractionToken,
+        Effect.provideService(Ix.Interaction, {
+          ...south,
+          id: "123456789012345679",
+          token: "confirmation-token",
+        }),
+        Effect.provideService(Ix.MessageComponentData, {
+          component_type: ComponentType.Button,
+          custom_id: preview.components[0]!.components[0]!.custom_id,
+        }),
+        Effect.provide(response),
+      );
+      expect(replies).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        expect.objectContaining({ content: expect.stringContaining("#arrival") }),
+        { flags: MessageFlags.Ephemeral },
+      ]);
+      expect(queued).toHaveLength(1);
+      const { workspaceId, reviewed, responseReference } = queued[0]!;
+      if (!reviewed || !responseReference)
+        return yield* Effect.die("Missing reviewed target or private response");
+      expect(workspaceId).toBe(server.id);
+      const destination = conversationRefFrom(client, workspaceId, reviewed.checkinConversationId);
+      // Simulate the workflow callback through the bot's actual delivery endpoint.
+      yield* http.delivery.respond({
+        payload: {
+          deliveryKey: Schema.decodeUnknownSync(DeliveryKey)("manual-summary"),
+          responseReference,
+          workspace: { client, workspaceId },
+          message: {
+            allowedMentions: "none",
+            embeds: [{ description: manualCheckinReceipt(reviewed.hour, destination) }],
+          },
+        },
+      });
+      expect(edits).toMatchObject([
+        [
+          "application-1",
+          "confirmation-token",
+          {
+            payload: {
+              embeds: [{ description: "Sent hour 3 to <#300>" }],
+              allowed_mentions: { parse: [] },
+            },
+          },
+        ],
+      ]);
+    }).pipe(
+      Effect.provide(Layer.sync(CheckinTranscript, () => ({ edits: [], replies: [], queued: [] }))),
+      Effect.provide(Unstorage.memoryLayer),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            SHEET_BOT_CLIENT_ID: client.clientId,
+            SHEET_BOT_CAPABILITY_ENCRYPTION_SECRET: "test-sheet-bot-capability-encryption-secret",
+          }),
+        ),
+      ),
+    ),
+);
+
 class LockdownEdits extends Context.Service<LockdownEdits, unknown[]>()("test/LockdownEdits") {}
 
 it.effect("edits the original interaction for lockdown setup and undo", () =>
   Effect.gen(function* () {
     const responseReference = Schema.decodeUnknownSync(ResponseReference)("lockdown-response");
     const edits = yield* LockdownEdits;
-    const unexpected = () => Effect.die("Unexpected Discord request");
-    const rest = Layer.mock(DiscordREST, {
-      httpClient: HttpClient.make(unexpected),
-      withFormData: () => unexpected,
-      withFiles: () => unexpected,
-      updateOriginalWebhookMessage: (application, token, edit) =>
-        Effect.sync(() => {
-          edits.push([application, token, edit]);
-          return {
-            id: "message-1",
-            channel_id: "channel-1",
-            type: 0,
-            content: "",
-            mentions: [],
-            mention_roles: [],
-            attachments: [],
-            embeds: [],
-            timestamp: "2026-01-01T00:00:00Z",
-            edited_timestamp: null,
-            flags: 64,
-            components: [],
-            pinned: false,
-            mention_everyone: false,
-            tts: false,
-            author: {
-              id: "bot",
-              username: "bot",
-              avatar: null,
-              discriminator: "0",
-              public_flags: 0,
-              flags: 0,
-              global_name: null,
-              primary_guild: null,
-            },
-          };
-        }),
-    });
+    const rest = recordPrivateEdits(edits);
     const store = yield* BotCapabilityStore.pipe(
       Effect.provide(
         Layer.mock(BotCapabilityStore, {

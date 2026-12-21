@@ -524,6 +524,11 @@ export const botCapabilityDeliveryHandlersLayer = HttpApiBuilder.group(
             }),
           ),
         )
+        .handle("findSentMessage", ({ payload }) =>
+          requireClient(payload.conversation.workspace.client).pipe(
+            Effect.andThen(() => store.findSentMessage(payload)),
+          ),
+        )
         .handle("sendMessage", ({ payload }) =>
           execute(
             "sendMessage",

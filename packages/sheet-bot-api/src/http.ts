@@ -186,6 +186,13 @@ export const BotDeliveryEndpoints = Object.freeze({
       error: BotDeliveryErrors,
     }),
   ),
+  findSentMessage: deliveryWrite(
+    HttpApiEndpoint.post("findSentMessage", "/internal/bot/delivery/messages/receipt", {
+      payload: SendMessageInput,
+      success: Schema.NullOr(SendMessageReceipt),
+      error: BotDeliveryErrors,
+    }),
+  ),
   sendMessage: deliveryWrite(
     HttpApiEndpoint.post("sendMessage", "/internal/bot/delivery/messages/send", {
       payload: SendMessageInput,
@@ -263,6 +270,7 @@ export class BotCacheApi extends HttpApiGroup.make("cache")
 
 export class BotDeliveryApi extends HttpApiGroup.make("delivery")
   .add(BotDeliveryEndpoints.respond)
+  .add(BotDeliveryEndpoints.findSentMessage)
   .add(BotDeliveryEndpoints.sendMessage)
   .add(BotDeliveryEndpoints.sendDirectMessage)
   .add(BotDeliveryEndpoints.editMessage)

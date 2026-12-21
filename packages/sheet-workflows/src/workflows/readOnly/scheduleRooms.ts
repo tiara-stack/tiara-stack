@@ -1,4 +1,5 @@
 import { Effect, Match, Option, Predicate } from "effect";
+import type { SheetDataProviderShape } from "@/services/sheetDataProvider";
 import type { SchedulesLoadRoomsInput } from "sheet-workflow-contracts";
 import type { TrustedSheetPersistence } from "sheet-zero-server/persistence";
 import {
@@ -34,7 +35,20 @@ export const fillerRooms = (
 export const loadScheduleRooms = Effect.fn("schedules.loadRooms")(function* (
   persistence: TrustedSheetPersistence["Service"],
   { workspaceId, query }: SchedulesLoadRoomsInput,
+  provider: Pick<SheetDataProviderShape, "generateCheckin">,
 ) {
+  if ("runningConversationId" in query) {
+    // Use the same timing reference and roster as delivery, without loading or
+    // reconciling saved templates or choosing a random fallback.
+    const { review } = yield* provider.generateCheckin({
+      workspaceId,
+      conversationId: query.runningConversationId,
+      hour: query.hour,
+      template: "{{mentionsString}}",
+    });
+    if (!review) return yield* Effect.fail(new Error("Missing check-in review"));
+    return { workspaceId, rooms: [review.room], checkin: review };
+  }
   const active = yield* resolveAuthoritativeSheetConfiguration(persistence, workspaceId);
   if (Option.isNone(active))
     return yield* Effect.fail({

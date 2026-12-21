@@ -1,3 +1,4 @@
+import * as MessageText from "sheet-message-content/text";
 import { Effect, Equal, Exit, Layer, Option, Predicate, Schedule, Schema } from "effect";
 import {
   BotOutboundMessage,
@@ -26,7 +27,11 @@ import {
   tentativeRoomOrderMessage,
 } from "sheet-message-content/roomOrderMessage";
 import { TrustedSheetPersistence } from "sheet-zero-server/persistence";
-import { CheckinsOpen, InteractiveDeclaredFailure } from "sheet-workflow-contracts";
+import {
+  CheckinsOpen,
+  InteractiveDeclaredFailure,
+  manualCheckinReceipt,
+} from "sheet-workflow-contracts";
 import { ReadonlyJSONValue } from "typhoon-zero/schema";
 import {
   checkinMessageUpdatedBy,
@@ -92,6 +97,20 @@ const providerFailure = <A>(
       ),
     ),
   );
+
+const authorizeManualOrService = (
+  authorization: ReadOnlyWorkflowAuthorization["Service"],
+  execution: typeof CheckinsOpenExecution.Type,
+) =>
+  authorization
+    .authorize(CheckinsOpen, execution.principal, execution.input)
+    .pipe(
+      Effect.mapError((error) =>
+        Predicate.isTagged("WorkflowInvocationUnauthorized")(error)
+          ? interactiveAuthorizationRevoked(policy)
+          : declaredOrExternal(`${operationPrefix}.authorize`, error),
+      ),
+    );
 
 const sameConversationRef = (left: MessageRef["conversation"], right: MessageRef["conversation"]) =>
   left.workspace.workspaceId === right.workspace.workspaceId &&
@@ -279,15 +298,7 @@ export const checkinsOpenWorkflowOperationsLayer = Layer.effect(
       // fallow-ignore-next-line complexity
       Effect.gen(function* () {
         const input = yield* decodeWorkflowContractInputOrDie(CheckinsOpen, execution.input);
-        yield* authorization
-          .authorize(CheckinsOpen, execution.principal, input)
-          .pipe(
-            Effect.mapError((error) =>
-              Predicate.isTagged("WorkflowInvocationUnauthorized")(error)
-                ? interactiveAuthorizationRevoked(policy)
-                : declaredOrExternal(`${operationPrefix}.authorize`, error),
-            ),
-          );
+        yield* authorizeManualOrService(authorization, { ...execution, input });
 
         const generated = yield* dataProvider
           .generateCheckin({
@@ -319,10 +330,28 @@ export const checkinsOpenWorkflowOperationsLayer = Layer.effect(
                 `The Sheets provider rejected check-in generation: ${String(error)}`,
               ),
             ),
+            Effect.filterOrFail(
+              (value) => !input.reviewed || Equal.equals(input.reviewed, value.review),
+              () =>
+                interactiveInvalidRequest(
+                  "CheckinChanged",
+                  "The check-in changed. Review /checkin send again.",
+                ),
+            ),
           );
 
         const initialMessage = generated.initialMessage;
-        const monitorCheckinMessage = generated.monitorCheckinMessage;
+        const monitorCheckinMessage =
+          execution.principal.kind === "user"
+            ? MessageText.lines(
+                manualCheckinReceipt(
+                  generated.hour,
+                  initialMessage &&
+                    conversationRefFrom(client, input.workspaceId, generated.checkinConversationId),
+                ),
+                generated.monitorCheckinMessage,
+              )
+            : generated.monitorCheckinMessage;
         const monitorFailureMessage = generated.monitorFailureMessage;
 
         const summary =
@@ -382,6 +411,17 @@ export const checkinsOpenWorkflowOperationsLayer = Layer.effect(
       }).pipe(
         Effect.mapError((error) => declaredOrExternal(`${operationPrefix}.resolve-context`, error)),
       );
+
+    // Whichever action runs first after the serialized queue must verify the
+    // reviewed effects. A receipt for an existing commit only needs fresh access.
+    const revalidate = (execution: typeof CheckinsOpenExecution.Type, committed: boolean) => {
+      if (execution.principal.kind !== "user" || !execution.input.reviewed) return Effect.void;
+      if (committed) return authorizeManualOrService(authorization, execution);
+      return resolve({
+        ...execution,
+        input: { ...execution.input, template: "{{mentionsString}}" },
+      }).pipe(Effect.asVoid);
+    };
 
     const reconcileCheckinCommit = (
       context: CheckinsOpenContext,
@@ -594,24 +634,39 @@ export const checkinsOpenWorkflowOperationsLayer = Layer.effect(
           generatingCheckinMessage(content),
           `${operationPrefix}.deliver-checkin`,
         );
-        const receipt = yield* providerFailure(
-          delivery.get().delivery.sendMessage({
-            payload: {
-              conversation: conversationRefFrom(
-                client,
-                execution.context.workspaceId,
-                execution.context.generated.checkinConversationId,
+        const payload = {
+          conversation: conversationRefFrom(
+            client,
+            execution.context.workspaceId,
+            execution.context.generated.checkinConversationId,
+          ),
+          deliveryKey,
+          message: placeholder,
+        };
+        const operation = `${operationPrefix}.deliver-checkin`;
+        const receipt = yield* revalidate(execution, false).pipe(
+          Effect.matchEffect({
+            // A lost response can leave an accepted message awaiting persistence.
+            // Failed validation may recover that exact receipt, never issue a send.
+            onFailure: (error) =>
+              providerFailure(
+                delivery.get().delivery.findSentMessage({ payload }),
+                operation,
+                "check-in receipt",
+                "Could not verify prior check-in delivery",
+                true,
+              ).pipe(Effect.filterOrFail(Predicate.isNotNull, () => error)),
+            onSuccess: () =>
+              providerFailure(
+                delivery.get().delivery.sendMessage({ payload }),
+                operation,
+                "check-in message",
+                "The check-in message was rejected",
+                false,
+                undefined,
+                true,
               ),
-              deliveryKey,
-              message: placeholder,
-            },
           }),
-          `${operationPrefix}.deliver-checkin`,
-          "check-in message",
-          "The check-in message was rejected",
-          false,
-          undefined,
-          true,
         );
         const sentMessage = receipt.target.message;
         if (
@@ -720,6 +775,7 @@ export const checkinsOpenWorkflowOperationsLayer = Layer.effect(
           if (responseReference === null) {
             return yield* Effect.fail(interactiveAuthorizationRevoked(policy));
           }
+          yield* revalidate(execution, execution.context.initialMessage !== null);
           const receipt = yield* providerFailure(
             delivery.get().delivery.respond({
               payload: {

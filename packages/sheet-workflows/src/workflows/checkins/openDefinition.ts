@@ -392,7 +392,9 @@ export const makeCheckinsOpenWorkflowBody =
           )
         : Option.none<typeof SendDirectMessageReceipt.Type>();
       const tentativeRoomOrder =
-        context.initialMessage !== null && shouldSendTentativeRoomOrder(context.generated.fillCount)
+        context.principalKind === "service" &&
+        context.initialMessage !== null &&
+        shouldSendTentativeRoomOrder(context.generated.fillCount)
           ? yield* bestEffort(
               `${CheckinsOpen.identity}.deliver-tentative-room-order`,
               actions.deliverTentativeRoomOrder(execution),

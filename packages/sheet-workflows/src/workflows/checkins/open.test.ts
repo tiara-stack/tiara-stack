@@ -360,6 +360,32 @@ describe("CheckinsOpen Workflow Definition slice", () => {
     }),
   );
 
+  it.effect("sends a manual check-in with only a private receipt even for a full room", () =>
+    Effect.gen(function* () {
+      const extra: string[] = [];
+      const receipt = sendReceipt(invocationId, "deliver-checkin", "checkin-1", "checkin-1");
+      const result = yield* withConfig(
+        makeCheckinsOpenWorkflowBody({
+          deliverCheckin: () => Effect.succeed({ message: receipt.target.message, receipt }),
+          finalizeCheckin: () => Effect.succeed(editReceipt(invocationId, "checkin-1")),
+          deliverPrimary: () =>
+            Effect.succeed({ receipt: responseReceipt, additionalReceipts: [] }),
+          deliverParticipantDm: () =>
+            Effect.sync(() => extra.push("dm")).pipe(Effect.andThen(Effect.die("unexpected DM"))),
+          deliverMonitorDm: () =>
+            Effect.sync(() => extra.push("dm")).pipe(Effect.andThen(Effect.die("unexpected DM"))),
+          deliverTentativeRoomOrder: () =>
+            Effect.sync(() => extra.push("order")).pipe(
+              Effect.andThen(Effect.die("unexpected announcement")),
+            ),
+        })(makeExecution({ principalKind: "user" })),
+      );
+      expect(extra).toEqual([]);
+      expect(result.tentativeRoomOrderMessageId).toBeNull();
+      expect(result.deliveryReceipts).toHaveLength(3);
+    }),
+  );
+
   it.effect("skips the business commit and optional tail when no initial message exists", () =>
     Effect.gen(function* () {
       const calls: Array<string> = [];

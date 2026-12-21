@@ -386,7 +386,7 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
       loadWorkspaceChannels,
       loadWorkspaceRoles,
       loadRooms: (input) =>
-        loadScheduleRooms(persistence, input).pipe(
+        loadScheduleRooms(persistence, input, dataProvider).pipe(
           Effect.mapError((error) =>
             Schema.is(ConfigurationMissing)(error)
               ? error

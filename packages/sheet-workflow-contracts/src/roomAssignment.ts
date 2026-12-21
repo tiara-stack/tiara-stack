@@ -4,6 +4,8 @@ import {
   workspaceRefFrom,
   type BotOutboundMessage,
   type BotText,
+  type BotTextPart,
+  type ConversationRef,
   type ClientRef,
 } from "sheet-bot-api";
 
@@ -119,3 +121,14 @@ export const lockdownReply = (
     },
   ],
 });
+
+export const manualCheckinReceipt = (
+  hour: number,
+  destination: ConversationRef | null,
+): BotTextPart[] =>
+  destination === null
+    ? [{ type: "text", text: "No new participants. No check-in sent." }]
+    : [
+        { type: "text", text: `Sent hour ${hour} to ` },
+        { type: "conversationMention", conversation: destination },
+      ];

@@ -1,3 +1,4 @@
+import { loadScheduleRooms } from "@/workflows/readOnly/scheduleRooms";
 import { describe, expect, it } from "@effect/vitest";
 import { Effect, Option, Schema } from "effect";
 import { renderPlainText } from "sheet-message-content/text";
@@ -83,12 +84,13 @@ describe("selected autonomous check-in generation", () => {
             ),
         },
       } as unknown /* oxlint-disable typescript/no-unsafe-type-assertion -- inherited master site */ as TrustedSheetPersistence["Service"] /* oxlint-enable typescript/no-unsafe-type-assertion -- inherited master site */;
+      let overfillCount = 1;
       const checkinProvider = {
         loadCheckin: () =>
           Effect.succeed({
             eventStartEpochMs: chapterStart,
             schedules: [
-              { hour: 81, fills: [], overfillCount: 0, monitor: null },
+              { hour: 81, fills: [], overfillCount, monitor: null },
               {
                 hour: 82,
                 fills: [{ accountId: "player-1", name: "Player" }],
@@ -156,6 +158,39 @@ describe("selected autonomous check-in generation", () => {
         hour: 82,
       });
 
+      const preview = yield* loadScheduleRooms(
+        persistence,
+        {
+          workspaceId,
+          query: { runningConversationId: "conversation-main", hour: 82 },
+        },
+        provider,
+      );
+      expect(preview).toMatchObject({
+        rooms: ["main"],
+        checkin: {
+          room: "main",
+          hour: 82,
+          runningConversationId: "conversation-main",
+          checkinConversationId: "conversation-main",
+        },
+      });
+      expect(preview).toMatchObject({ checkin: generatedCheckin.review });
+      const emptyHour = () =>
+        provider.generateCheckin({
+          workspaceId,
+          conversationId: "conversation-main",
+          hour: 81,
+          template: "{{mentionsString}}",
+        });
+      const before = yield* emptyHour();
+      overfillCount = 2;
+      const after = yield* emptyHour();
+      expect(before.initialMessage).toBeNull();
+      expect(after.initialMessage).toBeNull();
+      expect(renderPlainText(before.monitorCheckinMessage)).toContain("+4 empty slots");
+      expect(renderPlainText(after.monitorCheckinMessage)).toContain("+3 empty slots");
+      expect(after.review?.roster).not.toEqual(before.review?.roster);
       expect(generatedCheckin.hour).toBe(82);
       expect(timestampEpochMs(generatedCheckin.initialMessage)).toEqual([hour82Start]);
       expect(generatedRoomOrder.hour).toBe(82);

@@ -343,7 +343,11 @@ describe("BotCapabilityStore", () => {
     Effect.gen(function* () {
       const store = yield* makeStore;
       const key = deliveryKey("delivery-safe-retry-reconciliation");
-      const encodedInput = { content: "safe retry" };
+      const encodedInput = {
+        deliveryKey: key,
+        conversation,
+        message: { content: [{ type: "text" as const, text: "safe retry" }] },
+      };
       let deliveries = 0;
 
       yield* Effect.exit(
@@ -358,6 +362,10 @@ describe("BotCapabilityStore", () => {
         }),
       );
 
+      const lookup = yield* Effect.exit(store.findSentMessage(encodedInput));
+      expect(Exit.isFailure(lookup)).toBe(true);
+      if (Exit.isFailure(lookup))
+        expect(Cause.squash(lookup.cause)).toBeInstanceOf(BotDependencyUnavailable);
       const retryable = yield* store.reconcileDelivery({
         deliveryKey: key,
         actor: "on-call@example.com",
@@ -366,6 +374,8 @@ describe("BotCapabilityStore", () => {
       });
       expect(retryable).toMatchObject({ outcome: "safeRetry", operation: "sendMessage" });
 
+      expect(yield* store.findSentMessage(encodedInput)).toBeNull();
+      expect(deliveries).toBe(1);
       const retried = yield* store.executeDelivery({
         deliveryKey: key,
         operation: "sendMessage",

@@ -183,7 +183,10 @@ const makeAuthorization = (options: {
         ...persistence,
         workspaces: {
           ...persistence.workspaces,
-          getWorkspaceMonitorRoles: () => Effect.succeed([]),
+          getWorkspaceMonitorRoles: () =>
+            Effect.succeed([
+              { workspaceId, roleId: "monitor-role", createdAt: 1, updatedAt: 1, deletedAt: null },
+            ]),
         },
         checkinState: {
           ...persistence.checkinState,
@@ -398,7 +401,18 @@ const checkinResponseWorkflowDefinitionTests = () => {
 
   it.effect("authorizes user and exact autonomous CheckinsOpen principals", () =>
     Effect.gen(function* () {
-      const authorization = yield* makeAuthorization({});
+      const member = yield* makeAuthorization({});
+      const denied = yield* Effect.exit(
+        member.authorize(CheckinsOpen, principal, checkinsOpenUserInput),
+      );
+      expect(Exit.isFailure(denied)).toBe(true);
+      if (Exit.isFailure(denied))
+        expect(Cause.squash(denied.cause)).toMatchObject({
+          _tag: "WorkflowInvocationUnauthorized",
+        });
+      const authorization = yield* makeAuthorization({
+        getMember: () => Effect.succeed({ userId: context.memberId, roleIds: ["monitor-role"] }),
+      });
       yield* authorization.authorize(CheckinsOpen, principal, checkinsOpenUserInput);
       yield* authorization.authorize(
         CheckinsOpen,

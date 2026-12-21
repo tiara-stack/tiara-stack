@@ -21,6 +21,8 @@ import {
   ClientRef,
   DeliveryKey,
   DeliveryReceipt,
+  type SendMessageInput,
+  type SendMessageReceipt,
   ResponseReference,
   type ClientRef as ClientRefType,
   type DeliveryReceipt as DeliveryReceiptType,
@@ -358,6 +360,9 @@ export interface BotCapabilityStoreShape {
     readonly effect: Effect.Effect<A, E, R>;
     readonly isDefinitiveFailure: (error: E) => boolean;
   }) => Effect.Effect<A, E | BotDependencyUnavailable | BotRequestRejected, R>;
+  readonly findSentMessage: (
+    input: SendMessageInput,
+  ) => Effect.Effect<SendMessageReceipt | null, BotDependencyUnavailable | BotRequestRejected>;
   readonly inspectDelivery: (
     deliveryKey: DeliveryKey,
   ) => Effect.Effect<DeliveryReconciliationInspection, BotDependencyUnavailable>;
@@ -1035,10 +1040,33 @@ export const makeBotCapabilityStore = Effect.gen(function* () {
       });
     });
 
+  // Read only. Unlike executeDelivery this cannot reserve a missing or retryable key.
+  const findSentMessage = Effect.fn("BotCapabilityStore.findSentMessage")(function* (
+    input: SendMessageInput,
+  ) {
+    const entry = yield* readDeliveryRecord(input.deliveryKey);
+    if (!entry) return null;
+    const { record } = entry;
+    const inputHash = yield* sha256(stableJson(input));
+    if (record.operation !== "sendMessage" || record.inputHash !== inputHash)
+      return yield* new BotRequestRejected({
+        message: "Delivery Key is bound to a different operation or input",
+      });
+    if (record.state === "retryable") return null;
+    if (record.state !== "completed") return yield* unavailable("Delivery outcome is unresolved");
+    if (
+      record.receipt.operation !== "sendMessage" ||
+      record.receipt.deliveryKey !== input.deliveryKey
+    )
+      return yield* unavailable("Stored message receipt does not match the delivery");
+    return record.receipt;
+  });
+
   return {
     issueResponseReference,
     resolveResponseReference,
     executeDelivery,
+    findSentMessage,
     inspectDelivery,
     reconcileDelivery,
     backfillDeliveryReservationIndex,
