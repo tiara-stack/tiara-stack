@@ -175,34 +175,51 @@ it.effect("privately reviews North from South, then submits once for the reviewe
     expect(events[2]).toEqual(ephemeral);
   }),
 );
-for (const reason of [
-  "cancel",
-  "expiry",
-  "access",
-  "room",
-  "hour",
-  "role",
-  "members",
-  "roster",
-  "configuration",
-] as const) {
+type Fixture = Effect.Success<typeof fixture>;
+const changes: Record<string, (fixture: Fixture) => Effect.Effect<unknown, unknown>> = {
+  cancel: ({ run, buttons, events }) =>
+    Effect.gen(function* () {
+      yield* run(buttons()[1]);
+      expect(events.at(-1)).toEqual({ content: "Cancelled. No roles removed." });
+    }),
+  expiry: () => TestClock.adjust("5 minutes"),
+  access: ({ state }) =>
+    Effect.sync(() => {
+      state.allowed = false;
+    }),
+  room: ({ state }) =>
+    Effect.sync(() => {
+      state.room.name = "Room B";
+    }),
+  hour: ({ state }) =>
+    Effect.sync(() => {
+      state.hour++;
+    }),
+  role: ({ state }) =>
+    Effect.sync(() => {
+      state.room.roleId = "701";
+    }),
+  members: ({ state }) =>
+    Effect.sync(() => {
+      state.members = ["801"];
+    }),
+  roster: ({ state }) =>
+    Effect.sync(() => {
+      state.roster = "changed";
+    }),
+  configuration: ({ state }) =>
+    Effect.sync(() => {
+      state.configured = false;
+    }),
+};
+for (const [reason, change] of Object.entries(changes)) {
   it.effect(`prevents submission after ${reason} changes or invalidates the review`, () =>
     Effect.gen(function* () {
-      const { state, events, sends, run, buttons } = yield* fixture;
+      const review = yield* fixture;
+      const { events, sends, run, buttons } = review;
       yield* run();
-      const [confirm, cancel] = buttons();
-      if (reason === "cancel") {
-        yield* run(cancel);
-        expect(events.at(-1)).toEqual({ content: "Cancelled. No roles removed." });
-      }
-      if (reason === "expiry") yield* TestClock.adjust("5 minutes");
-      if (reason === "access") state.allowed = false;
-      if (reason === "room") state.room.name = "Room B";
-      if (reason === "hour") state.hour++;
-      if (reason === "role") state.room.roleId = "701";
-      if (reason === "members") state.members = ["801"];
-      if (reason === "roster") state.roster = "changed";
-      if (reason === "configuration") state.configured = false;
+      const [confirm] = buttons();
+      yield* change(review);
       yield* run(confirm);
       expect(events.at(-2)).toEqual(ephemeral);
       expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("/kick manual") });

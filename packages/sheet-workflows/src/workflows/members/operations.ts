@@ -401,6 +401,29 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
           );
       });
 
+    const roomStillMatches = (context: MemberKickContext) =>
+      persistence.workspaces
+        .getWorkspaceConversationById({
+          workspaceId: context.workspaceId,
+          conversationId: context.runningConversationId,
+          running: true,
+        })
+        .pipe(
+          Effect.timeout("30 seconds"),
+          Effect.mapError((cause) => operationError(`${discoverOperation}.conversation`, cause)),
+          Effect.map(
+            Option.exists(
+              (room) =>
+                room.workspaceId === context.workspaceId &&
+                room.conversationId === context.runningConversationId &&
+                room.running === true &&
+                room.deletedAt === null &&
+                room.name === context.conversationName &&
+                room.roleId === context.roleId,
+            ),
+          ),
+        );
+
     const discoverTargets: typeof MemberKickWorkflowOperations.Service.discoverTargets = (
       execution,
       schedule,
@@ -471,6 +494,10 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
             }
           }
           if (Predicate.isUndefined(page.nextCursor)) {
+            // Resolution precedes the entity queue. Validate the assignment again after paging.
+            if (execution.principal.kind === "user" && !(yield* roomStillMatches(context))) {
+              return { memberIds: [] };
+            }
             return { memberIds: canonicalSort(targetIds) };
           }
           if (seenCursors.has(page.nextCursor)) {

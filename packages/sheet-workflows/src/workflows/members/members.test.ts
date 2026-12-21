@@ -99,12 +99,30 @@ const responseReceipt: RespondReceipt = {
   target: { _tag: "Response", responseReference },
 };
 
-const makeResolutionOperations = () => {
+const makeResolutionOperations = (
+  currentRoom = {
+    roleId: "cleanup-role",
+    name: "alpha",
+    running: true,
+    conversationId: "conversation-1",
+  },
+) => {
   const basePersistence = makeTrustedSheetPersistenceMock();
   const persistence: TrustedSheetPersistenceShape = {
     ...basePersistence,
     workspaces: {
       ...basePersistence.workspaces,
+      getWorkspaceConversationById: () =>
+        Effect.succeed(
+          Option.some({
+            ...currentRoom,
+            workspaceId: input.workspaceId,
+            checkinConversationId: null,
+            createdAt: 1,
+            updatedAt: 2,
+            deletedAt: null,
+          }),
+        ),
       getWorkspaceConversationByName: () =>
         Effect.succeed(
           Option.some({
@@ -146,6 +164,12 @@ const makeResolutionOperations = () => {
 
   const bot =
     {} /* oxlint-disable typescript/no-unsafe-type-assertion -- inherited master site */ as SheetBotHttpClient /* oxlint-enable typescript/no-unsafe-type-assertion -- inherited master site */;
+  Object.assign(bot, {
+    cache: {
+      listMembers: () =>
+        Effect.succeed({ items: [{ userId: "member-a", roleIds: ["cleanup-role"] }] }),
+    },
+  });
   return MemberKickWorkflowOperations.pipe(
     Effect.provide(memberKickWorkflowOperationsLayer),
     Effect.provideService(TrustedSheetPersistence, persistence),
@@ -343,6 +367,55 @@ describe("member cleanup serialized body", () => {
       expect(result.status).toBe("tooEarly");
       expect(yield* Ref.get(readyRuns)).toBe(0);
       expect(yield* Ref.get(terminalRuns)).toBe(1);
+    }),
+  );
+
+  it.effect("invalidates a room changed while manual cleanup waits for serialization", () =>
+    Effect.gen(function* () {
+      const room = {
+        roleId: "cleanup-role",
+        name: "alpha",
+        running: true,
+        conversationId: "conversation-1",
+      };
+      const operations = yield* makeResolutionOperations(room);
+      const request = approved(["member-a"]);
+      const context = yield* operations.resolve({
+        ...request,
+        input: { ...request.input, hour: 3 },
+      });
+      const replies: unknown[] = [];
+      const run = makeMembersKickSerializedWorkflowBody({
+        loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
+        discoverTargets: (execution) =>
+          operations.discoverTargets(execution, execution.schedule).pipe(Effect.orDie),
+        removeRole: () => Effect.die("unexpected removal"),
+        respond: ({ message }) =>
+          Effect.sync(() => {
+            replies.push(message.content);
+            return responseReceipt;
+          }),
+        removalConcurrency: 1,
+      });
+      const resolved = { ...request, context };
+      expect(
+        yield* operations.discoverTargets(resolved, {
+          scheduleFound: true,
+          scheduledMemberIds: [],
+        }),
+      ).toEqual({ memberIds: ["member-a"] });
+      const original = { ...room };
+      for (const change of [
+        { roleId: "other" },
+        { running: false },
+        { name: "beta" },
+        { conversationId: "other" },
+      ]) {
+        Object.assign(room, original, change);
+        const result = yield* run(resolved);
+        expect(result.removedMemberIds).toEqual([]);
+        expect(replies.at(-1)).toEqual(expect.stringContaining("changed"));
+      }
     }),
   );
 

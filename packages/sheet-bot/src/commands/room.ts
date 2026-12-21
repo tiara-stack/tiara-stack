@@ -405,7 +405,7 @@ export const makeRoomCommand = (svc: Services) =>
         b
           .setName("status")
           .setDescription("Inspect a room privately")
-          .addStringOption(serverOption)
+          .addStringOption(roomServerOption)
           .addStringOption(roomOption),
       () => run(svc, "status"),
     );
@@ -414,7 +414,7 @@ export const makeRoomCommand = (svc: Services) =>
         b
           .setName("set")
           .setDescription("Create or move a running room")
-          .addStringOption(serverOption)
+          .addStringOption(roomServerOption)
           .addStringOption(roomOption)
           .addStringOption((o) =>
             o
@@ -444,7 +444,7 @@ export const makeRoomCommand = (svc: Services) =>
         b
           .setName("unset")
           .setDescription("Stop running a room or clear individual settings")
-          .addStringOption(serverOption)
+          .addStringOption(roomServerOption)
           .addStringOption(roomOption)
           .addBooleanOption((o) =>
             o
@@ -479,8 +479,10 @@ export const makeRoomCommand = (svc: Services) =>
     );
   });
 
-const serverOption = (o: StringOptionBuilder) =>
+export const roomServerOption = (o: StringOptionBuilder) =>
   o.setName("server").setDescription("Search servers by name").setAutocomplete(true);
+export const runningRoomOption = (o: StringOptionBuilder) =>
+  o.setName("room").setDescription("Choose a running room").setAutocomplete(true);
 const roomOption = (o: StringOptionBuilder) =>
   o.setName("room").setDescription("Select an existing room in this server").setAutocomplete(true);
 
@@ -547,7 +549,7 @@ export const makeLockdownCommand = (svc: LockdownServices) =>
                 .setRequired(true)
                 .setAutocomplete(true),
             )
-            .addStringOption(serverOption),
+            .addStringOption(roomServerOption),
         () =>
           Effect.gen(function* () {
             const response = yield* deferEphemeralReply;

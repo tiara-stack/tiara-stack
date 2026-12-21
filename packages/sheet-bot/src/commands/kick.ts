@@ -2,7 +2,12 @@ import { Interaction } from "dfx-discord-utils";
 import { Ix } from "dfx";
 import { InteractionsRegistry } from "dfx/gateway";
 import { targetingLayer } from "./context";
-import { checkinServices, roomAutocompleteDefinition } from "./room";
+import {
+  runningRoomOption,
+  checkinServices,
+  roomAutocompleteDefinition,
+  roomServerOption,
+} from "./room";
 import { makeRoomPicker } from "./scheduleRooms";
 import { makeKickHandler } from "./kickReview";
 import { terminalRunFromSubscription } from "../utils/workflowObservation";
@@ -57,6 +62,7 @@ const makeManualSubCommand = Effect.gen(function* () {
   const capabilityStore = yield* BotCapabilityStore;
 
   const zero = yield* SheetZeroClient;
+  const registry = yield* InteractionsRegistry;
   const handler = yield* makeKickHandler({
     ...(yield* checkinServices),
     review: (target, hour) =>
@@ -87,20 +93,16 @@ const makeManualSubCommand = Effect.gen(function* () {
         enqueueKick(response, workflowClient, capabilityStore, input),
       ),
   });
-  const registry = yield* InteractionsRegistry;
-  const button = yield* makeRoomPicker(handler);
-  yield* registry.register(Ix.builder.add(button).catchAllCause(Effect.log));
+  yield* registry.register(
+    Ix.builder.add(yield* makeRoomPicker(handler)).catchAllCause(Effect.log),
+  );
   return yield* CommandHelper.makeSubCommand(
     (builder) =>
       builder
         .setName("manual")
         .setDescription("Review and remove lockdown roles")
-        .addStringOption((o) =>
-          o.setName("server").setDescription("Search servers by name").setAutocomplete(true),
-        )
-        .addStringOption((o) =>
-          o.setName("room").setDescription("Choose a running room").setAutocomplete(true),
-        )
+        .addStringOption(roomServerOption)
+        .addStringOption(runningRoomOption)
         .addNumberOption((o) => o.setName("hour").setDescription("Schedule hour to review")),
     (command) => handler.submit(command),
   );
