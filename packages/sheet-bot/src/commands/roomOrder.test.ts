@@ -1,5 +1,5 @@
 import { orderReviewLine, reviewedOrderServer } from "sheet-bot-api/actions";
-import { confirmOrderSend } from "../messageComponents/buttons/roomOrder";
+import { canNavigateOrder, confirmOrderSend } from "../messageComponents/buttons/roomOrder";
 import { expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
 import { InteractionResponse } from "dfx-discord-utils/utils";
@@ -103,10 +103,13 @@ it.effect("Send requires the visible public destination and only then starts del
         },
         Effect.sync(() => events.push("send")),
       );
+    expect(canNavigateOrder("draft without a destination")).toBe(false);
+    expect(canNavigateOrder("(tentative)\nMonis: Luka")).toBe(true);
     yield* click("draft without a destination");
     expect(events).toEqual([{ content: expect.stringContaining("Create a new draft") }]);
     const draft = "Monis: Luka\n" + orderReviewLine(server.id, "200");
     expect(reviewedOrderServer(draft)).toBe(server.id);
+    expect(canNavigateOrder(draft)).toBe(true);
     yield* click(draft);
     expect(events).toHaveLength(2);
     expect(events.at(-1)).toBe("send");

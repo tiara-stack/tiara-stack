@@ -294,6 +294,32 @@ export const roomOrderSendOperationsLayer = Layer.effect(
           (current) => current.sendClaimId === view.claimId,
           () => interactiveAuthorizationRevoked(policy),
         ),
+        Effect.tap(() =>
+          persistence.workspaces
+            .getWorkspaceConversationById({
+              workspaceId: view.context.workspaceId,
+              conversationId: view.context.conversationId,
+              running: true,
+            })
+            .pipe(
+              Effect.timeout("30 seconds"),
+              Effect.mapError((cause) =>
+                operationError("roomOrders.send.verifyDestination", cause),
+              ),
+              Effect.filterOrFail(
+                (row) =>
+                  Option.exists(
+                    row,
+                    (room) =>
+                      room.workspaceId === view.context.workspaceId &&
+                      room.conversationId === view.context.conversationId &&
+                      room.running === true &&
+                      room.deletedAt === null,
+                  ),
+                () => interactiveAuthorizationRevoked(policy),
+              ),
+            ),
+        ),
         Effect.flatMap(() =>
           delivery
             .get()

@@ -285,6 +285,18 @@ const stringFieldFromInput = (input: unknown, field: string): string | undefined
     ? input[field]
     : undefined;
 
+const matchesReviewedDestination = (
+  input: unknown,
+  workspaceId: string,
+  conversationId: string,
+) => {
+  const content = stringFieldFromInput(input, "messageContent") ?? "";
+  return (
+    reviewedOrderServer(content) === undefined ||
+    content.endsWith(orderReviewLine(workspaceId, conversationId))
+  );
+};
+
 const installationSpreadsheetIdFromClientId = (
   clientId: string,
   serviceRule: string,
@@ -800,11 +812,7 @@ export const readOnlyWorkflowAuthorizationLayer = Layer.effect(
                 Schema.decodeUnknownOption(WorkspaceId)(roomOrder.workspaceId),
               );
               if (Predicate.isUndefined(workspaceId)) return Effect.fail(unauthorized());
-              const content = stringFieldFromInput(input, "messageContent") ?? "";
-              if (
-                reviewedOrderServer(content) !== undefined &&
-                !content.endsWith(orderReviewLine(workspaceId, roomOrder.conversationId))
-              )
+              if (!matchesReviewedDestination(input, workspaceId, roomOrder.conversationId))
                 return Effect.fail(unauthorized());
               const authorized = {
                 ...key,

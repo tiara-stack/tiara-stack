@@ -498,8 +498,26 @@ describe("room-order send Workflow Definition slice", () => {
       let current = roomOrderRow();
       let sentPayload: unknown;
       const base = makeTrustedSheetPersistenceMock();
+      let running = false;
       const persistence: TrustedSheetPersistenceShape = {
         ...base,
+        workspaces: {
+          ...base.workspaces,
+          getWorkspaceConversationById: () =>
+            Effect.succeed(
+              Option.some({
+                workspaceId,
+                conversationId: context.conversationId,
+                name: "Run One",
+                running,
+                roleId: null,
+                checkinConversationId: null,
+                createdAt: 1,
+                updatedAt: 1,
+                deletedAt: null,
+              }),
+            ),
+        },
         roomOrderState: {
           ...base.roomOrderState,
           getMessageRoomOrder: () => Effect.succeed(Option.some(current)),
@@ -539,6 +557,17 @@ describe("room-order send Workflow Definition slice", () => {
         detail: "room order is already being sent.",
       });
 
+      expect(
+        yield* Effect.isFailure(
+          operations.send(
+            { ...view, context: first.context },
+            sendReceipt.deliveryKey,
+            RoomOrdersSend.authorizationPolicy.policy,
+          ),
+        ),
+      ).toBe(true);
+      expect(sentPayload).toBeUndefined();
+      running = true;
       const committed = yield* operations.send(
         { ...view, context: first.context },
         sendReceipt.deliveryKey,

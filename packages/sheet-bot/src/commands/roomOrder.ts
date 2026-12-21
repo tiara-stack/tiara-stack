@@ -73,6 +73,34 @@ const reads = Effect.gen(function* () {
 
 type Server = Parameters<typeof roomValue>[0];
 type Room = Parameters<typeof roomValue>[1];
+const selectOrderRoom = (
+  server: Server,
+  rows: readonly Room[],
+  ix: typeof Ix.Interaction.Service,
+  override: unknown,
+) => {
+  const local = (ix.guild_id ?? ix.guild?.id) === server.id;
+  const matches = rows.filter(
+    (row) =>
+      row.workspaceId === server.id &&
+      row.running === true &&
+      (override === undefined
+        ? local && row.conversationId === ix.channel_id
+        : roomValue(server, row) === override),
+  );
+  return matches.length === 1 ? matches[0] : undefined;
+};
+const orderOptions = (hour: unknown, healers: unknown) => {
+  if (
+    (hour !== undefined && !Predicate.isNumber(hour)) ||
+    (healers !== undefined && !Predicate.isNumber(healers))
+  )
+    return;
+  return {
+    ...(hour === undefined ? {} : { hour }),
+    ...(healers === undefined ? {} : { healNeeded: healers }),
+  };
+};
 export const orderHandler = <R>(deps: {
   resolve: (server: unknown) => Effect.Effect<Server | undefined, unknown, Ix.Interaction>;
   rooms: (server: string) => Effect.Effect<readonly Room[], unknown>;
@@ -90,36 +118,19 @@ export const orderHandler = <R>(deps: {
       const server = yield* deps.resolve(option("server"));
       if (!server) return;
       const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(server.id);
-      const override = option("room");
-      const local = (ix.guild_id ?? ix.guild?.id) === server.id;
-      const matches = (yield* deps.rooms(server.id)).filter(
-        (row) =>
-          row.workspaceId === server.id &&
-          row.running === true &&
-          (override === undefined
-            ? local && row.conversationId === ix.channel_id
-            : roomValue(server, row) === override),
-      );
-      const room = matches[0];
+      const room = selectOrderRoom(server, yield* deps.rooms(server.id), ix, option("room"));
+      const overrides = orderOptions(option("hour"), option("healers"));
       if (
-        matches.length !== 1 ||
+        !overrides ||
         !room?.name?.trim() ||
         !(yield* deps.channels(server.id)).has(room.conversationId)
-      )
-        return;
-      const hour = option("hour"),
-        healers = option("healers");
-      if (
-        (hour !== undefined && !Predicate.isNumber(hour)) ||
-        (healers !== undefined && !Predicate.isNumber(healers))
       )
         return;
       return {
         workspaceId,
         conversationId: room.conversationId,
         conversationName: room.name.trim(),
-        ...(hour === undefined ? {} : { hour }),
-        ...(healers === undefined ? {} : { healNeeded: healers }),
+        ...overrides,
       };
     }).pipe(
       Effect.timeout("30 seconds"),

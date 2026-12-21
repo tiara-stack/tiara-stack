@@ -94,6 +94,11 @@ const makeRoomOrderButtonPayload = Effect.fn("roomOrderButton.makePayload")(func
   };
 });
 
+export const canNavigateOrder = (content: string) =>
+  hasTentativeRoomOrderPrefix(content) || reviewedOrderServer(content) !== undefined;
+
+const staleDraft = "I couldn't verify the public destination. Create a new draft with /order.";
+
 const deferRoomOrderRankButtonInteraction = Effect.fn("roomOrderRankButton.deferInteraction")(
   function* () {
     const response = yield* MessageComponentInteractionResponse;
@@ -101,7 +106,13 @@ const deferRoomOrderRankButtonInteraction = Effect.fn("roomOrderRankButton.defer
       yield* getInteractionMessage,
       () => new Error("Message not found in interaction"),
     );
-    const isTentative = hasTentativeRoomOrderPrefix(message.content ?? "");
+    const content = message.content ?? "";
+    if (!canNavigateOrder(content)) {
+      yield* response.deferReply({ flags: MessageFlags.Ephemeral });
+      yield* response.editReply({ payload: { content: staleDraft } });
+      return false;
+    }
+    const isTentative = hasTentativeRoomOrderPrefix(content);
 
     if (isTentative) {
       yield* response.deferReply({ flags: MessageFlags.Ephemeral });
@@ -109,7 +120,7 @@ const deferRoomOrderRankButtonInteraction = Effect.fn("roomOrderRankButton.defer
       yield* response.deferUpdate({ flags: MessageFlags.Ephemeral });
     }
 
-    return isTentative;
+    return true;
   },
 );
 
@@ -166,7 +177,7 @@ const makeRoomOrderNavigateButtonHandler = (
     return yield* makeButton(
       buttonData.toJSON(),
       Effect.fn(spanName)(function* () {
-        yield* deferRoomOrderRankButtonInteraction();
+        if (!(yield* deferRoomOrderRankButtonInteraction())) return;
         const payload = yield* makeRoomOrderButtonPayload();
         const response = yield* MessageComponentInteractionResponse;
 
@@ -204,7 +215,7 @@ export const confirmOrderSend = <A, E, R>(
   reviewedOrderServer(content) === undefined
     ? response.editReply({
         payload: {
-          content: "I couldn't verify the public destination. Create a new draft with /order.",
+          content: staleDraft,
         },
       })
     : send;
