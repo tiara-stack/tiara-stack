@@ -56,17 +56,21 @@ export const enqueueRoomOrder = Effect.fn("roomOrder.enqueueWorkflow")(function*
   });
 });
 
+export const requireOrderMonitor = (
+  server: string,
+  result: { workspaceId: string; capabilities: readonly string[] },
+) =>
+  result.workspaceId === server && result.capabilities.includes("monitor")
+    ? Effect.void
+    : Effect.fail(new Error(roomOrderEnqueueUnauthorizedMessage));
+
 const reads = Effect.gen(function* () {
   const base = yield* makeReads;
   return {
     ...base,
     requireAccess: (server: string) =>
       loadInteractionWorkspaceCapabilities(base.workflow, base.observe, server).pipe(
-        Effect.filterOrFail(
-          (r) => r.workspaceId === server && r.capabilities.includes("monitor"),
-          () => new Error(roomOrderEnqueueUnauthorizedMessage),
-        ),
-        Effect.asVoid,
+        Effect.flatMap((result) => requireOrderMonitor(server, result)),
       ),
   };
 });

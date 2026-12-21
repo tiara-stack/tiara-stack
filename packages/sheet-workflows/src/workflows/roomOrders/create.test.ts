@@ -1,3 +1,5 @@
+import { HttpClient, HttpClientResponse } from "effect/unstable/http";
+import { renderPlainText } from "sheet-message-content/text";
 import { describe, expect, it } from "@effect/vitest";
 import type { sheets_v4 } from "@googleapis/sheets";
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Option, Schema } from "effect";
@@ -5,6 +7,7 @@ import { TestClock } from "effect/testing";
 import { scheduleTimeReferenceFromLegacy } from "sheet-domain/compatibility";
 import { workflowContractKey } from "effect-zero-workflow/contract";
 import {
+  makeSheetBotHttpClient,
   BotDependencyUnavailable,
   ResponseReference,
   type SheetBotHttpClient,
@@ -413,7 +416,20 @@ describe("room-order creation Workflow Definition slice", () => {
       },
     };
     return Effect.gen(function* () {
-      const operations = yield* makeOperations(persistence, provider);
+      const edits: unknown[] = [];
+      const bot = yield* makeSheetBotHttpClient("https://bot.invalid").pipe(
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Effect.sync(() => {
+              if (request.body._tag !== "Uint8Array") throw new Error("Expected JSON draft");
+              edits.push(JSON.parse(new TextDecoder().decode(request.body.body)));
+              return HttpClientResponse.fromWeb(request, Response.json(finalized));
+            }),
+          ),
+        ),
+      );
+      const operations = yield* makeOperations(persistence, provider, bot);
       const result = yield* operations.loadDraft(context, input);
       expect(calls).toEqual([
         { workspaceId, conversationId: "running-1", running: true },
@@ -427,8 +443,19 @@ describe("room-order creation Workflow Definition slice", () => {
         fills: ["Rin"],
         monitor: "Luka",
       });
-      expect(result.finalMessage.content).toContainEqual(
-        expect.objectContaining({ text: expect.stringContaining("channel running-1") }),
+      yield* operations.finalizeMessage(
+        { ...published, draft: result },
+        finalized.deliveryKey,
+        RoomOrdersCreate.authorizationPolicy.policy,
+      );
+      expect(edits).toEqual([
+        { message, deliveryKey: finalized.deliveryKey, content: result.finalMessage },
+      ]);
+      if (!Array.isArray(result.finalMessage.content)) throw new Error("Expected structured draft");
+      const visible = renderPlainText(result.finalMessage.content);
+      expect(visible).toContain("Monis: In Luka");
+      expect(visible).toContain(
+        "Confirm public delivery with Send → server workspace-1, channel running-1",
       );
       expect(
         yield* Effect.isFailure(
