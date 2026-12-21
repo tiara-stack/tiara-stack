@@ -526,17 +526,25 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
             operationError(removeOperation, "Resolved member cleanup role is missing"),
           );
         }
-        // Discovery may have completed before a restart. Only outstanding actions reach delivery.
-        if (
-          execution.principal.kind === "user" &&
-          !(yield* roomStillMatches(context, removeOperation))
-        ) {
-          return yield* Effect.fail(
-            interactiveInvalidRequest(
-              "MemberKickAssignmentChanged",
-              "The running room or lockdown role changed. Review /kick manual again.",
-            ),
-          );
+        // An outstanding wire-v1 action can resume independently of its parent review gate.
+        if (execution.principal.kind === "user") {
+          const input = yield* decodeMemberKickInput(execution.input);
+          if (!input.reviewed?.memberIds.includes(memberId)) {
+            return yield* Effect.fail(
+              interactiveInvalidRequest(
+                "MemberKickApprovalMissing",
+                "Review /kick manual before removing this role.",
+              ),
+            );
+          }
+          if (!(yield* roomStillMatches(context, removeOperation))) {
+            return yield* Effect.fail(
+              interactiveInvalidRequest(
+                "MemberKickAssignmentChanged",
+                "The running room or lockdown role changed. Review /kick manual again.",
+              ),
+            );
+          }
         }
         const receipt = yield* delivery
           .get()

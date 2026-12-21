@@ -398,6 +398,7 @@ describe("member cleanup serialized body", () => {
       });
       const replies: unknown[] = [];
       const run = makeMembersKickSerializedWorkflowBody({
+        completedRemoval: () => Effect.succeed(Option.none()),
         loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
         discoverTargets: (execution) =>
           operations.discoverTargets(execution, execution.schedule).pipe(Effect.orDie),
@@ -452,6 +453,7 @@ describe("member cleanup serialized body", () => {
         expect(discovered.memberIds).toEqual(["member-a", "member-b"]);
         const responses: unknown[] = [];
         const replay = makeMembersKickSerializedWorkflowBody({
+          completedRemoval: () => Effect.succeed(Option.none()),
           loadSchedule: () => Effect.succeed(schedule),
           discoverTargets: () => Effect.succeed(discovered),
           removeRole: (outstanding) =>
@@ -489,6 +491,59 @@ describe("member cleanup serialized body", () => {
       }),
   );
 
+  it.effect("recovers completed pre-review removals without starting outstanding deliveries", () =>
+    Effect.gen(function* () {
+      const replies: unknown[] = [];
+      const started: string[] = [];
+      const result = yield* makeMembersKickSerializedWorkflowBody({
+        loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
+        discoverTargets: () => Effect.succeed({ memberIds: ["member-a", "member-b"] }),
+        completedRemoval: ({ memberId }) =>
+          Effect.succeed(
+            memberId === "member-a" ? Option.some(removalReceipt(memberId)) : Option.none(),
+          ),
+        removeRole: ({ memberId }) =>
+          Effect.sync(() => {
+            started.push(memberId);
+            return removalReceipt(memberId);
+          }),
+        respond: ({ message, recoveryRequired }) =>
+          Effect.sync(() => {
+            replies.push({ message, recoveryRequired });
+            return responseReceipt;
+          }),
+        removalConcurrency: 1,
+      })(execution);
+      expect(started).toEqual([]);
+      expect(result.removedMemberIds).toEqual(["member-a"]);
+      expect(result.deliveryReceipts).toEqual([removalReceipt("member-a"), responseReceipt]);
+      expect(replies).toMatchObject([
+        {
+          recoveryRequired: true,
+          message: {
+            content: expect.arrayContaining([{ type: "userMention", userId: "member-a" }]),
+          },
+        },
+      ]);
+    }),
+  );
+
+  it.effect("blocks an independently resumed legacy removal without approval", () =>
+    Effect.gen(function* () {
+      const deliveries: unknown[] = [];
+      const operations = yield* makeResolutionOperations(undefined, deliveries);
+      const error = yield* Effect.flip(
+        operations.removeRole(
+          execution,
+          "member-a",
+          makeMemberKickRemovalDeliveryKey(invocationId, "member-a"),
+        ),
+      );
+      expect(error).toMatchObject({ _tag: "InvalidRequest", code: "MemberKickApprovalMissing" });
+      expect(deliveries).toEqual([]);
+    }),
+  );
+
   it.effect("delivers an unchanged manual removal with its original delivery key", () =>
     Effect.gen(function* () {
       const deliveries: unknown[] = [];
@@ -507,6 +562,7 @@ describe("member cleanup serialized body", () => {
     Effect.gen(function* () {
       const replies: unknown[] = [];
       const run = makeMembersKickSerializedWorkflowBody({
+        completedRemoval: () => Effect.succeed(Option.none()),
         loadSchedule: () =>
           Effect.succeed({ scheduleFound: true, scheduledMemberIds: ["scheduled"] }),
         discoverTargets: () => Effect.succeed({ memberIds: ["member-a"] }),
@@ -547,6 +603,7 @@ describe("member cleanup serialized body", () => {
     Effect.gen(function* () {
       const removed = yield* Ref.make<ReadonlyArray<string>>([]);
       const result = yield* makeMembersKickSerializedWorkflowBody({
+        completedRemoval: () => Effect.succeed(Option.none()),
         loadSchedule: () =>
           Effect.succeed({ scheduleFound: true, scheduledMemberIds: ["scheduled"] }),
         discoverTargets: () => Effect.succeed({ memberIds: ["member-b", "member-a"] }),
@@ -579,6 +636,7 @@ describe("member cleanup serialized body", () => {
         const responseRecoveryRequired = yield* Ref.make(false);
         const exit = yield* Effect.exit(
           makeMembersKickSerializedWorkflowBody({
+            completedRemoval: () => Effect.succeed(Option.none()),
             loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
             discoverTargets: () => Effect.succeed({ memberIds: ["member-a", "member-b"] }),
             removeRole: ({ memberId }) =>
@@ -643,6 +701,7 @@ describe("member cleanup serialized body", () => {
         { userId: "member-a", roleId: "cleanup-role", present: false },
       ]);
       const result = yield* makeMembersKickSerializedWorkflowBody({
+        completedRemoval: () => Effect.succeed(Option.none()),
         loadSchedule: () => Effect.succeed({ scheduleFound: false, scheduledMemberIds: [] }),
         discoverTargets: () => Effect.die("unexpected target discovery"),
         removeRole: () => Effect.die("unexpected removal"),
@@ -666,6 +725,7 @@ describe("member cleanup serialized body", () => {
       );
       const exit = yield* Effect.exit(
         makeMembersKickSerializedWorkflowBody({
+          completedRemoval: () => Effect.succeed(Option.none()),
           loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
           discoverTargets: () => Effect.succeed({ memberIds: ["member-a"] }),
           removeRole: ({ memberId }) => Effect.succeed(removalReceipt(memberId)),
