@@ -100,32 +100,44 @@ describe("sheet Workflow Contract Zero clients", () => {
         return query;
       },
     } as unknown /* oxlint-disable typescript/no-unsafe-type-assertion -- inherited master site */ as typeof zql.workflowRun /* oxlint-enable typescript/no-unsafe-type-assertion -- inherited master site */;
-    const group = makeSheetWorkflowZeroObservationGroups(query).find(
-      (candidate) =>
-        candidate.identifier === workflowContractZeroGroupIdentifier(CheckinMessagesLoad),
-    );
-    const get = group?.endpoints.get;
-    if (get === undefined || !ZeroApiEndpoint.isKind("query")(get)) {
-      throw new Error("Saved-message load observation query is not mounted");
+    Object.assign(query, { orderBy: () => query, limit: () => query });
+    for (const contract of [CheckinMessagesLoad, MembersKick]) {
+      calls.length = 0;
+      const group = makeSheetWorkflowZeroObservationGroups(query).find(
+        (candidate) => candidate.identifier === workflowContractZeroGroupIdentifier(contract),
+      );
+      const get = group?.endpoints.get;
+      if (get === undefined || !ZeroApiEndpoint.isKind("query")(get)) {
+        throw new Error("Workflow observation query is not mounted");
+      }
+      const invocationId = Schema.decodeUnknownSync(InvocationId)(
+        "123e4567-e89b-42d3-a456-426614174000",
+      );
+
+      get.query({
+        args: {
+          invocationId,
+          contractIdentity: contract.identity,
+          wireVersion: contract.wireVersion,
+        },
+        ctx: { ownerKey: "user:auth-user-1" },
+      });
+
+      expect(calls).toEqual([
+        ["where", "runId", "=", invocationId],
+        ["where", "workflowName", "=", workflowContractKey(contract)],
+        ["where", "visibilityKey", "=", "user:auth-user-1"],
+        ["one"],
+      ]);
+      const list = group?.endpoints.list;
+      if (list === undefined || !ZeroApiEndpoint.isKind("query")(list))
+        throw new Error("Missing observation list");
+      calls.length = 0;
+      list.query({ args: { limit: 10 }, ctx: { ownerKey: "user:auth-user-2" } });
+      expect(calls).toEqual([
+        ["where", "workflowName", "=", workflowContractKey(contract)],
+        ["where", "visibilityKey", "=", "user:auth-user-2"],
+      ]);
     }
-    const invocationId = Schema.decodeUnknownSync(InvocationId)(
-      "123e4567-e89b-42d3-a456-426614174000",
-    );
-
-    get.query({
-      args: {
-        invocationId,
-        contractIdentity: CheckinMessagesLoad.identity,
-        wireVersion: CheckinMessagesLoad.wireVersion,
-      },
-      ctx: { ownerKey: "user:auth-user-1" },
-    });
-
-    expect(calls).toEqual([
-      ["where", "runId", "=", invocationId],
-      ["where", "workflowName", "=", workflowContractKey(CheckinMessagesLoad)],
-      ["where", "visibilityKey", "=", "user:auth-user-1"],
-      ["one"],
-    ]);
   });
 });
