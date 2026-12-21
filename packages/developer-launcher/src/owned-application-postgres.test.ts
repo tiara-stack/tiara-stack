@@ -33,6 +33,7 @@ const marker = JSON.stringify({
 const fixture = (
   read: (query: string, parameters: readonly unknown[]) => readonly Record<string, unknown>[],
   transaction: {
+    readonly afterQuery?: (query: string) => Effect.Effect<void, SqlError.SqlError>;
     readonly afterStatement?: (query: string) => Effect.Effect<void, SqlError.SqlError>;
     readonly release?: Effect.Effect<void>;
   } = {},
@@ -43,7 +44,7 @@ const fixture = (
       Effect.sync(() => {
         commands.push({ query, parameters });
         return read(query, parameters);
-      });
+      }).pipe(Effect.tap(() => transaction.afterQuery?.(query) ?? Effect.void));
     const connection: Connection = {
       execute,
       executeRaw: (query, parameters) => execute(query, parameters, undefined),
@@ -63,18 +64,22 @@ const fixture = (
       compiler: Statement.makeCompilerSqlite(),
       spanAttributes: [],
     }).pipe(Effect.provide(Reactivity.layer));
-    const pg = makeOwnedApplicationPostgres({
-      server: "test",
-      control: sql,
-      database: () => Effect.succeed(sql),
-      passwordVerifiers: () =>
-        Effect.succeed({
-          runtime: Redacted.make("SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy"),
-          migration: Redacted.make("SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy"),
-          replication: Redacted.make("SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy"),
-        }),
-    });
-    return { pg, commands, sql };
+    let verifierCalls = 0;
+    const makePg = () =>
+      makeOwnedApplicationPostgres({
+        server: "test",
+        control: sql,
+        database: () => Effect.succeed(sql),
+        passwordVerifiers: () => {
+          verifierCalls++;
+          return Effect.succeed({
+            runtime: Redacted.make("SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy"),
+            migration: Redacted.make("SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy"),
+            replication: Redacted.make("SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy"),
+          });
+        },
+      });
+    return { pg: makePg(), makePg, verifierCalls: () => verifierCalls, commands, sql };
   });
 const database = { oid: 123, owner: plane.migrationOwner, marker };
 
@@ -488,8 +493,7 @@ const transactionFixture = (
       );
     const f = yield* fixture(
       (query) => {
-        if (query.includes("rolsuper")) return [{ rolsuper: true }];
-        if (query.includes("current_setting")) return [{ wal_level: "logical" }];
+        if (/rolsuper|current_setting|FROM pg_database/.test(query)) return allocatorRows(query);
         if (query === "BEGIN") inTransaction = true;
         if (query === "ROLLBACK" && !input.failRollback) inTransaction = false;
         if (query === "COMMIT" && input.failStatement !== "COMMIT") inTransaction = false;
@@ -557,5 +561,158 @@ it.effect("preserves rollback-unproved failure when rollback cannot be confirmed
       _tag: "Failure",
       failure: { reason: "scoped-role-rollback-unproved" },
     });
+  }),
+);
+for (const [label, mismatchedPlane] of [
+  ["server", { ...plane, server: "other-server" }],
+  ["runtime role", { ...plane, role: `${plane.app}_foreign_runtime` }],
+] as const)
+  it.effect(`does not fence roles on a mismatched ${label} identity`, () =>
+    Effect.gen(function* () {
+      const f = yield* fixture(() => [{ marker }]);
+      const result = yield* Effect.result(f.pg.fenceDatabase(mismatchedPlane));
+      expect(result).toMatchObject({
+        failure: { reason: "postgres-identity-mismatch" },
+      });
+      expect(f.commands).toEqual([]);
+    }),
+  );
+
+const catalogFailure = new SqlError.SqlError({
+  reason: new SqlError.UnknownError({ cause: new Error("synthetic catalog failure") }),
+});
+const allocatorRows = (query: string) => {
+  if (query.includes("rolsuper")) return [{ rolsuper: true }];
+  if (query.includes("current_setting")) return [{ wal_level: "logical" }];
+  if (query.includes("current_database()")) return [{ database: plane.database }];
+  return [];
+};
+
+for (const [label, rows, reason] of [
+  ["foreign", [{ ...database, owner: "foreign" }], "postgres-database-ownership-unproved"],
+  ["unmarked", [{ ...database, marker: null }], "postgres-database-ownership-unproved"],
+  ["owned", [database], "postgres-database-provisioning-already-present"],
+  ["unreadable", [], null],
+] as const)
+  it.effect("refuses provisioning for " + label + " database before acquiring verifiers", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture((q) => (q.includes("FROM pg_database") ? rows : allocatorRows(q)), {
+        afterQuery: (q) =>
+          reason === null && q.includes("FROM pg_database")
+            ? Effect.fail(catalogFailure)
+            : Effect.void,
+      });
+      const error = yield* Effect.flip(f.pg.provision(plane));
+      if (reason === null) expect(error).toBe(catalogFailure);
+      else expect(error).toMatchObject({ _tag: "OwnedApplicationError", reason });
+      expect(f.verifierCalls()).toBe(0);
+      expect(f.commands.every((c) => c.query.startsWith("SELECT"))).toBe(true);
+      expect(f.commands.at(-1)?.parameters).toEqual([plane.database]);
+    }),
+  );
+
+const provisioningFixture = (mode: "success" | "conflict" | "unmarked" | "lost") => {
+  let exists = false;
+  let databaseMarker: string | null = null;
+  const roles = new Set<string>();
+  const recordStatement = (q: string) => {
+    if (q.startsWith("COMMENT ON ROLE")) {
+      for (const role of [plane.role, plane.replicationRole, plane.migrationOwner])
+        if (q.startsWith('COMMENT ON ROLE "' + role + '" IS') && q.includes(marker))
+          roles.add(role);
+    }
+    if (q.startsWith("CREATE DATABASE")) exists = true;
+    if (q.startsWith("COMMENT ON DATABASE") && mode !== "unmarked" && q.includes(marker))
+      databaseMarker = marker;
+  };
+  return fixture(
+    (q, params) => {
+      if (q.includes("FROM pg_database"))
+        return exists ? [{ ...database, marker: databaseMarker }] : [];
+      if (q.includes("pg_authid")) return roles.has(String(params[0])) ? [{ marker }] : [];
+      recordStatement(q);
+      return allocatorRows(q);
+    },
+    {
+      afterQuery: (q) => {
+        if (mode === "conflict" && q.startsWith("CREATE DATABASE"))
+          return Effect.fail(catalogFailure);
+        if ((mode === "unmarked" || mode === "lost") && q.startsWith("COMMENT ON DATABASE"))
+          return Effect.fail(catalogFailure);
+        return Effect.void;
+      },
+    },
+  );
+};
+
+it.effect("provisions only after a successful absence check", () =>
+  Effect.gen(function* () {
+    const f = yield* provisioningFixture("success");
+    yield* f.pg.provision(plane);
+    expect(f.verifierCalls()).toBe(1);
+    const queries = f.commands.map((c) => c.query);
+    expect(queries.findIndex((q) => q.includes("FROM pg_database"))).toBeLessThan(
+      queries.indexOf("BEGIN"),
+    );
+    expect(queries.filter((q) => q.startsWith("CREATE DATABASE"))).toHaveLength(1);
+    expect(queries.filter((q) => q.startsWith("COMMENT ON DATABASE"))).toHaveLength(1);
+    expect(queries.at(-1)).toContain("GRANT USAGE ON SCHEMA");
+  }),
+);
+
+for (const mode of ["conflict", "unmarked", "lost"] as const)
+  it.effect("holds partial database creation without replay: " + mode, () =>
+    Effect.gen(function* () {
+      const f = yield* provisioningFixture(mode);
+      expect(yield* Effect.flip(f.pg.provision(plane))).toBe(catalogFailure);
+      const provider = f.makePg();
+      const boundary = f.commands.length;
+      expect(yield* Effect.flip(provider.provision(plane))).toMatchObject({
+        reason:
+          mode === "lost"
+            ? "postgres-database-provisioning-already-present"
+            : "postgres-database-ownership-unproved",
+      });
+      expect(f.verifierCalls()).toBe(1);
+      expect(f.commands.slice(boundary).every((c) => c.query.startsWith("SELECT"))).toBe(true);
+      const ddl = f.commands
+        .filter((c) => /^(CREATE DATABASE|COMMENT ON DATABASE|GRANT|REVOKE)/.test(c.query))
+        .map((c) => c.query.split(" ")[0]);
+      expect(ddl).toEqual(mode === "conflict" ? ["CREATE"] : ["CREATE", "COMMENT"]);
+      if (mode === "lost") return;
+      for (let i = 0; i < 2; i++) {
+        expect(yield* Effect.flip(provider.fenceDatabase(plane))).toMatchObject({
+          reason: "postgres-database-ownership-unproved",
+        });
+      }
+      expect(yield* Effect.flip(provider.dropDatabase(plane))).toMatchObject({
+        reason: "postgres-database-ownership-unproved",
+      });
+      const expected = [plane.role, plane.replicationRole, plane.migrationOwner].map(
+        (role) => 'ALTER ROLE "' + role + '" NOLOGIN',
+      );
+      expect(
+        f.commands.filter((c) => c.query.startsWith("ALTER ROLE")).map((c) => c.query),
+      ).toEqual([...expected, ...expected]);
+      expect(
+        f.commands.some((c) =>
+          /ALTER DATABASE|DROP DATABASE|pg_stat_activity|pg_terminate_backend/.test(c.query),
+        ),
+      ).toBe(false);
+    }),
+  );
+
+it.effect("fences independently marked roles despite missing database proof", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture((q, params) => {
+      if (q.includes("FROM pg_database")) return [{ ...database, marker: null }];
+      return params[0] === plane.role ? [{ marker }] : [];
+    });
+    expect(yield* Effect.flip(f.pg.fenceDatabase(plane))).toMatchObject({
+      reason: "postgres-database-ownership-unproved",
+    });
+    expect(f.commands.filter((c) => !c.query.startsWith("SELECT")).map((c) => c.query)).toEqual([
+      'ALTER ROLE "' + plane.role + '" NOLOGIN',
+    ]);
   }),
 );

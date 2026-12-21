@@ -206,6 +206,10 @@ export const makeOwnedApplicationPostgres = (connections: OwnedPostgresConnectio
       Effect.gen(function* () {
         yield* checked(plane);
         yield* verifyAllocatorGrants;
+        // CREATE DATABASE and its marker cannot commit atomically. Even an
+        // exact marker does not make a previous provision safe to replay.
+        if (yield* ownedDatabase(plane, true))
+          return yield* fail("postgres-database-provisioning-already-present");
         const credentials = yield* connections.passwordVerifiers(plane);
         const roles = [
           [plane.migrationOwner, credentials.migration, false],
@@ -286,10 +290,10 @@ export const makeOwnedApplicationPostgres = (connections: OwnedPostgresConnectio
     /** Only this database and its exact scoped roles can have backends terminated. */
     fenceDatabase: (plane: OwnedApplicationPlane) =>
       Effect.gen(function* () {
-        const databaseExists = yield* ownedDatabase(plane, true);
-        // Partial provisioning may have created scoped logins before database creation failed.
+        // The role markers remain independent proof if marking the database failed.
+        yield* checked(plane);
         yield* preventRoleLogins(plane);
-        if (!databaseExists) return;
+        if (!(yield* ownedDatabase(plane, true))) return;
         yield* control.unsafe(
           `ALTER DATABASE ${identifier(plane.database)} ALLOW_CONNECTIONS false`,
         );
