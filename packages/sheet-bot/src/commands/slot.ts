@@ -25,6 +25,7 @@ import {
   requiredDayOption,
   resolveChannelId,
   beginServerCommand,
+  deferEphemeralReply,
   serverOption,
   resolveWorkspaceId,
   resolveInteractionWorkspaceId,
@@ -37,6 +38,7 @@ type SlotListWorkflowInput = Omit<SlotsDeliverListInput, "responseReference">;
 type SlotPublishButtonWorkflowInput = Omit<SlotsPublishButtonInput, "responseReference">;
 type SlotRemoveButtonWorkflowInput = Omit<SlotsRemoveButtonInput, "responseReference">;
 
+const invalidServerMessage = "Choose a valid server or run this command in a server.";
 const slotListEnqueueRejectedMessage = "I couldn't start the slot list. Please try again.";
 const slotListEnqueueUnauthorizedMessage = "You aren't allowed to view slots in that workspace.";
 const slotPublishButtonEnqueueRejectedMessage =
@@ -80,7 +82,7 @@ export const enqueueSlotButton = Effect.fn("slot.enqueueButtonWorkflow")(functio
 ) {
   yield* enqueueSheetWorkflow({
     response,
-    operation: "slot button",
+    operation: "slot post",
     workspaceId: input.workspaceId,
     capabilityStore,
     makeInput: (responseReference) => ({ ...input, responseReference }),
@@ -158,7 +160,7 @@ const makeListSubCommand = Effect.gen(function* () {
       if (Option.isNone(selected)) {
         if (visibility === "public") yield* response.deferReply({ flags: MessageFlags.Ephemeral });
         return yield* response.editReply({
-          payload: { content: "Choose a valid server or run this command in a server." },
+          payload: { content: invalidServerMessage },
         });
       }
       const workspaceId = selected.value;
@@ -199,19 +201,34 @@ const makeListSubCommand = Effect.gen(function* () {
   );
 });
 
-const makeButtonSubCommand = Effect.gen(function* () {
+const makePostSubCommand = Effect.gen(function* () {
   const workflowClient = yield* SheetWorkflowHttpClient;
   const capabilityStore = yield* BotCapabilityStore;
 
   return yield* CommandHelper.makeSubCommand(
     (builder) =>
       builder
-        .setName("button")
-        .setDescription("Show the button to get the open slots")
+        .setName("post")
+        .setDescription("Post an Open slots button in this channel")
         .addNumberOption(requiredDayOption("The day to get the slots for"))
         .addStringOption(serverOption),
-    Effect.fn("slot.button")(function* (command) {
-      const { response, workspaceId } = yield* beginServerCommand(command);
+    Effect.fn("slot.post")(function* (command) {
+      const response = yield* deferEphemeralReply;
+      const local = yield* resolveInteractionWorkspaceId;
+      const server = command.optionValueOptional("server");
+      const selected = yield* Effect.option(resolveWorkspaceId(server));
+      if (Option.isSome(server) && Option.isNone(selected)) {
+        return yield* response.editReply({ payload: { content: invalidServerMessage } });
+      }
+      if (Option.isNone(selected) || selected.value !== local) {
+        return yield* response.editReply({
+          payload: {
+            content:
+              "Run /slot post in the channel where you want the button, in the selected server.",
+          },
+        });
+      }
+      const workspaceId = selected.value;
 
       const day = command.optionValue("day");
       const channelId = yield* resolveChannelId(Option.none());
@@ -247,7 +264,7 @@ const makeRemoveSubCommand = Effect.gen(function* () {
 
 export const makeSlotCommand = Effect.gen(function* () {
   const listSubCommand = yield* makeListSubCommand;
-  const buttonSubCommand = yield* makeButtonSubCommand;
+  const postSubCommand = yield* makePostSubCommand;
   const removeSubCommand = yield* makeRemoveSubCommand;
 
   return yield* CommandHelper.makeCommand(
@@ -265,12 +282,12 @@ export const makeSlotCommand = Effect.gen(function* () {
           InteractionContextType.PrivateChannel,
         )
         .addSubcommand(() => listSubCommand.data)
-        .addSubcommand(() => buttonSubCommand.data)
+        .addSubcommand(() => postSubCommand.data)
         .addSubcommand(() => removeSubCommand.data),
     (command) =>
       command.subCommands({
         list: listSubCommand.handler,
-        button: buttonSubCommand.handler,
+        post: postSubCommand.handler,
         remove: removeSubCommand.handler,
       }),
   );

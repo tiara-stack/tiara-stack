@@ -115,6 +115,10 @@ it.effect("registers direct user lookups and an optional private or public slot 
         },
       ],
     });
+    expect(slot.data.options.find((option) => option.name === "post")).toMatchObject({
+      type: Type.Subcommand,
+      options: [dayOption, serverOption],
+    });
     expect(slot.data.options.find((option) => option.name === "remove")).toMatchObject({
       type: Type.Subcommand,
       options: [serverOption],
@@ -215,7 +219,12 @@ const run = (
         enqueueSlotsPublishButton: (input) => capture(SlotsPublishButton, input),
         enqueueSlotsRemoveButton: (input) => capture(SlotsRemoveButton, input),
         authorizationLoadWorkspaceCapabilities: {
-          enqueue: () => Effect.succeed(reference),
+          enqueue: () => {
+            if (name === "slot" && options[0]?.name === "post") {
+              return Effect.die("Slot posts must not load workspace capabilities");
+            }
+            return Effect.succeed(reference);
+          },
           get: () => Stream.never,
           list: () => Stream.never,
         },
@@ -434,17 +443,68 @@ it.effect("privately offers a retry without sharing when monitor verification ti
   }),
 );
 
-it.effect("acknowledges a slot button privately and targets the invocation channel and day", () =>
+const post = (...options: { name: "server"; type: Type.String; value: string }[]): Options => [
+  { type: Type.Subcommand, name: "post", options: [day, ...options] },
+];
+
+it.effect("posts only in the invocation channel with a private receipt", () =>
   Effect.gen(function* () {
-    expect(yield* run("slot", [{ type: Type.Subcommand, name: "button", options: [day] }])).toEqual(
-      {
+    for (const options of [post(), post({ ...server, value: guildId })]) {
+      expect(yield* run("slot", options, "monitor")).toEqual({
         replies: [privateReply],
         calls: [
           guildId,
           { workspaceId: guildId, day: 2, conversationId: channelId, responseReference },
         ],
-      },
-    );
+      });
+    }
+  }),
+);
+
+it.effect("explains malformed slot post server IDs privately without starting a workflow", () =>
+  Effect.gen(function* () {
+    for (const dm of [false, true]) {
+      expect(yield* run("slot", post({ ...server, value: "invalid" }), "monitor", dm)).toEqual({
+        replies: [
+          privateReply,
+          { content: "Choose a valid server or run this command in a server." },
+        ],
+        calls: [],
+      });
+    }
+  }),
+);
+
+it.effect("rejects remote and DM posts privately before issuing a reference", () =>
+  Effect.gen(function* () {
+    for (const result of [
+      yield* run("slot", post(server), "monitor"),
+      yield* run("slot", post(server), "monitor", true),
+      yield* run("slot", post(), "monitor", true),
+    ]) {
+      expect(result).toEqual({
+        replies: [
+          privateReply,
+          {
+            content:
+              "Run /slot post in the channel where you want the button, in the selected server.",
+          },
+        ],
+        calls: [],
+      });
+    }
+  }),
+);
+
+it.effect("reports monitor permission failures privately without posting", () =>
+  Effect.gen(function* () {
+    expect(yield* run("slot", post(), "denied")).toEqual({
+      replies: [
+        privateReply,
+        { content: "You aren't allowed to publish a slot button in that workspace." },
+      ],
+      calls: [guildId],
+    });
   }),
 );
 
