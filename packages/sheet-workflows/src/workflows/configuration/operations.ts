@@ -29,6 +29,7 @@ import {
   clearsRoomSettings,
   matchesRoomSnapshot,
   roomConfigurationReply,
+  lockdownReply,
   type ConversationsSetLockdownInput,
   type ConversationsUpdateConfigAndDeliverInput,
   type WorkspacesDeliverConfigInput,
@@ -337,23 +338,6 @@ const monitorRoleMessage = (
         MessageText.clientTerm("monitorRole"),
         MessageText.text(" for "),
         ...workspaceDisplayName({ workspaceName }),
-      ],
-    }),
-  ],
-});
-
-const lockdownMessage = (
-  client: ClientRef,
-  input: ConversationsSetLockdownInput,
-): BotOutboundMessage => ({
-  embeds: [
-    makeEmbed({
-      title: "Success!",
-      description: [
-        MessageText.text("Lockdown permissions "),
-        MessageText.text(input.enabled ? "set up" : "removed"),
-        MessageText.text(" for "),
-        ...conversationMentionValue(client, input.workspaceId, input.conversationId),
       ],
     }),
   ],
@@ -870,7 +854,7 @@ export const configurationWorkflowOperationsLayer = Layer.effect(
       deliverLockdownResponse: (input, deliveryKey, policy) =>
         respond({
           responseReference: input.responseReference,
-          message: lockdownMessage(client, input),
+          message: lockdownReply(client, input),
           deliveryKey,
           policy,
           operation: "conversations.setLockdown.respond",

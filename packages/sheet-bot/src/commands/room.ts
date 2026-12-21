@@ -1,3 +1,4 @@
+import { loadInteractionWorkspaceCapabilities } from "./sheet";
 import { Discord, DiscordREST, Ix } from "dfx";
 import {
   ApplicationIntegrationType,
@@ -19,6 +20,7 @@ import {
   SheetZeroClient,
   type BotCapabilityStoreShape,
   type SheetWorkflowHttpClientShape,
+  type ConversationsSetLockdownInput,
   type ConversationsUpdateConfigAndDeliverInput,
 } from "../services";
 import { decodeWorkflowWorkspaceId, deferEphemeralReply } from "../utils/commandHelpers";
@@ -55,46 +57,91 @@ type Services = {
   >;
 };
 
-const services = Effect.gen(function* () {
-  const reads = yield* makeReads;
-  const rest = yield* DiscordREST;
-  const zero = yield* SheetZeroClient;
-  return {
-    channelNames: reads.channelNames,
-    search: (query: string) => contextAutocomplete(reads, query),
-    resolve: (explicit: unknown) =>
-      Effect.gen(function* () {
-        const ix = yield* Ix.Interaction;
-        return yield* resolveServer(reads, ix.guild_id ?? ix.guild?.id, explicit);
-      }),
-    rooms: zero.getWorkspaceConversations,
-    channels: (server: string) =>
-      rest
-        .listGuildChannels(server)
-        .pipe(
-          Effect.map((rows) =>
-            rows.flatMap((row) =>
-              row.type === ChannelType.GuildText || row.type === ChannelType.GuildAnnouncement
-                ? [{ id: row.id, name: row.name }]
-                : [],
+export const requireLockdownAccess = (
+  server: string,
+  result: { readonly workspaceId: string; readonly capabilities: readonly string[] },
+) =>
+  result.workspaceId === server &&
+  result.capabilities.some((c) => c === "monitor" || c === "manage")
+    ? Effect.void
+    : Effect.fail(new Error(denied));
+
+const roomChannelTypes = [ChannelType.GuildText, ChannelType.GuildAnnouncement];
+const channelTypes: Record<"room" | "lockdown", readonly ChannelType[]> = {
+  room: roomChannelTypes,
+  lockdown: [
+    ...roomChannelTypes,
+    ChannelType.GuildVoice,
+    ChannelType.GuildCategory,
+    ChannelType.GuildStageVoice,
+    ChannelType.GuildForum,
+    ChannelType.GuildMedia,
+  ],
+};
+
+export const physicalChannels = (
+  command: "room" | "lockdown",
+  server: string,
+  rows: readonly {
+    id: string;
+    type: number;
+    guild_id?: string | null | undefined;
+    name?: string | null | undefined;
+  }[],
+) =>
+  rows.flatMap((row) =>
+    row.guild_id === server && channelTypes[command].includes(row.type)
+      ? [{ id: row.id, name: row.name ?? row.id }]
+      : [],
+  );
+
+const makeServices = (command: "room" | "lockdown") =>
+  Effect.gen(function* () {
+    const base = yield* makeReads;
+    const reads =
+      command === "room"
+        ? base
+        : {
+            ...base,
+            requireAccess: (server: string) =>
+              loadInteractionWorkspaceCapabilities(base.workflow, base.observe, server).pipe(
+                Effect.flatMap((result) => requireLockdownAccess(server, result)),
+              ),
+          };
+    const rest = yield* DiscordREST;
+    const zero = yield* SheetZeroClient;
+    return {
+      channelNames: reads.channelNames,
+      search: (query: string) => contextAutocomplete(reads, query),
+      resolve: (explicit: unknown) =>
+        Effect.gen(function* () {
+          const ix = yield* Ix.Interaction;
+          return yield* resolveServer(reads, ix.guild_id ?? ix.guild?.id, explicit);
+        }),
+      rooms: zero.getWorkspaceConversations,
+      channels: (server: string) =>
+        rest
+          .listGuildChannels(server)
+          .pipe(Effect.map((rows) => physicalChannels(command, server, rows))),
+      roles: (server: string) =>
+        rest
+          .listGuildRoles(server)
+          .pipe(Effect.map((rows) => rows.filter((role) => role.id !== server))),
+      monitor: (server: string) =>
+        zero
+          .getWorkspaceConfig(server)
+          .pipe(
+            Effect.map(
+              (config) => Option.getOrUndefined(config)?.monitorConversationId ?? undefined,
             ),
           ),
-        ),
-    roles: (server: string) =>
-      rest
-        .listGuildRoles(server)
-        .pipe(Effect.map((rows) => rows.filter((role) => role.id !== server))),
-    monitor: (server: string) =>
-      zero
-        .getWorkspaceConfig(server)
-        .pipe(
-          Effect.map((config) => Option.getOrUndefined(config)?.monitorConversationId ?? undefined),
-        ),
-    capabilityStore: yield* BotCapabilityStore,
-    workflowClient: yield* SheetWorkflowHttpClient,
-  };
-});
+      capabilityStore: yield* BotCapabilityStore,
+      workflowClient: yield* SheetWorkflowHttpClient,
+    };
+  });
 
+const services = makeServices("room");
+const lockdownServices = makeServices("lockdown");
 const options = Effect.gen(function* () {
   const ix = yield* Ix.Interaction;
   const data = "data" in ix ? ix.data : undefined;
@@ -416,9 +463,10 @@ type SearchServices = Services & Pick<Effect.Success<typeof services>, "search" 
 export const roomAutocompleteDefinition = (
   svc: SearchServices,
   key: "room" | "server" | "channel" | "checkin_channel" | "role",
+  command: "room" | "lockdown" = "room",
 ) =>
   Ix.autocomplete(
-    Ix.option("room", key),
+    Ix.option(command, key),
     Effect.gen(function* () {
       const query = String(yield* Ix.focusedOptionValue);
       const choices = yield* Effect.gen(function* () {
@@ -444,7 +492,99 @@ export const roomAutocompleteDefinition = (
       });
     }),
   );
+
+const lockdownActions = {
+  setup: { description: "Set up lockdown permissions", enabled: true },
+  undo: { description: "Remove all channel permission overwrites", enabled: false },
+} as const;
+
+type LockdownServices = Pick<Services, "resolve" | "channels" | "capabilityStore"> & {
+  workflowClient: Pick<SheetWorkflowHttpClientShape, "enqueueConversationsSetLockdown">;
+};
+export const makeLockdownCommand = (svc: LockdownServices) =>
+  Effect.gen(function* () {
+    const action = (name: keyof typeof lockdownActions) =>
+      CommandHelper.makeSubCommand(
+        (b) =>
+          b
+            .setName(name)
+            .setDescription(lockdownActions[name].description)
+            .addStringOption((o) =>
+              o
+                .setName("channel")
+                .setDescription("Physical channel to update")
+                .setRequired(true)
+                .setAutocomplete(true),
+            )
+            .addStringOption(serverOption),
+        () =>
+          Effect.gen(function* () {
+            const response = yield* deferEphemeralReply;
+            const option = yield* options;
+            const server = yield* svc.resolve(option("server"));
+            const conversationId = option("channel");
+            if (
+              !server ||
+              typeof conversationId !== "string" ||
+              !(yield* svc.channels(server.id)).some((c) => c.id === conversationId)
+            ) {
+              return yield* invalid(denied);
+            }
+            const workspaceId = yield* decodeWorkflowWorkspaceId(server.id);
+            yield* enqueueSheetWorkflow({
+              response,
+              workspaceId,
+              capabilityStore: svc.capabilityStore,
+              clientOwnsInvocationId: true,
+              operation: "channel lockdown",
+              rejectedMessage: "I couldn't update channel permissions.",
+              unauthorizedMessage: denied,
+              pendingMessage: "The lockdown request is still processing.",
+              makeInput: (responseReference): ConversationsSetLockdownInput => ({
+                workspaceId,
+                conversationId,
+                enabled: lockdownActions[name].enabled,
+                responseReference,
+              }),
+              enqueue: svc.workflowClient.enqueueConversationsSetLockdown,
+            });
+          }).pipe(
+            Effect.catch(() =>
+              Effect.gen(function* () {
+                const response = yield* InteractionResponse;
+                yield* response.editReply({ payload: { content: denied } });
+              }),
+            ),
+          ),
+      );
+    const setup = yield* action("setup");
+    const undo = yield* action("undo");
+    return yield* CommandHelper.makeCommand(
+      (b) =>
+        b
+          .setName("lockdown")
+          .setDescription("Manage channel lockdown")
+          .setIntegrationTypes(
+            ApplicationIntegrationType.GuildInstall,
+            ApplicationIntegrationType.UserInstall,
+          )
+          .setContexts(
+            InteractionContextType.Guild,
+            InteractionContextType.BotDM,
+            InteractionContextType.PrivateChannel,
+          )
+          .addSubcommand(() => setup.data)
+          .addSubcommand(() => undo.data),
+      (command) => command.subCommands({ setup: setup.handler, undo: undo.handler }),
+    );
+  });
 export const roomCommandLayer = Layer.mergeAll(
+  registerGlobalCommandLayer(lockdownServices.pipe(Effect.flatMap(makeLockdownCommand))),
+  ...(["server", "channel"] as const).map((key) =>
+    registerGlobalAutocompleteLayer(
+      lockdownServices.pipe(Effect.map((svc) => roomAutocompleteDefinition(svc, key, "lockdown"))),
+    ),
+  ),
   registerGlobalCommandLayer(services.pipe(Effect.flatMap(makeRoomCommand))),
   ...(["server", "room", "channel", "checkin_channel", "role"] as const).map((key) =>
     registerGlobalAutocompleteLayer(

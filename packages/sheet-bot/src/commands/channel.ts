@@ -6,7 +6,6 @@ import {
   BotCapabilityStore,
   SheetWorkflowHttpClient,
   type ConversationsDeliverConfigInput,
-  type ConversationsSetLockdownInput,
   type ConversationsUpdateConfigAndDeliverInput,
 } from "../services";
 import {
@@ -250,62 +249,10 @@ const makeUnsetSubCommand = Effect.gen(function* () {
   );
 });
 
-const makeLockdownSubCommand = (operation: "setup" | "undo") =>
-  Effect.gen(function* () {
-    const workflowClient = yield* SheetWorkflowHttpClient;
-    const capabilityStore = yield* BotCapabilityStore;
-    const commandName = operation === "setup" ? "lockdown_setup" : "lockdown_undo";
-
-    return yield* CommandHelper.makeSubCommand(
-      (builder) =>
-        builder
-          .setName(commandName)
-          .setDescription(
-            operation === "setup"
-              ? "Set up lockdown permissions for a channel"
-              : "Remove all permission overwrites from a channel",
-          )
-          .addChannelOption((builder) =>
-            builder.setName("channel").setDescription("The channel to update").setRequired(true),
-          ),
-      Effect.fn(`channel.${commandName}`)(function* (command) {
-        const response = yield* InteractionResponse;
-        yield* response.deferReply();
-        const payload = yield* resolveChannelCommandPayloadBase(
-          Option.none(),
-          command.optionChannelValueOptional("channel"),
-        );
-        yield* enqueueSheetWorkflow({
-          response,
-          operation: `the channel lockdown ${operation}`,
-          workspaceId: payload.workspaceId,
-          capabilityStore,
-          makeInput: (responseReference): ConversationsSetLockdownInput => ({
-            workspaceId: payload.workspaceId,
-            conversationId: payload.conversationId,
-            enabled: operation === "setup",
-            responseReference,
-          }),
-          enqueue: workflowClient.enqueueConversationsSetLockdown,
-          clientOwnsInvocationId: true,
-          rejectedMessage: channelRejectedMessage,
-          unauthorizedMessage: channelUnauthorizedMessage,
-          pendingMessage: channelPendingMessage,
-        });
-      }),
-    );
-  });
-
-const makeLockdownSetupSubCommand = makeLockdownSubCommand("setup");
-
-const makeLockdownUndoSubCommand = makeLockdownSubCommand("undo");
-
 const makeChannelCommand = Effect.gen(function* () {
   const listConfigSubCommand = yield* makeListConfigSubCommand;
   const setSubCommand = yield* makeSetSubCommand;
   const unsetSubCommand = yield* makeUnsetSubCommand;
-  const lockdownSetupSubCommand = yield* makeLockdownSetupSubCommand;
-  const lockdownUndoSubCommand = yield* makeLockdownUndoSubCommand;
 
   return yield* CommandHelper.makeCommand(
     (builder) =>
@@ -323,16 +270,12 @@ const makeChannelCommand = Effect.gen(function* () {
         )
         .addSubcommand(() => listConfigSubCommand.data)
         .addSubcommand(() => setSubCommand.data)
-        .addSubcommand(() => unsetSubCommand.data)
-        .addSubcommand(() => lockdownSetupSubCommand.data)
-        .addSubcommand(() => lockdownUndoSubCommand.data),
+        .addSubcommand(() => unsetSubCommand.data),
     (command) =>
       command.subCommands({
         list_config: listConfigSubCommand.handler,
         set: setSubCommand.handler,
         unset: unsetSubCommand.handler,
-        lockdown_setup: lockdownSetupSubCommand.handler,
-        lockdown_undo: lockdownUndoSubCommand.handler,
       }),
   );
 });

@@ -588,6 +588,57 @@ describe("workspace and conversation configuration Workflow Definition slice", (
     }),
   );
 
+  class LockdownMessages extends Context.Service<LockdownMessages, unknown[]>()(
+    "test/LockdownMessages",
+  ) {}
+
+  it.effect("delivers lockdown results to the original interaction for monitors or managers", () =>
+    Effect.gen(function* () {
+      expect(ConversationsSetLockdown.authorizationPolicy).toMatchObject({
+        requiredCapabilities: [],
+        requiredAnyCapabilities: ["workspace.monitor", "workspace.manage"],
+      });
+      const messages = yield* LockdownMessages;
+      const operations = yield* makeOperations(
+        baseWorkspaces(),
+        makeBot({
+          respond: ({ payload }) => {
+            expect(payload.responseReference).toBe(responseReference);
+            messages.push(normalizePayloadText(payload.message));
+            return Effect.succeed({
+              deliveryKey: payload.deliveryKey,
+              operation: "respond" as const,
+              target: { _tag: "Response" as const, responseReference: payload.responseReference },
+            });
+          },
+        }),
+      );
+      for (const enabled of [true, false]) {
+        const input = Schema.decodeUnknownSync(ConversationsSetLockdown.input)({
+          workspaceId,
+          conversationId: "conversation-1",
+          responseReference,
+          enabled,
+        });
+        yield* operations.deliverLockdownResponse(
+          input,
+          Schema.decodeUnknownSync(DeliveryKey)(enabled ? "setup-key" : "undo-key"),
+          "policy",
+        );
+      }
+      expect(messages).toEqual(
+        ["set up", "removed"].map((action) => ({
+          embeds: [
+            {
+              title: "Success!",
+              description: `Lockdown permissions ${action} for #conversation-1`,
+            },
+          ],
+        })),
+      );
+    }).pipe(Effect.provide(Layer.sync(LockdownMessages, () => []))),
+  );
+
   it.effect("preserves complete lockdown replacement and inherited-default restoration", () =>
     Effect.gen(function* () {
       const deliveries: Array<unknown> = [];

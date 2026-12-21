@@ -62,6 +62,7 @@ export const makeSearchRetries = Cache.make<string, string>({
 });
 
 type Reads = {
+  readonly requireAccess?: (server: string) => Effect.Effect<void, unknown, Ix.Interaction>;
   readonly retries: Cache.Cache<string, string>;
   readonly workflow: Access[0];
   readonly observe: Access[1];
@@ -111,12 +112,12 @@ const searchOptions = (query?: string) => {
 };
 
 type SearchOptions = ReturnType<typeof searchOptions>;
+const checkServerAccess = (reads: Reads, server: string) =>
+  reads.requireAccess?.(server) ??
+  requireSheetConfigurationManageAccess(reads.workflow, reads.observe, server);
+
 const canChoose = (reads: Reads, server: Server, options: SearchOptions) =>
-  Effect.isSuccess(
-    requireSheetConfigurationManageAccess(reads.workflow, reads.observe, server.id).pipe(
-      Effect.timeout(options.checkTimeout),
-    ),
-  );
+  Effect.isSuccess(checkServerAccess(reads, server.id).pipe(Effect.timeout(options.checkTimeout)));
 
 const searchCandidates = (reads: Reads, options: SearchOptions) =>
   Effect.gen(function* () {
@@ -240,15 +241,11 @@ export const resolveServer = (
       const servers = yield* reads.servers.pipe(Effect.timeout("10 seconds"));
       const selected = servers.find((s) => key(s) === explicit);
       if (!selected) return;
-      yield* requireSheetConfigurationManageAccess(reads.workflow, reads.observe, selected.id);
+      yield* checkServerAccess(reads, selected.id);
       return selected;
     }
     if (!invocation) return;
-    const checkAccess = requireSheetConfigurationManageAccess(
-      reads.workflow,
-      reads.observe,
-      invocation,
-    );
+    const checkAccess = checkServerAccess(reads, invocation);
     yield* checkAccess;
     const name = yield* reads
       .serverName(invocation)

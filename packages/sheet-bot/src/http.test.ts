@@ -2,10 +2,12 @@ import { describe, expect, it } from "@effect/vitest";
 import { NodeFileSystem, NodeHttpPlatform, NodePath } from "@effect/platform-node";
 import { DiscordREST } from "dfx";
 import type * as Discord from "dfx/types";
-import { Cause, ConfigProvider, Effect, Exit, Layer, Option, Schema } from "effect";
+import { Cause, ConfigProvider, Context, Effect, Exit, Layer, Option, Schema } from "effect";
 import * as Etag from "effect/unstable/http/Etag";
 import { HttpApiTest } from "effect/unstable/httpapi";
 import { DeliveryKey, ResponseReference, SemanticFileIdentity } from "sheet-bot-api";
+import { lockdownReply } from "sheet-workflow-contracts";
+import * as HttpClient from "effect/unstable/http/HttpClient";
 import { SheetBotApi } from "sheet-bot-api/http";
 import {
   botCapabilityDeliveryHandlersLayer,
@@ -139,6 +141,115 @@ describe("discordInteractionMessageToRef", () => {
     }),
   );
 });
+
+class LockdownEdits extends Context.Service<LockdownEdits, unknown[]>()("test/LockdownEdits") {}
+
+it.effect("edits the original interaction for lockdown setup and undo", () =>
+  Effect.gen(function* () {
+    const responseReference = Schema.decodeUnknownSync(ResponseReference)("lockdown-response");
+    const edits = yield* LockdownEdits;
+    const unexpected = () => Effect.die("Unexpected Discord request");
+    const rest = Layer.mock(DiscordREST, {
+      httpClient: HttpClient.make(unexpected),
+      withFormData: () => unexpected,
+      withFiles: () => unexpected,
+      updateOriginalWebhookMessage: (application, token, edit) =>
+        Effect.sync(() => {
+          edits.push([application, token, edit]);
+          return {
+            id: "message-1",
+            channel_id: "channel-1",
+            type: 0,
+            content: "",
+            mentions: [],
+            mention_roles: [],
+            attachments: [],
+            embeds: [],
+            timestamp: "2026-01-01T00:00:00Z",
+            edited_timestamp: null,
+            flags: 64,
+            components: [],
+            pinned: false,
+            mention_everyone: false,
+            tts: false,
+            author: {
+              id: "bot",
+              username: "bot",
+              avatar: null,
+              discriminator: "0",
+              public_flags: 0,
+              flags: 0,
+              global_name: null,
+              primary_guild: null,
+            },
+          };
+        }),
+    });
+    const store = yield* BotCapabilityStore.pipe(
+      Effect.provide(
+        Layer.mock(BotCapabilityStore, {
+          resolveResponseReference: (reference) =>
+            Effect.sync(() => {
+              expect(reference).toBe(responseReference);
+              return {
+                applicationId: "application-1",
+                client,
+                interactionToken: "interaction-token",
+                permittedOperations: ["respond"] as const,
+                expiresAt: Number.MAX_SAFE_INTEGER,
+                workspaceId: "guild-1",
+              };
+            }),
+          executeDelivery: ({ effect }) => effect,
+        }),
+      ),
+    );
+    const httpClient = yield* makeDeliveryHttpClient(rest, store);
+    for (const enabled of [true, false]) {
+      const deliveryKey = Schema.decodeUnknownSync(DeliveryKey)(enabled ? "setup" : "undo");
+      const receipt = yield* httpClient.delivery.respond({
+        payload: {
+          responseReference,
+          deliveryKey,
+          message: lockdownReply(client, {
+            workspaceId: "guild-1",
+            conversationId: "300",
+            enabled,
+          }),
+        },
+      });
+      expect(receipt).toMatchObject({
+        deliveryKey,
+        operation: "respond",
+        target: {
+          _tag: "Response",
+          responseReference,
+          message: {
+            conversation: {
+              conversationId: "channel-1",
+              workspace: { client, workspaceId: "guild-1" },
+            },
+            messageId: "message-1",
+          },
+        },
+      });
+    }
+    expect(edits).toEqual(
+      ["set up", "removed"].map((action) => [
+        "application-1",
+        "interaction-token",
+        {
+          payload: {
+            flags: undefined,
+            embeds: [
+              { title: "Success!", description: `Lockdown permissions ${action} for <#300>` },
+            ],
+          },
+        },
+      ]),
+    );
+  }).pipe(Effect.provide(Layer.sync(LockdownEdits, () => []))),
+);
 
 describe("SheetBotApi permission-overwrite delivery", () => {
   const conversation = {

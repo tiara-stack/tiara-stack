@@ -439,7 +439,8 @@ export const ConversationsSetLockdown = interactive(
   "conversations.setLockdown",
   Values.ConversationsSetLockdownInput,
   Values.ConversationsSetLockdownSuccess,
-  policy(["user"], ["workspace.manage"], "workspace", {
+  policy(["user"], [], "workspace", {
+    requiredAnyCapabilities: ["workspace.monitor", "workspace.manage"],
     resourceField: "workspaceId",
   }),
 );

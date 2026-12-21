@@ -92,3 +92,30 @@ export const roomConfigurationReply = (
     ],
   };
 };
+
+export const lockdownReply = (
+  client: ClientRef,
+  input: {
+    readonly workspaceId: string;
+    readonly conversationId: string;
+    readonly enabled: boolean;
+  },
+): BotOutboundMessage => ({
+  embeds: [
+    {
+      title: "Success!",
+      description: [
+        {
+          type: "text",
+          text: input.enabled
+            ? "Lockdown permissions set up for "
+            : "Lockdown permissions removed for ",
+        },
+        {
+          type: "conversationMention",
+          conversation: conversationRefFrom(client, input.workspaceId, input.conversationId),
+        },
+      ],
+    },
+  ],
+});
