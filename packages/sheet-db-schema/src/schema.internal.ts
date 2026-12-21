@@ -197,6 +197,7 @@ class ConfigWorkspaceConversation extends pg.Class<ConfigWorkspaceConversation>(
     running: pg.boolean("running"),
     roleId: pg.varchar("role_id"),
     checkinConversationId: pg.varchar("checkin_conversation_id"),
+    moveInvocationId: pg.varchar("move_invocation_id"),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
     deletedAt: deletedAt(),

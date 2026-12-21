@@ -1,3 +1,4 @@
+import { RoomAssignment } from "./roomAssignment";
 import { Schema } from "effect";
 import {
   DeliveryReceipt,
@@ -1052,6 +1053,7 @@ export type WorkspacesFeatureFlagsSetAndDeliverSuccess = Schema.Schema.Type<
 export const ConversationsDeliverConfigInput = Schema.Struct({
   ...WorkspaceFields,
   ...ResponseFields,
+  expectedRoom: Schema.optional(RoomAssignment),
   conversationId: Schema.String,
 });
 export type ConversationsDeliverConfigInput = Schema.Schema.Type<
@@ -1070,6 +1072,7 @@ export type ConversationConfigDeliverySuccess = Schema.Schema.Type<
 export const ConversationsUpdateConfigAndDeliverInput = Schema.Struct({
   ...WorkspaceFields,
   ...ResponseFields,
+  expectedRoom: Schema.optional(Schema.NullOr(RoomAssignment)),
   conversationId: Schema.String,
   patch: Schema.Struct({
     running: Schema.optional(Schema.NullOr(Schema.Boolean)),

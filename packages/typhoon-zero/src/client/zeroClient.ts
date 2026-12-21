@@ -32,9 +32,13 @@ import {
 import { DefaultTaggedClass } from "typhoon-core/schema";
 export { ZeroClientExecutorError } from "../error/zeroQueryError";
 
-const argumentErrorDetails = (
-  cause: unknown,
-): { readonly code?: string | undefined; readonly message?: string | undefined } => {
+type ExecutorErrorDetails = {
+  readonly causeTag?: "ArgumentError" | undefined;
+  readonly code?: string | undefined;
+  readonly message?: string | undefined;
+};
+
+const argumentErrorDetails = (cause: unknown): ExecutorErrorDetails => {
   if (!Predicate.isTagged("ArgumentError")(cause)) return {};
   const code =
     Predicate.hasProperty(cause, "cause") &&
@@ -46,19 +50,17 @@ const argumentErrorDetails = (
     Predicate.hasProperty(cause, "message") && Predicate.isString(cause.message)
       ? cause.message
       : undefined;
-  return { code, message };
+  return { causeTag: "ArgumentError", code, message };
 };
 
-const executorErrorDetails = (
-  cause: unknown,
-  depth = 0,
-): { readonly code?: string | undefined; readonly message?: string | undefined } => {
+const executorErrorDetails = (cause: unknown, depth = 0): ExecutorErrorDetails => {
   if (depth >= 5) return {};
   const nested = Predicate.hasProperty(cause, "cause")
     ? executorErrorDetails(cause.cause, depth + 1)
     : {};
   const application = argumentErrorDetails(cause);
   return {
+    causeTag: application.causeTag ?? nested.causeTag,
     code: application.code ?? nested.code,
     message: application.message ?? nested.message,
   };
@@ -69,6 +71,7 @@ export const makeExecutorError = (operation: string, message: string, cause: unk
   return new ZeroClientExecutorError({
     operation,
     message: details.message ?? message,
+    causeTag: details.causeTag,
     code: details.code,
   });
 };

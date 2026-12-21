@@ -1,5 +1,17 @@
+import { ZeroClient } from "typhoon-zero/client";
+import { makeArgumentError } from "typhoon-core/error";
 import { describe, expect, it } from "@effect/vitest";
-import { Cause, ConfigProvider, Effect, Exit, Option, Predicate, Schema } from "effect";
+import {
+  Cause,
+  ConfigProvider,
+  Context,
+  Effect,
+  Exit,
+  Layer,
+  Option,
+  Predicate,
+  Schema,
+} from "effect";
 import { workflowContractKey } from "effect-zero-workflow/contract";
 import {
   BotDependencyUnavailable,
@@ -332,7 +344,7 @@ describe("workspace and conversation configuration Workflow Definition slice", (
         patch: { roleId: "workspace-1" },
       });
       const exit = yield* Effect.exit(
-        operations.updateConversation(input, conversationState, "policy"),
+        operations.updateConversation(input, conversationState, "policy", invocationId),
       );
       expect(exitErrorOrUndefined(exit)).toEqual({
         _tag: "InvalidRequest",
@@ -479,7 +491,12 @@ describe("workspace and conversation configuration Workflow Definition slice", (
         },
       );
       expect(
-        yield* operations.updateConversation(conversationInput, conversationState, "policy"),
+        yield* operations.updateConversation(
+          conversationInput,
+          conversationState,
+          "policy",
+          invocationId,
+        ),
       ).toMatchObject({ running: false, name: null });
       expect(calls).toContainEqual({
         method: "upsertWorkspace",
@@ -942,3 +959,328 @@ describe("workspace and conversation configuration Workflow Definition slice", (
     ).toEqual({ _tag: "System", code: "UnexpectedFailure", retryable: false });
   });
 });
+
+class RoomWrites extends Context.Service<RoomWrites, unknown[]>()("test/RoomWrites") {}
+const roomWrites = Layer.sync(RoomWrites, () => []);
+
+it.effect(
+  "binds a room move to the selected assignment and rejects foreign roles before writing",
+  () =>
+    Effect.gen(function* () {
+      const writes = yield* RoomWrites;
+      const expectedRoom = {
+        moveInvocationId: "previous",
+        conversationId: "old",
+        name: "Room A",
+        running: true,
+        roleId: "role",
+        checkinConversationId: "arrival",
+      };
+      const patch = {
+        name: "Room A",
+        running: true,
+        roleId: "role",
+        checkinConversationId: "arrival",
+      };
+      const input = Schema.decodeUnknownSync(ConversationsUpdateConfigAndDeliver.input)({
+        workspaceId,
+        conversationId: "new",
+        expectedRoom,
+        patch,
+        responseReference,
+      });
+      const current = { ...conversationState, conversationId: "new", exists: false };
+      const setup = (roleId: string) =>
+        makeOperations(
+          {
+            ...baseWorkspaces(),
+            upsertWorkspaceConversationConfig: (args) =>
+              Effect.sync(() => {
+                writes.push(args);
+              }),
+          },
+          makeBot({
+            getRole: () => Effect.succeed({ id: roleId, name: "Runner" }),
+            getConversation: ({ params }) =>
+              Effect.succeed({
+                id: params.conversationId,
+                workspaceId,
+                name: "North",
+                type: 0,
+                canSendMessages: true,
+              }),
+          }),
+        );
+      const foreign = yield* setup("other");
+      const rejected = yield* Effect.exit(
+        foreign.updateConversation(input, current, "policy", invocationId),
+      );
+      expect(exitErrorOrUndefined(rejected)).toMatchObject({
+        _tag: "InvalidRequest",
+        code: "InvalidRoomRole",
+      });
+      expect(writes).toEqual([]);
+      const valid = yield* setup("role");
+      expect(yield* valid.updateConversation(input, current, "policy", invocationId)).toMatchObject(
+        {
+          ...patch,
+          conversationId: "new",
+        },
+      );
+      expect(writes).toEqual([
+        {
+          workspaceId,
+          conversationId: "new",
+          ...patch,
+          expectedRoom,
+          moveInvocationId: invocationId,
+        },
+      ]);
+    }).pipe(Effect.provide(roomWrites)),
+);
+
+it.effect("clears a stored room without looking up its deleted running channel", () =>
+  Effect.gen(function* () {
+    const writes = yield* RoomWrites;
+    const operations = yield* makeOperations(
+      {
+        ...baseWorkspaces(),
+        getWorkspaceConversationById: () =>
+          Effect.succeed(Option.some({ ...conversationState, ...audit })),
+        upsertWorkspaceConversationConfig: (args) =>
+          Effect.sync(() => {
+            writes.push(args);
+          }),
+      },
+      makeBot({}),
+    );
+    const input = Schema.decodeUnknownSync(ConversationsUpdateConfigAndDeliver.input)({
+      workspaceId,
+      conversationId: conversationState.conversationId,
+      expectedRoom: conversationState,
+      responseReference,
+      patch: { name: "main", running: false, roleId: null },
+    });
+    const current = yield* operations.loadConversation(
+      workspaceId,
+      input.conversationId,
+      "policy",
+      { requireConfig: false, update: input },
+    );
+    expect(
+      yield* operations.updateConversation(input, current, "policy", invocationId),
+    ).toMatchObject({ running: false, roleId: null, checkinConversationId: "checkin-1" });
+    expect(writes).toEqual([
+      {
+        workspaceId,
+        conversationId: input.conversationId,
+        expectedRoom: input.expectedRoom,
+        moveInvocationId: invocationId,
+        ...input.patch,
+      },
+    ]);
+  }).pipe(Effect.provide(roomWrites)),
+);
+
+it.effect("a queued status never reports a replacement room at the selected channel", () =>
+  Effect.gen(function* () {
+    const expectedRoom = { ...conversationState, moveInvocationId: "previous" };
+    const operations = yield* makeOperations(
+      {
+        ...baseWorkspaces(),
+        getWorkspaceConversationById: () =>
+          Effect.succeed(
+            Option.some({
+              ...conversationState,
+              ...audit,
+              name: "Replacement",
+              moveInvocationId: "next",
+            }),
+          ),
+      },
+      makeBot({
+        getConversation: ({ params }) =>
+          Effect.succeed({
+            id: params.conversationId,
+            workspaceId,
+            name: "channel",
+            type: 0,
+            canSendMessages: true,
+          }),
+        respond: ({ payload }) =>
+          Effect.sync(() => {
+            expect(payload.responseReference).toBe(responseReference);
+            expect(payload.message).toEqual({
+              content: "That room changed. Choose the room again.",
+            });
+            return {
+              deliveryKey: payload.deliveryKey,
+              operation: "respond" as const,
+              target: { _tag: "Response" as const, responseReference },
+            };
+          }),
+      }),
+    );
+    const state = yield* operations.loadConversation(
+      workspaceId,
+      conversationState.conversationId,
+      "policy",
+      { requireConfig: true },
+    );
+    yield* operations.deliverConversationConfig(
+      responseReference,
+      state,
+      Schema.decodeUnknownSync(DeliveryKey)("status"),
+      "policy",
+      { recoveryRequired: false, updated: false, expectedRoom },
+    );
+  }),
+);
+
+it.effect("delivers status, creation, move and stop replies to the originating interaction", () =>
+  Effect.gen(function* () {
+    const delivered = yield* RoomWrites;
+    const operations = yield* makeOperations(
+      baseWorkspaces(),
+      makeBot({
+        respond: ({ payload }) =>
+          Effect.sync(() => {
+            delivered.push({ reference: payload.responseReference, message: payload.message });
+            return {
+              deliveryKey: payload.deliveryKey,
+              operation: "respond" as const,
+              target: { _tag: "Response" as const, responseReference: payload.responseReference },
+            };
+          }),
+      }),
+    );
+    for (const [action, expectedRoom, state] of [
+      ["status", conversationState, conversationState],
+      ["create", null, conversationState],
+      ["move", conversationState, { ...conversationState, conversationId: "new" }],
+      ["stop", conversationState, { ...conversationState, running: false }],
+    ] as const) {
+      const reference = Schema.decodeUnknownSync(ResponseReference)("private-" + action);
+      yield* operations.deliverConversationConfig(
+        reference,
+        state,
+        Schema.decodeUnknownSync(DeliveryKey)("reply-" + action),
+        "policy",
+        {
+          recoveryRequired: action !== "status",
+          updated: action !== "status",
+          expectedRoom,
+        },
+      );
+      expect(delivered.at(-1)).toMatchObject({
+        reference,
+        message: {
+          allowedMentions: "none",
+          embeds: [
+            {
+              title: action === "status" ? "Room status" : "Room updated",
+              description: [
+                {
+                  type: "conversationMention",
+                  conversation: { conversationId: state.conversationId },
+                },
+              ],
+              fields: expect.arrayContaining([
+                { name: "Running", value: action === "stop" ? "No" : "Yes" },
+              ]),
+            },
+          ],
+        },
+      });
+    }
+    expect(delivered).toHaveLength(4);
+  }).pipe(Effect.provide(roomWrites)),
+);
+
+it.effect(
+  "maps trusted argument rejections to fixed public errors across configuration writes",
+  () =>
+    Effect.gen(function* () {
+      const workspaceInput = Schema.decodeUnknownSync(WorkspacesUpdateConfigAndDeliver.input)({
+        workspaceId,
+        responseReference,
+        patch: { autoCheckin: false },
+      });
+      const roleInput = Schema.decodeUnknownSync(WorkspacesSetMonitorRoleAndDeliver.input)({
+        workspaceId,
+        responseReference,
+        roleId: "monitor",
+        enabled: false,
+      });
+      const conversationInput = Schema.decodeUnknownSync(ConversationsUpdateConfigAndDeliver.input)(
+        {
+          workspaceId,
+          responseReference,
+          conversationId: conversationState.conversationId,
+          expectedRoom: conversationState,
+          patch: { running: false, name: conversationState.name },
+        },
+      );
+      const failure = (error: ZeroClient.ZeroClientExecutorError) =>
+        makeOperations(
+          {
+            ...baseWorkspaces(),
+            upsertWorkspaceConfig: () => Effect.fail(error),
+            removeWorkspaceMonitorRole: () => Effect.fail(error),
+            upsertWorkspaceConversationConfig: () => Effect.fail(error),
+          },
+          makeBot({}),
+        );
+      const cases: ReadonlyArray<
+        readonly [
+          string,
+          (ops: ConfigurationWorkflowOperations["Service"]) => Effect.Effect<unknown, unknown>,
+        ]
+      > = [
+        [
+          "The workspace configuration change was rejected",
+          (ops) => ops.updateWorkspace(workspaceInput, workspaceState, "policy"),
+        ],
+        [
+          "The monitor role change was rejected",
+          (ops) => ops.setMonitorRole(roleInput, workspaceState, "policy"),
+        ],
+        [
+          "The conversation configuration change was rejected",
+          (ops) =>
+            ops.updateConversation(conversationInput, conversationState, "policy", invocationId),
+        ],
+      ] as const;
+      const rejected = yield* failure(
+        ZeroClient.makeExecutorError("run mutation", "private driver failure", {
+          cause: makeArgumentError("private rejection details"),
+        }),
+      );
+      const outage = yield* failure(
+        ZeroClient.makeExecutorError(
+          "run mutation",
+          "The selected room has changed",
+          new Error("private connection details"),
+        ),
+      );
+      for (const [message, write] of cases) {
+        const rejection = yield* Effect.exit(write(rejected));
+        expect(exitErrorOrUndefined(rejection)).toEqual({
+          _tag: "InvalidRequest",
+          code: "ConfigurationRejected",
+          message,
+        });
+        const unavailable = yield* Effect.exit(write(outage));
+        expect(exitErrorOrUndefined(unavailable)).toMatchObject({
+          _tag: "ConfigurationWorkflowOperationsError",
+        });
+        if (Exit.isSuccess(unavailable)) return yield* Effect.die("Expected persistence failure");
+        expect(
+          materializeConfigurationWorkflowFailure(
+            ConfigurationSheetWorkflows[0]!,
+            unavailable.cause,
+          ),
+        ).toEqual({ _tag: "System", code: "UnexpectedFailure", retryable: false });
+      }
+    }),
+);

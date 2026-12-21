@@ -237,6 +237,7 @@ const cases = [
       running: true,
       roleId: null,
       checkinConversationId: null,
+      moveInvocationId: "move-1",
       ...audit,
     },
   },

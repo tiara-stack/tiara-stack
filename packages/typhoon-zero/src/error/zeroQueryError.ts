@@ -111,6 +111,7 @@ export class ZeroClientExecutorError extends Schema.TaggedErrorClass<ZeroClientE
   Schema.Struct({
     operation: Schema.String,
     message: Schema.String,
+    causeTag: Schema.optional(Schema.Literal("ArgumentError")),
     code: Schema.optional(Schema.String),
   }),
 ) {}

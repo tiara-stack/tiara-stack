@@ -1,10 +1,119 @@
+import {
+  RoomAssignment,
+  clearsRoomSettings,
+  fitsRoomName,
+  matchesRoomSnapshot,
+  sameRoomSettings,
+} from "sheet-workflow-contracts";
 import { Option, Predicate, Schema } from "effect";
 import { ZeroApiEndpoint, ZeroApiGroup } from "typhoon-zero/zeroApi";
 import { makeArgumentError } from "typhoon-core/error";
-import { TeamSubmissionRemovedRowStrategy, TeamSubmissionWriteMode } from "../rows";
+import {
+  type ConfigWorkspaceConversationRow,
+  TeamSubmissionRemovedRowStrategy,
+  TeamSubmissionWriteMode,
+} from "../rows";
 import { zeroTableAccess } from "../accessors";
 import { activeRecord, preserveOmitted } from "../timestamps";
 import type { SheetZeroApiSuccessSchemas } from "./successSchemas";
+
+const ConversationUpdate = Schema.Struct({
+  workspaceId: Schema.String,
+  expectedRoom: Schema.optional(Schema.NullOr(RoomAssignment)),
+  moveInvocationId: Schema.optional(Schema.NonEmptyString),
+  conversationId: Schema.String,
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  running: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  roleId: Schema.optional(Schema.NullOr(Schema.String)),
+  checkinConversationId: Schema.optional(Schema.NullOr(Schema.String)),
+});
+type ConversationUpdate = typeof ConversationUpdate.Type;
+
+const roomMove = (
+  { expectedRoom, conversationId, moveInvocationId }: ConversationUpdate,
+  existing: ConfigWorkspaceConversationRow | undefined,
+) => {
+  // Guarded writes advance the assignment identity. Legacy patches preserve it.
+  const previousId = existing?.moveInvocationId ?? null;
+  if (expectedRoom === undefined) return { sourceId: undefined, moveInvocationId: previousId };
+  if (!expectedRoom || expectedRoom.conversationId === conversationId) {
+    return {
+      sourceId: undefined,
+      moveInvocationId: moveInvocationId ?? previousId,
+    };
+  }
+  if (!moveInvocationId) throw makeArgumentError("Moving a room requires a workflow invocation");
+  return { sourceId: expectedRoom.conversationId, moveInvocationId };
+};
+
+const validRoomName = (args: ConversationUpdate, expected: RoomAssignment | null) => {
+  if (!expected)
+    return Predicate.isString(args.name) && Boolean(args.name.trim()) && fitsRoomName(args.name);
+  if (args.name !== expected.name) return false;
+  return (
+    Boolean(args.name?.trim()) ||
+    (args.conversationId === expected.conversationId && clearsRoomSettings(args))
+  );
+};
+
+const requestedAssignment = (args: ConversationUpdate): RoomAssignment => {
+  const expected = args.expectedRoom;
+  return {
+    conversationId: args.conversationId,
+    name: args.name ?? null,
+    running: preserveOmitted(args.running, expected?.running) ?? null,
+    roleId: preserveOmitted(args.roleId, expected?.roleId) ?? null,
+    checkinConversationId:
+      preserveOmitted(args.checkinConversationId, expected?.checkinConversationId) ?? null,
+  };
+};
+
+const matchesRetiredSource = (
+  source: ConfigWorkspaceConversationRow | undefined,
+  expected: RoomAssignment,
+  id: string,
+) =>
+  source?.moveInvocationId === id &&
+  source.deletedAt !== null &&
+  sameRoomSettings(source, { ...expected, name: null });
+
+// A write can commit before its workflow activity records success. Match the
+// invocation and the entire resulting assignment, including omitted fields.
+type AssignmentCheck = {
+  readonly args: ConversationUpdate;
+  readonly source: ConfigWorkspaceConversationRow | undefined;
+  readonly destination: ConfigWorkspaceConversationRow | undefined;
+};
+const completedAssignment = ({ args, source, destination }: AssignmentCheck) => {
+  const id = args.moveInvocationId;
+  if (!id || destination?.moveInvocationId !== id) return false;
+  if (!sameRoomSettings(destination, requestedAssignment(args))) return false;
+  const expected = args.expectedRoom;
+  if (!expected || expected.conversationId === destination.conversationId) return true;
+  return matchesRetiredSource(source, expected, id);
+};
+
+const matchesSource = (
+  source: ConfigWorkspaceConversationRow | undefined,
+  expected: RoomAssignment,
+) => {
+  const active = activeRecord(source);
+  return active !== undefined && matchesRoomSnapshot(active, expected);
+};
+
+const validateAssignment = (check: AssignmentCheck) => {
+  const { args, source, destination } = check;
+  const expected = args.expectedRoom;
+  if (expected === undefined) return "write";
+  if (!validRoomName(args, expected)) throw makeArgumentError("Choose the original room name");
+  if (completedAssignment(check)) return "replay";
+  if (destination && destination.conversationId !== expected?.conversationId) {
+    throw makeArgumentError("The destination channel is already configured");
+  }
+  if (expected && !matchesSource(source, expected))
+    throw makeArgumentError("The selected room has changed");
+  return "write";
+};
 
 const updateAnnouncementDeliveryPendingConversationId = "__pending_update_announcement_delivery__";
 const updateAnnouncementDeliveryClaimLeaseMs = 5 * 60 * 1000;
@@ -471,14 +580,7 @@ export const makeWorkspaceConfigGroup = <const SuccessSchemas extends SheetZeroA
       },
     }),
     ZeroApiEndpoint.mutator("upsertWorkspaceConversationConfig", {
-      request: Schema.Struct({
-        workspaceId: Schema.String,
-        conversationId: Schema.String,
-        name: Schema.optional(Schema.NullOr(Schema.String)),
-        running: Schema.optional(Schema.NullOr(Schema.Boolean)),
-        roleId: Schema.optional(Schema.NullOr(Schema.String)),
-        checkinConversationId: Schema.optional(Schema.NullOr(Schema.String)),
-      }),
+      request: ConversationUpdate,
       mutator: async ({ tx, args }) => {
         const existingConversation = await tx.run(
           zeroTableAccess.configWorkspaceConversation.table
@@ -487,7 +589,27 @@ export const makeWorkspaceConfigGroup = <const SuccessSchemas extends SheetZeroA
             .one(),
         );
         const activeExistingConversation = activeRecord(existingConversation);
-        const existingValues = activeExistingConversation ?? {
+        // undefined preserves legacy channel patches. null means create on an unmapped channel.
+        const { sourceId, moveInvocationId } = roomMove(args, existingConversation);
+        const selected =
+          sourceId !== undefined
+            ? await tx.run(
+                zeroTableAccess.configWorkspaceConversation.table
+                  .where("workspaceId", "=", args.workspaceId)
+                  .where("conversationId", "=", sourceId)
+                  .one(),
+              )
+            : existingConversation;
+        if (
+          validateAssignment({
+            args,
+            source: selected,
+            destination: activeExistingConversation,
+          }) === "replay"
+        )
+          return;
+        const source = activeRecord(selected);
+        const existingValues = source ?? {
           name: undefined,
           running: undefined,
           roleId: undefined,
@@ -507,11 +629,23 @@ export const makeWorkspaceConfigGroup = <const SuccessSchemas extends SheetZeroA
           }
         }
 
+        if (sourceId !== undefined) {
+          // Release the unique workspace/name key in the same transaction as the new assignment.
+          await tx.mutate.configWorkspaceConversation.update({
+            ...zeroTableAccess.configWorkspaceConversation.softDeleteByPrimaryKey({
+              workspaceId: args.workspaceId,
+              conversationId: sourceId,
+            }),
+            name: null,
+            moveInvocationId,
+          });
+        }
         await tx.mutate.configWorkspaceConversation.upsert(
           zeroTableAccess.configWorkspaceConversation.upsertWithTimestamps(
             {
               workspaceId: args.workspaceId,
               conversationId: args.conversationId,
+              moveInvocationId,
               name: preserveOmitted(args.name, existingValues.name),
               running,
               roleId: preserveOmitted(args.roleId, existingValues.roleId),
@@ -521,7 +655,7 @@ export const makeWorkspaceConfigGroup = <const SuccessSchemas extends SheetZeroA
               ),
               deletedAt: null,
             },
-            activeExistingConversation,
+            source,
           ),
         );
       },

@@ -20,7 +20,9 @@ describe("ZeroClient", () => {
 
     expect(driverError).toMatchObject({ message: "query failed" });
     expect(driverError.code).toBeUndefined();
+    expect(driverError.causeTag).toBeUndefined();
     expect(applicationError).toMatchObject({
+      causeTag: "ArgumentError",
       message: "version conflict",
       code: "VERSION_CONFLICT",
     });

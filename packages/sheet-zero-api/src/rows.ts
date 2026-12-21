@@ -164,6 +164,7 @@ export const ConfigWorkspaceConversationRow = Schema.Struct({
   running: Schema.NullOr(Schema.Boolean),
   roleId: Schema.NullOr(Schema.String),
   checkinConversationId: Schema.NullOr(Schema.String),
+  moveInvocationId: Schema.optional(Schema.NullOr(Schema.String)),
   ...auditFields,
 });
 export type ConfigWorkspaceConversationRow = typeof ConfigWorkspaceConversationRow.Type;

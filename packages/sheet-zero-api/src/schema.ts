@@ -1,4 +1,4 @@
-// @generated effect-zero signature:sha256:102864cc68f43458df991820a75b9621582f4d610142325a99f2c89bc3880bca
+// @generated effect-zero signature:sha256:586bee368c4d36fd4fbfbfdb0eee849484a197d234186a7de29381ea8d6de20b
 import { createBuilder } from "@rocicorp/zero";
 import type { ReadonlyJSONValue } from "@rocicorp/zero";
 
@@ -743,6 +743,12 @@ const configWorkspaceConversationTable = {
       optional: true,
       customType: customType<string>(),
       serverName: "checkin_conversation_id",
+    },
+    moveInvocationId: {
+      type: "string",
+      optional: true,
+      customType: customType<string>(),
+      serverName: "move_invocation_id",
     },
     createdAt: {
       type: "number",

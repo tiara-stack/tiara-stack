@@ -25,13 +25,18 @@ import { requireSheetConfigurationManageAccess } from "./sheet";
 
 type Room = Pick<
   ConfigWorkspaceConversationRow,
-  "workspaceId" | "conversationId" | "running" | "name" | "checkinConversationId"
->;
+  | "workspaceId"
+  | "conversationId"
+  | "running"
+  | "name"
+  | "checkinConversationId"
+  | "moveInvocationId"
+> & { readonly roleId?: string | null };
 
 const contextCaller = (interaction: Discord.APIInteraction) =>
   interaction.member?.user ?? interaction.user;
 
-const denied = "I couldn’t access that selection. Check your selection or permissions.";
+export const denied = "I couldn’t access that selection. Check your selection or permissions.";
 
 const roomDetails = (room: Room | undefined, selected: boolean) =>
   room
@@ -223,7 +228,7 @@ const serverPicker = (reads: Reads) =>
 // A room can be offered while the invocation server's display name is unavailable.
 const roomServerKey = ({ id }: Server) => createHash("sha256").update(id).digest("hex");
 
-const resolveServer = (
+export const resolveServer = (
   reads: Reads,
   invocation: string | undefined,
   explicit: unknown,
@@ -262,7 +267,7 @@ const runningRooms = (reads: Reads, server: Server) =>
 
 // The server prefix lets a private menu resume without saving a default. Recheck both
 // the server and the current destination mapping before accepting any selection.
-const roomValue = (server: Server, room: Room) =>
+export const roomValue = (server: Server, room: Room) =>
   roomServerKey(server) +
   createHash("sha256")
     .update(
@@ -271,12 +276,20 @@ const roomValue = (server: Server, room: Room) =>
         room.conversationId,
         room.name,
         room.checkinConversationId,
+        room.running,
+        room.roleId,
+        room.moveInvocationId,
       ]),
     )
     .digest("hex")
     .slice(0, 32);
 
-const roomChoices = (reads: Reads, server: Server, rows: readonly Room[], query = "") =>
+export const roomChoices = (
+  reads: Pick<Reads, "channelNames">,
+  server: Server,
+  rows: readonly Room[],
+  query = "",
+) =>
   Effect.gen(function* () {
     const channels = yield* reads.channelNames(server.id).pipe(
       Effect.timeout("1 second"),
@@ -442,7 +455,7 @@ export const contextSelectionHandler = (handler: ReturnType<typeof contextHandle
     yield* handler({ server, room: value });
   });
 
-const makeReads = Effect.gen(function* () {
+export const makeReads = Effect.gen(function* () {
   const retries = yield* makeSearchRetries;
   const workflow = yield* SheetWorkflowHttpClient;
   const guilds = yield* GuildsCache;
@@ -538,22 +551,16 @@ export const contextAutocompleteDefinition = (
   );
 const makeAutocomplete = (option: keyof typeof autocompleteHandlers) =>
   makeReads.pipe(Effect.map((reads) => contextAutocompleteDefinition(reads, option)));
+export const targetingLayer = Layer.mergeAll(
+  cachesLayer,
+  SheetZeroClient.layer,
+  SheetWorkflowHttpClient.layer,
+  DiscordApplication.restLayer.pipe(Layer.provide(DiscordLayer), Layer.provide(discordConfigLayer)),
+);
 export const contextCommandLayer = Layer.mergeAll(
   registerGlobalCommandLayer(makeContextCommand),
   registerGlobalAutocompleteLayer(makeAutocomplete("server")),
   registerGlobalAutocompleteLayer(makeAutocomplete("room")),
   registerGlobalAutocompleteLayer(makePicker(picker)),
   registerGlobalAutocompleteLayer(makePicker(roomPicker)),
-).pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      cachesLayer,
-      SheetZeroClient.layer,
-      SheetWorkflowHttpClient.layer,
-      DiscordApplication.restLayer.pipe(
-        Layer.provide(DiscordLayer),
-        Layer.provide(discordConfigLayer),
-      ),
-    ),
-  ),
-);
+).pipe(Layer.provide(targetingLayer));

@@ -7,4 +7,5 @@ export * from "./previewTargetWork";
 export * from "./previewSmokeWork";
 export * from "./rolloutGate";
 export * from "./stagedSource";
+export * from "./roomAssignment";
 export * from "./values";

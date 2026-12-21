@@ -1,3 +1,4 @@
+import type { InvocationId } from "effect-zero-workflow/contract";
 import { Context, Data, Effect, Layer, Option, Predicate, Schema } from "effect";
 import {
   type BotOutboundMessage,
@@ -24,6 +25,10 @@ import {
 import * as MessageText from "sheet-message-content/text";
 import {
   InteractiveDeclaredFailure,
+  RoomAssignment,
+  clearsRoomSettings,
+  matchesRoomSnapshot,
+  roomConfigurationReply,
   type ConversationsSetLockdownInput,
   type ConversationsUpdateConfigAndDeliverInput,
   type WorkspacesDeliverConfigInput,
@@ -56,12 +61,8 @@ type WorkspaceConfigurationState = typeof WorkspaceConfigurationState.Type;
 
 export const ConversationConfigurationState = Schema.Struct({
   workspaceId: Schema.String,
-  conversationId: Schema.String,
+  ...RoomAssignment.fields,
   exists: Schema.Boolean,
-  name: Schema.NullOr(Schema.String),
-  running: Schema.NullOr(Schema.Boolean),
-  roleId: Schema.NullOr(Schema.String),
-  checkinConversationId: Schema.NullOr(Schema.String),
 });
 type ConversationConfigurationState = typeof ConversationConfigurationState.Type;
 
@@ -106,12 +107,16 @@ interface ConfigurationWorkflowOperationsShape {
     workspaceId: string,
     conversationId: string,
     policy: string,
-    options: { readonly requireConfig: boolean },
+    options: {
+      readonly requireConfig: boolean;
+      readonly update?: ConversationsUpdateConfigAndDeliverInput;
+    },
   ) => ConfigurationResult<ConversationConfigurationState>;
   readonly updateConversation: (
     input: ConversationsUpdateConfigAndDeliverInput,
     current: ConversationConfigurationState,
     policy: string,
+    invocationId: InvocationId,
   ) => ConfigurationResult<ConversationConfigurationState>;
   readonly loadLockdown: (
     input: ConversationsSetLockdownInput,
@@ -146,6 +151,7 @@ interface ConfigurationWorkflowOperationsShape {
     options: {
       readonly recoveryRequired: boolean;
       readonly updated: boolean;
+      readonly expectedRoom?: RoomAssignment | null | undefined;
     },
   ) => ConfigurationResult<DeliveryReceipt>;
   readonly deliverLockdownResponse: (
@@ -166,8 +172,14 @@ const operationError = (operation: string, cause: unknown) =>
 const mapCacheFailure = (policy: string, resource: string, operation: string) =>
   mapBotCacheFailure(policy, resource, operation, operationError);
 
+const isConfigurationRejection = (error: unknown) =>
+  Predicate.isTagged("ArgumentError")(error) ||
+  (Predicate.isTagged("ZeroClientExecutorError")(error) &&
+    Predicate.hasProperty(error, "causeTag") &&
+    error.causeTag === "ArgumentError");
+
 const mapPersistenceFailure = (operation: string, rejectionMessage?: string) => (error: unknown) =>
-  Predicate.isString(rejectionMessage) && Predicate.isTagged("ArgumentError")(error)
+  Predicate.isString(rejectionMessage) && isConfigurationRejection(error)
     ? invalidRequest("ConfigurationRejected", rejectionMessage)
     : operationError(operation, error);
 
@@ -184,6 +196,16 @@ const definedWorkspacePatch = (patch: WorkspaceConfigurationPatch) => ({
     ? {}
     : { announcementConversationId: patch.announcementConversationId }),
 });
+
+// Only a guarded clear on the same stored room can proceed without a live channel.
+const isRoomClear = ({
+  expectedRoom,
+  conversationId,
+  patch,
+}: ConversationsUpdateConfigAndDeliverInput) =>
+  expectedRoom?.conversationId === conversationId &&
+  expectedRoom.name === patch.name &&
+  clearsRoomSettings(patch);
 
 const definedConversationPatch = (patch: ConversationConfigurationPatch) => ({
   ...(Predicate.isUndefined(patch.running) ? {} : { running: patch.running }),
@@ -285,6 +307,21 @@ const conversationConfigMessage = (
     }),
   ],
 });
+
+const configurationReply = (
+  client: ClientRef,
+  state: ConversationConfigurationState,
+  {
+    updated,
+    expectedRoom,
+  }: Parameters<ConfigurationWorkflowOperationsShape["deliverConversationConfig"]>[4],
+): BotOutboundMessage => {
+  if (expectedRoom === undefined) return conversationConfigMessage(client, state, updated);
+  if (!updated && expectedRoom && (!state.exists || !matchesRoomSnapshot(state, expectedRoom))) {
+    return { content: "That room changed. Choose the room again." };
+  }
+  return roomConfigurationReply(client, state, updated);
+};
 
 const monitorRoleMessage = (
   client: ClientRef,
@@ -415,7 +452,8 @@ export const configurationWorkflowOperationsLayer = Layer.effect(
         .pipe(
           Effect.mapError(mapCacheFailure(policy, "conversation", operation)),
           Effect.filterOrFail(
-            (conversation) => conversation.workspaceId === workspaceId,
+            (conversation) =>
+              conversation.workspaceId === workspaceId && conversation.id === conversationId,
             () =>
               invalidRequest(
                 "ConversationWorkspaceMismatch",
@@ -527,16 +565,19 @@ export const configurationWorkflowOperationsLayer = Layer.effect(
       workspaceId,
       conversationId,
       policy,
-      { requireConfig },
+      { requireConfig, update },
     ) =>
       Effect.all(
         {
-          validated: validateConversation(
-            workspaceId,
-            conversationId,
-            policy,
-            "conversations.loadProviderState",
-          ).pipe(Effect.asVoid),
+          validated:
+            update && isRoomClear(update)
+              ? Effect.void
+              : validateConversation(
+                  workspaceId,
+                  conversationId,
+                  policy,
+                  "conversations.loadProviderState",
+                ).pipe(Effect.asVoid),
           config: persistence.workspaces
             .getWorkspaceConversationById({ workspaceId, conversationId })
             .pipe(Effect.mapError(mapPersistenceFailure("conversations.loadConfig"))),
@@ -562,6 +603,7 @@ export const configurationWorkflowOperationsLayer = Layer.effect(
                 workspaceId,
                 conversationId,
                 exists: true,
+                moveInvocationId: conversation.moveInvocationId,
                 name: conversation.name ?? null,
                 running: conversation.running ?? null,
                 roleId: conversation.roleId ?? null,
@@ -571,40 +613,48 @@ export const configurationWorkflowOperationsLayer = Layer.effect(
         ),
       );
 
-    const updateConversation: ConfigurationWorkflowOperationsShape["updateConversation"] = (
-      input,
-      current,
-      policy,
+    const validateRoomSettings = (
+      input: ConversationsUpdateConfigAndDeliverInput,
+      policy: string,
     ) =>
       Effect.gen(function* () {
-        yield* requireChanges("update conversation config", input.patch);
-        if (!current.exists && Object.values(input.patch).every(Predicate.isNullish)) {
-          return yield* Effect.fail(resourceNotFound("conversation-config"));
+        if (isRoomClear(input)) return;
+        if (input.expectedRoom !== undefined) {
+          const destination = yield* validateConversation(
+            input.workspaceId,
+            input.conversationId,
+            policy,
+            "conversations.validateRunningChannel",
+          );
+          if (!isSendableDiscordChannelType(destination.type)) {
+            return yield* Effect.fail(
+              invalidRequest("InvalidRunningChannel", "Choose a text or announcement channel"),
+            );
+          }
+        }
+        const roleId = input.patch.roleId;
+        if (Predicate.isString(roleId) && !isLockdownRoleIdAllowed(input.workspaceId, roleId)) {
+          return yield* Effect.fail(
+            invalidRequest("LockdownEveryoneRoleForbidden", lockdownEveryoneRoleErrorMessage),
+          );
         }
         yield* Effect.all(
           [
-            Predicate.isString(input.patch.roleId) // oxlint-disable-line no-nested-ternary -- inherited master site
-              ? isLockdownRoleIdAllowed(input.workspaceId, input.patch.roleId)
-                ? cache
-                    .get()
-                    .cache.getRole({
-                      params: {
-                        ...client,
-                        workspaceId: input.workspaceId,
-                        roleId: input.patch.roleId,
-                      },
-                    })
-                    .pipe(
-                      Effect.mapError(
-                        mapCacheFailure(policy, "role", "conversations.validateLockdownRole"),
-                      ),
-                      Effect.asVoid,
-                    )
-                : Effect.fail(
-                    invalidRequest(
-                      "LockdownEveryoneRoleForbidden",
-                      lockdownEveryoneRoleErrorMessage,
+            Predicate.isString(roleId)
+              ? cache
+                  .get()
+                  .cache.getRole({
+                    params: { ...client, workspaceId: input.workspaceId, roleId },
+                  })
+                  .pipe(
+                    Effect.mapError(
+                      mapCacheFailure(policy, "role", "conversations.validateLockdownRole"),
                     ),
+                    Effect.filterOrFail(
+                      (role) => role.id === roleId,
+                      () => invalidRequest("InvalidRoomRole", "Choose a role in the target server"),
+                    ),
+                    Effect.asVoid,
                   )
               : Effect.void,
             Predicate.isString(input.patch.checkinConversationId)
@@ -613,16 +663,43 @@ export const configurationWorkflowOperationsLayer = Layer.effect(
                   input.patch.checkinConversationId,
                   policy,
                   "conversations.validateCheckinConversation",
-                ).pipe(Effect.asVoid)
+                ).pipe(
+                  Effect.filterOrFail(
+                    (channel) => isSendableDiscordChannelType(channel.type),
+                    () =>
+                      invalidRequest(
+                        "InvalidCheckinChannel",
+                        "Choose a text or announcement channel",
+                      ),
+                  ),
+                  Effect.asVoid,
+                )
               : Effect.void,
           ],
           { concurrency: "unbounded" },
         );
+      });
+
+    const updateConversation: ConfigurationWorkflowOperationsShape["updateConversation"] = (
+      input,
+      current,
+      policy,
+      invocationId,
+    ) =>
+      Effect.gen(function* () {
+        yield* requireChanges("update conversation config", input.patch);
+        if (!current.exists && Object.values(input.patch).every(Predicate.isNullish)) {
+          return yield* Effect.fail(resourceNotFound("conversation-config"));
+        }
+        yield* validateRoomSettings(input, policy);
         const projectedPatch = definedConversationPatch(input.patch);
         yield* persistence.workspaces
           .upsertWorkspaceConversationConfig({
             workspaceId: input.workspaceId,
             conversationId: input.conversationId,
+            ...(input.expectedRoom === undefined
+              ? {}
+              : { expectedRoom: input.expectedRoom, moveInvocationId: invocationId }),
             ...projectedPatch,
           })
           .pipe(
@@ -780,20 +857,14 @@ export const configurationWorkflowOperationsLayer = Layer.effect(
           recoveryRequired: true,
           rejectedMessage: "The monitor role response was rejected",
         }),
-      deliverConversationConfig: (
-        responseReference,
-        state,
-        deliveryKey,
-        policy,
-        { recoveryRequired, updated },
-      ) =>
+      deliverConversationConfig: (responseReference, state, deliveryKey, policy, options) =>
         respond({
           responseReference,
-          message: conversationConfigMessage(client, state, updated),
+          message: configurationReply(client, state, options),
           deliveryKey,
           policy,
           operation: "conversations.config.respond",
-          recoveryRequired,
+          recoveryRequired: options.recoveryRequired,
           rejectedMessage: "The conversation configuration response was rejected",
         }),
       deliverLockdownResponse: (input, deliveryKey, policy) =>

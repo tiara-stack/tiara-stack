@@ -99,6 +99,10 @@
     [
       "packages/sheet-db-schema/effect-sql-migrations/0025_migration.ts",
       "sha256:94abcf5a5e431f7c031653075c7cf8c0737cd6363cb36ae39097e1585372df08"
+    ],
+    [
+      "packages/sheet-db-schema/effect-sql-migrations/0026_migration.ts",
+      "sha256:11a01ecc90a7cc79d70c895e0a851fe4ba7824a254dbf4e8ca6dae6efd2a6599"
     ]
   ]
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it, layer } from "@effect/vitest";
-import { Context, Duration, Effect, Exit, Layer, Option } from "effect";
+import { Cause, Context, Duration, Effect, Exit, Layer, Option } from "effect";
 import { makeTestSheetZeroDatabase } from "sheet-db-schema/testdb";
 import { makeTrustedSheetPersistence, trustedSheetPersistenceCatalog } from "./persistence";
 
@@ -26,6 +26,25 @@ const resetFixture = Effect.gen(function* () {
   return fixture;
 });
 
+const expectRoomRejection = <A, E>(save: Effect.Effect<A, E>, message: string) =>
+  Effect.gen(function* () {
+    const exit = yield* Effect.exit(save);
+    if (Exit.isSuccess(exit)) return yield* Effect.die("Expected a rejected room write");
+    const failure = Option.getOrThrow(Cause.findErrorOption(exit.cause));
+    if (message === databaseFailure)
+      expect(failure).not.toMatchObject({ causeTag: "ArgumentError" });
+    else expect(failure).toMatchObject({ causeTag: "ArgumentError" });
+    expect(failure).toMatchObject({
+      _tag: "ZeroClientExecutorError",
+      operation: "run mutation",
+      message,
+    });
+  });
+const occupied = "The destination channel is already configured";
+const staleRoom = "The selected room has changed";
+const invalidName = "Choose the original room name";
+const databaseFailure = "Test database failed to run mutation";
+
 describe("trusted Sheet persistence policy", () => {
   it("pins the reviewed operation count", () => {
     expect(Object.values(trustedSheetPersistenceCatalog).flat()).toHaveLength(76);
@@ -51,6 +70,256 @@ describe("trusted Sheet persistence policy", () => {
         expect("executor" in persistence).toBe(false);
         expect("queries" in persistence).toBe(false);
         expect("mutators" in persistence).toBe(false);
+      }),
+    );
+
+    const room = {
+      conversationId: "run-a",
+      name: "Room A",
+      running: true,
+      roleId: "runner",
+      checkinConversationId: "arrival",
+    };
+    const north = { workspaceId: "north", ...room };
+    const move = { ...north, expectedRoom: room, conversationId: "new", moveInvocationId: "first" };
+    it.effect("moves the unique North schedule key and keeps South Room A independent", () =>
+      Effect.gen(function* () {
+        const {
+          persistence: { workspaces },
+        } = yield* resetFixture;
+        const save = workspaces.upsertWorkspaceConversationConfig;
+        yield* save(north);
+        yield* save({ ...north, workspaceId: "south", conversationId: "south-a" });
+        const lookup = { workspaceId: "north", conversationName: "Room A" };
+        const before = Option.getOrThrow(yield* workspaces.getWorkspaceConversationByName(lookup));
+        yield* save(move);
+        const after = Option.getOrThrow(yield* workspaces.getWorkspaceConversationByName(lookup));
+        expect(after).toMatchObject({
+          ...north,
+          conversationId: "new",
+          createdAt: before.createdAt,
+        });
+        expect(
+          yield* workspaces.getWorkspaceConversationById({
+            workspaceId: "north",
+            conversationId: "run-a",
+          }),
+        ).toEqual(Option.none());
+        expect(
+          Option.getOrThrow(
+            yield* workspaces.getWorkspaceConversationByName({ ...lookup, workspaceId: "south" }),
+          ).conversationId,
+        ).toBe("south-a");
+        yield* expectRoomRejection(save({ ...north, expectedRoom: null }), databaseFailure);
+        yield* save({ ...north, expectedRoom: null, name: "Room B" });
+      }),
+    );
+    it.effect("rejects oversized creation but preserves the full legacy schedule key on move", () =>
+      Effect.gen(function* () {
+        const {
+          persistence: { workspaces },
+        } = yield* resetFixture;
+        const save = workspaces.upsertWorkspaceConversationConfig;
+        const name = "A".repeat(1100);
+        yield* expectRoomRejection(save({ ...north, name, expectedRoom: null }), invalidName);
+        yield* save({ ...north, name });
+        yield* save({ ...move, name, expectedRoom: { ...room, name } });
+        const moved = yield* workspaces.getWorkspaceConversationByName({
+          workspaceId: "north",
+          conversationName: name,
+        });
+        expect(Option.getOrThrow(moved)).toMatchObject({ name, conversationId: "new" });
+      }),
+    );
+    it.effect("clears unnamed legacy rooms but does not create, move or rename them", () =>
+      Effect.gen(function* () {
+        const {
+          persistence: { workspaces },
+        } = yield* resetFixture;
+        const save = workspaces.upsertWorkspaceConversationConfig;
+        const legacy = { ...room, name: null };
+        const key = { workspaceId: "north", conversationId: room.conversationId };
+        const clear = {
+          ...key,
+          expectedRoom: legacy,
+          name: null,
+          running: false,
+          roleId: null,
+          checkinConversationId: null,
+        };
+        yield* expectRoomRejection(save({ ...clear, expectedRoom: null }), invalidName);
+        yield* save({ ...key, ...legacy });
+        yield* expectRoomRejection(
+          save({ ...clear, conversationId: "other", moveInvocationId: "unnamed" }),
+          invalidName,
+        );
+        yield* expectRoomRejection(save({ ...clear, name: "Room B" }), invalidName);
+        yield* save(clear);
+        expect(
+          Option.getOrThrow(yield* workspaces.getWorkspaceConversationById(key)),
+        ).toMatchObject({
+          ...key,
+          name: null,
+          running: false,
+          roleId: null,
+          checkinConversationId: null,
+        });
+      }),
+    );
+    it.effect(
+      "replays an already committed move without rewriting or accepting a changed destination",
+      () =>
+        Effect.gen(function* () {
+          const {
+            database,
+            persistence: { workspaces },
+          } = yield* resetFixture;
+          const save = workspaces.upsertWorkspaceConversationConfig;
+          yield* save(north);
+          yield* save(move);
+          const original = yield* database.rows("configWorkspaceConversation");
+          yield* save(move);
+          yield* expectRoomRejection(save({ ...move, moveInvocationId: "other" }), occupied);
+          expect(yield* database.rows("configWorkspaceConversation")).toEqual(original);
+          yield* expectRoomRejection(
+            save({ ...move, expectedRoom: { ...room, roleId: "stale" } }),
+            occupied,
+          );
+          yield* save({ ...north, conversationId: "new", roleId: "changed" });
+          yield* expectRoomRejection(save(move), occupied);
+          expect(
+            Option.getOrThrow(
+              yield* workspaces.getWorkspaceConversationById({
+                workspaceId: "north",
+                conversationId: "new",
+              }),
+            ).roleId,
+          ).toBe("changed");
+        }),
+    );
+    it.effect(
+      "rejects a delayed direct move after two different moves reach the same destination",
+      () =>
+        Effect.gen(function* () {
+          const {
+            database,
+            persistence: { workspaces },
+          } = yield* resetFixture;
+          const save = workspaces.upsertWorkspaceConversationConfig;
+          yield* save(north);
+          yield* save(move);
+          const next = {
+            ...move,
+            expectedRoom: { ...room, conversationId: "new", moveInvocationId: "first" },
+            conversationId: "third",
+            moveInvocationId: "second",
+          };
+          yield* save(next);
+          const before = yield* database.rows("configWorkspaceConversation");
+          const stale = { ...move, conversationId: "third", moveInvocationId: "delayed" };
+          yield* expectRoomRejection(save(stale), occupied);
+          yield* save(next);
+          expect(yield* database.rows("configWorkspaceConversation")).toEqual(before);
+        }),
+    );
+    it.effect(
+      "a retry cannot undo a reverse move, but a fresh move from the returned room succeeds",
+      () =>
+        Effect.gen(function* () {
+          const {
+            database,
+            persistence: { workspaces },
+          } = yield* resetFixture;
+          const save = workspaces.upsertWorkspaceConversationConfig;
+          yield* save(north);
+          yield* save(move);
+          const reverse = {
+            ...north,
+            expectedRoom: { ...room, conversationId: "new", moveInvocationId: "first" },
+            moveInvocationId: "reverse",
+          };
+          yield* save(reverse);
+          const returned = yield* database.rows("configWorkspaceConversation");
+          yield* expectRoomRejection(save(move), staleRoom);
+          yield* save(reverse);
+          expect(yield* database.rows("configWorkspaceConversation")).toEqual(returned);
+          yield* save({ ...north, roleId: "temporary" });
+          yield* save(north);
+          yield* expectRoomRejection(save(move), staleRoom);
+          const fresh = {
+            ...move,
+            expectedRoom: { ...room, moveInvocationId: "reverse" },
+            moveInvocationId: "fresh",
+          };
+          yield* save(fresh);
+          yield* save(fresh);
+          expect(
+            Option.getOrThrow(
+              yield* workspaces.getWorkspaceConversationByName({
+                workspaceId: "north",
+                conversationName: "Room A",
+              }),
+            ),
+          ).toMatchObject({ conversationId: "new", moveInvocationId: "fresh" });
+        }),
+    );
+    it.effect(
+      "replays guarded creates and sparse edits without rewriting or accepting a different invocation",
+      () =>
+        Effect.gen(function* () {
+          const {
+            database,
+            persistence: { workspaces },
+          } = yield* resetFixture;
+          const save = workspaces.upsertWorkspaceConversationConfig;
+          const create = { ...north, expectedRoom: null, moveInvocationId: "create" };
+          yield* save(create);
+          const created = yield* database.rows("configWorkspaceConversation");
+          yield* save(create);
+          yield* expectRoomRejection(save({ ...create, moveInvocationId: "duplicate" }), occupied);
+          expect(yield* database.rows("configWorkspaceConversation")).toEqual(created);
+          const edit = {
+            workspaceId: "north",
+            conversationId: room.conversationId,
+            name: room.name,
+            roleId: null,
+            expectedRoom: { ...room, moveInvocationId: "create" },
+            moveInvocationId: "edit",
+          };
+          yield* save(edit);
+          const edited = yield* database.rows("configWorkspaceConversation");
+          expect(edited).toMatchObject([{ ...north, roleId: null, moveInvocationId: "edit" }]);
+          yield* save(edit);
+          yield* expectRoomRejection(save({ ...edit, moveInvocationId: "stale" }), staleRoom);
+          yield* expectRoomRejection(save(create), occupied);
+          yield* expectRoomRejection(save({ ...edit, roleId: "different" }), staleRoom);
+          expect(yield* database.rows("configWorkspaceConversation")).toEqual(edited);
+        }),
+    );
+    it.effect("rejects occupied and stale moves and rolls back a failed destination write", () =>
+      Effect.gen(function* () {
+        const {
+          database,
+          persistence: { workspaces },
+        } = yield* resetFixture;
+        const save = workspaces.upsertWorkspaceConversationConfig;
+        yield* save(north);
+        yield* save({ ...north, conversationId: "occupied", name: "Room B" });
+        const original = yield* database.rows("configWorkspaceConversation");
+        // The destination key exceeds PostgreSQL's B-tree entry limit on insertion.
+        const oversized = Array.from({ length: 4000 }, (_, index) => index.toString(36)).join("-");
+        for (const [invalid, reason] of [
+          [
+            { ...north, expectedRoom: room, conversationId: "unidentified" },
+            "Moving a room requires a workflow invocation",
+          ],
+          [{ ...move, conversationId: "occupied" }, occupied],
+          [{ ...move, expectedRoom: { ...room, roleId: "stale" } }, staleRoom],
+          [{ ...move, conversationId: oversized }, databaseFailure],
+        ] as const) {
+          yield* expectRoomRejection(save(invalid), reason);
+          expect(yield* database.rows("configWorkspaceConversation")).toEqual(original);
+        }
       }),
     );
 

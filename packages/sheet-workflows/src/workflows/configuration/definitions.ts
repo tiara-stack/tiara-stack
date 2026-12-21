@@ -423,7 +423,7 @@ const ConversationsDeliverConfigReadAction = makeAction({
           input.workspaceId,
           input.conversationId,
           ConversationsDeliverConfig.authorizationPolicy.policy,
-          { requireConfig: true },
+          { requireConfig: input.expectedRoom === undefined },
         ),
       );
     }),
@@ -455,7 +455,7 @@ const ConversationsDeliverConfigResponseAction = makeAction({
             "response",
           ),
           ConversationsDeliverConfig.authorizationPolicy.policy,
-          { recoveryRequired: false, updated: false },
+          { recoveryRequired: false, updated: false, expectedRoom: input.expectedRoom },
         ),
       );
     }),
@@ -527,7 +527,7 @@ const ConversationsUpdateConfigReadAction = makeAction({
           input.workspaceId,
           input.conversationId,
           ConversationsUpdateConfigAndDeliver.authorizationPolicy.policy,
-          { requireConfig: false },
+          { requireConfig: false, update: input },
         ),
       );
     }),
@@ -554,6 +554,7 @@ const ConversationsUpdateConfigMutationAction = makeAction({
           input,
           execution.current,
           ConversationsUpdateConfigAndDeliver.authorizationPolicy.policy,
+          execution.invocationId,
         ),
       );
     }),
@@ -585,7 +586,7 @@ const ConversationsUpdateConfigResponseAction = makeAction({
             "response",
           ),
           ConversationsUpdateConfigAndDeliver.authorizationPolicy.policy,
-          { recoveryRequired: true, updated: true },
+          { recoveryRequired: true, updated: true, expectedRoom: input.expectedRoom },
         ),
       );
     }),
