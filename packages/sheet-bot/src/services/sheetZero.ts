@@ -1,3 +1,4 @@
+import { MembersKick } from "sheet-workflow-contracts";
 import {
   Cache,
   Context,
@@ -27,6 +28,8 @@ import {
   type ServicePrincipalGatewayIdentity,
 } from "sheet-auth/identity/server";
 import {
+  makeWorkflowZeroObserver,
+  type WorkflowZeroObserver,
   makeSchedulesLoadRoomsZeroObserver,
   makeAuthorizationLoadWorkspaceCapabilitiesZeroObserver,
   makeCheckinMessagesLoadZeroObserver,
@@ -147,6 +150,9 @@ type CheckinMessagesSaveReference = Parameters<CheckinMessagesSaveZeroObserver["
 type CheckinMessagesSaveObservation = ReturnType<CheckinMessagesSaveZeroObserver["get"]>;
 type SchedulesLoadRoomsReference = Parameters<SchedulesLoadRoomsZeroObserver["get"]>[0];
 type SchedulesLoadRoomsObservation = ReturnType<SchedulesLoadRoomsZeroObserver["get"]>;
+type MembersKickZeroObserver = WorkflowZeroObserver<typeof MembersKick>;
+type MembersKickReference = Parameters<MembersKickZeroObserver["get"]>[0];
+type MembersKickObservation = ReturnType<MembersKickZeroObserver["get"]>;
 type AuthorizationLoadWorkspaceCapabilitiesReference = Parameters<
   AuthorizationLoadWorkspaceCapabilitiesZeroObserver["get"]
 >[0];
@@ -450,6 +456,7 @@ interface ObservationConnection {
   readonly checkinMessagesLoadObserver: CheckinMessagesLoadZeroObserver;
   readonly checkinMessagesSaveObserver: CheckinMessagesSaveZeroObserver;
   readonly schedulesLoadRoomsObserver: SchedulesLoadRoomsZeroObserver;
+  readonly membersKickObserver: MembersKickZeroObserver;
   readonly authorizationLoadWorkspaceCapabilitiesObserver: AuthorizationLoadWorkspaceCapabilitiesZeroObserver;
   readonly permanentAuthorizationFailure: Stream.Stream<never, unknown>;
 }
@@ -524,6 +531,7 @@ const makeObservationConnectionCache = (options: {
           checkinMessagesLoadObserver: makeCheckinMessagesLoadZeroObserver(executor),
           checkinMessagesSaveObserver: makeCheckinMessagesSaveZeroObserver(executor),
           schedulesLoadRoomsObserver: makeSchedulesLoadRoomsZeroObserver(executor),
+          membersKickObserver: makeWorkflowZeroObserver(MembersKick, executor),
           authorizationLoadWorkspaceCapabilitiesObserver:
             makeAuthorizationLoadWorkspaceCapabilitiesZeroObserver(executor),
         });
@@ -608,6 +616,16 @@ const observeSchedulesLoadRooms = (
 ): SchedulesLoadRoomsObservation =>
   observeWorkflow(observationConnections, server, audience, principalInput, (connection) =>
     connection.schedulesLoadRoomsObserver.get(reference),
+  );
+const observeMembersKick = (
+  observationConnections: ObservationConnectionCache,
+  server: string,
+  audience: string,
+  principalInput: SheetZeroObservationPrincipalInput,
+  reference: MembersKickReference,
+): MembersKickObservation =>
+  observeWorkflow(observationConnections, server, audience, principalInput, (connection) =>
+    connection.membersKickObserver.get(reference),
   );
 const observeAuthorizationLoadWorkspaceCapabilities = (
   observationConnections: ObservationConnectionCache,
@@ -728,6 +746,10 @@ interface SheetZeroClientShape {
     principal: SheetZeroObservationPrincipalInput,
     reference: SchedulesLoadRoomsReference,
   ) => SchedulesLoadRoomsObservation;
+  readonly observeMembersKick: (
+    principal: SheetZeroObservationPrincipalInput,
+    reference: MembersKickReference,
+  ) => MembersKickObservation;
   readonly observeAuthorizationLoadWorkspaceCapabilities: (
     principal: SheetZeroObservationPrincipalInput,
     reference: AuthorizationLoadWorkspaceCapabilitiesReference,
@@ -795,6 +817,14 @@ export class SheetZeroClient extends Context.Service<SheetZeroClient, SheetZeroC
           ),
         observeSchedulesLoadRooms: (principal, reference) =>
           observeSchedulesLoadRooms(
+            observationConnections,
+            observationConfig.server,
+            observationConfig.audience,
+            principal,
+            reference,
+          ),
+        observeMembersKick: (principal, reference) =>
+          observeMembersKick(
             observationConnections,
             observationConfig.server,
             observationConfig.audience,

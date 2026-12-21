@@ -5,6 +5,7 @@ import { InvocationId, workflowContractKey } from "effect-zero-workflow/contract
 import {
   AuthorizationLoadWorkspaceCapabilities,
   SchedulesLoadRooms,
+  MembersKick,
   CheckinMessagesLoad,
   CheckinMessagesSave,
   SheetWorkflowContractCatalog,
@@ -49,6 +50,7 @@ describe("sheet Workflow Contract Zero clients", () => {
       workflowContractZeroGroupIdentifier(CheckinMessagesSave),
       workflowContractZeroGroupIdentifier(AuthorizationLoadWorkspaceCapabilities),
       workflowContractZeroGroupIdentifier(SchedulesLoadRooms),
+      workflowContractZeroGroupIdentifier(MembersKick),
     ];
 
     const clientQueries =

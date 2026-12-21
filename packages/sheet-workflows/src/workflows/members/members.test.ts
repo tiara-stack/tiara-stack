@@ -68,6 +68,13 @@ const execution = Schema.decodeUnknownSync(MemberKickResolvedExecution)({
     principalKind: "user",
   },
 });
+const approved = (memberIds: string[], scheduledMemberIds: string[] = []) => ({
+  ...execution,
+  input: {
+    ...input,
+    reviewed: { room: "alpha", hour: 3, roleId: "cleanup-role", memberIds, scheduledMemberIds },
+  },
+});
 const unresolvedExecution = Schema.decodeUnknownSync(MemberKickExecution)({
   invocationId,
   input,
@@ -339,6 +346,46 @@ describe("member cleanup serialized body", () => {
     }),
   );
 
+  it.effect("previews targets without delivery or removal and rejects changed approvals", () =>
+    Effect.gen(function* () {
+      const replies: unknown[] = [];
+      const run = makeMembersKickSerializedWorkflowBody({
+        loadSchedule: () =>
+          Effect.succeed({ scheduleFound: true, scheduledMemberIds: ["scheduled"] }),
+        discoverTargets: () => Effect.succeed({ memberIds: ["member-a"] }),
+        removeRole: () => Effect.die("unexpected removal"),
+        respond: ({ message }) =>
+          Effect.sync(() => {
+            replies.push(message.content);
+            return responseReceipt;
+          }),
+        removalConcurrency: 1,
+      });
+      const preview = yield* run({
+        ...execution,
+        input: { workspaceId: input.workspaceId, conversationId: "conversation-1", preview: true },
+      });
+      expect(preview.review).toEqual({
+        hour: 3,
+        room: "alpha",
+        roleId: "cleanup-role",
+        scheduledMemberIds: ["scheduled"],
+        memberIds: ["member-a"],
+      });
+      expect(replies).toEqual([]);
+      for (const reviewed of [
+        undefined,
+        { ...preview.review!, hour: 4 },
+        { ...preview.review!, roleId: "changed" },
+        { ...preview.review!, memberIds: ["other"] },
+        { ...preview.review!, scheduledMemberIds: [] },
+      ]) {
+        yield* run({ ...execution, input: { ...input, reviewed } });
+        expect(replies.at(-1)).toEqual(expect.stringContaining("changed"));
+      }
+    }),
+  );
+
   it.effect("collects per-member commits and orders the response receipt last", () =>
     Effect.gen(function* () {
       const removed = yield* Ref.make<ReadonlyArray<string>>([]);
@@ -352,7 +399,7 @@ describe("member cleanup serialized body", () => {
           ),
         respond: () => Effect.succeed(responseReceipt),
         removalConcurrency: 2,
-      })(execution);
+      })(approved(["member-b", "member-a"], ["scheduled"]));
 
       expect(result).toEqual({
         workspaceId: input.workspaceId,
@@ -393,7 +440,7 @@ describe("member cleanup serialized body", () => {
             respond: ({ recoveryRequired }) =>
               Ref.set(responseRecoveryRequired, recoveryRequired).pipe(Effect.as(responseReceipt)),
             removalConcurrency: 2,
-          })(execution),
+          })(approved(["member-a", "member-b"])),
         );
 
         expect(new Set(yield* Ref.get(attempts))).toEqual(new Set(["member-a", "member-b"]));
@@ -461,7 +508,7 @@ describe("member cleanup serialized body", () => {
               recoveryRequired,
             }),
           removalConcurrency: 2,
-        })(execution),
+        })(approved(["member-a"])),
       );
 
       expect(Exit.isFailure(exit)).toBe(true);

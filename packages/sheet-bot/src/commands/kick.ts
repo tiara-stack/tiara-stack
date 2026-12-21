@@ -1,29 +1,31 @@
+import { Interaction } from "dfx-discord-utils";
+import { Ix } from "dfx";
+import { InteractionsRegistry } from "dfx/gateway";
+import { targetingLayer } from "./context";
+import { checkinServices, roomAutocompleteDefinition } from "./room";
+import { makeRoomPicker } from "./scheduleRooms";
+import { makeKickHandler } from "./kickReview";
+import { terminalRunFromSubscription } from "../utils/workflowObservation";
 import {
   CommandHelper,
   InteractionResponse,
   type CommandInteractionResponseContext,
 } from "dfx-discord-utils/utils";
-import { MembersCache } from "dfx-discord-utils/discord/cache";
-import { Effect, Layer, Schema } from "effect";
-import { WorkspaceId } from "sheet-workflow-contracts/values";
+
+import { Effect, Layer } from "effect";
+
 import {
   BotCapabilityStore,
   SheetWorkflowHttpClient,
   type MembersKickInput,
   type SheetWorkflowHttpClientShape,
   SheetZeroClient,
+  SheetWorkflowHttpRequestContext,
 } from "../services";
 import { prefixedUnstorageLayer } from "../discord/cache";
-import { discordConfigLayer } from "../discord/config";
-import {
-  optionalPayloadField,
-  optionalNumberValue,
-  optionalStringValue,
-  resolveConversationTarget,
-} from "../utils/commandHelpers";
 import { registerSingleSubCommandLayer } from "../utils/registerGlobalCommandLayer";
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
-import { channelNameOption, makeChannelNameAutocomplete } from "../utils/channelNameAutocomplete";
+
 import { registerGlobalAutocompleteLayer } from "../utils/registerGlobalCommandLayer";
 
 const kickEnqueueRejectedMessage = "I couldn't start member cleanup. Please try again.";
@@ -54,52 +56,72 @@ const makeManualSubCommand = Effect.gen(function* () {
   const workflowClient = yield* SheetWorkflowHttpClient;
   const capabilityStore = yield* BotCapabilityStore;
 
+  const zero = yield* SheetZeroClient;
+  const handler = yield* makeKickHandler({
+    ...(yield* checkinServices),
+    review: (target, hour) =>
+      SheetWorkflowHttpRequestContext.asInteractionUser(() =>
+        Effect.gen(function* () {
+          const ref = yield* workflowClient.enqueueMembersKick({
+            ...target,
+            preview: true,
+            ...(hour === undefined ? {} : { hour }),
+          });
+          const user = yield* Interaction.user();
+          const { result } = yield* terminalRunFromSubscription(() =>
+            zero.observeMembersKick(user.id, ref),
+          );
+          if (
+            result._tag !== "Success" ||
+            result.value.workspaceId !== target.workspaceId ||
+            result.value.runningConversationId !== target.conversationId
+          )
+            return;
+          if (result.value.status === "tooEarly") return "tooEarly" as const;
+          if (result.value.status === "missingRole") return "missingRole" as const;
+          return result.value.review;
+        }),
+      )(),
+    send: (input) =>
+      Effect.flatMap(InteractionResponse, (response) =>
+        enqueueKick(response, workflowClient, capabilityStore, input),
+      ),
+  });
+  const registry = yield* InteractionsRegistry;
+  const button = yield* makeRoomPicker(handler);
+  yield* registry.register(Ix.builder.add(button).catchAllCause(Effect.log));
   return yield* CommandHelper.makeSubCommand(
     (builder) =>
       builder
         .setName("manual")
-        .setDescription("Manually kick out users")
-        .addNumberOption((builder) =>
-          builder.setName("hour").setDescription("The hour to kick out users for"),
+        .setDescription("Review and remove lockdown roles")
+        .addStringOption((o) =>
+          o.setName("server").setDescription("Search servers by name").setAutocomplete(true),
         )
-        .addStringOption(channelNameOption("The name of the running channel"))
-        .addStringOption((builder) =>
-          builder.setName("server_id").setDescription("The server to kick out users for"),
-        ),
-    Effect.fn("kick.manual")(function* (command) {
-      const response = yield* InteractionResponse;
-      yield* response.deferReply();
-
-      const target = yield* resolveConversationTarget(
-        optionalStringValue(command.optionValueOptional("server_id")),
-        optionalStringValue(command.optionValueOptional("channel_name")),
-      );
-      const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(target.workspaceId);
-      const optionalFields = optionalPayloadField(
-        "hour",
-        optionalNumberValue(command.optionValueOptional("hour")),
-      );
-      const input = { ...target, ...optionalFields, workspaceId };
-
-      yield* enqueueKick(response, workflowClient, capabilityStore, input);
-    }),
+        .addStringOption((o) =>
+          o.setName("room").setDescription("Choose a running room").setAutocomplete(true),
+        )
+        .addNumberOption((o) => o.setName("hour").setDescription("Schedule hour to review")),
+    (command) => handler.submit(command),
   );
 });
 
-export const kickCommandLayer = Layer.merge(
+export const kickCommandLayer = Layer.mergeAll(
   registerSingleSubCommandLayer({
     commandName: "kick",
-    commandDescription: "Kick commands",
+    commandDescription: "Review lockdown role cleanup",
     subCommandName: "manual",
     makeSubCommand: makeManualSubCommand,
   }),
-  registerGlobalAutocompleteLayer(makeChannelNameAutocomplete("kick")),
+  ...(["server", "room"] as const).map((key) =>
+    registerGlobalAutocompleteLayer(
+      checkinServices.pipe(Effect.map((svc) => roomAutocompleteDefinition(svc, key, "kick"))),
+    ),
+  ),
 ).pipe(
   Layer.provide(
     Layer.mergeAll(
-      SheetWorkflowHttpClient.layer,
-      SheetZeroClient.layer,
-      MembersCache.layer.pipe(Layer.provide([prefixedUnstorageLayer, discordConfigLayer])),
+      targetingLayer,
       BotCapabilityStore.layer.pipe(Layer.provide(prefixedUnstorageLayer)),
     ),
   ),

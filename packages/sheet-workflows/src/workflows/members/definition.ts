@@ -1,4 +1,4 @@
-import { Cause, Effect, Exit, Match, Option } from "effect";
+import { Cause, Effect, Equal, Exit, Match, Option } from "effect";
 import { ClusterSchema } from "effect/unstable/cluster";
 import { Workflow } from "effect/unstable/workflow";
 import { makeAction } from "effect-zero-workflow";
@@ -23,7 +23,11 @@ import {
   makeMemberKickResponseDeliveryKey,
   makeMemberKickSerializationKey,
 } from "./keys";
-import { makeMemberKickResultMessage, makeMissingScheduleMemberKickMessage } from "./operations";
+import {
+  decodeMemberKickInput,
+  makeMemberKickResultMessage,
+  makeMissingScheduleMemberKickMessage,
+} from "./operations";
 import {
   MemberKickContext,
   MemberKickExecution,
@@ -164,7 +168,7 @@ const publicResult = (
   status: "removed" | "empty" | "tooEarly" | "missingRole",
   removedMemberIds: ReadonlyArray<string>,
   deliveryReceipts: ReadonlyArray<typeof DeliveryReceipt.Type>,
-) => ({
+): typeof MembersKick.success.Type => ({
   workspaceId: context.workspaceId,
   runningConversationId: context.runningConversationId,
   hour: context.hour,
@@ -242,7 +246,9 @@ export const makeMembersKickSerializedWorkflowBody = <
   // fallow-ignore-next-line complexity
   Effect.fnUntraced(function* (execution: typeof MemberKickResolvedExecution.Type) {
     const { context } = execution;
+    const input = yield* decodeMemberKickInput(execution.input);
     if (context.status !== "ready") {
+      if (input.preview) return publicResult(context, context.status, [], []);
       const message = responseMessageFor(context, false, [], 0);
       const response = yield* respondIfUser(execution, message, false, actions.respond);
       if (response.attempted && Exit.isFailure(response.exit)) {
@@ -257,6 +263,28 @@ export const makeMembersKickSerializedWorkflowBody = <
     const targets = schedule.scheduleFound
       ? yield* actions.discoverTargets({ ...execution, schedule })
       : { memberIds: [] };
+    if (execution.principal.kind === "user") {
+      const review = {
+        room: context.conversationName,
+        hour: context.hour,
+        roleId: context.roleId,
+        scheduledMemberIds: schedule.scheduledMemberIds,
+        memberIds: targets.memberIds,
+      };
+      if (input.preview) return { ...publicResult(context, "empty", [], []), review };
+      if (!Equal.equals(input.reviewed, review)) {
+        const receipt = yield* actions.respond({
+          ...execution,
+          message: {
+            content:
+              "Cleanup details changed or approval is missing. No roles removed. Review /kick manual again.",
+            allowedMentions: "none",
+          },
+          recoveryRequired: false,
+        });
+        return publicResult(context, "empty", [], [receipt]);
+      }
+    }
     const removalExits = yield* Effect.forEach(
       targets.memberIds,
       (memberId) => Effect.exit(actions.removeRole({ ...execution, memberId })),
@@ -293,11 +321,13 @@ export const makeMembersKickSerializedWorkflowBody = <
             status: Exit.isSuccess(exit) ? "confirmed" : "failed",
             ...(Exit.isFailure(exit) ? { failureTag: failureFrom(exit)?._tag ?? "Defect" } : {}),
           })),
-          responseStatus: !response.attempted // oxlint-disable-line no-nested-ternary -- inherited master site
-            ? "not-applicable"
-            : Exit.isSuccess(response.exit)
-              ? "confirmed"
-              : (failureFrom(response.exit)?._tag ?? "Defect"),
+          responseStatus: response.attempted
+            ? Exit.match(response.exit, {
+                onSuccess: () => "confirmed",
+                onFailure: (cause) =>
+                  Option.getOrUndefined(Cause.findErrorOption(cause))?._tag ?? "Defect",
+              })
+            : "not-applicable",
         }),
       );
       return yield* Effect.fail(roleRemovalFailure(context, removedMemberIds));

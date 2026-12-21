@@ -8,7 +8,7 @@ const baselinePath = path.join(
   root,
   "packages/tooling-config/src/oxlint-plugins/no-nested-ternary-baseline.json",
 );
-const BASELINE_SHA256 = "8d8fde201d08cdbc46a08aa0acf13857d9ef542e12ac7407d48bff076f3fc5f1";
+const BASELINE_SHA256 = "c70d17731eeca4ac17ab4aee3b421abb3876a32e073e765fe8e6ffb877e697a3";
 const requestedBaselinePath = process.env.TIARA_NESTED_TERNARY_BASELINE_PATH;
 const testBaselineOverride =
   process.env.NODE_ENV === "test" &&

@@ -914,7 +914,18 @@ export const SlotsOpenSuccess = Schema.Struct({
 });
 export type SlotsOpenSuccess = Schema.Schema.Type<typeof SlotsOpenSuccess>;
 
+export const KickReview = Schema.Struct({
+  room: Schema.NullOr(Schema.String),
+  hour: Schema.Number,
+  roleId: Schema.NullOr(Schema.String),
+  scheduledMemberIds: Schema.Array(Schema.String),
+  memberIds: Schema.Array(Schema.String),
+});
+export type KickReview = typeof KickReview.Type;
+
 export const MembersKickInput = Schema.Struct({
+  preview: Schema.optional(Schema.Boolean),
+  reviewed: Schema.optional(KickReview),
   ...WorkspaceFields,
   responseReference: Schema.optional(ResponseReference),
   conversationId: Schema.optional(Schema.String),
@@ -924,6 +935,7 @@ export const MembersKickInput = Schema.Struct({
 export type MembersKickInput = Schema.Schema.Type<typeof MembersKickInput>;
 
 export const MembersKickSuccess = Schema.Struct({
+  review: Schema.optional(KickReview),
   ...WorkspaceFields,
   runningConversationId: Schema.String,
   hour: Schema.Number,

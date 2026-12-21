@@ -488,7 +488,7 @@ type SearchServices = Services & Pick<Effect.Success<typeof services>, "search" 
 export const roomAutocompleteDefinition = (
   svc: SearchServices,
   key: "room" | "server" | "channel" | "checkin_channel" | "role",
-  command: "room" | "lockdown" | "checkin" = "room",
+  command: "room" | "lockdown" | "checkin" | "kick" = "room",
 ) =>
   Ix.autocomplete(
     Ix.option(command, key),
@@ -503,7 +503,7 @@ export const roomAutocompleteDefinition = (
           const items = yield* roomChoices(
             svc,
             server,
-            command === "checkin" ? rows.filter((r) => r.running) : rows,
+            command === "checkin" || command === "kick" ? rows.filter((r) => r.running) : rows,
             query,
           );
           return items.map(({ label, value }) => ({ name: label, value }));

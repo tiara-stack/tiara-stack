@@ -49,7 +49,7 @@ const sourceIdentity = (source: SheetConfigurationSource) => ({
 const operationError = (operation: string, cause: unknown) =>
   new MemberKickWorkflowOperationsError({ operation, cause });
 
-const decodeInput = (input: unknown) =>
+export const decodeMemberKickInput = (input: unknown) =>
   Schema.is(MembersKick.input)(input)
     ? Effect.succeed(input)
     : Schema.decodeUnknownEffect(MembersKick.input)(input).pipe(Effect.orDie);
@@ -63,10 +63,21 @@ export const validateMemberKickInput = (
   const hasResponse = Predicate.isNotUndefined(input.responseReference);
   const hasHour = Predicate.isNotUndefined(input.hour);
   const valid = Match.value(principalKind).pipe(
-    Match.when("user", () => hasResponse && hasConversationId !== hasConversationName),
+    Match.when(
+      "user",
+      () =>
+        (input.preview ? !hasResponse && !input.reviewed : hasResponse) &&
+        hasConversationId !== hasConversationName,
+    ),
     Match.when(
       "service",
-      () => !hasResponse && hasConversationId && !hasConversationName && hasHour,
+      () =>
+        !input.preview &&
+        !input.reviewed &&
+        !hasResponse &&
+        hasConversationId &&
+        !hasConversationName &&
+        hasHour,
     ),
     Match.exhaustive,
   );
@@ -76,7 +87,7 @@ export const validateMemberKickInput = (
         interactiveInvalidRequest(
           "InvalidMemberKickPrincipalInput",
           principalKind === "user"
-            ? "User member cleanup requires a response and exactly one conversation selector"
+            ? "Choose one conversation and provide a response only for confirmed cleanup"
             : "Autonomous member cleanup requires an immutable conversation id and explicit hour without a response",
         ),
       );
@@ -181,7 +192,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
       // Resolution keeps all reauthorization boundaries adjacent to the reads they guard.
       // fallow-ignore-next-line complexity
       Effect.gen(function* () {
-        const input = yield* decodeInput(execution.input);
+        const input = yield* decodeMemberKickInput(execution.input);
         yield* validateMemberKickInput(execution.principal.kind, input);
         yield* reauthorize(execution, resolveOperation);
         if (execution.principal.kind === "user") {
@@ -543,7 +554,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
               execution.context.roleId,
             )
           : undefined;
-        const input = yield* decodeInput(execution.input);
+        const input = yield* decodeMemberKickInput(execution.input);
         if (Predicate.isUndefined(input.responseReference)) {
           return yield* Effect.fail(
             interactiveInvalidRequest(
@@ -597,14 +608,21 @@ export const makeMemberKickResultMessage = (
       { type: "text" as const, text: "Cannot kick out until next hour starts" },
     ]),
     Match.when("missingRole", () => [
-      { type: "text" as const, text: "No role configured for this conversation" },
+      { type: "text" as const, text: "No lockdown role configured. No roles removed." },
     ]),
     Match.when("ready", () => {
+      if (removedMemberIds.length > 75)
+        return [
+          {
+            type: "text" as const,
+            text: `Removed the lockdown role from ${removedMemberIds.length} members. ${failedCount} removals failed.`,
+          },
+        ];
       const removalSummary =
         removedMemberIds.length === 0
-          ? [{ type: "text" as const, text: "No players were kicked out" }]
+          ? [{ type: "text" as const, text: "No lockdown roles removed" }]
           : [
-              { type: "text" as const, text: "Kicked out " },
+              { type: "text" as const, text: "Removed the lockdown role from " },
               ...removedMemberIds.flatMap((userId, index) => [
                 ...(index === 0 ? [] : [{ type: "text" as const, text: " " }]),
                 { type: "userMention" as const, userId },
@@ -623,6 +641,6 @@ export const makeMemberKickResultMessage = (
 };
 
 export const makeMissingScheduleMemberKickMessage = (): typeof BotOutboundMessage.Type => ({
-  content: "No schedule found for this conversation and hour; no players kicked out",
+  content: "No schedule found for this conversation and hour; no roles removed",
   allowedMentions: "none",
 });
