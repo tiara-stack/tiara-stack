@@ -66,6 +66,25 @@ export const requireLockdownAccess = (
     ? Effect.void
     : Effect.fail(new Error(denied));
 
+const interactionSubcommand = Effect.gen(function* () {
+  const ix = yield* Ix.Interaction;
+  const data = "data" in ix ? ix.data : undefined;
+  const sub = data && "options" in data ? data.options?.[0] : undefined;
+  return sub?.type === ApplicationCommandOptionType.Subcommand ? sub : undefined;
+});
+
+export const requireCheckinAccess = (
+  server: string,
+  result: Parameters<typeof requireLockdownAccess>[1],
+) =>
+  Effect.gen(function* () {
+    if ((yield* interactionSubcommand)?.name === "edit")
+      return yield* requireLockdownAccess(server, result);
+    // Send and its follow-up components require monitor access.
+    if (result.workspaceId !== server || !result.capabilities.includes("monitor"))
+      return yield* Effect.fail(new Error(denied));
+  });
+
 const roomChannelTypes = [ChannelType.GuildText, ChannelType.GuildAnnouncement];
 const channelTypes: Record<"room" | "lockdown", readonly ChannelType[]> = {
   room: roomChannelTypes,
@@ -107,11 +126,7 @@ const makeServices = (command: "room" | "lockdown" | "checkin") =>
               loadInteractionWorkspaceCapabilities(base.workflow, base.observe, server).pipe(
                 Effect.flatMap((result) =>
                   command === "checkin"
-                    ? Effect.filterOrFail(
-                        Effect.succeed(result),
-                        (r) => r.workspaceId === server && r.capabilities.includes("monitor"),
-                        () => new Error(denied),
-                      ).pipe(Effect.asVoid)
+                    ? requireCheckinAccess(server, result)
                     : requireLockdownAccess(server, result),
                 ),
               ),
@@ -156,10 +171,7 @@ export const checkinServices = makeServices("checkin");
 const services = makeServices("room");
 const lockdownServices = makeServices("lockdown");
 const options = Effect.gen(function* () {
-  const ix = yield* Ix.Interaction;
-  const data = "data" in ix ? ix.data : undefined;
-  const sub = data && "options" in data ? data.options?.[0] : undefined;
-  const args = sub?.type === ApplicationCommandOptionType.Subcommand ? sub.options : undefined;
+  const args = (yield* interactionSubcommand)?.options;
   return (key: string) => args?.find((o) => o.name === key)?.value;
 });
 const scopedRooms = (svc: Services, server: Server) =>

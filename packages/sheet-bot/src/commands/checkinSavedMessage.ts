@@ -33,8 +33,8 @@ import {
   SheetZeroClient,
   type SheetWorkflowHttpClientShape,
 } from "../services";
-import { resolveChannelId, resolveGuildId } from "../utils/commandHelpers";
-import { channelNameOption } from "../utils/channelNameAutocomplete";
+import { denied, roomValue } from "./context";
+import { checkinServices } from "./room";
 import {
   terminalRunFromSubscription,
   type TerminalWorkflowRun,
@@ -90,7 +90,7 @@ const makeSavedMessageModalId = (state: SavedMessageModalState): string =>
   ].join(":");
 
 const decodeSavedMessageModalId = (value: string): Option.Option<SavedMessageModalState> => {
-  if (!value.startsWith(savedMessageModalPrefix)) return Option.none();
+  if (!/^checkin:saved:\d+:\d+:\d+:-?\d+:\d+:\d+$/.test(value)) return Option.none();
   const [
     namespace,
     kind,
@@ -290,28 +290,42 @@ export const saveSavedMessage = (
     }),
   )();
 
-const resolveSavedMessageLoadInput = (command: {
-  readonly optionValueOptional: (
-    name: "channel_name" | "hour" | "server_id",
-  ) => Option.Option<string | number | boolean>;
-}) =>
+type Targets = Pick<Effect.Success<typeof checkinServices>, "resolve" | "rooms">;
+
+const resolveSavedMessageLoadInput = (
+  targets: Targets,
+  command: {
+    readonly optionValueOptional: (
+      name: "room" | "hour" | "server",
+    ) => Option.Option<string | number | boolean>;
+  },
+) =>
   Effect.gen(function* () {
-    const serverId = Option.flatMap(command.optionValueOptional("server_id"), (value) =>
-      Predicate.isString(value) ? Option.some(value) : Option.none(),
+    const hour = yield* Schema.decodeUnknownEffect(CheckinMessageScheduleHour)(
+      Option.getOrUndefined(command.optionValueOptional("hour")),
     );
-    const workspaceId = yield* resolveGuildId(serverId).pipe(
-      Effect.flatMap((value) => Schema.decodeUnknownEffect(WorkspaceId)(value)),
+    const server = yield* targets.resolve(
+      Option.getOrUndefined(command.optionValueOptional("server")),
     );
-    const channelName = Option.flatMap(command.optionValueOptional("channel_name"), (value) =>
-      Predicate.isString(value) ? Option.some(value) : Option.none(),
+    if (!server) return yield* Effect.fail(new Error(denied));
+    const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(server.id);
+    const ix = yield* Ix.Interaction;
+    const explicit = Option.getOrUndefined(command.optionValueOptional("room"));
+    const matches = (yield* targets.rooms(server.id)).filter(
+      (row) =>
+        row.workspaceId === workspaceId &&
+        row.running === true &&
+        (explicit === undefined
+          ? (ix.guild_id ?? ix.guild?.id) === workspaceId && ix.channel?.id === row.conversationId
+          : roomValue(server, row) === explicit),
     );
-    const hourValue = Option.getOrUndefined(command.optionValueOptional("hour"));
-    const hour = yield* Schema.decodeUnknownEffect(CheckinMessageScheduleHour)(hourValue);
-    const target = Option.isSome(channelName)
-      ? { conversationName: String(channelName.value) }
-      : { conversationId: yield* resolveChannelId(Option.none()) };
-    return { input: { workspaceId, ...target }, hour };
+    const room = matches.length === 1 ? matches[0] : undefined;
+    if (!room) return yield* Effect.fail(new Error(denied));
+    return { input: { workspaceId, conversationId: room.conversationId }, hour };
   });
+
+const targetLabel = (state: SavedMessageModalState) =>
+  `server ${state.workspaceId}, room <#${state.conversationId}>, hour ${state.hour}`;
 
 const makeSavedMessageModal = (
   state: SavedMessageModalState,
@@ -364,15 +378,23 @@ const makeSavedMessageEditButtonData = (sessionId: SavedMessageEditSessionId) =>
 
 export const makeSavedMessageSubCommandData = (builder: SubCommandBuilder) =>
   builder
-    .setName("saved")
+    .setName("edit")
     .setDescription("Edit the saved check-in message for one hour")
     .addIntegerOption((option) =>
-      option.setName("hour").setDescription("The event-relative hour to edit").setRequired(true),
+      option
+        .setMinValue(0)
+        .setName("hour")
+        .setDescription("The event-relative hour to edit")
+        .setRequired(true),
     )
-    .addStringOption(channelNameOption("The name of the running channel"))
-    .addStringOption((option) => option.setName("server_id").setDescription("The server to edit"));
+    .addStringOption((o) =>
+      o.setName("room").setDescription("Choose a running room").setAutocomplete(true),
+    )
+    .addStringOption((option) =>
+      option.setName("server").setDescription("Search servers by name").setAutocomplete(true),
+    );
 
-type SavedMessageWorkflowClient = {
+type SavedMessageWorkflowClient = Targets & {
   readonly checkinMessagesLoad: Pick<
     SheetWorkflowHttpClientShape["checkinMessagesLoad"],
     "enqueue"
@@ -388,36 +410,43 @@ export const makeSavedMessageSubCommandWithClient = (
   CommandHelper.makeSubCommand(
     makeSavedMessageSubCommandData,
     // fallow-ignore-next-line complexity
-    Effect.fn("checkin.saved.load")(function* (command) {
+    Effect.fn("checkin.edit.load")(function* (command) {
       const response = yield* InteractionResponse;
       const interactionUser = yield* Interaction.user();
       yield* deferSavedMessageCommand(response);
-      const commandInput = yield* resolveSavedMessageLoadInput(command);
-      const loaded = yield* loadSavedMessage(
-        workflowClient.checkinMessagesLoad,
-        workflowClient.observeCheckinMessagesLoad,
-        interactionUser.id,
-        commandInput.input,
-      );
-      const current = loaded.messages.find(({ hour }) => hour === commandInput.hour);
-      const state = Schema.decodeUnknownSync(SavedMessageModalState)({
-        workspaceId: loaded.workspaceId,
-        conversationId: loaded.conversationId,
-        hour: commandInput.hour,
-        eventStartEpochMs: loaded.binding.eventStartEpochMs,
-        messageSetGeneration: loaded.binding.messageSetGeneration,
-        expectedVersion: current?.version ?? 0,
-      });
-      const sessionId = yield* saveSavedMessageEditSession(storage, {
-        state,
-        template: current?.template ?? null,
-      });
-      yield* response.editReply({
-        payload: {
-          content: `The saved check-in message for hour ${state.hour} is ready. Click the button to edit it.`,
-          components: [makeSavedMessageEditButtonData(sessionId)],
-        },
-      });
+      yield* Effect.gen(function* () {
+        const commandInput = yield* resolveSavedMessageLoadInput(workflowClient, command);
+        const loaded = yield* loadSavedMessage(
+          workflowClient.checkinMessagesLoad,
+          workflowClient.observeCheckinMessagesLoad,
+          interactionUser.id,
+          commandInput.input,
+        );
+        if (
+          loaded.workspaceId !== commandInput.input.workspaceId ||
+          loaded.conversationId !== commandInput.input.conversationId
+        )
+          return yield* Effect.fail(new Error(denied));
+        const current = loaded.messages.find(({ hour }) => hour === commandInput.hour);
+        const state = Schema.decodeUnknownSync(SavedMessageModalState)({
+          workspaceId: loaded.workspaceId,
+          conversationId: loaded.conversationId,
+          hour: commandInput.hour,
+          eventStartEpochMs: loaded.binding.eventStartEpochMs,
+          messageSetGeneration: loaded.binding.messageSetGeneration,
+          expectedVersion: current?.version ?? 0,
+        });
+        const sessionId = yield* saveSavedMessageEditSession(storage, {
+          state,
+          template: current?.template ?? null,
+        });
+        yield* response.editReply({
+          payload: {
+            content: `The saved check-in message for ${targetLabel(state)} is ready. Click the button to edit it.`,
+            components: [makeSavedMessageEditButtonData(sessionId)],
+          },
+        });
+      }).pipe(Effect.catch(() => response.editReply({ payload: { content: denied } })));
     }),
   );
 
@@ -427,6 +456,7 @@ export const makeSavedMessageSubCommand = Effect.gen(function* () {
   const storage = yield* Unstorage;
   return yield* makeSavedMessageSubCommandWithClient(
     {
+      ...(yield* checkinServices),
       checkinMessagesLoad: workflowClient.checkinMessagesLoad,
       observeCheckinMessagesLoad: zeroClient.observeCheckinMessagesLoad,
       observeCheckinMessagesSave: zeroClient.observeCheckinMessagesSave,
@@ -487,10 +517,10 @@ export const makeSavedMessageModalOperation = (client: SavedMessageModalClient) 
       });
       return;
     }
-    const saved = savedExit.value;
+
     yield* response.editReply({
       payload: {
-        content: `Saved the check-in message for hour ${saved.message.hour}. Blank values restore the Random default.`,
+        content: `Saved the check-in message for ${targetLabel(state)}. Blank values restore the Random default.`,
       },
     });
   }).pipe(

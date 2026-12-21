@@ -1,4 +1,4 @@
-import { Ix } from "dfx";
+import { DiscordREST, Ix } from "dfx";
 import { ModalSubmitData } from "dfx/Interactions/context";
 import { CommandHelper as DfxCommandHelper } from "dfx/Interactions/commandHelper";
 import type { APIChatInputApplicationCommandInteraction, APIModalSubmission } from "dfx/types";
@@ -14,8 +14,11 @@ import {
   ApplicationCommandOptionType,
   ApplicationCommandType,
   ChannelType,
+  ComponentType,
   InteractionType,
+  InteractionResponseType,
   Locale,
+  MessageFlags,
 } from "discord-api-types/v10";
 import {
   Deferred,
@@ -23,17 +26,24 @@ import {
   Effect,
   Exit,
   Fiber,
+  Layer,
   Match,
   Option,
   Predicate,
   Schema,
   Stream,
 } from "effect";
+import { HttpClient } from "effect/unstable/http";
 import { TestClock } from "effect/testing";
 import type { CheckinMessagesLoadWorkflow, CheckinMessagesSaveWorkflow } from "../services";
-import { CheckinMessagesLoad, CheckinMessagesSave } from "sheet-workflow-contracts";
+import {
+  type CheckinMessagesDeclaredFailure,
+  CheckinMessagesLoad,
+  CheckinMessagesSave,
+} from "sheet-workflow-contracts";
 import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
 import {
+  makeSavedMessageEditButtonDefinition,
   makeSavedMessageSubCommandData,
   makeSavedMessageSubCommandWithClient,
   decodeSavedMessageEditButtonId,
@@ -41,6 +51,22 @@ import {
   saveSavedMessage,
 } from "./checkinSavedMessage";
 import { terminalRunFromSubscription } from "../utils/workflowObservation";
+import { roomValue, denied } from "./context";
+import { requireCheckinAccess } from "./room";
+
+const server = { id: "123456789012345680", name: "Server" };
+const room = {
+  workspaceId: server.id,
+  conversationId: "123456789012345681",
+  name: "g1",
+  running: true,
+  roleId: null,
+  checkinConversationId: null,
+  createdAt: 0,
+  updatedAt: 0,
+  deletedAt: null,
+};
+const targets = { resolve: () => Effect.succeed(server), rooms: () => Effect.succeed([room]) };
 
 const interaction: APIChatInputApplicationCommandInteraction = {
   id: "123456789012345678",
@@ -53,7 +79,7 @@ const interaction: APIChatInputApplicationCommandInteraction = {
     options: [
       {
         type: ApplicationCommandOptionType.Subcommand,
-        name: "saved",
+        name: "edit",
         options: [
           {
             type: ApplicationCommandOptionType.Integer,
@@ -62,8 +88,8 @@ const interaction: APIChatInputApplicationCommandInteraction = {
           },
           {
             type: ApplicationCommandOptionType.String,
-            name: "channel_name",
-            value: "g1",
+            name: "room",
+            value: roomValue(server, room),
           },
         ],
       },
@@ -91,15 +117,93 @@ const interaction: APIChatInputApplicationCommandInteraction = {
 const commandHelper = CommandHelper.wrapCommandHelper(new DfxCommandHelper(interaction));
 type EditedPayload = Parameters<CommandInteractionResponseContext["editReply"]>[0]["payload"];
 
+type EditorResult =
+  | { readonly kind: "edited"; readonly payload: EditedPayload }
+  | { readonly kind: "error"; readonly error: unknown };
+const verifyEditorButton = (
+  result: EditorResult,
+  selected: APIChatInputApplicationCommandInteraction,
+) =>
+  Effect.gen(function* () {
+    if (result.kind !== "edited") return yield* Effect.die(result.error);
+    const {
+      components: [{ custom_id }],
+    } = Schema.decodeUnknownSync(
+      Schema.Struct({
+        components: Schema.Tuple([Schema.Struct({ custom_id: Schema.String })]),
+      }),
+    )(result.payload.components?.[0]);
+    const unexpected = () => Effect.die("The editor must not send a Discord message");
+    const button = yield* makeSavedMessageEditButtonDefinition;
+    expect(button.predicate(custom_id)).toBe(true);
+    const modal = yield* button.handle.pipe(
+      Effect.provideService(Ix.Interaction, selected),
+      Effect.provideService(Ix.MessageComponentData, {
+        component_type: ComponentType.Button,
+        custom_id,
+      }),
+      Effect.provide(
+        Layer.mock(DiscordREST, {
+          httpClient: HttpClient.make(unexpected),
+          withFormData: () => unexpected,
+          withFiles: () => unexpected,
+        }),
+      ),
+    );
+    expect(modal).toMatchObject({
+      type: InteractionResponseType.Modal,
+      data: {
+        custom_id: "checkin:saved:123456789012345680:123456789012345681:49:1750000000000:1:1",
+        title: "Check-in hour 49",
+        components: [{ components: [{ custom_id: "template", value: "hello" }] }],
+      },
+    });
+  });
+
 describe("saved check-in message command", () => {
+  for (const action of ["send", "edit"]) {
+    it.effect(`checks ${action} permissions during autocomplete`, () =>
+      Effect.gen(function* () {
+        for (const capability of ["manage", "monitor"]) {
+          const allowed = yield* requireCheckinAccess(server.id, {
+            workspaceId: server.id,
+            capabilities: [capability],
+          }).pipe(
+            Effect.provideService(Ix.Interaction, {
+              ...interaction,
+              type: InteractionType.ApplicationCommandAutocomplete,
+              data: {
+                id: "command-1",
+                name: "checkin",
+                type: ApplicationCommandType.ChatInput,
+                options: [
+                  {
+                    type: ApplicationCommandOptionType.Subcommand,
+                    name: action,
+                    options: [
+                      {
+                        type: ApplicationCommandOptionType.String,
+                        name: "room",
+                        value: "",
+                        focused: true,
+                      },
+                    ],
+                  },
+                ],
+              },
+            }),
+            Effect.isSuccess,
+          );
+          expect(allowed).toBe(action === "edit" || capability === "monitor");
+        }
+      }),
+    );
+  }
   it("places the required hour option before optional options", () => {
     const data = makeSavedMessageSubCommandData(new SubCommandBuilder()).toJSON();
+    expect(data.name).toBe("edit");
 
-    expect(data.options?.map((option) => option.name)).toEqual([
-      "hour",
-      "channel_name",
-      "server_id",
-    ]);
+    expect(data.options?.map((option) => option.name)).toEqual(["hour", "room", "server"]);
     expect(
       data.options?.map((option) =>
         Predicate.hasProperty(option, "required") ? option.required === true : false,
@@ -143,6 +247,7 @@ describe("saved check-in message command", () => {
           wireVersion: CheckinMessagesLoad.wireVersion,
         } satisfies Effect.Success<ReturnType<CheckinMessagesLoadWorkflow["enqueue"]>>;
         const workflowClient = {
+          ...targets,
           checkinMessagesLoad: {
             enqueue: () =>
               Effect.gen(function* () {
@@ -189,96 +294,153 @@ describe("saved check-in message command", () => {
     ).pipe(Effect.provide(Unstorage.memoryLayer)),
   );
 
-  it.live("creates an edit button after loading a saved message", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const completed = yield* Deferred.make<
-          | { readonly kind: "edited"; readonly payload: EditedPayload }
-          | { readonly kind: "error"; readonly error: unknown }
-        >();
-        const loadReference = {
-          invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174000"),
-          contractIdentity: CheckinMessagesLoad.identity,
-          wireVersion: CheckinMessagesLoad.wireVersion,
-        } satisfies Effect.Success<ReturnType<CheckinMessagesLoadWorkflow["enqueue"]>>;
-        const now = new Date();
-        const loaded = Schema.decodeUnknownSync(CheckinMessagesLoad.success)({
-          workspaceId: "123456789012345680",
-          conversationId: "123456789012345681",
-          conversationName: "g1",
-          binding: { eventStartEpochMs: 1_750_000_000_000, messageSetGeneration: 1 },
-          messages: [],
-        });
-        let httpObservationUsed = false;
-        const workflowClient = {
-          checkinMessagesLoad: {
-            enqueue: () => Effect.succeed(loadReference),
-            get: () => {
-              httpObservationUsed = true;
-              return Stream.die("HTTP workflow observation must not be used for load");
-            },
-          },
-          observeCheckinMessagesLoad: () =>
-            Stream.succeed(
-              Option.some({
-                reference: loadReference,
-                result: { _tag: "Success" as const, value: loaded, completedAt: now },
-                submittedAt: now,
-                updatedAt: now,
-              }),
-            ),
-          observeCheckinMessagesSave: () => Stream.never,
-        };
-        const response: CommandInteractionResponseContext = {
-          getAcknowledgementState: Effect.succeed("none"),
-          reply: () => Effect.die("reply should not be called"),
-          showModal: () => Effect.die("showModal should not be called"),
-          replyWithFiles: () => Effect.die("replyWithFiles should not be called"),
-          deferReply: () => Effect.succeed(true),
-          followUp: () => Effect.die("followUp should not be called"),
-          editReply: ({ payload }) =>
-            Deferred.succeed(completed, { kind: "edited", payload }).pipe(Effect.asVoid),
-          editReplyWithFiles: () => Effect.die("editReplyWithFiles should not be called"),
-          respondWithError: (error) =>
-            Deferred.succeed(completed, { kind: "error", error }).pipe(Effect.asVoid),
-          awaitInitialResponse: Effect.never,
-        };
-        const storage = yield* Unstorage;
-        const subCommand = yield* makeSavedMessageSubCommandWithClient(workflowClient, storage);
-        yield* subCommand
-          .handler(commandHelper)
-          .pipe(
-            Effect.provideService(InteractionResponse, response),
-            Effect.provideService(Ix.Interaction, interaction),
-            Effect.forkScoped,
-          );
-        const result = yield* Deferred.await(completed).pipe(Effect.timeout(Duration.seconds(5)));
-
-        expect(httpObservationUsed).toBe(false);
-
-        Match.value(result).pipe(
-          Match.discriminatorsExhaustive("kind")({
-            edited: ({ payload }) =>
-              expect(payload.components?.[0]).toEqual(
-                expect.objectContaining({
-                  components: [
-                    expect.objectContaining({
-                      custom_id: expect.stringMatching(
-                        /checkin:saved:edit:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i,
-                      ),
-                    }),
+  for (const scenario of [
+    "explicit",
+    "inferred",
+    "stale",
+    "denied",
+    "missing hour",
+    "wrong destination",
+  ] as const) {
+    it.live(`loads a private editor only for an accessible selection: ${scenario}`, () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const selected: APIChatInputApplicationCommandInteraction = {
+            ...interaction,
+            data: {
+              ...interaction.data,
+              options: [
+                {
+                  type: ApplicationCommandOptionType.Subcommand,
+                  name: "edit",
+                  options: [
+                    ...(scenario === "missing hour"
+                      ? []
+                      : [
+                          {
+                            type: ApplicationCommandOptionType.Integer as const,
+                            name: "hour",
+                            value: 49,
+                          },
+                        ]),
+                    ...(scenario === "inferred"
+                      ? []
+                      : [
+                          {
+                            type: ApplicationCommandOptionType.String as const,
+                            name: "room",
+                            value: scenario === "stale" ? "obsolete" : roomValue(server, room),
+                          },
+                        ]),
                   ],
+                },
+              ],
+            },
+          };
+          const loads: unknown[] = [];
+          const flags: unknown[] = [];
+          const completed = yield* Deferred.make<EditorResult>();
+          const loadReference = {
+            invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174000"),
+            contractIdentity: CheckinMessagesLoad.identity,
+            wireVersion: CheckinMessagesLoad.wireVersion,
+          } satisfies Effect.Success<ReturnType<CheckinMessagesLoadWorkflow["enqueue"]>>;
+          const now = new Date();
+          const loaded = Schema.decodeUnknownSync(CheckinMessagesLoad.success)({
+            workspaceId: "123456789012345680",
+            conversationId:
+              scenario === "wrong destination" ? "123456789012345682" : room.conversationId,
+            conversationName: "g1",
+            binding: { eventStartEpochMs: 1_750_000_000_000, messageSetGeneration: 1 },
+            messages: [
+              { hour: 48, version: 5, template: "other" },
+              { hour: 49, version: 1, template: "hello" },
+            ],
+          });
+          let httpObservationUsed = false;
+          const workflowClient = {
+            ...targets,
+            resolve: () =>
+              requireCheckinAccess(server.id, {
+                workspaceId: server.id,
+                capabilities:
+                  scenario === "denied" ? [] : [scenario === "inferred" ? "manage" : "monitor"],
+              }).pipe(Effect.as(server)),
+            checkinMessagesLoad: {
+              enqueue: (input: unknown) => {
+                loads.push(input);
+                return Effect.succeed(loadReference);
+              },
+              get: () => {
+                httpObservationUsed = true;
+                return Stream.die("HTTP workflow observation must not be used for load");
+              },
+            },
+            observeCheckinMessagesLoad: () =>
+              Stream.succeed(
+                Option.some({
+                  reference: loadReference,
+                  result: { _tag: "Success" as const, value: loaded, completedAt: now },
+                  submittedAt: now,
+                  updatedAt: now,
                 }),
               ),
-            error: () => {
-              throw new Error("The saved check-in message command returned an error");
+            observeCheckinMessagesSave: () => Stream.never,
+          };
+          const response: CommandInteractionResponseContext = {
+            getAcknowledgementState: Effect.succeed("none"),
+            reply: () => Effect.die("reply should not be called"),
+            showModal: () => Effect.die("showModal should not be called"),
+            replyWithFiles: () => Effect.die("replyWithFiles should not be called"),
+            deferReply: (data) => {
+              flags.push(data?.flags);
+              return Effect.succeed(true);
             },
-          }),
-        );
-      }),
-    ).pipe(Effect.provide(Unstorage.memoryLayer)),
-  );
+            followUp: () => Effect.die("followUp should not be called"),
+            editReply: ({ payload }) =>
+              Deferred.succeed(completed, { kind: "edited", payload }).pipe(Effect.asVoid),
+            editReplyWithFiles: () => Effect.die("editReplyWithFiles should not be called"),
+            respondWithError: (error) =>
+              Deferred.succeed(completed, { kind: "error", error }).pipe(Effect.asVoid),
+            awaitInitialResponse: Effect.never,
+          };
+          const storage = yield* Unstorage;
+          const subCommand = yield* makeSavedMessageSubCommandWithClient(workflowClient, storage);
+          yield* subCommand
+            .handler(CommandHelper.wrapCommandHelper(new DfxCommandHelper(selected)))
+            .pipe(
+              Effect.provideService(InteractionResponse, response),
+              Effect.provideService(Ix.Interaction, selected),
+              Effect.forkScoped,
+            );
+          const result = yield* Deferred.await(completed).pipe(Effect.timeout(Duration.seconds(5)));
 
+          expect(httpObservationUsed).toBe(false);
+
+          expect(flags).toEqual([MessageFlags.Ephemeral]);
+          const allowed = scenario === "explicit" || scenario === "inferred";
+          expect(loads).toEqual(
+            allowed || scenario === "wrong destination"
+              ? [{ workspaceId: server.id, conversationId: room.conversationId }]
+              : [],
+          );
+          if (!allowed) {
+            expect(result).toEqual({ kind: "edited", payload: { content: denied } });
+            return;
+          }
+          expect(result).toMatchObject({
+            kind: "edited",
+            payload: {
+              content: expect.stringContaining(
+                "server 123456789012345680, room <#123456789012345681>, hour 49",
+              ),
+            },
+          });
+          yield* verifyEditorButton(result, selected);
+        }),
+      ).pipe(Effect.provide(Unstorage.memoryLayer)),
+    );
+  }
   it.effect("waits on one subscription across replication delay and pending state", () =>
     Effect.gen(function* () {
       let subscriptionCount = 0;
@@ -414,7 +576,8 @@ describe("saved check-in message command", () => {
         reply: () => Effect.die("reply should not be called"),
         showModal: () => Effect.die("showModal should not be called"),
         replyWithFiles: () => Effect.die("replyWithFiles should not be called"),
-        deferReply: () => Effect.sync(() => events.push("defer")).pipe(Effect.as(true)),
+        deferReply: (data) =>
+          Effect.sync(() => events.push(String(data?.flags))).pipe(Effect.as(true)),
         followUp: () => Effect.die("followUp should not be called"),
         editReply: ({ payload }) =>
           Effect.sync(() => events.push(String(payload?.content ?? ""))).pipe(Effect.asVoid),
@@ -422,34 +585,93 @@ describe("saved check-in message command", () => {
         respondWithError: () => Effect.die("respondWithError should not be called"),
         awaitInitialResponse: Effect.never,
       };
-      yield* makeSavedMessageModalOperation({
-        checkinMessagesSave: {
-          enqueue: (input) => {
-            enqueueCount += 1;
-            expect(input.template).toBe("hello");
-            return Effect.succeed(reference);
+      const submit = (
+        modal: APIModalSubmission,
+        binding = saved.binding,
+        failure?: CheckinMessagesDeclaredFailure,
+      ) =>
+        makeSavedMessageModalOperation({
+          checkinMessagesSave: {
+            enqueue: (input) => {
+              enqueueCount += 1;
+              expect(input).toEqual({
+                workspaceId: server.id,
+                conversationId: room.conversationId,
+                binding,
+                hour: 49,
+                expectedVersion: 1,
+                template: "hello",
+              });
+              return Effect.succeed(reference);
+            },
           },
-        },
-        observeCheckinMessagesSave: (discordUserId, observedReference) => {
-          observedUserId = typeof discordUserId === "string" ? discordUserId : undefined;
-          expect(observedReference).toEqual(reference);
-          return Stream.fromIterable([Option.some(pending), Option.some(success)]);
-        },
-      }).pipe(
-        Effect.provideService(InteractionResponse, response),
-        Effect.provideService(Ix.Interaction, interaction),
-        Effect.provideService(ModalSubmitData, modalData),
-      );
-
+          observeCheckinMessagesSave: (discordUserId, observedReference) => {
+            observedUserId = typeof discordUserId === "string" ? discordUserId : undefined;
+            expect(observedReference).toEqual(reference);
+            if (failure)
+              return Stream.succeed(
+                Option.some({
+                  ...success,
+                  result: {
+                    _tag: "Failure" as const,
+                    completedAt: now,
+                    failure: { _tag: "Declared" as const, error: failure },
+                  },
+                }),
+              );
+            const result = { ...success.result, value: { ...saved, binding } };
+            return Stream.fromIterable([Option.some(pending), Option.some({ ...success, result })]);
+          },
+        }).pipe(
+          Effect.provideService(InteractionResponse, response),
+          Effect.provideService(Ix.Interaction, interaction),
+          Effect.provideService(ModalSubmitData, modal),
+        );
+      yield* submit({ ...modalData, custom_id: modalData.custom_id.replace(":49:", "::") });
       expect(events).toEqual([
-        "defer",
-        "Saved the check-in message for hour 49. Blank values restore the Random default.",
+        String(MessageFlags.Ephemeral),
+        "This edit form has expired. Open it again.",
       ]);
-      expect(enqueueCount).toBe(1);
+      expect(enqueueCount).toBe(0);
+      for (const eventStartEpochMs of [saved.binding.eventStartEpochMs, -1]) {
+        events.length = 0;
+        yield* submit(
+          {
+            ...modalData,
+            custom_id: modalData.custom_id.replace("1750000000000", String(eventStartEpochMs)),
+          },
+          { ...saved.binding, eventStartEpochMs },
+        );
+        expect(events).toEqual([
+          String(MessageFlags.Ephemeral),
+          "Saved the check-in message for server 123456789012345680, room <#123456789012345681>, hour 49. Blank values restore the Random default.",
+        ]);
+      }
+      for (const failure of [
+        { _tag: "CheckinMessageConflict", kind: "row-version", message: "This hour changed." },
+        { _tag: "CheckinMessageConflict", kind: "event-binding", message: "The event changed." },
+        { _tag: "AuthorizationRevoked", policy: CheckinMessagesSave.authorizationPolicy.policy },
+      ] as const) {
+        const before = enqueueCount;
+        events.length = 0;
+        yield* submit(modalData, saved.binding, failure);
+        const reason = Match.value(failure).pipe(
+          Match.tagsExhaustive({
+            AuthorizationRevoked: () => "The check-in message workflow failed. Try again.",
+            CheckinMessageConflict: ({ message }) => message,
+          }),
+        );
+        expect(events).toEqual([
+          String(MessageFlags.Ephemeral),
+          `Could not save the check-in message: ${reason}\nYour draft was preserved for review:\nhello`,
+        ]);
+        expect(enqueueCount).toBe(before + 1);
+      }
+      expect(enqueueCount).toBe(5);
+
       expect(observedUserId).toBe(interaction.user?.id);
     }),
   );
-
   it.effect("does not re-enqueue when saved-message observation times out", () =>
     Effect.gen(function* () {
       const reference = {

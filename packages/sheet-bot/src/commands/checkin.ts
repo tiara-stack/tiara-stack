@@ -223,7 +223,7 @@ const makeCheckinCommand = Effect.gen(function* () {
     (command) =>
       command.subCommands({
         send: manualSubCommand.handler,
-        saved: savedMessageSubCommand.handler,
+        edit: savedMessageSubCommand.handler,
         test_auto: testAutoSubCommand.handler,
       }),
   );
