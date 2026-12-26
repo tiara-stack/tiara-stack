@@ -93,18 +93,6 @@ export const optionalPayloadField = <const Key extends string, Value>(
     }),
   );
 
-export const optionalStringValue = (value: Option.Option<unknown>) =>
-  pipe(
-    value,
-    Option.filter((candidate): candidate is string => Predicate.isString(candidate)),
-  );
-
-export const optionalNumberValue = (value: Option.Option<unknown>) =>
-  pipe(
-    value,
-    Option.filter((candidate): candidate is number => Predicate.isNumber(candidate)),
-  );
-
 const toDiscordUserIdentity = (value: unknown): Option.Option<DiscordUserIdentity> =>
   Option.all({
     id: getStringFromUnknown(value, "id"),
@@ -197,26 +185,6 @@ export const resolveChannelId = (channelOption: Option.Option<unknown>) =>
         ),
     }),
   );
-
-export const resolveConversationTarget = (
-  serverId: Option.Option<string>,
-  conversationName: Option.Option<string>,
-) =>
-  Effect.gen(function* () {
-    const workspaceId = yield* resolveGuildId(serverId);
-
-    if (Option.isSome(conversationName)) {
-      return {
-        workspaceId,
-        conversationName: conversationName.value,
-      };
-    }
-
-    return {
-      workspaceId,
-      conversationId: yield* resolveChannelId(Option.none()),
-    };
-  });
 
 const getInteractionUser = Effect.gen(function* () {
   const interactionUser = yield* Interaction.user();

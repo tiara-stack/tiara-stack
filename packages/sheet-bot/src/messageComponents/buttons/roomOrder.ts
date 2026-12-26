@@ -13,7 +13,7 @@ import type { ResponseReference } from "sheet-bot-api/references";
 import { WorkspaceId } from "sheet-workflow-contracts/values";
 import { BotCapabilityStore, SheetWorkflowHttpClient } from "@/services";
 import type { WorkflowInvocationId } from "sheet-workflow-http-client";
-import { hasTentativeRoomOrderPrefix } from "sheet-bot-api/actions";
+import { reviewedOrderServer, hasTentativeRoomOrderPrefix } from "sheet-bot-api/actions";
 import { discordGatewayLayer } from "../../discord/gateway";
 import {
   nextButtonData,
@@ -74,16 +74,15 @@ const getInteractionMessage = Effect.gen(function* () {
 });
 
 const makeRoomOrderButtonPayload = Effect.fn("roomOrderButton.makePayload")(function* () {
-  const guildId = Option.getOrThrowWith(
-    yield* getInteractionGuildId,
-    () => new Error("Guild not found in interaction"),
-  );
-  const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(guildId);
   const message = Option.getOrThrowWith(
     yield* getInteractionMessage,
     () => new Error("Message not found in interaction"),
   );
   const messageContent = message.content ?? null;
+  const guildId =
+    reviewedOrderServer(messageContent ?? "") ??
+    Option.getOrUndefined(yield* getInteractionGuildId);
+  const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(guildId);
 
   return {
     workflow: {
@@ -95,6 +94,11 @@ const makeRoomOrderButtonPayload = Effect.fn("roomOrderButton.makePayload")(func
   };
 });
 
+const canNavigateOrder = (content: string) =>
+  hasTentativeRoomOrderPrefix(content) || reviewedOrderServer(content) !== undefined;
+
+const staleDraft = "I couldn't verify the public destination. Create a new draft with /order.";
+
 const deferRoomOrderRankButtonInteraction = Effect.fn("roomOrderRankButton.deferInteraction")(
   function* () {
     const response = yield* MessageComponentInteractionResponse;
@@ -102,7 +106,13 @@ const deferRoomOrderRankButtonInteraction = Effect.fn("roomOrderRankButton.defer
       yield* getInteractionMessage,
       () => new Error("Message not found in interaction"),
     );
-    const isTentative = hasTentativeRoomOrderPrefix(message.content ?? "");
+    const content = message.content ?? "";
+    if (!canNavigateOrder(content)) {
+      yield* response.deferReply({ flags: MessageFlags.Ephemeral });
+      yield* response.editReply({ payload: { content: staleDraft } });
+      return false;
+    }
+    const isTentative = hasTentativeRoomOrderPrefix(content);
 
     if (isTentative) {
       yield* response.deferReply({ flags: MessageFlags.Ephemeral });
@@ -110,7 +120,7 @@ const deferRoomOrderRankButtonInteraction = Effect.fn("roomOrderRankButton.defer
       yield* response.deferUpdate({ flags: MessageFlags.Ephemeral });
     }
 
-    return isTentative;
+    return true;
   },
 );
 
@@ -155,6 +165,27 @@ const runRoomOrderButtonWorkflow = Effect.fn("roomOrderButton.enqueueWorkflow")(
   });
 });
 
+export const navigateOrder = (
+  workflowClient: Pick<typeof SheetWorkflowHttpClient.Service, "enqueueRoomOrdersNavigate">,
+  capabilityStore: typeof BotCapabilityStore.Service,
+  direction: "previous" | "next",
+) =>
+  Effect.gen(function* () {
+    if (!(yield* deferRoomOrderRankButtonInteraction())) return;
+    const payload = yield* makeRoomOrderButtonPayload();
+    const response = yield* MessageComponentInteractionResponse;
+
+    yield* runRoomOrderButtonWorkflow({
+      response,
+      capabilityStore,
+      workspaceId: payload.workflow.workspaceId,
+      enqueueReplacement: (responseReference, invocationId) =>
+        workflowClient.enqueueRoomOrdersNavigate(
+          { ...payload.workflow, responseReference, direction },
+          { invocationId },
+        ),
+    });
+  });
 const makeRoomOrderNavigateButtonHandler = (
   buttonData: typeof previousButtonData | typeof nextButtonData,
   direction: "previous" | "next",
@@ -166,22 +197,7 @@ const makeRoomOrderNavigateButtonHandler = (
 
     return yield* makeButton(
       buttonData.toJSON(),
-      Effect.fn(spanName)(function* () {
-        yield* deferRoomOrderRankButtonInteraction();
-        const payload = yield* makeRoomOrderButtonPayload();
-        const response = yield* MessageComponentInteractionResponse;
-
-        yield* runRoomOrderButtonWorkflow({
-          response,
-          capabilityStore,
-          workspaceId: payload.workflow.workspaceId,
-          enqueueReplacement: (responseReference, invocationId) =>
-            workflowClient.enqueueRoomOrdersNavigate(
-              { ...payload.workflow, responseReference, direction },
-              { invocationId },
-            ),
-        });
-      })(),
+      navigateOrder(workflowClient, capabilityStore, direction).pipe(Effect.withSpan(spanName)),
     );
   });
 
@@ -197,15 +213,30 @@ const makeRoomOrderNextButtonHandler = makeRoomOrderNavigateButtonHandler(
   "roomOrderNextButton",
 );
 
-const makeRoomOrderSendButtonHandler = Effect.gen(function* () {
-  const workflowClient = yield* SheetWorkflowHttpClient;
-  const capabilityStore = yield* BotCapabilityStore;
+const confirmOrderSend = <A, E, R>(
+  content: string,
+  response: Pick<RoomOrderButtonResponse, "editReply">,
+  send: Effect.Effect<A, E, R>,
+) =>
+  reviewedOrderServer(content) === undefined
+    ? response.editReply({
+        payload: {
+          content: staleDraft,
+        },
+      })
+    : send;
 
-  return yield* makeButton(
-    sendButtonData.toJSON(),
-    Effect.fn("roomOrderSendButton")(function* () {
-      const response = yield* MessageComponentInteractionResponse;
-      yield* response.deferReply({ flags: MessageFlags.Ephemeral });
+export const sendOrder = Effect.fn("roomOrderSendButton")(function* (
+  workflowClient: Pick<typeof SheetWorkflowHttpClient.Service, "enqueueRoomOrdersSend">,
+  capabilityStore: typeof BotCapabilityStore.Service,
+) {
+  const response = yield* MessageComponentInteractionResponse;
+  yield* response.deferReply({ flags: MessageFlags.Ephemeral });
+  const message = yield* getInteractionMessage;
+  yield* confirmOrderSend(
+    Option.getOrUndefined(message)?.content ?? "",
+    response,
+    Effect.gen(function* () {
       const payload = yield* makeRoomOrderButtonPayload();
 
       yield* runRoomOrderButtonWorkflow({
@@ -218,7 +249,14 @@ const makeRoomOrderSendButtonHandler = Effect.gen(function* () {
             { invocationId },
           ),
       });
-    })(),
+    }),
+  );
+});
+
+const makeRoomOrderSendButtonHandler = Effect.gen(function* () {
+  return yield* makeButton(
+    sendButtonData.toJSON(),
+    sendOrder(yield* SheetWorkflowHttpClient, yield* BotCapabilityStore),
   );
 });
 

@@ -17,7 +17,10 @@ import { RoomOrdersSend, WorkspaceId } from "sheet-workflow-contracts";
 import { SheetBotDeliveryClient } from "@/services/sheetBotDeliveryClient";
 import { makeTrustedSheetPersistenceMock } from "@/services/testHelpers";
 import { ReadOnlyWorkflowAuthorization } from "../readOnly/authorization";
-import { authorizeRoomOrdersSendWorkflow } from "../shared/interactive";
+import {
+  preserveInteractiveDeclaredFailure,
+  authorizeRoomOrdersSendWorkflow,
+} from "../shared/interactive";
 import {
   roomOrderRow,
   workflowTestInvocationId as invocationId,
@@ -498,8 +501,26 @@ describe("room-order send Workflow Definition slice", () => {
       let current = roomOrderRow();
       let sentPayload: unknown;
       const base = makeTrustedSheetPersistenceMock();
+      let running = false;
       const persistence: TrustedSheetPersistenceShape = {
         ...base,
+        workspaces: {
+          ...base.workspaces,
+          getWorkspaceConversationById: () =>
+            Effect.succeed(
+              Option.some({
+                workspaceId,
+                conversationId: context.conversationId,
+                name: "Run One",
+                running,
+                roleId: null,
+                checkinConversationId: null,
+                createdAt: 1,
+                updatedAt: 1,
+                deletedAt: null,
+              }),
+            ),
+        },
         roomOrderState: {
           ...base.roomOrderState,
           getMessageRoomOrder: () => Effect.succeed(Option.some(current)),
@@ -511,6 +532,7 @@ describe("room-order send Workflow Definition slice", () => {
         },
       };
       const operations = yield* makeOperations(persistence, {
+        findSentMessage: () => Effect.succeed(null),
         sendMessage: ({ payload }: { readonly payload: unknown }) =>
           Effect.sync(() => {
             sentPayload = payload;
@@ -539,6 +561,17 @@ describe("room-order send Workflow Definition slice", () => {
         detail: "room order is already being sent.",
       });
 
+      expect(
+        yield* Effect.isFailure(
+          operations.send(
+            { ...view, context: first.context },
+            sendReceipt.deliveryKey,
+            RoomOrdersSend.authorizationPolicy.policy,
+          ),
+        ),
+      ).toBe(true);
+      expect(sentPayload).toBeUndefined();
+      running = true;
       const committed = yield* operations.send(
         { ...view, context: first.context },
         sendReceipt.deliveryKey,
@@ -577,3 +610,137 @@ describe("room-order send Workflow Definition slice", () => {
     }),
   );
 });
+
+const replayFixture = Effect.gen(function* () {
+  const base = makeTrustedSheetPersistenceMock();
+  const state = {
+    current: roomOrderRow({ sendClaimId: claimId }),
+    running: true,
+    sends: 0,
+    releases: 0,
+    lookups: 0,
+    records: 0,
+  };
+  const persistence: TrustedSheetPersistenceShape = {
+    ...base,
+    workspaces: {
+      ...base.workspaces,
+      getWorkspaceConversationById: () =>
+        Effect.succeed(
+          state.running
+            ? Option.some({
+                workspaceId,
+                conversationId: context.conversationId,
+                name: "Run One",
+                running: true,
+                roleId: null,
+                checkinConversationId: null,
+                createdAt: 1,
+                updatedAt: 1,
+                deletedAt: null,
+              })
+            : Option.none(),
+        ),
+    },
+    roomOrderState: {
+      ...base.roomOrderState,
+      getMessageRoomOrder: () => Effect.succeed(Option.some(state.current)),
+      completeMessageRoomOrderSend: ({ sentMessageId, sentConversationId, sentAt }) =>
+        Effect.sync(() => {
+          state.records++;
+          state.current = {
+            ...state.current,
+            sendClaimId: null,
+            sentMessageId,
+            sentConversationId,
+            sentAt,
+          };
+        }),
+    },
+  };
+  let accepted: unknown;
+  const policy = RoomOrdersSend.authorizationPolicy.policy;
+  const run = (receipt: typeof sendReceipt | null) =>
+    Effect.gen(function* () {
+      const operations = yield* makeOperations(persistence, {
+        sendMessage: ({ payload }: { payload: unknown }) =>
+          Effect.gen(function* () {
+            state.sends++;
+            accepted = payload;
+            return yield* Effect.fail(
+              new BotDependencyUnavailable({ message: "response lost after commit" }),
+            );
+          }),
+        findSentMessage: ({ payload }: { payload: unknown }) =>
+          Effect.sync(() => {
+            state.lookups++;
+            expect(payload).toEqual(accepted);
+            return receipt;
+          }),
+      });
+      return yield* makeRoomOrdersSendWorkflowBody({
+        claim: () => Effect.succeed(claim),
+        load: () => Effect.succeed(view),
+        send: ({ view: loaded }) =>
+          preserveInteractiveDeclaredFailure(
+            operations.send(loaded, sendReceipt.deliveryKey, policy),
+          ),
+        record: ({ commit: sent }) =>
+          preserveInteractiveDeclaredFailure(operations.record(sent, policy)),
+        pin: () => Effect.succeed(pin),
+        respond: () => Effect.succeed(respondReceipt),
+        release: () =>
+          Effect.sync(() => {
+            state.releases++;
+          }),
+      })(execution);
+    });
+  expect(Exit.isFailure(yield* Effect.exit(run(null)))).toBe(true);
+  expect(state).toMatchObject({ sends: 1, lookups: 0, releases: 0, records: 0 });
+  state.running = false;
+  return { state, run };
+});
+
+it.effect(
+  "records an accepted delivery after a lost response and stopped room without resending",
+  () =>
+    Effect.gen(function* () {
+      const { state, run } = yield* replayFixture;
+      const result = yield* run(sendReceipt);
+      expect(result.deliveryReceipts).toContainEqual(sendReceipt);
+      expect(state).toMatchObject({
+        sends: 1,
+        lookups: 1,
+        releases: 0,
+        records: 1,
+        current: {
+          sentMessageId: sentMessage.messageId,
+          sentConversationId: context.conversationId,
+          sendClaimId: null,
+        },
+      });
+    }),
+);
+
+it.effect("refuses mismatched and missing receipts without sending into a stopped room", () =>
+  Effect.gen(function* () {
+    const { state, run } = yield* replayFixture;
+    for (const receipt of [
+      { ...sendReceipt, deliveryKey: pinReceipt.deliveryKey },
+      {
+        ...sendReceipt,
+        target: {
+          ...sendReceipt.target,
+          message: {
+            ...sentMessage,
+            conversation: { ...sentMessage.conversation, conversationId: "other" },
+          },
+        },
+      },
+    ])
+      expect(Exit.isFailure(yield* Effect.exit(run(receipt)))).toBe(true);
+    expect(state).toMatchObject({ sends: 1, lookups: 2, releases: 0, records: 0 });
+    expect(yield* Effect.isFailure(run(null))).toBe(true);
+    expect(state).toMatchObject({ sends: 1, lookups: 3, releases: 1, records: 0 });
+  }),
+);

@@ -20,6 +20,7 @@ import type { RoomOrderNavigationProviderError } from "./provider";
 import {
   makeRoomOrderDeliveryFailure,
   rejectRoomOrderProvider,
+  reviewOrder,
   roomOrderBusyDetail,
   roomOrderMonitorHandoffFromSheet,
   roomOrderMessageKey,
@@ -278,7 +279,14 @@ export const roomOrderNavigationOperationsLayer = Layer.effect(
               content: tentativeRoomOrderContent(content),
               components: [tentativeRoomOrderActionRow(range, targetRank)],
             }
-          : { content, components: [roomOrderActionRow(range, targetRank)] };
+          : {
+              content: reviewOrder(
+                content,
+                claimed.context.workspaceId,
+                claimed.context.conversationId,
+              ),
+              components: [roomOrderActionRow(range, targetRank)],
+            };
         return {
           context: claimed.context,
           claimId: claimed.claimId,

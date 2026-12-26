@@ -1,4 +1,4 @@
-import { Cause, Clock, DateTime, Effect, Exit, Layer, Option, Predicate } from "effect";
+import { Cause, Clock, DateTime, Effect, Equal, Exit, Layer, Option, Predicate } from "effect";
 import { conversationRefFrom, type SetMessagePinnedReceipt } from "sheet-bot-api";
 import { publishedRoomOrderMessage } from "sheet-message-content/roomOrderMessage";
 import { buildRoomOrderContent } from "sheet-message-content/roomOrderContent";
@@ -14,6 +14,7 @@ import type { AuthorizedRoomOrderSendContext } from "../readOnly/authorization";
 import {
   interactiveAuthorizationRevoked,
   interactiveConfigurationMissing,
+  interactiveDeliveryRejected,
   interactiveExternalOperationRejected,
 } from "../shared/interactive";
 import { RoomOrderNavigationProvider, RoomOrderNavigationProviderError } from "./provider";
@@ -289,46 +290,96 @@ export const roomOrderSendOperationsLayer = Layer.effect(
       });
 
     const send: typeof RoomOrderSendOperations.Service.send = (view, deliveryKey, policy) =>
-      requireCanonical(view.context, policy, "roomOrders.send.sendRoomOrderMessage").pipe(
-        Effect.filterOrFail(
-          (current) => current.sendClaimId === view.claimId,
-          () => interactiveAuthorizationRevoked(policy),
-        ),
-        Effect.flatMap(() =>
-          delivery
-            .get()
-            .delivery.sendMessage({
-              payload: {
-                conversation: conversationRefFrom(
-                  { platform: view.context.clientPlatform, clientId: view.context.clientId },
-                  view.context.workspaceId,
-                  view.context.conversationId,
+      Effect.gen(function* () {
+        const operation = "roomOrders.send.sendRoomOrderMessage";
+        const current = yield* requireCanonical(view.context, policy, operation);
+        if (current.sendClaimId !== view.claimId)
+          return yield* Effect.fail(interactiveAuthorizationRevoked(policy));
+        const payload = {
+          conversation: conversationRefFrom(
+            { platform: view.context.clientPlatform, clientId: view.context.clientId },
+            view.context.workspaceId,
+            view.context.conversationId,
+          ),
+          deliveryKey,
+          message: view.message,
+        };
+        const eligible = persistence.workspaces
+          .getWorkspaceConversationById({
+            workspaceId: view.context.workspaceId,
+            conversationId: view.context.conversationId,
+            running: true,
+          })
+          .pipe(
+            Effect.timeout("30 seconds"),
+            Effect.mapError((cause) => operationError("roomOrders.send.verifyDestination", cause)),
+            Effect.filterOrFail(
+              (row) =>
+                Option.exists(
+                  row,
+                  (room) =>
+                    room.workspaceId === view.context.workspaceId &&
+                    room.conversationId === view.context.conversationId &&
+                    room.running === true &&
+                    room.deletedAt === null,
                 ),
-                deliveryKey,
-                message: view.message,
-              },
-            })
-            .pipe(
-              Effect.timeout("30 seconds"),
-              Effect.mapError(
-                deliveryFailure(
-                  policy,
-                  "roomOrders.send.sendRoomOrderMessage",
-                  "room-order conversation",
-                  "The room-order message delivery was rejected",
-                  false,
-                ),
-              ),
+              () => interactiveAuthorizationRevoked(policy),
             ),
-        ),
-        Effect.map((sendReceipt) => ({
+          );
+        // A lost response may hide a completed send. An ineligible room can
+        // recover only the bot's exact keyed receipt, never start a delivery.
+        const sendReceipt = yield* eligible.pipe(
+          Effect.matchEffect({
+            onFailure: (error) =>
+              delivery
+                .get()
+                .delivery.findSentMessage({ payload })
+                .pipe(
+                  Effect.timeout("30 seconds"),
+                  Effect.mapError((cause) =>
+                    operationError("roomOrders.send.findSentMessage", cause),
+                  ),
+                  Effect.filterOrFail(Predicate.isNotNull, () => error),
+                ),
+            onSuccess: () =>
+              delivery
+                .get()
+                .delivery.sendMessage({ payload })
+                .pipe(
+                  Effect.timeout("30 seconds"),
+                  Effect.mapError(
+                    deliveryFailure(
+                      policy,
+                      operation,
+                      "room-order conversation",
+                      "The room-order message delivery was rejected",
+                      false,
+                    ),
+                  ),
+                ),
+          }),
+        );
+        const sentMessage = sendReceipt.target.message;
+        if (
+          sendReceipt.deliveryKey !== deliveryKey ||
+          !Equal.equals(sentMessage.conversation, payload.conversation)
+        ) {
+          return yield* Effect.fail(
+            interactiveDeliveryRejected(
+              operation,
+              "The room-order receipt did not match the requested delivery",
+              true,
+            ),
+          );
+        }
+        return {
           context: view.context,
           claimId: view.claimId,
           source: "sent" as const,
-          sentMessage: sendReceipt.target.message,
+          sentMessage,
           sendReceipt,
-        })),
-      );
+        };
+      });
 
     const trackingDisposition = (
       commit: RoomOrderSendCommit,

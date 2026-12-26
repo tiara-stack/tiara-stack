@@ -1,3 +1,6 @@
+import type { BotTextPart } from "sheet-bot-api/message";
+import { orderReviewLine } from "sheet-bot-api/actions";
+import { lines, text } from "sheet-message-content/text";
 import { Effect, Option, Predicate } from "effect";
 import {
   roomOrderMonitorHandoffFromAdjacentAssignment,
@@ -201,3 +204,6 @@ export const makeRoomOrderDeliveryFailure =
         : mapped;
     };
   };
+
+export const reviewOrder = (content: readonly BotTextPart[], server: string, channel: string) =>
+  lines(content, [text(orderReviewLine(server, channel))]);

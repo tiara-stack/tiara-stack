@@ -851,6 +851,14 @@ describe("room-order navigation Workflow Definition slice", () => {
       expect(authorized.workspaceId).not.toBe(input.workspaceId);
       expect(authorized.conversationId).toBe(canonicalConversationId);
       expect(authorized.conversationId).not.toBe(input.messageConversationId);
+      expect(
+        yield* Effect.isFailure(
+          authorization.authorizeRoomOrdersSend(principal, {
+            ...input,
+            messageContent: "Confirm public delivery with Send → server 100, channel 200",
+          }),
+        ),
+      ).toBe(true);
     }),
   );
 

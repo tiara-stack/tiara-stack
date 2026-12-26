@@ -1,3 +1,4 @@
+import { orderReviewLine, reviewedOrderServer } from "sheet-bot-api/actions";
 import { ConfigProvider, Context, Effect, Layer, Match, Option, Predicate, Schema } from "effect";
 import { WorkflowInvocationUnauthorized } from "effect-zero-workflow/contract/transport";
 import type { AnyWorkflowContract } from "effect-zero-workflow/contract";
@@ -283,6 +284,18 @@ const stringFieldFromInput = (input: unknown, field: string): string | undefined
   Predicate.hasProperty(field)(input) && Predicate.isString(input[field])
     ? input[field]
     : undefined;
+
+const matchesReviewedDestination = (
+  input: unknown,
+  workspaceId: string,
+  conversationId: string,
+) => {
+  const content = stringFieldFromInput(input, "messageContent") ?? "";
+  return (
+    reviewedOrderServer(content) === undefined ||
+    content.endsWith(orderReviewLine(workspaceId, conversationId))
+  );
+};
 
 const installationSpreadsheetIdFromClientId = (
   clientId: string,
@@ -799,6 +812,8 @@ export const readOnlyWorkflowAuthorizationLayer = Layer.effect(
                 Schema.decodeUnknownOption(WorkspaceId)(roomOrder.workspaceId),
               );
               if (Predicate.isUndefined(workspaceId)) return Effect.fail(unauthorized());
+              if (!matchesReviewedDestination(input, workspaceId, roomOrder.conversationId))
+                return Effect.fail(unauthorized());
               const authorized = {
                 ...key,
                 workspaceId,

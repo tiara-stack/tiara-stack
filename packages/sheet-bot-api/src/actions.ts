@@ -26,3 +26,10 @@ export const formatTentativeRoomOrderContent = (content: string): string =>
   hasTentativeRoomOrderPrefix(content)
     ? content
     : [TENTATIVE_ROOM_ORDER_PREFIX, content].join("\n");
+
+// A routing hint for private component replies. Authorization and public delivery
+// always use the canonical record keyed by the Discord message ID.
+export const orderReviewLine = (server: string, channel: string) =>
+  `Confirm public delivery with Send → server ${server}, channel ${channel}`;
+export const reviewedOrderServer = (content: string) =>
+  /(?:^|\n)Confirm public delivery with Send → server (\d+), channel \d+$/u.exec(content)?.[1];
