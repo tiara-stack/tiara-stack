@@ -33,20 +33,24 @@ class TestTranscript extends Context.Service<
   {
     events: unknown[];
     sends: unknown[];
-    state: { allowed: boolean; monitor: string };
+    state: { capabilities: string[]; workspaceId: string; reads: number; monitor: string };
   }
 >()("test/CheckinTestTranscript") {}
 const transcriptLayer = Layer.sync(TestTranscript, () => ({
   events: [],
   sends: [],
-  state: { allowed: true, monitor: "400" },
+  state: { capabilities: ["manage"], workspaceId: server.id, reads: 0, monitor: "400" },
 }));
 const reference = Schema.decodeSync(ResponseReference)("test-reference");
 const fixture = Effect.gen(function* () {
   const { events, sends, state } = yield* TestTranscript;
   const handler = yield* makeTestHandler({
-    resolve: () => Effect.succeed(state.allowed ? server : undefined),
-    monitor: () => Effect.succeed(state.monitor),
+    capabilities: () => Effect.succeed(state),
+    monitor: () =>
+      Effect.sync(() => {
+        state.reads++;
+        return state.monitor;
+      }),
     rooms: () =>
       Effect.succeed([
         {
@@ -189,29 +193,69 @@ it.effect(
     Effect.gen(function* () {
       const { events, sends, run } = yield* fixture;
       yield* run(undefined, "123456789012345681");
-      expect(events).toEqual([
-        privateReply,
-        { content: expect.stringContaining("monitor access") },
-      ]);
+      expect(events).toEqual([privateReply, { content: expect.stringContaining("Manage Server") }]);
       expect(sends).toEqual([]);
     }),
 );
-it.effect("rejects DMs, missing monitor access and cross-server confirmation privately", () =>
+it.effect("rejects DMs, missing Manage Server and cross-server confirmation privately", () =>
   Effect.gen(function* () {
     const { events, sends, run, state } = yield* fixture;
     yield* run(undefined, "");
-    state.allowed = false;
+    state.capabilities = [];
     yield* run();
-    state.allowed = true;
+    state.capabilities = ["manage"];
     yield* run();
     yield* run("confirm", "other");
-    expect(events[1]).toMatchObject({ content: expect.stringContaining("monitor access") });
+    expect(events[1]).toMatchObject({ content: expect.stringContaining("Manage Server") });
     expect(events[3]).toEqual(events[1]);
     expect(events[7]).toMatchObject({ content: expect.stringContaining("unavailable") });
     expect(events.filter((_, i) => i % 2 === 0)).toEqual(Array(4).fill(privateReply));
     expect(sends).toEqual([]);
   }),
 );
+for (const capabilities of [["monitor"], [], ["manage"], ["manage", "monitor"]]) {
+  it.effect(
+    "checks Manage Server on submission and confirmation for " +
+      (capabilities.join("+") || "neither"),
+    () =>
+      Effect.gen(function* () {
+        const { state, run, sends, events } = yield* fixture;
+        state.capabilities = capabilities;
+        yield* run();
+        if (!capabilities.includes("manage")) {
+          expect(events).toEqual([
+            privateReply,
+            { content: expect.stringContaining("Manage Server") },
+          ]);
+          expect(state.reads).toBe(0);
+          expect(sends).toEqual([]);
+          return;
+        }
+        expect(events[0]).toEqual(privateReply);
+        yield* run("confirm");
+        expect(events[2]).toEqual({});
+        expect(sends).toHaveLength(1);
+      }),
+  );
+}
+for (const reason of ["revoked", "wrong workspace"]) {
+  it.effect("privately rejects confirmation before rediscovery when access is " + reason, () =>
+    Effect.gen(function* () {
+      const { state, run, sends, events } = yield* fixture;
+      yield* run();
+      if (reason === "revoked") state.capabilities = ["monitor"];
+      else state.workspaceId = "123456789012345681";
+      yield* run("confirm");
+      expect(events.slice(2)).toEqual([
+        privateReply,
+        { content: expect.stringContaining("Manage Server") },
+      ]);
+      expect(state.reads).toBe(1);
+      expect(sends).toEqual([]);
+    }),
+  );
+}
+
 it.effect("rejects changed routes and cancellation and preserves omitted hour", () =>
   Effect.gen(function* () {
     const { events, sends, run, state } = yield* fixture;

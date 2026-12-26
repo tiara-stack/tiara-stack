@@ -128,17 +128,32 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
         if (yield* Ref.getAndSet(entry.claimed, true)) return;
         return { entry, action: match.action, publish: Boolean(canPublish) };
       });
+    const stillCurrent = (entry: Pending) =>
+      Effect.gen(function* () {
+        const current = yield* options.resolve(entry.request);
+        return (
+          Equal.equals(current, entry.target) && (yield* Clock.currentTimeMillis) < entry.expires
+        );
+      });
     const select = Effect.gen(function* () {
       const response = yield* InteractionResponse;
       const claimed = yield* claim((yield* Ix.MessageComponentData).custom_id);
-      yield* response.deferReply(claimed?.publish ? {} : { flags: MessageFlags.Ephemeral });
+      if (claimed?.publish) {
+        // Discord fixes reply visibility at acknowledgement. Fail privately before its deadline.
+        const valid = yield* stillCurrent(claimed.entry).pipe(
+          Effect.timeout("2 seconds"),
+          Effect.catch(() => Effect.succeed(false)),
+        );
+        yield* response.deferReply(valid ? {} : { flags: MessageFlags.Ephemeral });
+        if (!valid) return yield* reply(options.retry);
+        return yield* options.send(claimed.entry.target.input);
+      }
+      yield* response.deferReply({ flags: MessageFlags.Ephemeral });
       if (!claimed)
         return yield* reply(`This review is unavailable or expired. Run ${options.command} again.`);
       const { entry, action } = claimed;
       if (action === "cancel") return yield* reply(options.cancelled);
-      const current = yield* options.resolve(entry.request);
-      if (!Equal.equals(current, entry.target) || (yield* Clock.currentTimeMillis) >= entry.expires)
-        return yield* reply(options.retry);
+      if (!(yield* stillCurrent(entry))) return yield* reply(options.retry);
       yield* options.send(entry.target.input);
     });
     return { save, select };

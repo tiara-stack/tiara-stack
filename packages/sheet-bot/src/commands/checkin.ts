@@ -9,6 +9,7 @@ import { Ix } from "dfx/index";
 import { MembersCache } from "dfx-discord-utils/discord/cache";
 import { InteractionsRegistry } from "dfx/gateway";
 import { ApplicationIntegrationType, InteractionContextType } from "discord-api-types/v10";
+import { loadInteractionWorkspaceCapabilities } from "./sheet";
 import { makeTestHandler } from "./checkinTest";
 import { discordGatewayLayer } from "../discord/gateway";
 import { discordConfigLayer } from "../discord/config";
@@ -170,8 +171,17 @@ const makeTestAutoSubCommand = Effect.gen(function* () {
   const workflowClient = yield* SheetWorkflowHttpClient;
   const capabilityStore = yield* BotCapabilityStore;
 
+  const zero = yield* SheetZeroClient;
+  const { rooms, monitor } = yield* checkinServices;
   const handler = yield* makeTestHandler({
-    ...(yield* checkinServices),
+    rooms,
+    monitor,
+    capabilities: (server) =>
+      loadInteractionWorkspaceCapabilities(
+        workflowClient,
+        zero.observeAuthorizationLoadWorkspaceCapabilities,
+        server,
+      ),
     send: (input) =>
       Effect.flatMap(InteractionResponse, (response) =>
         enqueueCheckinTestAuto(response, workflowClient, capabilityStore, input),

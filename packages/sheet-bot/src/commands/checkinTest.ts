@@ -15,13 +15,20 @@ import {
 } from "./roomConfirmation";
 
 type Input = Omit<CheckinsTestAutoInput, "responseReference">;
-type Dependencies<R> = Pick<Effect.Success<typeof checkinServices>, "resolve" | "monitor"> & {
+type Dependencies<R> = Pick<Effect.Success<typeof checkinServices>, "monitor"> & {
+  capabilities: (
+    server: string,
+  ) => Effect.Effect<
+    { readonly workspaceId: string; readonly capabilities: readonly string[] },
+    unknown,
+    Ix.Interaction
+  >;
   rooms: (server: string) => Effect.Effect<readonly Room[], unknown>;
   send: (input: Input) => Effect.Effect<unknown, unknown, R>;
 };
 const prefix = "checkin-test:";
 const retry =
-  "Check monitor access and running rooms in this server, then run /checkin test again.";
+  "Check your Manage Server permission and the running rooms in this server, then run /checkin test again.";
 const matchesReviewLocation = (input: Input, ix: typeof Ix.Interaction.Service) =>
   input.workspaceId === (ix.guild_id ?? ix.guild?.id) &&
   input.anchorConversationId === ix.channel_id;
@@ -33,8 +40,8 @@ export const makeTestHandler = <R>(deps: Dependencies<R>) =>
         const ix = yield* Ix.Interaction;
         const guild = ix.guild_id ?? ix.guild?.id;
         if (!guild || !ix.channel_id) return;
-        const server = yield* deps.resolve(undefined);
-        if (server?.id !== guild) return;
+        const access = yield* deps.capabilities(guild);
+        if (access.workspaceId !== guild || !access.capabilities.includes("manage")) return;
         const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(guild);
         const monitor = yield* deps.monitor(guild);
         const reviewedRoutes = (yield* deps.rooms(guild))
