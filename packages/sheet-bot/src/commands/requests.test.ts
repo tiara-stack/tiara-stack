@@ -256,3 +256,51 @@ it.effect(
       ]);
     }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
+
+it.effect("keeps an accepted request private when the index cannot save or read its receipt", () =>
+  Effect.gen(function* () {
+    const storage = yield* Unstorage;
+    const unavailable = () => Promise.reject(new Error("index unavailable"));
+    const index = Unstorage.layer({ ...storage, setItem: unavailable, getItem: unavailable });
+    const original = interaction("200", "400", "sheet");
+    const receipt = yield* queuedReceipt({
+      workspaceId: Schema.decodeUnknownSync(WorkspaceId)("100"),
+      operation: "Sheet Configuration activation",
+      reference: {
+        contractIdentity: "sheetConfiguration.activate",
+        wireVersion: "1",
+        invocationId: "123e4567-e89b-42d3-a456-426614174000",
+      },
+    }).pipe(Effect.provide(index), Effect.provideService(Ix.Interaction, original));
+    expect(receipt).toEqual({
+      content:
+        "Sheet Configuration activation queued.\nRequest #123456789012345678 · Server 100\nStatus lookup is unavailable. Do not repeat this request.",
+    });
+
+    const handlers = yield* requestHandlers({
+      access: () => Effect.die("Unexpected access check without a target"),
+      observe: () => Effect.die("Unexpected workflow observation"),
+    }).pipe(Effect.provide(index));
+    const replies: unknown[] = [];
+    yield* handlers.byNumber(original.id).pipe(
+      Effect.provideService(Ix.Interaction, interaction("300", "400", "requests")),
+      Effect.provide(
+        Layer.mock(InteractionResponse, {
+          deferReply: (payload) =>
+            Effect.sync(() => {
+              replies.push(payload);
+              return true;
+            }),
+          editReply: ({ payload }) =>
+            Effect.sync(() => {
+              replies.push(payload);
+            }),
+        }),
+      ),
+    );
+    expect(replies).toEqual([
+      { flags: MessageFlags.Ephemeral },
+      { content: "This request is unavailable." },
+    ]);
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
