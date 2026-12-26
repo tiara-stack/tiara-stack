@@ -235,6 +235,13 @@ export const BotDeliveryEndpoints = Object.freeze({
       error: BotDeliveryErrors,
     }),
   ),
+  findMemberRoleReceipt: deliveryWrite(
+    HttpApiEndpoint.post("findMemberRoleReceipt", "/internal/bot/delivery/members/roles/receipt", {
+      payload: SetMemberRoleInput,
+      success: Schema.NullOr(SetMemberRoleReceipt),
+      error: BotDeliveryErrors,
+    }),
+  ),
   setMemberRole: deliveryWrite(
     HttpApiEndpoint.post("setMemberRole", "/internal/bot/delivery/members/roles", {
       payload: SetMemberRoleInput,
@@ -277,6 +284,7 @@ export class BotDeliveryApi extends HttpApiGroup.make("delivery")
   .add(BotDeliveryEndpoints.deleteMessage)
   .add(BotDeliveryEndpoints.setMessagePinned)
   .add(BotDeliveryEndpoints.setMessageReaction)
+  .add(BotDeliveryEndpoints.findMemberRoleReceipt)
   .add(BotDeliveryEndpoints.setMemberRole)
   .add(BotDeliveryEndpoints.replaceConversationPermissionOverwrites)
   .annotate(OpenApi.Title, "Sheet Bot Delivery")

@@ -704,6 +704,11 @@ export const botCapabilityDeliveryHandlersLayer = HttpApiBuilder.group(
             }),
           ),
         )
+        .handle("findMemberRoleReceipt", ({ payload }) =>
+          requireClient(payload.workspace.client).pipe(
+            Effect.andThen(() => store.findMemberRoleReceipt(payload)),
+          ),
+        )
         .handle("setMemberRole", ({ payload }) =>
           execute(
             "setMemberRole",

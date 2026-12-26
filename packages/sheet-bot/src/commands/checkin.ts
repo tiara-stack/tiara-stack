@@ -1,6 +1,6 @@
 import { Interaction } from "dfx-discord-utils";
 import { targetingLayer } from "./context";
-import { checkinServices, roomAutocompleteDefinition } from "./room";
+import { runningRoomOption, checkinServices, roomAutocompleteDefinition } from "./room";
 import { makeRoomPicker } from "./scheduleRooms";
 import { makeSendHandler } from "./checkinSend";
 import { terminalRunFromSubscription } from "../utils/workflowObservation";
@@ -147,9 +147,7 @@ const makeManualSubCommand = Effect.gen(function* () {
         .addStringOption((o) =>
           o.setName("server").setDescription("Search servers by name").setAutocomplete(true),
         )
-        .addStringOption((o) =>
-          o.setName("room").setDescription("Choose a running room").setAutocomplete(true),
-        )
+        .addStringOption(runningRoomOption)
         .addNumberOption((o) => o.setName("hour").setDescription("The hour to check in users for"))
         .addStringOption((o) =>
           o

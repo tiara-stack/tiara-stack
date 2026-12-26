@@ -20,6 +20,7 @@ import type {
 import {
   AuthorizationLoadWorkspaceCapabilities,
   SchedulesLoadRooms,
+  MembersKick,
   CheckinMessagesLoad,
   CheckinMessagesSave,
   SheetWorkflowContractCatalog,
@@ -58,6 +59,7 @@ export const SheetWorkflowZeroObservationContracts = Object.freeze([
   CheckinMessagesSave,
   AuthorizationLoadWorkspaceCapabilities,
   SchedulesLoadRooms,
+  MembersKick,
 ] as const);
 export type SheetWorkflowZeroObservationContract =
   (typeof SheetWorkflowZeroObservationContracts)[number];

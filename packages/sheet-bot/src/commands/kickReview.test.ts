@@ -1,0 +1,270 @@
+import { expect, it } from "@effect/vitest";
+import { Ix } from "dfx";
+import { InteractionResponse, InteractionToken } from "dfx-discord-utils/utils";
+import { ComponentType, MessageFlags } from "discord-api-types/v10";
+import { ConfigProvider, Effect, Layer, Option, Schema } from "effect";
+import { TestClock } from "effect/testing";
+import { interaction } from "./commandFixture";
+import { roomValue } from "./context";
+import { ResponseReference } from "sheet-bot-api";
+import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
+import { enqueueKick } from "./kick";
+import { makeKickHandler } from "./kickReview";
+
+const server = { id: "123456789012345680", name: "North" };
+const room = {
+  workspaceId: server.id,
+  conversationId: "200",
+  name: "Room A",
+  running: true,
+  roleId: "700" as string | null,
+  checkinConversationId: "300",
+};
+const fixture = Effect.gen(function* () {
+  const state = {
+    allowed: true,
+    configured: true,
+    members: ["800", "900"],
+    room: { ...room },
+    hour: 3,
+    roster: "first",
+  };
+  const events: unknown[] = [];
+  const sends: unknown[] = [];
+  const references: unknown[] = [];
+  const responseReference = Schema.decodeUnknownSync(ResponseReference)("confirmation-response");
+  const handler = yield* makeKickHandler({
+    resolve: () => Effect.succeed(state.allowed ? server : undefined),
+    rooms: () => Effect.succeed([state.room]),
+    review: (_, hour) =>
+      state.configured
+        ? Effect.succeed({
+            room: state.room.name,
+            roleId: state.room.roleId,
+            hour: hour ?? state.hour,
+            scheduledMemberIds: [state.roster],
+            memberIds: state.members,
+          })
+        : Effect.fail(new Error("unconfigured")),
+    send: (input) =>
+      Effect.flatMap(InteractionResponse, (response) =>
+        enqueueKick(
+          response,
+          {
+            enqueueMembersKick: (request) =>
+              Effect.sync(() => {
+                sends.push(request);
+                return {
+                  invocationId: workflowInvocationIdFromString(
+                    "123e4567-e89b-42d3-a456-426614174000",
+                  ),
+                  contractIdentity: "members.kick" as const,
+                  wireVersion: "1" as const,
+                };
+              }),
+          },
+          {
+            issueResponseReference: (request) =>
+              Effect.sync(() => {
+                references.push(request);
+                return responseReference;
+              }),
+          },
+          input,
+        ),
+      ),
+  });
+  const response = Layer.mock(InteractionResponse, {
+    deferReply: (flags) =>
+      Effect.sync(() => {
+        events.push(flags);
+        return true;
+      }),
+    editReplyWithFiles: (files, { payload }) =>
+      Effect.gen(function* () {
+        events.push(payload);
+        events.push(yield* Effect.promise(() => files[0]!.text()));
+      }),
+    editReply: ({ payload }) =>
+      Effect.sync(() => {
+        events.push(payload);
+      }),
+  });
+  const run = (button?: string, user = "400", local = false) =>
+    (button
+      ? handler.select.pipe(
+          Effect.provideService(Ix.MessageComponentData, {
+            component_type: ComponentType.Button,
+            custom_id: button,
+          }),
+        )
+      : handler.submit({
+          optionValueOptional: (key) =>
+            Option.fromNullishOr(
+              {
+                server: "north",
+                room: local ? undefined : roomValue(server, room),
+                hour: local ? 7 : undefined,
+              }[key],
+            ),
+        })
+    ).pipe(
+      Effect.provideService(Ix.Interaction, {
+        ...interaction(local ? "200" : "500", user, "kick"),
+        guild_id: local ? server.id : "100",
+      }),
+      Effect.provide(
+        InteractionToken.testLayer({
+          applicationId: "application-1",
+          token: button ? "button-token" : "command-token",
+        }),
+      ),
+      Effect.provide(
+        ConfigProvider.layer(ConfigProvider.fromUnknown({ SHEET_BOT_CLIENT_ID: "discord-main" })),
+      ),
+      Effect.provide(response),
+    );
+  const buttons = () =>
+    Schema.decodeUnknownSync(
+      Schema.Struct({
+        components: Schema.Array(
+          Schema.Struct({ components: Schema.Array(Schema.Struct({ custom_id: Schema.String })) }),
+        ),
+      }),
+    )(events[1]).components[0]!.components.map((b) => b.custom_id);
+  return { state, events, sends, references, run, buttons };
+});
+const ephemeral = { flags: MessageFlags.Ephemeral };
+it.effect("privately reviews North from South, then submits once for the reviewed members", () =>
+  Effect.gen(function* () {
+    const { run, events, sends, references, buttons } = yield* fixture;
+    yield* run();
+    expect(events).toEqual([
+      ephemeral,
+      expect.objectContaining({
+        content: expect.stringMatching(/North.*Room A.*hour 3.*<@&700>.*<@800>.*<@900>/),
+      }),
+    ]);
+    expect(sends).toEqual([]);
+    expect(references).toEqual([]);
+    const [confirm] = buttons();
+    yield* run(confirm, "other");
+    expect(sends).toEqual([]);
+    yield* Effect.all([run(confirm), run(confirm)], { concurrency: "unbounded" });
+    expect(references).toMatchObject([
+      {
+        workspaceId: server.id,
+        interactionToken: "button-token",
+        permittedOperations: ["respond"],
+      },
+    ]);
+    expect(sends).toEqual([
+      {
+        responseReference: "confirmation-response",
+        workspaceId: server.id,
+        conversationId: "200",
+        reviewed: {
+          room: "Room A",
+          roleId: "700",
+          memberIds: ["800", "900"],
+          hour: 3,
+          scheduledMemberIds: ["first"],
+        },
+      },
+    ]);
+    expect(events.slice(2, 4)).toEqual([
+      ephemeral,
+      { content: expect.stringContaining("unavailable") },
+    ]);
+    expect(events.slice(4)).toEqual([
+      ephemeral,
+      ephemeral,
+      { content: expect.stringContaining("unavailable") },
+    ]);
+  }),
+);
+type Fixture = Effect.Success<typeof fixture>;
+const changes: Record<string, (fixture: Fixture) => Effect.Effect<unknown, unknown>> = {
+  cancel: ({ run, buttons, events }) =>
+    Effect.gen(function* () {
+      yield* run(buttons()[1]);
+      expect(events.at(-1)).toEqual({ content: "Cancelled. No roles removed." });
+    }),
+  expiry: () => TestClock.adjust("5 minutes"),
+  access: ({ state }) =>
+    Effect.sync(() => {
+      state.allowed = false;
+    }),
+  room: ({ state }) =>
+    Effect.sync(() => {
+      state.room.name = "Room B";
+    }),
+  hour: ({ state }) =>
+    Effect.sync(() => {
+      state.hour++;
+    }),
+  role: ({ state }) =>
+    Effect.sync(() => {
+      state.room.roleId = "701";
+    }),
+  members: ({ state }) =>
+    Effect.sync(() => {
+      state.members = ["801"];
+    }),
+  roster: ({ state }) =>
+    Effect.sync(() => {
+      state.roster = "changed";
+    }),
+  configuration: ({ state }) =>
+    Effect.sync(() => {
+      state.configured = false;
+    }),
+};
+for (const [reason, change] of Object.entries(changes)) {
+  it.effect(`prevents submission after ${reason} changes or invalidates the review`, () =>
+    Effect.gen(function* () {
+      const review = yield* fixture;
+      const { events, sends, run, buttons } = review;
+      yield* run();
+      const [confirm] = buttons();
+      yield* change(review);
+      yield* run(confirm);
+      expect(events.at(-2)).toEqual(ephemeral);
+      expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("/kick manual") });
+      expect(sends).toEqual([]);
+    }),
+  );
+}
+it.effect("requires private confirmation even in the running room", () =>
+  Effect.gen(function* () {
+    const { events, sends, run, buttons } = yield* fixture;
+    yield* run(undefined, "400", true);
+    expect(events[0]).toEqual(ephemeral);
+    expect(events[1]).toMatchObject({ content: expect.stringContaining("hour 7") });
+    expect(sends).toEqual([]);
+    yield* run(buttons()[0], "400", true);
+    expect(events[2]).toEqual(ephemeral);
+    expect(sends).toMatchObject([{ hour: 7, reviewed: { hour: 7 } }]);
+  }),
+);
+it.effect("explains a missing lockdown role privately without buttons", () =>
+  Effect.gen(function* () {
+    const { state, events, sends, run } = yield* fixture;
+    state.room.roleId = null;
+    yield* run(undefined, "400", true);
+    expect(events).toEqual([ephemeral, { content: expect.stringContaining("No lockdown role") }]);
+    expect(sends).toEqual([]);
+  }),
+);
+it.effect("attaches every member ID privately when mentions would exceed the message limit", () =>
+  Effect.gen(function* () {
+    const { state, events, sends, run, buttons } = yield* fixture;
+    state.members = Array.from({ length: 150 }, (_, i) => String(123456789012345600n + BigInt(i)));
+    yield* run();
+    expect(events[0]).toEqual(ephemeral);
+    expect(events[1]).toMatchObject({ content: expect.stringContaining("150 members") });
+    expect(events[2]).toBe(state.members.join("\n"));
+    expect(buttons()).toHaveLength(2);
+    expect(sends).toEqual([]);
+  }),
+);

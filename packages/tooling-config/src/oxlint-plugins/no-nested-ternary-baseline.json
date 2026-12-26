@@ -751,9 +751,6 @@
   "packages/sheet-workflows/src/handlers/workflowHttp.ts": [
     "Program.body/VariableDeclaration.declarations[0]/VariableDeclarator.init/CallExpression.arguments[1]/CallExpression.arguments[0]/ArrowFunctionExpression.body/BlockStatement.body[3]/VariableDeclaration.declarations[0]/VariableDeclarator.init::[\"variable:decodeWorkflowListFilter\",\"variable:states\"]::Predicate.isUndefined(state) ? undefined : Array.isArray(state) ? state : [state]"
   ],
-  "packages/sheet-workflows/src/workflows/members/definition.ts": [
-    "Program.body/ExportNamedDeclaration.declaration/VariableDeclaration.declarations[0]/VariableDeclarator.init/ArrowFunctionExpression.body/CallExpression.arguments[0]/FunctionExpression.body/BlockStatement.body[10]/IfStatement.consequent/BlockStatement.body[0]/ExpressionStatement.expression/YieldExpression.argument/CallExpression.arguments[0]/CallExpression.arguments[0]/ObjectExpression.properties[4]/Property.value::[\"variable:makeMembersKickSerializedWorkflowBody\",\"member:responseStatus\"]::!response.attempted ? \"not-applicable\" : Exit.isSuccess(response.exit) ? \"confirmed\" : (failureFrom(response.exit)?._tag ?? \"Defect\")"
-  ],
   "packages/sheet-workflows/src/workflows/members/operations.ts": [
     "Program.body/VariableDeclaration.declarations[0]/VariableDeclarator.init/ArrowFunctionExpression.body/CallExpression.arguments[0]/ArrowFunctionExpression.body::[\"variable:canonicalSort\"]::left < right ? -1 : left > right ? 1 : 0"
   ],

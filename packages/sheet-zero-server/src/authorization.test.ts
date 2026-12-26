@@ -18,6 +18,33 @@ const failure = <A, E>(exit: Exit.Exit<A, E>) =>
   Exit.isFailure(exit) ? exit.cause.reasons.find(Cause.isFailReason)?.error : undefined;
 
 describe("Zero OAuth context", () => {
+  it.effect(
+    "restricts cleanup observations to the authenticated observer even with domain access",
+    () =>
+      Effect.gen(function* () {
+        for (const procedure of [
+          "workflow:members%2Ekick:v:1.get",
+          "workflow:members%2Ekick:v:1.list",
+        ]) {
+          const user = { accountId: "discord-account-1", sub: "auth-user-1" };
+          const denied = yield* Effect.exit(
+            zeroContextFromToken([procedure], token({ ...user, scopes: new Set(["zero.read"]) })),
+          );
+          expect(failure(denied)).toMatchObject({
+            _tag: "ZeroDispatchUnauthorizedError",
+            message: "Workflow observation requires workflow.observe scope",
+          });
+          const observer = token({ ...user, scopes: new Set(["workflow.observe", "zero.read"]) });
+          expect((yield* zeroContextFromToken([procedure], observer)).ownerKey).toBe(
+            "user:auth-user-1",
+          );
+          const mixed = yield* Effect.exit(
+            zeroContextFromToken([procedure, "messageSlot.get"], observer),
+          );
+          expect(failure(mixed)).toMatchObject({ _tag: "ZeroDispatchUnauthorizedError" });
+        }
+      }),
+  );
   it.effect("uses the authenticated user principal for workflow observations", () =>
     Effect.gen(function* () {
       const context = yield* zeroContextFromToken(

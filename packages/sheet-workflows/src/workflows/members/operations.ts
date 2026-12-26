@@ -1,4 +1,4 @@
-import { DateTime, Effect, Layer, Match, Option, Predicate, Schema } from "effect";
+import { Clock, DateTime, Effect, Equal, Layer, Match, Option, Predicate, Schema } from "effect";
 import {
   maximumBotCollectionPageSize,
   type BotCollectionCursor,
@@ -49,7 +49,7 @@ const sourceIdentity = (source: SheetConfigurationSource) => ({
 const operationError = (operation: string, cause: unknown) =>
   new MemberKickWorkflowOperationsError({ operation, cause });
 
-const decodeInput = (input: unknown) =>
+export const decodeMemberKickInput = (input: unknown) =>
   Schema.is(MembersKick.input)(input)
     ? Effect.succeed(input)
     : Schema.decodeUnknownEffect(MembersKick.input)(input).pipe(Effect.orDie);
@@ -63,10 +63,21 @@ export const validateMemberKickInput = (
   const hasResponse = Predicate.isNotUndefined(input.responseReference);
   const hasHour = Predicate.isNotUndefined(input.hour);
   const valid = Match.value(principalKind).pipe(
-    Match.when("user", () => hasResponse && hasConversationId !== hasConversationName),
+    Match.when(
+      "user",
+      () =>
+        (input.preview ? !hasResponse && !input.reviewed : hasResponse) &&
+        hasConversationId !== hasConversationName,
+    ),
     Match.when(
       "service",
-      () => !hasResponse && hasConversationId && !hasConversationName && hasHour,
+      () =>
+        !input.preview &&
+        !input.reviewed &&
+        !hasResponse &&
+        hasConversationId &&
+        !hasConversationName &&
+        hasHour,
     ),
     Match.exhaustive,
   );
@@ -76,7 +87,7 @@ export const validateMemberKickInput = (
         interactiveInvalidRequest(
           "InvalidMemberKickPrincipalInput",
           principalKind === "user"
-            ? "User member cleanup requires a response and exactly one conversation selector"
+            ? "Choose one conversation and provide a response only for confirmed cleanup"
             : "Autonomous member cleanup requires an immutable conversation id and explicit hour without a response",
         ),
       );
@@ -181,7 +192,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
       // Resolution keeps all reauthorization boundaries adjacent to the reads they guard.
       // fallow-ignore-next-line complexity
       Effect.gen(function* () {
-        const input = yield* decodeInput(execution.input);
+        const input = yield* decodeMemberKickInput(execution.input);
         yield* validateMemberKickInput(execution.principal.kind, input);
         yield* reauthorize(execution, resolveOperation);
         if (execution.principal.kind === "user") {
@@ -390,6 +401,29 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
           );
       });
 
+    const roomStillMatches = (context: MemberKickContext, operation: string) =>
+      persistence.workspaces
+        .getWorkspaceConversationById({
+          workspaceId: context.workspaceId,
+          conversationId: context.runningConversationId,
+          running: true,
+        })
+        .pipe(
+          Effect.timeout("30 seconds"),
+          Effect.mapError((cause) => operationError(`${operation}.conversation`, cause)),
+          Effect.map(
+            Option.exists(
+              (room) =>
+                room.workspaceId === context.workspaceId &&
+                room.conversationId === context.runningConversationId &&
+                room.running === true &&
+                room.deletedAt === null &&
+                room.name === context.conversationName &&
+                room.roleId === context.roleId,
+            ),
+          ),
+        );
+
     const discoverTargets: typeof MemberKickWorkflowOperations.Service.discoverTargets = (
       execution,
       schedule,
@@ -460,6 +494,13 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
             }
           }
           if (Predicate.isUndefined(page.nextCursor)) {
+            // Resolution precedes the entity queue. Validate the assignment again after paging.
+            if (
+              execution.principal.kind === "user" &&
+              !(yield* roomStillMatches(context, discoverOperation))
+            ) {
+              return { memberIds: [] };
+            }
             return { memberIds: canonicalSort(targetIds) };
           }
           if (seenCursors.has(page.nextCursor)) {
@@ -472,43 +513,153 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
         }
       });
 
+    const validateCurrentSchedule = Effect.fnUntraced(function* (
+      execution: Parameters<typeof loadSchedule>[0],
+      memberId: string,
+      hourOverride: number | undefined,
+      review: NonNullable<MembersKickInput["reviewed"]>,
+    ) {
+      const { context } = execution;
+      const current =
+        hourOverride === undefined
+          ? yield* resolve({ ...execution, acceptedAt: yield* Clock.currentTimeMillis })
+          : { status: "ready", hour: hourOverride };
+      if (
+        current.status !== "ready" ||
+        current.hour !== context.hour ||
+        review.hour !== current.hour
+      ) {
+        return yield* Effect.fail(
+          interactiveInvalidRequest(
+            "MemberKickHourChanged",
+            "The cleanup hour changed. Review /kick manual again.",
+          ),
+        );
+      }
+      const schedule = yield* loadSchedule(execution);
+      if (
+        !schedule.scheduleFound ||
+        schedule.scheduledMemberIds.includes(memberId) ||
+        !Equal.equals(schedule.scheduledMemberIds, review.scheduledMemberIds)
+      ) {
+        return yield* Effect.fail(
+          interactiveInvalidRequest(
+            "MemberKickScheduleChanged",
+            "The schedule changed. Review /kick manual again.",
+          ),
+        );
+      }
+    });
+
+    // Durable discovery and schedule actions can both have finished before recovery.
+    // Refresh at the delivery boundary without rerunning any completed removal.
+    const validateManualRemoval = Effect.fnUntraced(function* (
+      execution: Parameters<typeof loadSchedule>[0],
+      memberId: string,
+      roleId: string,
+    ) {
+      const { context } = execution;
+      const input = yield* decodeMemberKickInput(execution.input);
+      const review = input.reviewed;
+      if (!review?.memberIds.includes(memberId)) {
+        return yield* Effect.fail(
+          interactiveInvalidRequest(
+            "MemberKickApprovalMissing",
+            "Review /kick manual before removing this role.",
+          ),
+        );
+      }
+      yield* validateCurrentSchedule(execution, memberId, input.hour, review);
+      const member = yield* cache
+        .get()
+        .cache.getMember({
+          params: { ...client, workspaceId: context.workspaceId, userId: memberId },
+        })
+        .pipe(
+          Effect.timeout("30 seconds"),
+          Effect.mapError(
+            mapBotCacheFailure(
+              MembersKick.authorizationPolicy.policy,
+              "workspace member",
+              removeOperation,
+              operationError,
+            ),
+          ),
+        );
+      if (
+        review.room !== context.conversationName ||
+        review.roleId !== roleId ||
+        member.userId !== memberId ||
+        !member.roleIds.includes(roleId) ||
+        !(yield* roomStillMatches(context, removeOperation))
+      ) {
+        return yield* Effect.fail(
+          interactiveInvalidRequest(
+            "MemberKickAssignmentChanged",
+            "The running room or lockdown role changed. Review /kick manual again.",
+          ),
+        );
+      }
+    });
+
     const removeRole: typeof MemberKickWorkflowOperations.Service.removeRole = (
       execution,
       memberId,
       deliveryKey,
     ) =>
       Effect.gen(function* () {
-        yield* reauthorize(execution, removeOperation);
         const { context } = execution;
         if (Predicate.isNull(context.roleId)) {
           return yield* Effect.fail(
             operationError(removeOperation, "Resolved member cleanup role is missing"),
           );
         }
-        const receipt = yield* delivery
-          .get()
-          .delivery.setMemberRole({
-            payload: {
-              workspace: workspaceRefFrom(client, context.workspaceId),
-              userId: memberId,
-              roleId: context.roleId,
-              present: false,
-              deliveryKey,
-            },
-          })
-          .pipe(
-            Effect.timeout("30 seconds"),
-            Effect.mapError(
-              mapDeliveryFailure(
-                MembersKick.authorizationPolicy.policy,
-                removeOperation,
-                "member role",
-                false,
-                "The member role removal was rejected",
-                operationError,
-              ),
+        const payload = {
+          workspace: workspaceRefFrom(client, context.workspaceId),
+          userId: memberId,
+          roleId: context.roleId,
+          present: false,
+          deliveryKey,
+        };
+        const manual = execution.principal.kind === "user";
+        const mapError = mapDeliveryFailure(
+          MembersKick.authorizationPolicy.policy,
+          removeOperation,
+          "member role",
+          false,
+          "The member role removal was rejected",
+          operationError,
+        );
+        // A delivery can commit before the durable action records its result. Only a
+        // read-only lookup is safe until the current membership has been checked.
+        const lookup = () =>
+          reauthorize(execution, removeOperation).pipe(
+            Effect.andThen(() =>
+              delivery
+                .get()
+                .delivery.findMemberRoleReceipt({ payload })
+                .pipe(Effect.timeout("30 seconds"), Effect.mapError(mapError)),
             ),
           );
+        let receipt = manual ? yield* lookup() : null;
+        if (receipt === null) {
+          if (manual) yield* validateManualRemoval(execution, memberId, context.roleId);
+          yield* reauthorize(execution, removeOperation);
+          receipt = yield* delivery
+            .get()
+            .delivery.setMemberRole({ payload })
+            .pipe(
+              Effect.timeout("30 seconds"),
+              Effect.mapError(mapError),
+              Effect.catch((error) =>
+                Effect.gen(function* () {
+                  const recovered = manual ? yield* lookup() : null;
+                  if (!recovered) return yield* Effect.fail(error);
+                  return recovered;
+                }),
+              ),
+            );
+        }
         return validateRoleReceipt(receipt, {
           clientId,
           workspaceId: context.workspaceId,
@@ -543,7 +694,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
               execution.context.roleId,
             )
           : undefined;
-        const input = yield* decodeInput(execution.input);
+        const input = yield* decodeMemberKickInput(execution.input);
         if (Predicate.isUndefined(input.responseReference)) {
           return yield* Effect.fail(
             interactiveInvalidRequest(
@@ -597,14 +748,21 @@ export const makeMemberKickResultMessage = (
       { type: "text" as const, text: "Cannot kick out until next hour starts" },
     ]),
     Match.when("missingRole", () => [
-      { type: "text" as const, text: "No role configured for this conversation" },
+      { type: "text" as const, text: "No lockdown role configured. No roles removed." },
     ]),
     Match.when("ready", () => {
+      if (removedMemberIds.length > 75)
+        return [
+          {
+            type: "text" as const,
+            text: `Removed the lockdown role from ${removedMemberIds.length} members. ${failedCount} removals failed.`,
+          },
+        ];
       const removalSummary =
         removedMemberIds.length === 0
-          ? [{ type: "text" as const, text: "No players were kicked out" }]
+          ? [{ type: "text" as const, text: "No lockdown roles removed" }]
           : [
-              { type: "text" as const, text: "Kicked out " },
+              { type: "text" as const, text: "Removed the lockdown role from " },
               ...removedMemberIds.flatMap((userId, index) => [
                 ...(index === 0 ? [] : [{ type: "text" as const, text: " " }]),
                 { type: "userMention" as const, userId },
@@ -623,6 +781,6 @@ export const makeMemberKickResultMessage = (
 };
 
 export const makeMissingScheduleMemberKickMessage = (): typeof BotOutboundMessage.Type => ({
-  content: "No schedule found for this conversation and hour; no players kicked out",
+  content: "No schedule found for this conversation and hour; no roles removed",
   allowedMentions: "none",
 });

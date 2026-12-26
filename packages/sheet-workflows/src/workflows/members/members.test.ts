@@ -17,6 +17,7 @@ import {
 import { SheetBotCacheClient } from "@/services/sheetBotCacheClient";
 import { SheetBotDeliveryClient } from "@/services/sheetBotDeliveryClient";
 import { makeTrustedSheetPersistenceMock } from "@/services/testHelpers";
+import { preserveInteractiveDeclaredFailure } from "../shared/interactive";
 import { ReadOnlyWorkflowAuthorization } from "../readOnly/authorization";
 import { workflowTestInvocationId as invocationId } from "../shared/testHelpers";
 import { makeMembersKickSerializedWorkflowBody, makeMembersKickWorkflowBody } from "./definition";
@@ -68,6 +69,14 @@ const execution = Schema.decodeUnknownSync(MemberKickResolvedExecution)({
     principalKind: "user",
   },
 });
+const approved = (memberIds: string[], scheduledMemberIds: string[] = []) => ({
+  ...execution,
+  input: {
+    ...input,
+    hour: 3,
+    reviewed: { room: "alpha", hour: 3, roleId: "cleanup-role", memberIds, scheduledMemberIds },
+  },
+});
 const unresolvedExecution = Schema.decodeUnknownSync(MemberKickExecution)({
   invocationId,
   input,
@@ -92,12 +101,34 @@ const responseReceipt: RespondReceipt = {
   target: { _tag: "Response", responseReference },
 };
 
-const makeResolutionOperations = () => {
+const makeResolutionOperations = (
+  currentRoom = {
+    roleId: "cleanup-role",
+    name: "alpha",
+    running: true,
+    conversationId: "conversation-1",
+  },
+  deliveries: unknown[] = [],
+  roleHolders = ["member-a"],
+  schedule = { scheduleFound: true, scheduledMemberIds: Array<string>() },
+  loseResponse = false,
+) => {
   const basePersistence = makeTrustedSheetPersistenceMock();
   const persistence: TrustedSheetPersistenceShape = {
     ...basePersistence,
     workspaces: {
       ...basePersistence.workspaces,
+      getWorkspaceConversationById: () =>
+        Effect.succeed(
+          Option.some({
+            ...currentRoom,
+            workspaceId: input.workspaceId,
+            checkinConversationId: null,
+            createdAt: 1,
+            updatedAt: 2,
+            deletedAt: null,
+          }),
+        ),
       getWorkspaceConversationByName: () =>
         Effect.succeed(
           Option.some({
@@ -139,12 +170,38 @@ const makeResolutionOperations = () => {
 
   const bot =
     {} /* oxlint-disable typescript/no-unsafe-type-assertion -- inherited master site */ as SheetBotHttpClient /* oxlint-enable typescript/no-unsafe-type-assertion -- inherited master site */;
+  const receipts = new Map<string, SetMemberRoleReceipt>();
+  Object.assign(bot, {
+    delivery: {
+      findMemberRoleReceipt: ({ payload }: { payload: { deliveryKey: string } }) =>
+        Effect.sync(() => receipts.get(payload.deliveryKey) ?? null),
+      setMemberRole: ({ payload }: { payload: { userId: string } }) =>
+        Effect.suspend(() => {
+          deliveries.push(payload);
+          const receipt = removalReceipt(payload.userId);
+          receipts.set(receipt.deliveryKey, receipt);
+          return loseResponse ? Effect.fail(new Error("response lost")) : Effect.succeed(receipt);
+        }),
+    },
+    cache: {
+      getMember: ({ params }: { params: { userId: string } }) =>
+        Effect.succeed({
+          userId: params.userId,
+          roleIds: roleHolders.includes(params.userId) ? ["cleanup-role"] : [],
+        }),
+      listMembers: () =>
+        Effect.succeed({
+          items: roleHolders.map((userId) => ({ userId, roleIds: ["cleanup-role"] })),
+        }),
+    },
+  });
   return MemberKickWorkflowOperations.pipe(
     Effect.provide(memberKickWorkflowOperationsLayer),
     Effect.provideService(TrustedSheetPersistence, persistence),
     Effect.provideService(MemberKickProvider, {
       loadEventStart: () => Effect.succeed(Date.UTC(2026, 0, 1, 8, 30)),
-      loadSchedule: () => Effect.die("unused"),
+      loadSchedule: () =>
+        Effect.sync(() => ({ ...schedule, scheduledMemberIds: [...schedule.scheduledMemberIds] })),
     }),
     Effect.provideService(SheetBotCacheClient, { get: () => bot }),
     Effect.provideService(SheetBotDeliveryClient, { get: () => bot }),
@@ -339,10 +396,394 @@ describe("member cleanup serialized body", () => {
     }),
   );
 
+  it.effect("invalidates a room changed while manual cleanup waits for serialization", () =>
+    Effect.gen(function* () {
+      const room = {
+        roleId: "cleanup-role",
+        name: "alpha",
+        running: true,
+        conversationId: "conversation-1",
+      };
+      const operations = yield* makeResolutionOperations(room);
+      const request = approved(["member-a"]);
+      const context = yield* operations.resolve({
+        ...request,
+        input: { ...request.input, hour: 3 },
+      });
+      const replies: unknown[] = [];
+      const run = makeMembersKickSerializedWorkflowBody({
+        completedRemoval: () => Effect.succeed(Option.none()),
+        loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
+        discoverTargets: (execution) =>
+          operations.discoverTargets(execution, execution.schedule).pipe(Effect.orDie),
+        removeRole: () => Effect.die("unexpected removal"),
+        respond: ({ message }) =>
+          Effect.sync(() => {
+            replies.push(message.content);
+            return responseReceipt;
+          }),
+        removalConcurrency: 1,
+      });
+      const resolved = { ...request, context };
+      expect(
+        yield* operations.discoverTargets(resolved, {
+          scheduleFound: true,
+          scheduledMemberIds: [],
+        }),
+      ).toEqual({ memberIds: ["member-a"] });
+      const original = { ...room };
+      for (const change of [
+        { roleId: "other" },
+        { running: false },
+        { name: "beta" },
+        { conversationId: "other" },
+      ]) {
+        Object.assign(room, original, change);
+        const result = yield* run(resolved);
+        expect(result.removedMemberIds).toEqual([]);
+        expect(replies.at(-1)).toEqual(expect.stringContaining("changed"));
+      }
+    }),
+  );
+
+  it.effect(
+    "rejects a replayed removal when a previously discovered member becomes scheduled",
+    () =>
+      Effect.gen(function* () {
+        const deliveries: unknown[] = [];
+        const schedule = { scheduleFound: true, scheduledMemberIds: Array<string>() };
+        const operations = yield* makeResolutionOperations(
+          undefined,
+          deliveries,
+          ["member-a"],
+          schedule,
+        );
+        const request = approved(["member-a"]);
+        const cached = yield* operations.loadSchedule(request);
+        const discovered = yield* operations.discoverTargets(request, cached);
+        expect(discovered.memberIds).toEqual(["member-a"]);
+        schedule.scheduledMemberIds.push("member-a");
+        const replies: unknown[] = [];
+        const replay = makeMembersKickSerializedWorkflowBody({
+          loadSchedule: () => Effect.succeed(cached),
+          discoverTargets: () => Effect.succeed(discovered),
+          completedRemoval: () => Effect.succeed(Option.none()),
+          removeRole: (action) =>
+            preserveInteractiveDeclaredFailure(
+              operations.removeRole(
+                action,
+                action.memberId,
+                makeMemberKickRemovalDeliveryKey(invocationId, action.memberId),
+              ),
+            ),
+          respond: ({ message, recoveryRequired }) =>
+            Effect.sync(() => {
+              replies.push({ message, recoveryRequired });
+              return responseReceipt;
+            }),
+          removalConcurrency: 1,
+        });
+        const result = yield* Effect.exit(replay(request));
+        expect(deliveries).toEqual([]);
+        expect(Exit.isFailure(result)).toBe(true);
+        expect(replies).toMatchObject([
+          {
+            recoveryRequired: false,
+            message: {
+              content: expect.arrayContaining([
+                { type: "text", text: "; 1 role removal(s) failed" },
+              ]),
+            },
+          },
+        ]);
+      }),
+  );
+
+  it.effect(
+    "rejects outstanding manual removals when replay reuses discovery from an old assignment",
+    () =>
+      Effect.gen(function* () {
+        const room = {
+          roleId: "cleanup-role",
+          name: "alpha",
+          running: true,
+          conversationId: "conversation-1",
+        };
+        const deliveries: unknown[] = [];
+        const operations = yield* makeResolutionOperations(room, deliveries, [
+          "member-a",
+          "member-b",
+        ]);
+        const request = approved(["member-a", "member-b"]);
+        const schedule = { scheduleFound: true, scheduledMemberIds: [] };
+        const discovered = yield* operations.discoverTargets(request, schedule);
+        expect(discovered.memberIds).toEqual(["member-a", "member-b"]);
+        const responses: unknown[] = [];
+        const replay = makeMembersKickSerializedWorkflowBody({
+          completedRemoval: () => Effect.succeed(Option.none()),
+          loadSchedule: () => Effect.succeed(schedule),
+          discoverTargets: () => Effect.succeed(discovered),
+          removeRole: (outstanding) =>
+            outstanding.memberId === "member-b"
+              ? Effect.succeed(removalReceipt("member-b"))
+              : preserveInteractiveDeclaredFailure(
+                  operations.removeRole(
+                    outstanding,
+                    outstanding.memberId,
+                    makeMemberKickRemovalDeliveryKey(invocationId, outstanding.memberId),
+                  ),
+                ),
+          respond: ({ message, recoveryRequired }) =>
+            Effect.sync(() => {
+              responses.push({ message, recoveryRequired });
+              return responseReceipt;
+            }),
+          removalConcurrency: 1,
+        });
+        room.roleId = "replacement";
+        const result = yield* Effect.exit(replay(request));
+        expect(deliveries).toEqual([]);
+        expect(Exit.isFailure(result)).toBe(true);
+        expect(responses).toMatchObject([
+          {
+            recoveryRequired: true,
+            message: {
+              content: expect.arrayContaining([
+                { type: "userMention", userId: "member-b" },
+                { type: "text", text: "; 1 role removal(s) failed" },
+              ]),
+            },
+          },
+        ]);
+      }),
+  );
+
+  it.effect("recovers completed pre-review removals without starting outstanding deliveries", () =>
+    Effect.gen(function* () {
+      const replies: unknown[] = [];
+      const started: string[] = [];
+      const result = yield* makeMembersKickSerializedWorkflowBody({
+        loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
+        discoverTargets: () => Effect.succeed({ memberIds: ["member-a", "member-b"] }),
+        completedRemoval: ({ memberId }) =>
+          Effect.succeed(
+            memberId === "member-a"
+              ? Option.some(Exit.succeed(removalReceipt(memberId)))
+              : Option.none(),
+          ),
+        removeRole: ({ memberId }) =>
+          Effect.sync(() => {
+            started.push(memberId);
+            return removalReceipt(memberId);
+          }),
+        respond: ({ message, recoveryRequired }) =>
+          Effect.sync(() => {
+            replies.push({ message, recoveryRequired });
+            return responseReceipt;
+          }),
+        removalConcurrency: 1,
+      })(execution);
+      expect(started).toEqual([]);
+      expect(result.removedMemberIds).toEqual(["member-a"]);
+      expect(result.deliveryReceipts).toEqual([removalReceipt("member-a"), responseReceipt]);
+      expect(replies).toMatchObject([
+        {
+          recoveryRequired: true,
+          message: {
+            content: expect.arrayContaining([{ type: "userMention", userId: "member-a" }]),
+          },
+        },
+      ]);
+    }),
+  );
+
+  for (const hasSuccess of [true, false]) {
+    it.effect(
+      `preserves recorded legacy failures with ${hasSuccess ? "partial" : "no"} success and skips outstanding work`,
+      () =>
+        Effect.gen(function* () {
+          const replies: unknown[] = [];
+          const starts: string[] = [];
+          const failure = Exit.fail({
+            _tag: "DeliveryRejected" as const,
+            operation: "members.kick.remove-member-role",
+            message: "rejected",
+            recoveryRequired: false,
+          });
+          const run = makeMembersKickSerializedWorkflowBody({
+            loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
+            discoverTargets: () => Effect.succeed({ memberIds: ["pending", "failed", "other"] }),
+            completedRemoval: ({ memberId }) => {
+              if (memberId === "failed") return Effect.succeed(Option.some(failure));
+              if (hasSuccess && memberId === "other")
+                return Effect.succeed(Option.some(Exit.succeed(removalReceipt(memberId))));
+              return Effect.succeed(Option.none());
+            },
+            removeRole: ({ memberId }) =>
+              Effect.sync(() => {
+                starts.push(memberId);
+                return removalReceipt(memberId);
+              }),
+            respond: ({ message, recoveryRequired }) =>
+              Effect.sync(() => {
+                replies.push({ content: message.content, recoveryRequired });
+                return responseReceipt;
+              }),
+            removalConcurrency: 1,
+          });
+          const error = yield* Effect.flip(run(execution));
+          expect(starts).toEqual([]);
+          expect(error).toMatchObject({ _tag: "DeliveryRejected", recoveryRequired: hasSuccess });
+          expect(replies).toEqual([
+            {
+              recoveryRequired: hasSuccess,
+              content: expect.arrayContaining([
+                { type: "text", text: "; 1 role removal(s) failed" },
+                ...(hasSuccess ? [{ type: "userMention", userId: "other" }] : []),
+              ]),
+            },
+          ]);
+        }),
+    );
+  }
+
+  it.effect("blocks an independently resumed legacy removal without approval", () =>
+    Effect.gen(function* () {
+      const deliveries: unknown[] = [];
+      const operations = yield* makeResolutionOperations(undefined, deliveries);
+      const error = yield* Effect.flip(
+        operations.removeRole(
+          execution,
+          "member-a",
+          makeMemberKickRemovalDeliveryKey(invocationId, "member-a"),
+        ),
+      );
+      expect(error).toMatchObject({ _tag: "InvalidRequest", code: "MemberKickApprovalMissing" });
+      expect(deliveries).toEqual([]);
+    }),
+  );
+
+  it.effect(
+    "rejects a missing schedule, a different roster, a lost role and a changed implicit hour before delivery",
+    () =>
+      Effect.gen(function* () {
+        const schedule = { scheduleFound: false, scheduledMemberIds: Array<string>() };
+        const deliveries: unknown[] = [];
+        const holders = ["member-a"];
+        const operations = yield* makeResolutionOperations(
+          undefined,
+          deliveries,
+          holders,
+          schedule,
+        );
+        const request = approved([...holders]);
+        const remove = (input: typeof execution.input) =>
+          operations
+            .removeRole(
+              { ...request, input },
+              "member-a",
+              makeMemberKickRemovalDeliveryKey(invocationId, "member-a"),
+            )
+            .pipe(Effect.flip);
+        expect(yield* remove(request.input)).toMatchObject({ code: "MemberKickScheduleChanged" });
+        schedule.scheduleFound = true;
+        schedule.scheduledMemberIds.push("member-b");
+        expect(yield* remove(request.input)).toMatchObject({ code: "MemberKickScheduleChanged" });
+        schedule.scheduledMemberIds.pop();
+        expect(yield* remove({ ...request.input, hour: undefined })).toMatchObject({
+          code: "MemberKickHourChanged",
+        });
+        holders.pop();
+        expect(yield* remove(request.input)).toMatchObject({ code: "MemberKickAssignmentChanged" });
+        expect(deliveries).toEqual([]);
+      }),
+  );
+  it.effect(
+    "recovers the bot receipt after losing a removal result without repeating the mutation",
+    () =>
+      Effect.gen(function* () {
+        const deliveries: unknown[] = [];
+        const holders = ["member-a"];
+        const operations = yield* makeResolutionOperations(
+          undefined,
+          deliveries,
+          holders,
+          undefined,
+          true,
+        );
+        const request = approved([...holders]);
+        const key = makeMemberKickRemovalDeliveryKey(invocationId, "member-a");
+        expect(yield* operations.removeRole(request, "member-a", key)).toEqual(
+          removalReceipt("member-a"),
+        );
+        holders.pop();
+        expect(yield* operations.removeRole(request, "member-a", key)).toEqual(
+          removalReceipt("member-a"),
+        );
+        expect(deliveries).toHaveLength(1);
+      }),
+  );
+
+  it.effect("delivers an unchanged manual removal with its original delivery key", () =>
+    Effect.gen(function* () {
+      const deliveries: unknown[] = [];
+      const operations = yield* makeResolutionOperations(undefined, deliveries);
+      const key = makeMemberKickRemovalDeliveryKey(invocationId, "member-a");
+      expect(yield* operations.removeRole(approved(["member-a"]), "member-a", key)).toEqual(
+        removalReceipt("member-a"),
+      );
+      expect(deliveries).toMatchObject([
+        { deliveryKey: key, userId: "member-a", roleId: "cleanup-role", present: false },
+      ]);
+    }),
+  );
+
+  it.effect("previews targets without delivery or removal and rejects changed approvals", () =>
+    Effect.gen(function* () {
+      const replies: unknown[] = [];
+      const run = makeMembersKickSerializedWorkflowBody({
+        completedRemoval: () => Effect.succeed(Option.none()),
+        loadSchedule: () =>
+          Effect.succeed({ scheduleFound: true, scheduledMemberIds: ["scheduled"] }),
+        discoverTargets: () => Effect.succeed({ memberIds: ["member-a"] }),
+        removeRole: () => Effect.die("unexpected removal"),
+        respond: ({ message }) =>
+          Effect.sync(() => {
+            replies.push(message.content);
+            return responseReceipt;
+          }),
+        removalConcurrency: 1,
+      });
+      const preview = yield* run({
+        ...execution,
+        input: { workspaceId: input.workspaceId, conversationId: "conversation-1", preview: true },
+      });
+      expect(preview.review).toEqual({
+        hour: 3,
+        room: "alpha",
+        roleId: "cleanup-role",
+        scheduledMemberIds: ["scheduled"],
+        memberIds: ["member-a"],
+      });
+      expect(replies).toEqual([]);
+      for (const reviewed of [
+        undefined,
+        { ...preview.review!, hour: 4 },
+        { ...preview.review!, roleId: "changed" },
+        { ...preview.review!, memberIds: ["other"] },
+        { ...preview.review!, scheduledMemberIds: [] },
+      ]) {
+        yield* run({ ...execution, input: { ...input, reviewed } });
+        expect(replies.at(-1)).toEqual(expect.stringContaining("changed"));
+      }
+    }),
+  );
+
   it.effect("collects per-member commits and orders the response receipt last", () =>
     Effect.gen(function* () {
       const removed = yield* Ref.make<ReadonlyArray<string>>([]);
       const result = yield* makeMembersKickSerializedWorkflowBody({
+        completedRemoval: () => Effect.succeed(Option.none()),
         loadSchedule: () =>
           Effect.succeed({ scheduleFound: true, scheduledMemberIds: ["scheduled"] }),
         discoverTargets: () => Effect.succeed({ memberIds: ["member-b", "member-a"] }),
@@ -352,7 +793,7 @@ describe("member cleanup serialized body", () => {
           ),
         respond: () => Effect.succeed(responseReceipt),
         removalConcurrency: 2,
-      })(execution);
+      })(approved(["member-b", "member-a"], ["scheduled"]));
 
       expect(result).toEqual({
         workspaceId: input.workspaceId,
@@ -375,6 +816,7 @@ describe("member cleanup serialized body", () => {
         const responseRecoveryRequired = yield* Ref.make(false);
         const exit = yield* Effect.exit(
           makeMembersKickSerializedWorkflowBody({
+            completedRemoval: () => Effect.succeed(Option.none()),
             loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
             discoverTargets: () => Effect.succeed({ memberIds: ["member-a", "member-b"] }),
             removeRole: ({ memberId }) =>
@@ -393,7 +835,7 @@ describe("member cleanup serialized body", () => {
             respond: ({ recoveryRequired }) =>
               Ref.set(responseRecoveryRequired, recoveryRequired).pipe(Effect.as(responseReceipt)),
             removalConcurrency: 2,
-          })(execution),
+          })(approved(["member-a", "member-b"])),
         );
 
         expect(new Set(yield* Ref.get(attempts))).toEqual(new Set(["member-a", "member-b"]));
@@ -425,7 +867,21 @@ describe("member cleanup serialized body", () => {
         },
         context: { ...execution.context, principalKind: "service" },
       });
+      const deliveries: unknown[] = [];
+      const operations = yield* makeResolutionOperations(
+        { roleId: "replacement", name: "alpha", running: true, conversationId: "conversation-1" },
+        deliveries,
+      );
+      yield* operations.removeRole(
+        serviceExecution,
+        "member-a",
+        makeMemberKickRemovalDeliveryKey(invocationId, "member-a"),
+      );
+      expect(deliveries).toMatchObject([
+        { userId: "member-a", roleId: "cleanup-role", present: false },
+      ]);
       const result = yield* makeMembersKickSerializedWorkflowBody({
+        completedRemoval: () => Effect.succeed(Option.none()),
         loadSchedule: () => Effect.succeed({ scheduleFound: false, scheduledMemberIds: [] }),
         discoverTargets: () => Effect.die("unexpected target discovery"),
         removeRole: () => Effect.die("unexpected removal"),
@@ -449,6 +905,7 @@ describe("member cleanup serialized body", () => {
       );
       const exit = yield* Effect.exit(
         makeMembersKickSerializedWorkflowBody({
+          completedRemoval: () => Effect.succeed(Option.none()),
           loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
           discoverTargets: () => Effect.succeed({ memberIds: ["member-a"] }),
           removeRole: ({ memberId }) => Effect.succeed(removalReceipt(memberId)),
@@ -461,7 +918,7 @@ describe("member cleanup serialized body", () => {
               recoveryRequired,
             }),
           removalConcurrency: 2,
-        })(execution),
+        })(approved(["member-a"])),
       );
 
       expect(Exit.isFailure(exit)).toBe(true);
