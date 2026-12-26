@@ -5,7 +5,8 @@ import { CommandHelper } from "dfx/Interactions/commandHelper";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { InteractionResponse } from "dfx-discord-utils/utils";
 import { ApplicationCommandOptionType, ComponentType, MessageFlags } from "discord-api-types/v10";
-import { Deferred, Effect, Layer, Option, Schema, Stream } from "effect";
+import { Deferred, Effect, Fiber, Layer, Option, Schema, Stream } from "effect";
+import { TestClock } from "effect/testing";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import { AuthorizationLoadWorkspaceCapabilities, WorkspaceId } from "sheet-workflow-contracts";
 import {
@@ -366,9 +367,36 @@ it.effect(
           Effect.provide(recordReplies(replies, done)),
         );
       yield* Deferred.await(done);
-      expect(requests).toEqual([
-        "GET https://workflows.example.test/workflows/workspaces.featureFlags.setAndDeliver/v/1/runs/123e4567-e89b-42d3-a456-426614174000/events",
-      ]);
+      const listed = yield* Schema.decodeUnknownEffect(
+        Schema.Struct({
+          components: Schema.Tuple([
+            Schema.Struct({
+              components: Schema.Tuple([Schema.Struct({ custom_id: Schema.String })]),
+            }),
+          ]),
+        }),
+      )(browseReplies[1]);
+      const selected: unknown[] = [];
+      const handlers = yield* requestHandlers({
+        access: () => Effect.succeed({ workspaceId, capabilities: ["app_owner"] }),
+        observe: workflow.observeRequest,
+      });
+      yield* handlers.button.pipe(
+        Effect.provideService(Ix.MessageComponentData, {
+          component_type: ComponentType.Button,
+          custom_id: listed.components[0].components[0].custom_id,
+        }),
+        Effect.provideService(Ix.Interaction, {
+          ...fresh,
+          id: "888888888888888888",
+          token: "selection",
+        }),
+        Effect.provide(recordReplies(selected)),
+      );
+      expect(selected).toEqual(replies);
+      const observation =
+        "GET https://workflows.example.test/workflows/workspaces.featureFlags.setAndDeliver/v/1/runs/123e4567-e89b-42d3-a456-426614174000/events";
+      expect(requests).toEqual([observation, observation]);
       expect(replies).toEqual([
         { flags: MessageFlags.Ephemeral },
         {
@@ -642,5 +670,41 @@ it.effect("checks a workspace once when browsing past a page of restricted recei
         ],
       },
     ]);
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("denies failed and timed-out listing scans privately without workflow effects", () =>
+  Effect.gen(function* () {
+    const storage = yield* Unstorage;
+    for (const stalled of [false, true]) {
+      const handlers = yield* requestHandlers({
+        access: () => Effect.die("unexpected permission check"),
+        observe: () => Effect.die("unexpected workflow observation"),
+      }).pipe(
+        Effect.provide(
+          Unstorage.layer({
+            ...storage,
+            scanKeys: () =>
+              stalled
+                ? new Promise<never>(() => {})
+                : Promise.reject(new Error("index unavailable")),
+          }),
+        ),
+      );
+      const events: unknown[] = [];
+      const fiber = yield* handlers
+        .show(Option.none())
+        .pipe(
+          Effect.provideService(Ix.Interaction, interaction("300", "400", "requests")),
+          Effect.provide(recordReplies(events)),
+          Effect.forkChild,
+        );
+      if (stalled) yield* TestClock.adjust("16 seconds");
+      yield* Fiber.join(fiber);
+      expect(events).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        { content: "This request is unavailable." },
+      ]);
+    }
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
