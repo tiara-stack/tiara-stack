@@ -1,8 +1,14 @@
+import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { describe, expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
 import type { APIInteraction } from "dfx/types";
-import type { CommandInteractionResponseContext } from "dfx-discord-utils/utils";
-import { Effect, Schema } from "effect";
+import { MessageFlags } from "discord-api-types/v10";
+import { requestHandlers } from "./requests";
+import {
+  InteractionResponse,
+  type CommandInteractionResponseContext,
+} from "dfx-discord-utils/utils";
+import { Effect, Layer, Option, Schema } from "effect";
 import {
   WorkflowTransportUnavailable,
   workflowInvocationIdFromString,
@@ -56,7 +62,13 @@ describe("feature flag command protected enqueue path", () => {
         workspaceId,
         flagName: "team-submission-confirmations",
         enabled: true,
-      }).pipe(Effect.provideService(Ix.Interaction, interaction("discord-user-1")));
+      }).pipe(
+        Effect.provide(Unstorage.memoryLayer),
+        Effect.provideService(Ix.Interaction, {
+          ...interaction("discord-user-1"),
+          id: "123456789012345678",
+        }),
+      );
 
       expect(calls).toEqual([
         {
@@ -65,41 +77,77 @@ describe("feature flag command protected enqueue path", () => {
             flagName: "team-submission-confirmations",
             enabled: true,
           },
-          clientSuppliedInvocationId: undefined,
+          clientSuppliedInvocationId: expect.any(String),
         },
       ]);
       expect(messages).toEqual([
-        "Feature flag enable request queued. TiaraBot will announce the change in the target server when a sendable channel is available.",
+        expect.stringContaining("Request #123456789012345678 · Server workspace-1"),
       ]);
     }),
   );
 
-  it.effect("keeps an ambiguous protected enqueue outcome pending", () =>
+  it.effect("recovers an ambiguous submission by number without repeating the change", () =>
     Effect.gen(function* () {
       const messages: Array<string | undefined> = [];
-      const workflowClient: Pick<
-        SheetWorkflowHttpClientShape,
-        "enqueueWorkspacesFeatureFlagsSetAndDeliver"
-      > = {
-        enqueueWorkspacesFeatureFlagsSetAndDeliver: () =>
-          Effect.fail(
-            new WorkflowTransportUnavailable({
-              operation: "Enqueue",
-              retryable: true,
-              message: "the enqueue outcome is ambiguous",
-            }),
-          ),
-      };
-
-      yield* enqueueFeatureFlag(makeResponse(messages), workflowClient, {
-        workspaceId,
-        flagName: "team-submission-confirmations",
-        enabled: false,
-      }).pipe(Effect.provideService(Ix.Interaction, interaction("discord-user-1")));
-
-      expect(messages).toEqual([
-        "The feature-flag update is still processing. I'll update the target server when it finishes.",
+      const attempts: unknown[] = [];
+      const original = interaction("discord-user-1");
+      const number = "123456789012345678";
+      yield* enqueueFeatureFlag(
+        makeResponse(messages),
+        {
+          enqueueWorkspacesFeatureFlagsSetAndDeliver: (_, options) => {
+            attempts.push(options?.invocationId);
+            return Effect.fail(
+              new WorkflowTransportUnavailable({
+                operation: "Enqueue",
+                retryable: true,
+                message: "acknowledgement lost",
+              }),
+            );
+          },
+        },
+        { workspaceId, flagName: "team-submission-confirmations", enabled: false },
+      ).pipe(Effect.provideService(Ix.Interaction, { ...original, id: number }));
+      expect(messages).toEqual([expect.stringContaining("Request #123456789012345678")]);
+      expect(messages[0]).toContain("couldn't confirm");
+      expect(messages[0]).toContain(
+        "Announcement destination: a sendable channel in the target server, if available.",
+      );
+      expect(attempts).toEqual([expect.any(String)]);
+      const replies: unknown[] = [];
+      const handlers = yield* requestHandlers({
+        access: () => Effect.succeed({ workspaceId, capabilities: ["app_owner"] }),
+        observe: (ref) =>
+          Effect.sync(() => {
+            expect(ref).toEqual({
+              contractIdentity: "workspaces.featureFlags.setAndDeliver",
+              wireVersion: "1",
+              invocationId: attempts[0],
+            });
+            return Option.some({ _tag: "Pending" as const, phase: "Running" });
+          }),
+      });
+      yield* handlers.byNumber(number).pipe(
+        Effect.provideService(Ix.Interaction, original),
+        Effect.provide(
+          Layer.mock(InteractionResponse, {
+            deferReply: (payload) =>
+              Effect.sync(() => {
+                replies.push(payload);
+                return true;
+              }),
+            editReply: ({ payload }) =>
+              Effect.sync(() => {
+                replies.push(payload.content);
+              }),
+          }),
+        ),
+      );
+      expect(replies).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        expect.stringContaining("Running"),
       ]);
-    }),
+      expect(attempts).toHaveLength(1);
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
   );
 });

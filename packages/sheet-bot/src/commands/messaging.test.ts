@@ -1,3 +1,4 @@
+import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
 import { CommandHelper } from "dfx/Interactions/commandHelper";
@@ -71,6 +72,7 @@ const makeHarness = (
       return { invocationId, contractIdentity, wireVersion: "1" as const };
     });
   const services = Layer.mergeAll(
+    Unstorage.memoryLayer,
     Layer.mock(SheetWorkflowHttpClient, {
       authorizationLoadWorkspaceCapabilities: unusedWorkflow,
       checkinMessagesLoad: unusedWorkflow,
@@ -213,7 +215,22 @@ for (const action of ["enable", "disable"] as const) {
         },
       ]);
       expect(result.replies[1]).toEqual({
-        content: expect.stringContaining(`Feature flag ${action} request queued`),
+        content: [
+          `Feature flag ${action} request queued.`,
+          "Announcement destination: a sendable channel in the target server, if available.",
+          `Request #123456789012345678 · Server ${targetGuildId}`,
+          "Use /requests with this number to check later.",
+        ].join("\n"),
+        components: [
+          expect.objectContaining({
+            components: [
+              expect.objectContaining({
+                label: "Check status",
+                custom_id: "request:123456789012345678",
+              }),
+            ],
+          }),
+        ],
       });
     }),
   );
