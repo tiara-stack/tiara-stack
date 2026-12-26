@@ -22,7 +22,7 @@ type Dependencies<R> = Pick<Effect.Success<typeof checkinServices>, "resolve" | 
 const prefix = "checkin-test:";
 const retry =
   "Check monitor access and running rooms in this server, then run /checkin test again.";
-const local = (input: Input, ix: typeof Ix.Interaction.Service) =>
+const matchesReviewLocation = (input: Input, ix: typeof Ix.Interaction.Service) =>
   input.workspaceId === (ix.guild_id ?? ix.guild?.id) &&
   input.anchorConversationId === ix.channel_id;
 
@@ -71,7 +71,7 @@ export const makeTestHandler = <R>(deps: Dependencies<R>) =>
       retry,
       resolve,
       send: deps.send,
-      publicConfirmation: local,
+      publicConfirmation: matchesReviewLocation,
     });
     const submit = (hour: number | undefined) =>
       Effect.gen(function* () {

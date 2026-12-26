@@ -743,7 +743,7 @@ const autoCheckinTestWorkflowDefinitionTests = () => {
         hour: 2,
         getHourlyMessage: () => Effect.succeed(Option.none()),
       });
-      const failure = yield* Effect.flip(
+      const exit = yield* Effect.exit(
         operations.prepareTarget({
           ...testExecution,
           input: {
@@ -761,7 +761,7 @@ const autoCheckinTestWorkflowDefinitionTests = () => {
           conversationName: "Alpha",
         }),
       );
-      expect(failure).toMatchObject({
+      expect(errorFrom(exit)).toMatchObject({
         _tag: "BusinessRuleRejected",
         code: "AutoCheckinRouteChanged",
       });

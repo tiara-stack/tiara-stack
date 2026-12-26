@@ -2,7 +2,7 @@ import { expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
 import { InteractionResponse } from "dfx-discord-utils/utils";
 import { ComponentType, MessageFlags } from "discord-api-types/v10";
-import { Effect, Layer } from "effect";
+import { Context, Effect, Layer } from "effect";
 import { interaction } from "./commandFixture";
 import { makeTestHandler } from "./checkinTest";
 
@@ -15,10 +15,21 @@ const reviewedRoutes = (monitorConversationId: string) => [
     monitorConversationId,
   },
 ];
+class TestTranscript extends Context.Service<
+  TestTranscript,
+  {
+    events: unknown[];
+    sends: unknown[];
+    state: { allowed: boolean; monitor: string };
+  }
+>()("test/CheckinTestTranscript") {}
+const transcriptLayer = Layer.sync(TestTranscript, () => ({
+  events: [],
+  sends: [],
+  state: { allowed: true, monitor: "400" },
+}));
 const fixture = Effect.gen(function* () {
-  const events: unknown[] = [];
-  const sends: unknown[] = [];
-  const state = { allowed: true, monitor: "400" };
+  const { events, sends, state } = yield* TestTranscript;
   const handler = yield* makeTestHandler({
     resolve: () => Effect.succeed(state.allowed ? server : undefined),
     monitor: () => Effect.succeed(state.monitor),
@@ -62,7 +73,7 @@ const fixture = Effect.gen(function* () {
     ).pipe(Effect.provideService(Ix.Interaction, ix), Effect.provide(response));
   };
   return { events, sends, state, run };
-});
+}).pipe(Effect.provide(transcriptLayer));
 const privateReply = { flags: MessageFlags.Ephemeral };
 it.effect(
   "reviews destinations privately then anchors one public test in the invoking channel",

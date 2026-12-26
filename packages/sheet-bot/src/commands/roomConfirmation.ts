@@ -123,10 +123,10 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
         const entry = Option.getOrUndefined(yield* Cache.getOption(pending, match.id));
         const ix = yield* Ix.Interaction;
         if (!entry || entry.caller !== caller(ix)) return;
-        const publish = match.action === "confirm" && options.publicConfirmation;
-        if (publish && !publish(entry.target.input, ix)) return;
+        const canPublish = match.action === "confirm" && options.publicConfirmation;
+        if (canPublish && !canPublish(entry.target.input, ix)) return;
         if (yield* Ref.getAndSet(entry.claimed, true)) return;
-        return { entry, action: match.action, publish: Boolean(publish) };
+        return { entry, action: match.action, publish: Boolean(canPublish) };
       });
     const select = Effect.gen(function* () {
       const response = yield* InteractionResponse;
