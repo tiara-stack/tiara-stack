@@ -84,8 +84,22 @@ jobs:
             # Stacks require the async API. Never fall back to a direct merge.
             endpoint="repos/$GITHUB_REPOSITORY/pulls/$PR/merge-async"
             api=(gh api -H "X-GitHub-Api-Version: 2026-03-10")
-            result=$("${api[@]}" --method PUT "$endpoint" \
-              -f sha="$HEAD_SHA" -f merge_action=merge_queue)
+            body=$(mktemp)
+            trap 'rm -f "$body"' EXIT
+            code=$(curl -sS -o "$body" -w '%{http_code}' -X PUT "$GITHUB_API_URL/$endpoint" \
+              -H "Authorization: Bearer $GH_TOKEN" -H "X-GitHub-Api-Version: 2026-03-10" \
+              --json "$(jq -cn --arg sha "$HEAD_SHA" '{sha: $sha, merge_action: "merge_queue"}')")
+            result=$(<"$body")
+            case "$code" in
+              200|202) ;;
+              409)
+                # A previous run may have timed out while GitHub was still processing.
+                jq -e --arg sha "$HEAD_SHA" '
+                  .status == "pending" and .details.expected_head_sha == $sha and
+                  .details.merge_action == "merge_queue" and (.details.bypass_rules != true)
+                ' <<<"$result" >/dev/null ;;
+              *) echo "::error::Queue admission failed (HTTP $code)"; exit 1 ;;
+            esac
             if [[ $(jq -r .status <<<"$result") == pending ]]; then
               uuid=$(jq -er '.details.uuid | select(test("^[a-zA-Z0-9-]+$"))' <<<"$result")
               for _ in {1..30}; do
