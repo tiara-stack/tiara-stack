@@ -66,6 +66,7 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
   cancelled: string;
   retry: string;
   resolve: (request: Request) => Effect.Effect<unknown, unknown, Ix.Interaction>;
+  publicConfirmation?: (input: Input, ix: typeof Ix.Interaction.Service) => boolean;
   send: (input: Input) => Effect.Effect<unknown, unknown, R>;
 }) =>
   Effect.gen(function* () {
@@ -103,9 +104,12 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
       });
     const select = Effect.gen(function* () {
       const response = yield* InteractionResponse;
-      yield* response.deferReply({ flags: MessageFlags.Ephemeral });
       const claimed = yield* claim((yield* Ix.MessageComponentData).custom_id);
-      if (!claimed)
+      const publish =
+        claimed?.action === "confirm" &&
+        options.publicConfirmation?.(claimed.entry.target.input, yield* Ix.Interaction);
+      yield* response.deferReply(publish ? {} : { flags: MessageFlags.Ephemeral });
+      if (!claimed || (options.publicConfirmation && claimed.action === "confirm" && !publish))
         return yield* reply(`This review is unavailable or expired. Run ${options.command} again.`);
       const { entry, action } = claimed;
       if (action === "cancel") return yield* reply(options.cancelled);

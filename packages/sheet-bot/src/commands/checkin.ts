@@ -4,12 +4,12 @@ import { runningRoomOption, checkinServices, roomAutocompleteDefinition } from "
 import { makeRoomPicker } from "./scheduleRooms";
 import { makeSendHandler } from "./checkinSend";
 import { terminalRunFromSubscription } from "../utils/workflowObservation";
-import { Effect, Layer, Option, Schema, pipe } from "effect";
+import { Effect, Layer, Option } from "effect";
 import { Ix } from "dfx/index";
 import { MembersCache } from "dfx-discord-utils/discord/cache";
 import { InteractionsRegistry } from "dfx/gateway";
 import { ApplicationIntegrationType, InteractionContextType } from "discord-api-types/v10";
-import { WorkspaceId } from "sheet-workflow-contracts/values";
+import { makeTestHandler } from "./checkinTest";
 import { discordGatewayLayer } from "../discord/gateway";
 import { discordConfigLayer } from "../discord/config";
 import {
@@ -29,11 +29,7 @@ import {
   SheetWorkflowHttpRequestContext,
 } from "../services";
 import { discordApplicationLayer } from "../discord/application";
-import {
-  makeResponseReferenceInput,
-  resolveChannelId,
-  resolveGuildId,
-} from "../utils/commandHelpers";
+import { makeResponseReferenceInput } from "../utils/commandHelpers";
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 import { makeChannelNameAutocomplete } from "../utils/channelNameAutocomplete";
 import { registerGlobalAutocompleteLayer } from "../utils/registerGlobalCommandLayer";
@@ -162,37 +158,25 @@ const makeTestAutoSubCommand = Effect.gen(function* () {
   const workflowClient = yield* SheetWorkflowHttpClient;
   const capabilityStore = yield* BotCapabilityStore;
 
+  const handler = yield* makeTestHandler({
+    ...(yield* checkinServices),
+    send: (input) =>
+      Effect.flatMap(InteractionResponse, (response) =>
+        enqueueCheckinTestAuto(response, workflowClient, capabilityStore, input),
+      ),
+  });
+  const registry = yield* InteractionsRegistry;
+  const button = yield* makeRoomPicker(handler);
+  yield* registry.register(Ix.builder.add(button).catchAllCause(Effect.log));
   return yield* CommandHelper.makeSubCommand(
     (builder) =>
       builder
-        .setName("test_auto")
-        .setDescription("Test automatic check-in configuration")
-        .addStringOption((option) =>
-          option.setName("server_id").setDescription("The server to test auto check-in for"),
-        )
+        .setName("test")
+        .setDescription("Review and test automatic check-in delivery in this server")
         .addNumberOption((option) =>
           option.setName("hour").setDescription("The hour to test automatic check-in for"),
         ),
-    Effect.fn("checkin.test_auto")(function* (command) {
-      const response = yield* InteractionResponse;
-      yield* response.deferReply({});
-
-      const guildId = yield* resolveGuildId(command.optionValueOptional("server_id"));
-      const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(guildId);
-      const anchorChannelId = yield* resolveChannelId(Option.none());
-
-      yield* enqueueCheckinTestAuto(response, workflowClient, capabilityStore, {
-        workspaceId,
-        anchorConversationId: anchorChannelId,
-        ...pipe(
-          command.optionValueOptional("hour"),
-          Option.match({
-            onSome: (hour) => ({ hour }),
-            onNone: () => ({}),
-          }),
-        ),
-      });
-    }),
+    (command) => handler.submit(Option.getOrUndefined(command.optionValueOptional("hour"))),
   );
 });
 
@@ -222,7 +206,7 @@ const makeCheckinCommand = Effect.gen(function* () {
       command.subCommands({
         send: manualSubCommand.handler,
         edit: savedMessageSubCommand.handler,
-        test_auto: testAutoSubCommand.handler,
+        test: testAutoSubCommand.handler,
       }),
   );
 });

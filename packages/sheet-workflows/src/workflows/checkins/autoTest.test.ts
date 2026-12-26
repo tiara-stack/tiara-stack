@@ -1,3 +1,4 @@
+import { vi } from "vitest";
 import { describe, expect, it } from "@effect/vitest";
 import { Cause, ConfigProvider, Effect, Exit, Option, Schema } from "effect";
 import { workflowContractKey } from "effect-zero-workflow/contract";
@@ -240,10 +241,15 @@ const makePreparationFixture = (options: {
     });
     const testExecution = { ...execution, input: testInput };
     const base = makeTrustedSheetPersistenceMock();
-    yield* base.workspaces.upsertWorkspaceConfig({ workspaceId, sheetId: "sheet-1" });
+    yield* base.workspaces.upsertWorkspaceConfig({
+      workspaceId,
+      sheetId: "sheet-1",
+      monitorConversationId: "monitor-1",
+    });
     yield* base.workspaces.upsertWorkspaceConversationConfig({
       workspaceId,
       conversationId: "running-1",
+      checkinConversationId: "checkin-1",
       name: "Alpha",
       running: true,
     });
@@ -291,7 +297,13 @@ const makePreparationFixture = (options: {
         },
       },
     );
-    return { operations, testExecution };
+    return {
+      operations,
+      testExecution,
+      persistCheckin: vi.spyOn(base.checkinState, "persistMessageCheckin"),
+      persistOrder: vi.spyOn(base.roomOrderState, "persistMessageRoomOrder"),
+      bindOrder: vi.spyOn(base.roomOrderState, "bindMessageRoomOrderIfAbsent"),
+    };
   });
 
 const invalidAnchorCleanupError = (cleanupResult: unknown) =>
@@ -728,10 +740,11 @@ const autoCheckinTestWorkflowDefinitionTests = () => {
   it.effect("keeps check-in and monitor previews when optional room-order entries are empty", () =>
     Effect.gen(function* () {
       const hour = 2;
-      const { operations, testExecution } = yield* makePreparationFixture({
-        hour,
-        getHourlyMessage: () => Effect.succeed(Option.none()),
-      });
+      const { operations, testExecution, persistCheckin, persistOrder, bindOrder } =
+        yield* makePreparationFixture({
+          hour,
+          getHourlyMessage: () => Effect.succeed(Option.none()),
+        });
 
       const result = yield* operations.prepareTarget({
         ...testExecution,
@@ -740,9 +753,17 @@ const autoCheckinTestWorkflowDefinitionTests = () => {
       });
       expect(result.status).toBe("sent");
       expect(result.hour).toBe(hour);
-      expect(result.checkinPreview).not.toBeNull();
-      expect(result.monitorPreview).not.toBeNull();
+      expect(result.checkinPreview?.conversation.conversationId).toBe("checkin-1");
+      expect(result.monitorPreview?.conversation.conversationId).toBe("monitor-1");
+      for (const preview of [result.checkinPreview, result.monitorPreview]) {
+        expect(normalizePayloadText(preview?.message)).toMatchObject({
+          embeds: [{ title: expect.stringContaining("TEST RUN") }],
+        });
+      }
       expect(result.tentativeRoomOrderPreview).toBeNull();
+      expect(persistCheckin).not.toHaveBeenCalled();
+      expect(persistOrder).not.toHaveBeenCalled();
+      expect(bindOrder).not.toHaveBeenCalled();
     }),
   );
 
