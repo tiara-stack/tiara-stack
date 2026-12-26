@@ -3,7 +3,7 @@ name: Merge queue label
 on:
   pull_request_target:
     branches: [master]
-    types: [labeled, unlabeled]
+    types: [labeled, unlabeled, enqueued]
 
 permissions:
   pull-requests: read
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   queue:
-    if: github.event.label.name == 'to merge'
+    if: github.event.action == 'enqueued' || github.event.label.name == 'to merge'
     runs-on: ubuntu-latest
     environment: merge-queue
     concurrency:
@@ -30,6 +30,15 @@ jobs:
         run: |
           set -euo pipefail
           repo="repos/$GITHUB_REPOSITORY"
+          # Admission may finish after polling times out and withdrawal has run.
+          # Only reconcile a recorded withdrawal by an authorized writer.
+          if [[ "$ACTION" == enqueued ]]; then
+            SENDER=$(gh api --paginate --slurp "$repo/issues/$PR/events?per_page=100" |
+              jq -r '[.[][] | select(.label.name == "to merge" and
+                (.event == "labeled" or .event == "unlabeled"))] | last |
+                select(.event == "unlabeled") | .actor.login // empty')
+            [[ -n "$SENDER" ]] || exit 0
+          fi
           permission=$(gh api "$repo/collaborators/$SENDER/permission" --jq .permission)
           case "$permission" in
             admin|write|maintain) ;;
@@ -72,13 +81,22 @@ jobs:
                 [.[][] | select(.label.name == "to merge" and
                   (.event == "labeled" or .event == "unlabeled"))] | last |
                 .event == "labeled" and (.actor.id | tostring) == $sender'
-            gh api graphql -f id="$PR_ID" -f sha="$HEAD_SHA" -f query='
-              mutation($id: ID!, $sha: GitObjectID!) {
-                enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $sha}) {
-                  clientMutationId
-                }
-              }'
-          elif [[ "$ACTION" == unlabeled && "$queued" == true ]]; then
+            # Stacks require the async API. Never fall back to a direct merge.
+            endpoint="repos/$GITHUB_REPOSITORY/pulls/$PR/merge-async"
+            api=(gh api -H "X-GitHub-Api-Version: 2026-03-10")
+            result=$("${api[@]}" --method PUT "$endpoint" \
+              -f sha="$HEAD_SHA" -f merge_action=merge_queue)
+            if [[ $(jq -r .status <<<"$result") == pending ]]; then
+              uuid=$(jq -er '.details.uuid | select(test("^[a-zA-Z0-9-]+$"))' <<<"$result")
+              for _ in {1..30}; do
+                sleep 2
+                result=$("${api[@]}" "$endpoint/$uuid")
+                [[ $(jq -r .status <<<"$result") == pending ]] || break
+              done
+            fi
+            jq -e 'if .status == "enqueued" or .status == "merged" then .status
+              else error(.details.message // "Queue admission not confirmed") end' <<<"$result"
+          elif [[ "$ACTION" != labeled && "$queued" == true ]]; then
             gh api graphql -f id="$PR_ID" -f query='
               mutation($id: ID!) {
                 dequeuePullRequest(input: {id: $id}) { clientMutationId }
