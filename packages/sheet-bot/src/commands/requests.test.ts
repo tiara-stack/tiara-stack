@@ -315,6 +315,33 @@ it.effect(
         ),
       );
       const fresh = interaction("300", "400", "requests");
+      const browseDone = yield* Deferred.make<void>();
+      const browseReplies: unknown[] = [];
+      yield* command
+        .handler(new CommandHelper(fresh))
+        .pipe(
+          Effect.provideService(Ix.Interaction, fresh),
+          Effect.provide(recordReplies(browseReplies, browseDone)),
+        );
+      yield* Deferred.await(browseDone);
+      expect(browseReplies).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        {
+          content: "My requests",
+          components: [
+            {
+              type: ComponentType.ActionRow,
+              components: [
+                expect.objectContaining({
+                  custom_id: "request:" + original.id,
+                  label: "#123456789012345678 · Feature flag enable request · Server 100",
+                }),
+              ],
+            },
+          ],
+        },
+      ]);
+      expect(requests).toEqual([]);
       const ix = {
         ...fresh,
         id: "999999999999999999",
@@ -510,4 +537,63 @@ it.effect("sets a 30-day retention period and denies lookup after index eviction
     });
     yield* expectUnavailable(handlers, original.id);
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("lists only recent accessible work and rechecks access on selection", () =>
+  Effect.gen(function* () {
+    for (const [id, user, server] of [
+      ["9", "400", "100"],
+      ["10", "400", "100"],
+      ["11", "400", "101"],
+      ["12", "401", "100"],
+    ] as const) {
+      yield* queuedReceipt({
+        ...activation,
+        workspaceId: Schema.decodeUnknownSync(WorkspaceId)(server),
+      }).pipe(Effect.provideService(Ix.Interaction, { ...interaction("200", user, "sheet"), id }));
+    }
+    let allowed = true;
+    const handlers = yield* requestHandlers({
+      access: () =>
+        Effect.succeed({
+          workspaceId: activation.workspaceId,
+          capabilities: allowed ? ["manage"] : [],
+        }),
+      observe: () => Effect.die("listing and denied selections must not observe or repeat work"),
+    });
+    const events: unknown[] = [];
+    const browse = handlers.show(Option.none());
+    yield* browse.pipe(Effect.provide(recordReplies(events)));
+    allowed = false;
+    yield* handlers.button.pipe(
+      Effect.provideService(Ix.MessageComponentData, {
+        component_type: ComponentType.Button,
+        custom_id: "request:10",
+      }),
+      Effect.provide(recordReplies(events)),
+    );
+    yield* browse.pipe(Effect.provide(recordReplies(events)));
+    const ephemeral = { flags: MessageFlags.Ephemeral };
+    expect(events).toEqual([
+      ephemeral,
+      {
+        content: "My requests",
+        components: ["10", "9"].map((number) => ({
+          type: ComponentType.ActionRow,
+          components: [expect.objectContaining({ custom_id: "request:" + number })],
+        })),
+      },
+      ephemeral,
+      { content: "This request is unavailable." },
+      ephemeral,
+      { content: "No recent requests available." },
+    ]);
+  }).pipe(
+    Effect.provideService(Ix.Interaction, {
+      ...interaction("300", "400", "requests"),
+      token: "fresh",
+      id: "99",
+    }),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
 );
