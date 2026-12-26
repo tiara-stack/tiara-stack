@@ -7,6 +7,14 @@ import { interaction } from "./commandFixture";
 import { makeTestHandler } from "./checkinTest";
 
 const server = { id: "123456789012345680", name: "North" };
+const reviewedRoutes = (monitorConversationId: string) => [
+  {
+    conversationName: "A",
+    runningConversationId: "200",
+    checkinConversationId: "300",
+    monitorConversationId,
+  },
+];
 const fixture = Effect.gen(function* () {
   const events: unknown[] = [];
   const sends: unknown[] = [];
@@ -70,7 +78,14 @@ it.effect(
       yield* run("confirm");
       expect(events[2]).toEqual({});
       yield* run("confirm");
-      expect(sends).toEqual([{ workspaceId: server.id, anchorConversationId: "500", hour: 7 }]);
+      expect(sends).toEqual([
+        {
+          workspaceId: server.id,
+          anchorConversationId: "500",
+          reviewedRoutes: reviewedRoutes("400"),
+          hour: 7,
+        },
+      ]);
     }),
 );
 it.effect("rejects DMs, missing monitor access and cross-server confirmation privately", () =>
@@ -97,6 +112,12 @@ it.effect("rejects changed routes and cancellation and preserves omitted hour", 
     expect(sends).toEqual([]);
     yield* run();
     yield* run("confirm");
-    expect(sends).toEqual([{ workspaceId: server.id, anchorConversationId: "500" }]);
+    expect(sends).toEqual([
+      {
+        workspaceId: server.id,
+        anchorConversationId: "500",
+        reviewedRoutes: reviewedRoutes("401"),
+      },
+    ]);
   }),
 );

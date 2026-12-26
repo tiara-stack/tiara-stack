@@ -1,9 +1,14 @@
 import { Ix } from "dfx";
-import { ButtonStyle, ComponentType } from "discord-api-types/v10";
 import { Effect, Schema } from "effect";
 import { WorkspaceId, type CheckinsTestAutoInput } from "sheet-workflow-contracts";
 import type { checkinServices } from "./room";
-import { beginRoomReview, makeRoomConfirmation, reply, type Room } from "./roomConfirmation";
+import {
+  reviewButtons,
+  beginRoomReview,
+  makeRoomConfirmation,
+  reply,
+  type Room,
+} from "./roomConfirmation";
 
 type Input = Omit<CheckinsTestAutoInput, "responseReference">;
 type Dependencies<R> = Pick<Effect.Success<typeof checkinServices>, "resolve" | "monitor"> & {
@@ -28,21 +33,28 @@ export const makeTestHandler = <R>(deps: Dependencies<R>) =>
         if (server?.id !== guild) return;
         const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(guild);
         const monitor = yield* deps.monitor(guild);
-        const routes = (yield* deps.rooms(guild))
-          .filter((room) => room.workspaceId === guild && room.running && room.name)
-          .map((room) => {
-            const running = room.conversationId;
-            return `Check-in <#${room.checkinConversationId ?? running}> · monitor <#${monitor ?? running}> · running <#${running}> (if applicable)`;
-          })
-          .sort();
-        if (!routes.length) return;
+        const reviewedRoutes = (yield* deps.rooms(guild))
+          .flatMap((room) =>
+            room.workspaceId === guild && room.running && room.name
+              ? [
+                  {
+                    conversationName: room.name,
+                    runningConversationId: room.conversationId,
+                    checkinConversationId: room.checkinConversationId ?? room.conversationId,
+                    monitorConversationId: monitor ?? room.conversationId,
+                  },
+                ]
+              : [],
+          )
+          .sort((a, b) => a.runningConversationId.localeCompare(b.runningConversationId));
+        if (!reviewedRoutes.length) return;
         return {
           input: {
             workspaceId,
+            reviewedRoutes,
             anchorConversationId: ix.channel_id,
             ...(hour === undefined ? {} : { hour }),
           },
-          routes,
         };
       }).pipe(
         Effect.timeout("30 seconds"),
@@ -62,7 +74,11 @@ export const makeTestHandler = <R>(deps: Dependencies<R>) =>
         const { ix, user, response } = yield* beginRoomReview;
         const target = yield* resolve(hour);
         if (!target || !user) return yield* reply(retry);
-        const content = `TEST RUN · ${hour === undefined ? "automatic hour" : "hour " + hour} · public summary in <#${target.input.anchorConversationId}>\n${target.routes.join("\n")}\nSend these previews? Confirm within five minutes.`;
+        const routes = target.input.reviewedRoutes.map(
+          (route) =>
+            `Check-in <#${route.checkinConversationId}> · monitor <#${route.monitorConversationId}> · running <#${route.runningConversationId}> (if applicable)`,
+        );
+        const content = `TEST RUN · ${hour === undefined ? "automatic hour" : "hour " + hour} · public summary in <#${target.input.anchorConversationId}>\n${routes.join("\n")}\nSend these previews? Confirm within five minutes.`;
         const attachment =
           content.length > 2000
             ? new File([content], "checkin-destinations.txt", { type: "text/plain" })
@@ -72,25 +88,7 @@ export const makeTestHandler = <R>(deps: Dependencies<R>) =>
           content: attachment
             ? "TEST RUN · Review checkin-destinations.txt and confirm within five minutes."
             : content,
-          components: [
-            {
-              type: ComponentType.ActionRow,
-              components: [
-                {
-                  type: ComponentType.Button,
-                  style: ButtonStyle.Primary,
-                  label: "Confirm",
-                  custom_id: prefix + "confirm:" + ix.id,
-                },
-                {
-                  type: ComponentType.Button,
-                  style: ButtonStyle.Secondary,
-                  label: "Cancel",
-                  custom_id: prefix + "cancel:" + ix.id,
-                },
-              ],
-            },
-          ],
+          components: [reviewButtons(prefix, ix.id)],
         };
         yield* attachment
           ? response.editReplyWithFiles([attachment], { payload })

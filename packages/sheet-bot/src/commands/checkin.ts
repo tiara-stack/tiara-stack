@@ -100,6 +100,20 @@ export const enqueueCheckinTestAuto = Effect.fn("checkin.testAutoEnqueueWorkflow
 const previewQuery = (runningConversationId: string, hour: number | undefined) =>
   hour === undefined ? { runningConversationId } : { runningConversationId, hour };
 
+const registerReview = (
+  handler: Parameters<
+    typeof makeRoomPicker<
+      Ix.Interaction | Ix.MessageComponentData | InteractionResponse | Interaction.InteractionToken,
+      unknown
+    >
+  >[0],
+) =>
+  Effect.gen(function* () {
+    const registry = yield* InteractionsRegistry;
+    const button = yield* makeRoomPicker(handler);
+    yield* registry.register(Ix.builder.add(button).catchAllCause(Effect.log));
+  });
+
 const makeManualSubCommand = Effect.gen(function* () {
   const workflowClient = yield* SheetWorkflowHttpClient;
   const capabilityStore = yield* BotCapabilityStore;
@@ -132,9 +146,7 @@ const makeManualSubCommand = Effect.gen(function* () {
         enqueueCheckin(response, workflowClient, capabilityStore, input),
       ),
   });
-  const registry = yield* InteractionsRegistry;
-  const button = yield* makeRoomPicker(handler);
-  yield* registry.register(Ix.builder.add(button).catchAllCause(Effect.log));
+  yield* registerReview(handler);
   return yield* CommandHelper.makeSubCommand(
     (builder) =>
       builder
@@ -165,15 +177,13 @@ const makeTestAutoSubCommand = Effect.gen(function* () {
         enqueueCheckinTestAuto(response, workflowClient, capabilityStore, input),
       ),
   });
-  const registry = yield* InteractionsRegistry;
-  const button = yield* makeRoomPicker(handler);
-  yield* registry.register(Ix.builder.add(button).catchAllCause(Effect.log));
+  yield* registerReview(handler);
   return yield* CommandHelper.makeSubCommand(
     (builder) =>
       builder
         .setName("test")
         .setDescription("Review and test automatic check-in delivery in this server")
-        .addNumberOption((option) =>
+        .addIntegerOption((option) =>
           option.setName("hour").setDescription("The hour to test automatic check-in for"),
         ),
     (command) => handler.submit(Option.getOrUndefined(command.optionValueOptional("hour"))),

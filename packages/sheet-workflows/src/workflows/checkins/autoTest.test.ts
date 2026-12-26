@@ -737,6 +737,37 @@ const autoCheckinTestWorkflowDefinitionTests = () => {
     }),
   );
 
+  it.effect("refuses a monitor redirect after confirmation before preparing any previews", () =>
+    Effect.gen(function* () {
+      const { operations, testExecution } = yield* makePreparationFixture({
+        hour: 2,
+        getHourlyMessage: () => Effect.succeed(Option.none()),
+      });
+      const failure = yield* Effect.flip(
+        operations.prepareTarget({
+          ...testExecution,
+          input: {
+            ...testExecution.input,
+            reviewedRoutes: [
+              {
+                conversationName: "Alpha",
+                runningConversationId: "running-1",
+                checkinConversationId: "checkin-1",
+                monitorConversationId: "previous-monitor",
+              },
+            ],
+          },
+          anchor: anchorMessage,
+          conversationName: "Alpha",
+        }),
+      );
+      expect(failure).toMatchObject({
+        _tag: "BusinessRuleRejected",
+        code: "AutoCheckinRouteChanged",
+      });
+    }),
+  );
+
   it.effect("keeps check-in and monitor previews when optional room-order entries are empty", () =>
     Effect.gen(function* () {
       const hour = 2;
