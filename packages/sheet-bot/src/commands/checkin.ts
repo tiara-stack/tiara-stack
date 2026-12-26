@@ -178,7 +178,13 @@ const makeTestAutoSubCommand = Effect.gen(function* () {
       ),
   });
   yield* registerReview(handler);
-  return yield* CommandHelper.makeSubCommand(
+  return yield* testSubCommand(handler.submit);
+});
+
+export const testSubCommand = <R, E>(
+  submit: (hour: number | undefined) => Effect.Effect<unknown, E, R>,
+) =>
+  CommandHelper.makeSubCommand(
     (builder) =>
       builder
         .setName("test")
@@ -186,9 +192,8 @@ const makeTestAutoSubCommand = Effect.gen(function* () {
         .addIntegerOption((option) =>
           option.setName("hour").setDescription("The hour to test automatic check-in for"),
         ),
-    (command) => handler.submit(Option.getOrUndefined(command.optionValueOptional("hour"))),
+    (command) => submit(Option.getOrUndefined(command.optionValueOptional("hour"))),
   );
-});
 
 const makeCheckinCommand = Effect.gen(function* () {
   const manualSubCommand = yield* makeManualSubCommand;

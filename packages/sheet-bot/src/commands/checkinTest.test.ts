@@ -1,8 +1,21 @@
+import { CommandHelper as DiscordCommand } from "dfx/Interactions/commandHelper";
+import { ResponseReference } from "sheet-bot-api";
+import { CheckinsTestAuto } from "sheet-workflow-contracts";
+import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
+import { enqueueCheckinTestAuto, testSubCommand } from "./checkin";
 import { expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
-import { InteractionResponse } from "dfx-discord-utils/utils";
-import { ComponentType, MessageFlags } from "discord-api-types/v10";
-import { Context, Effect, Layer } from "effect";
+import {
+  CommandHelper,
+  InteractionResponse,
+  provideInteractionToken,
+} from "dfx-discord-utils/utils";
+import {
+  ApplicationCommandOptionType as Type,
+  ComponentType,
+  MessageFlags,
+} from "discord-api-types/v10";
+import { ConfigProvider, Context, Deferred, Effect, Layer, Schema } from "effect";
 import { interaction } from "./commandFixture";
 import { makeTestHandler } from "./checkinTest";
 
@@ -28,6 +41,7 @@ const transcriptLayer = Layer.sync(TestTranscript, () => ({
   sends: [],
   state: { allowed: true, monitor: "400" },
 }));
+const reference = Schema.decodeSync(ResponseReference)("test-reference");
 const fixture = Effect.gen(function* () {
   const { events, sends, state } = yield* TestTranscript;
   const handler = yield* makeTestHandler({
@@ -44,34 +58,87 @@ const fixture = Effect.gen(function* () {
           checkinConversationId: "300",
         },
       ]),
-    send: (input) => Effect.sync(() => sends.push(input)),
+    send: (input) =>
+      Effect.flatMap(InteractionResponse, (response) =>
+        enqueueCheckinTestAuto(
+          response,
+          {
+            enqueueCheckinsTestAuto: (payload) =>
+              Effect.sync(() => {
+                sends.push(payload);
+                return {
+                  invocationId: workflowInvocationIdFromString(
+                    "123e4567-e89b-42d3-a456-426614174000",
+                  ),
+                  contractIdentity: CheckinsTestAuto.identity,
+                  wireVersion: CheckinsTestAuto.wireVersion,
+                };
+              }),
+          },
+          { issueResponseReference: () => Effect.succeed(reference) },
+          input,
+        ),
+      ),
   });
-  const response = Layer.mock(InteractionResponse, {
-    deferReply: (flags) =>
-      Effect.sync(() => {
-        events.push(flags);
-        return true;
-      }),
-    editReply: ({ payload }) =>
-      Effect.sync(() => {
-        events.push(payload);
-      }),
-  });
-  const run = (action?: string, guild = server.id, hour?: number) => {
-    const ix = interaction("500", "600", "checkin");
-    if (!guild) delete ix.guild_id;
-    else ix.guild_id = guild;
-    return (
-      action
-        ? handler.select.pipe(
+  const sub = yield* testSubCommand(handler.submit);
+  const command = yield* CommandHelper.makeCommand(
+    (b) =>
+      b
+        .setName("checkin")
+        .setDescription("Checkin commands")
+        .addSubcommand(() => sub.data),
+    (c) => c.subCommands({ test: sub.handler }),
+  );
+  expect(command.data.options).toMatchObject([
+    { name: "test", options: [{ name: "hour", type: Type.Integer }] },
+  ]);
+  const run = (action?: string, guild = server.id, hour?: number) =>
+    Effect.gen(function* () {
+      const done = yield* Deferred.make<void>();
+      const response = Layer.mock(InteractionResponse, {
+        deferReply: (flags) =>
+          Effect.sync(() => {
+            events.push(flags);
+            return true;
+          }),
+        awaitInitialResponse: Deferred.await(done).pipe(
+          Effect.as({ files: [], payload: { type: 5 as const } }),
+        ),
+        respondWithError: (error) => Deferred.die(done, error),
+        editReply: ({ payload }) =>
+          Effect.sync(() => {
+            events.push(payload);
+          }).pipe(Effect.andThen(Deferred.succeed(done, undefined))),
+      });
+
+      const ix = interaction("500", "600", "checkin");
+      ix.data.options = [
+        {
+          type: Type.Subcommand,
+          name: "test",
+          options: hour === undefined ? [] : [{ type: Type.Integer, name: "hour", value: hour }],
+        },
+      ];
+      if (!guild) delete ix.guild_id;
+      else ix.guild_id = guild;
+      yield* Effect.gen(function* () {
+        if (action)
+          return yield* handler.select.pipe(
             Effect.provideService(Ix.MessageComponentData, {
               component_type: ComponentType.Button,
               custom_id: handler.prefix + action + ":" + ix.id,
             }),
-          )
-        : handler.submit(hour)
-    ).pipe(Effect.provideService(Ix.Interaction, ix), Effect.provide(response));
-  };
+          );
+        yield* command.handler(new DiscordCommand(ix));
+      }).pipe(
+        provideInteractionToken,
+        Effect.provideService(Ix.Interaction, ix),
+        Effect.provide(response),
+        Effect.provide(
+          ConfigProvider.layer(ConfigProvider.fromUnknown({ SHEET_BOT_CLIENT_ID: "discord-main" })),
+        ),
+      );
+    });
   return { events, sends, state, run };
 }).pipe(Effect.provide(transcriptLayer));
 const privateReply = { flags: MessageFlags.Ephemeral };
@@ -83,7 +150,23 @@ it.effect(
       yield* run(undefined, server.id, 7);
       expect(events).toEqual([
         privateReply,
-        expect.objectContaining({ content: expect.stringMatching(/hour 7.*500.*300.*400.*200/s) }),
+        expect.objectContaining({
+          content: expect.stringMatching(/hour 7.*500.*300.*400.*200/s),
+          components: [
+            expect.objectContaining({
+              components: [
+                expect.objectContaining({
+                  label: "Confirm",
+                  custom_id: "checkin-test:confirm:123456789012345678",
+                }),
+                expect.objectContaining({
+                  label: "Cancel",
+                  custom_id: "checkin-test:cancel:123456789012345678",
+                }),
+              ],
+            }),
+          ],
+        }),
       ]);
       expect(sends).toEqual([]);
       yield* run("confirm");
@@ -93,6 +176,7 @@ it.effect(
         {
           workspaceId: server.id,
           anchorConversationId: "500",
+          responseReference: reference,
           reviewedRoutes: reviewedRoutes("400"),
           hour: 7,
         },
@@ -108,6 +192,9 @@ it.effect("rejects DMs, missing monitor access and cross-server confirmation pri
     state.allowed = true;
     yield* run();
     yield* run("confirm", "other");
+    expect(events[1]).toMatchObject({ content: expect.stringContaining("monitor access") });
+    expect(events[3]).toEqual(events[1]);
+    expect(events[7]).toMatchObject({ content: expect.stringContaining("unavailable") });
     expect(events.filter((_, i) => i % 2 === 0)).toEqual(Array(4).fill(privateReply));
     expect(sends).toEqual([]);
   }),
@@ -128,6 +215,7 @@ it.effect("rejects changed routes and cancellation and preserves omitted hour", 
       {
         workspaceId: server.id,
         anchorConversationId: "500",
+        responseReference: reference,
         reviewedRoutes: reviewedRoutes("401"),
       },
     ]);

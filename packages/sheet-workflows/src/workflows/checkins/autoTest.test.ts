@@ -1,8 +1,16 @@
 import { vi } from "vitest";
 import { describe, expect, it } from "@effect/vitest";
-import { Cause, ConfigProvider, Effect, Exit, Option, Schema } from "effect";
+import { Cause, ConfigProvider, Context, Effect, Exit, Layer, Option, Schema } from "effect";
 import { workflowContractKey } from "effect-zero-workflow/contract";
-import { ResponseReference, type SheetBotHttpClient, type SendMessageReceipt } from "sheet-bot-api";
+import { HttpClient, HttpClientResponse } from "effect/unstable/http";
+import {
+  makeSheetBotHttpClient,
+  SendMessageInput,
+  EditMessageInput,
+  ResponseReference,
+  type SheetBotHttpClient,
+  type SendMessageReceipt,
+} from "sheet-bot-api";
 import { scheduleTimeReferenceFromLegacy } from "sheet-domain/compatibility";
 import {
   TrustedSheetPersistence,
@@ -230,7 +238,80 @@ const hourlyCheckinMessage = (hour: number, template: string): CheckinMessageRow
   deletedAt: null,
 });
 
+class PreviewTranscript extends Context.Service<
+  PreviewTranscript,
+  { sent: unknown[]; requests: string[] }
+>()("test/PreviewTranscript") {}
+const previewTranscript = Layer.sync(PreviewTranscript, () => ({ sent: [], requests: [] }));
+const recordingDelivery = Effect.gen(function* () {
+  const { sent, requests } = yield* PreviewTranscript;
+  const bot = yield* makeSheetBotHttpClient("https://bot.invalid").pipe(
+    Effect.provideService(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        Effect.gen(function* () {
+          const path = new URL(request.url).pathname;
+          requests.push(path);
+          if (request.body._tag !== "Uint8Array")
+            return yield* Effect.die("Expected JSON delivery");
+          const json = new TextDecoder().decode(request.body.body);
+          if (path.endsWith("/messages/edit")) {
+            const payload = yield* Schema.decodeUnknownEffect(
+              Schema.fromJsonString(EditMessageInput),
+            )(json).pipe(Effect.orDie);
+            sent.push([
+              payload.message.conversation.conversationId,
+              normalizePayloadText(payload.content),
+            ]);
+            return HttpClientResponse.fromWeb(request, Response.json(summaryReceipt));
+          }
+          if (!path.endsWith("/messages/send"))
+            return yield* Effect.die("Unexpected delivery operation");
+          const payload = yield* Schema.decodeUnknownEffect(
+            Schema.fromJsonString(SendMessageInput),
+          )(json).pipe(Effect.orDie);
+          const id = payload.conversation.conversationId;
+          sent.push([id, normalizePayloadText(payload.message)]);
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json({
+              operation: "sendMessage",
+              deliveryKey: payload.deliveryKey,
+              target: { _tag: "Message", message: message(id, "preview") },
+            }),
+          );
+        }),
+      ),
+    ),
+  );
+  return { bot, sent, requests };
+}).pipe(Effect.provide(previewTranscript));
+
+const roomViewFor = (hour: number, fills: readonly { name: string; accountId: string }[]) => ({
+  eventStartEpochMs: 0,
+  schedules: [{ hour, fills: fills.map((fill) => ({ ...fill, enc: false })), monitor: null }],
+  teamsByPlayerName: new Map(
+    fills.map(({ name, accountId }) => [
+      name,
+      [
+        {
+          playerId: accountId,
+          playerName: name,
+          teamName: name,
+          tags: [],
+          lead: 100,
+          backline: 100,
+          talent: 10,
+          encable: false,
+          tierer: false,
+        },
+      ],
+    ]),
+  ),
+});
+
 const makePreparationFixture = (options: {
+  readonly populated?: boolean;
   readonly hour: number;
   readonly getHourlyMessage: TrustedSheetPersistenceShape["checkinMessages"]["getHourlyMessage"];
 }) =>
@@ -289,16 +370,13 @@ const makePreparationFixture = (options: {
               scheduleTimeReferenceFromLegacy(referenceInstantEpochMs, [options.hour]),
             ),
           loadRoomOrder: () =>
-            Effect.succeed({
-              eventStartEpochMs: 0,
-              schedules: [{ hour: options.hour, fills: [], monitor: null }],
-              teamsByPlayerName: new Map(),
-            }),
+            Effect.succeed(roomViewFor(options.hour, options.populated ? fills : [])),
         },
       },
     );
     return {
       operations,
+      persistence,
       testExecution,
       persistCheckin: vi.spyOn(base.checkinState, "persistMessageCheckin"),
       persistOrder: vi.spyOn(base.roomOrderState, "persistMessageRoomOrder"),
@@ -735,6 +813,75 @@ const autoCheckinTestWorkflowDefinitionTests = () => {
       expect(result.deliveryReceipts).toEqual([anchorReceipt, legacyReceipt, summaryReceipt]);
       expect(summaryCommitStates).toEqual([true]);
     }),
+  );
+
+  it.effect(
+    "delivers three marked previews and edits only the invocation summary without live writes",
+    () =>
+      Effect.gen(function* () {
+        const {
+          operations: preparationOps,
+          testExecution,
+          persistence,
+          persistCheckin,
+          persistOrder,
+          bindOrder,
+        } = yield* makePreparationFixture({
+          hour: 2,
+          populated: true,
+          getHourlyMessage: () => Effect.succeed(Option.none()),
+        });
+        const target = { ...testExecution, anchor: anchorMessage, conversationName: "Alpha" };
+        const prepared = yield* preparationOps.prepareTarget(target);
+        const { bot, sent, requests } = yield* recordingDelivery;
+        const operations = yield* makeOperations(bot, () => Effect.void, { persistence });
+        const request = { ...target, preparation: prepared };
+        for (const [deliver, action] of [
+          [operations.deliverCheckinPreview, autoCheckinTestActionIdentities.deliverCheckin],
+          [operations.deliverMonitorPreview, autoCheckinTestActionIdentities.deliverMonitor],
+          [
+            operations.deliverTentativeRoomOrderPreview,
+            autoCheckinTestActionIdentities.deliverTentativeRoomOrder,
+          ],
+        ] as const) {
+          const outcome = yield* deliver(
+            request,
+            makeAutoCheckinTestDeliveryKey(invocationId, action, "Alpha"),
+          );
+          expect(outcome).toMatchObject({ _tag: "Committed" });
+        }
+        yield* operations.updateAnchorSummary(
+          { ...target, conversations: [prepared], previewMayHaveCommitted: true },
+          summaryReceipt.deliveryKey,
+        );
+        const marked = expect.objectContaining({
+          allowedMentions: "none",
+          embeds: [expect.objectContaining({ title: expect.stringContaining("TEST RUN") })],
+        });
+        expect(sent).toEqual([
+          ["checkin-1", marked],
+          ["monitor-1", marked],
+          ["running-1", marked],
+          [
+            input.anchorConversationId,
+            expect.objectContaining({
+              embeds: [
+                expect.objectContaining({
+                  title: expect.stringContaining("TEST RUN"),
+                  description: expect.stringContaining("Sent: 1. Skipped: 0. Failed: 0."),
+                }),
+              ],
+            }),
+          ],
+        ]);
+        expect(requests).toEqual([
+          ...Array<string>(3).fill("/internal/bot/delivery/messages/send"),
+          "/internal/bot/delivery/messages/edit",
+        ]);
+        expect(persistCheckin).not.toHaveBeenCalled();
+        expect(persistOrder).not.toHaveBeenCalled();
+        expect(bindOrder).not.toHaveBeenCalled();
+      }),
   );
 
   it.effect("refuses a monitor redirect after confirmation before preparing any previews", () =>
