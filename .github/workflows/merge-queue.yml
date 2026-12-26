@@ -16,7 +16,7 @@ jobs:
     environment: merge-queue
     concurrency:
       group: queue-label-${{ github.event.pull_request.number }}
-      cancel-in-progress: false
+      queue: max
     steps:
       # Use only the trusted base workflow. Never check out or run PR code here.
       - name: Check label, permissions and reviewed head
@@ -53,6 +53,8 @@ jobs:
         if: steps.gate.outputs.id != ''
         env:
           GH_TOKEN: ${{ secrets.MERGE_QUEUE_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+          SENDER_ID: ${{ github.event.sender.id }}
           PR_ID: ${{ steps.gate.outputs.id }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           ACTION: ${{ github.event.action }}
@@ -63,6 +65,13 @@ jobs:
             query($id: ID!) { node(id: $id) { ... on PullRequest { isInMergeQueue } } }' \
             --jq '.data.node.isInMergeQueue')
           if [[ "$ACTION" == labeled && "$queued" == false ]]; then
+            # A withdrawal and reapplication can replace a pending run.
+            # Bind admission to the writer who applied the current label.
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR/events?per_page=100" |
+              jq -e --arg sender "$SENDER_ID" '
+                [.[][] | select(.label.name == "to merge" and
+                  (.event == "labeled" or .event == "unlabeled"))] | last |
+                .event == "labeled" and (.actor.id | tostring) == $sender'
             gh api graphql -f id="$PR_ID" -f sha="$HEAD_SHA" -f query='
               mutation($id: ID!, $sha: GitObjectID!) {
                 enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $sha}) {
