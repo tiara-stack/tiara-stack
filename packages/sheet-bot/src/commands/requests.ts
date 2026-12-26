@@ -14,7 +14,7 @@ import {
   InteractionContextType,
   MessageFlags,
 } from "discord-api-types/v10";
-import { Effect, Layer, Match, Option, Predicate, Schema } from "effect";
+import { Cache, Effect, Layer, Match, Option, Predicate, Schema } from "effect";
 import type { WorkspaceCapabilities } from "sheet-workflow-contracts";
 import { prefixedUnstorageLayer } from "../discord/cache";
 import {
@@ -79,12 +79,12 @@ export const requestHandlers = (deps: {
 }) =>
   Effect.gen(function* () {
     const storage = yield* Unstorage;
-    const accessibleRecord = (owner: string, number: string) =>
+    const accessibleRecord = (owner: string, number: string, accessFor = deps.access) =>
       Effect.gen(function* () {
         const record = yield* Effect.tryPromise(() =>
           storage.getItem(requestKey(owner, number)),
         ).pipe(Effect.flatMap(Schema.decodeUnknownEffect(RequestRecord)));
-        const access = yield* deps.access(record.workspaceId);
+        const access = yield* accessFor(record.workspaceId);
         const capability =
           record.reference.contractIdentity === "workspaces.featureFlags.setAndDeliver"
             ? "app_owner"
@@ -106,12 +106,17 @@ export const requestHandlers = (deps: {
         }
         cursor = page.cursor;
       } while (cursor !== "0");
+      // Share capability checks only within this listing. Selection always authorizes again.
+      const capabilities = yield* Cache.make({
+        lookup: deps.access,
+        capacity: Math.max(1, numbers.size),
+      });
       // Discord interaction snowflakes sort chronologically without losing integer precision.
       const components = [];
       for (const number of [...numbers].sort((a, b) => b.length - a.length || b.localeCompare(a))) {
-        const entry = yield* accessibleRecord(owner.id, number).pipe(
-          Effect.catch(() => Effect.succeed(Option.none())),
-        );
+        const entry = yield* accessibleRecord(owner.id, number, (server) =>
+          Cache.get(capabilities, server),
+        ).pipe(Effect.catch(() => Effect.succeed(Option.none())));
         if (Option.isNone(entry)) continue;
         const { operation, workspaceId } = entry.value;
         const suffix = " · Server " + workspaceId;

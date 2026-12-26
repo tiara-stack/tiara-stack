@@ -597,3 +597,50 @@ it.effect("lists only recent accessible work and rechecks access on selection", 
     Effect.provide(Unstorage.memoryLayer),
   ),
 );
+
+it.effect("checks a workspace once when browsing past a page of restricted receipts", () =>
+  Effect.gen(function* () {
+    const storage = yield* Unstorage;
+    const restricted = {
+      ...activation,
+      reference: {
+        ...activation.reference,
+        contractIdentity: "workspaces.featureFlags.setAndDeliver",
+      },
+    };
+    yield* Effect.promise(async () => {
+      await storage.setItem("requests:400:1", activation);
+      for (let i = 2; i <= 505; i++) await storage.setItem("requests:400:" + i, restricted);
+    });
+    const access = vi.fn(() =>
+      Effect.succeed({
+        workspaceId: activation.workspaceId,
+        capabilities: ["manage" as const],
+      }),
+    );
+    const handlers = yield* requestHandlers({
+      access,
+      observe: () => Effect.die("browsing must not observe runs"),
+    });
+    const events: unknown[] = [];
+    yield* handlers
+      .show(Option.none())
+      .pipe(
+        Effect.provide(recordReplies(events)),
+        Effect.provideService(Ix.Interaction, interaction("300", "400", "requests")),
+      );
+    expect(access).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([
+      { flags: MessageFlags.Ephemeral },
+      {
+        content: "My requests",
+        components: [
+          {
+            type: ComponentType.ActionRow,
+            components: [expect.objectContaining({ custom_id: "request:1" })],
+          },
+        ],
+      },
+    ]);
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
