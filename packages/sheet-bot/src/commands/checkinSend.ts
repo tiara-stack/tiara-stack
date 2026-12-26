@@ -19,6 +19,17 @@ import {
 } from "./roomConfirmation";
 
 type Target = typeof CheckinTarget.Type;
+// A local send may have used the workspace ID as its display name.
+// Rebuild the explicit choice from the current guild before reviewing a retry.
+export const currentCheckinTarget = (
+  workspaceId: string,
+  target: Target,
+  servers: readonly Parameters<typeof choiceValue>[0][],
+) => {
+  const server = servers.find((candidate) => candidate.id === workspaceId);
+  return server ? { ...target, server: choiceValue(server) } : undefined;
+};
+
 type Request = {
   retryNumber?: string;
   server: unknown;

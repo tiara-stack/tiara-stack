@@ -1,3 +1,4 @@
+import { vi } from "vitest";
 import { expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
@@ -84,6 +85,16 @@ it.effect("releases failed retry setup and keeps only the winning ambiguous requ
           }),
         ),
       );
+    const write = storage.setItemIfAbsent.bind(storage);
+    const lostReply = vi
+      .spyOn(storage, "setItemIfAbsent")
+      .mockImplementationOnce(async (...args) => {
+        await write(...args);
+        throw new Error("Redis acknowledgement lost");
+      });
+    yield* run("105");
+    lostReply.mockRestore();
+    expect(yield* Effect.promise(() => storage.getKeys("requests:400:"))).toEqual([]);
     expect(Exit.isFailure(yield* Effect.exit(run("104", "reply")))).toBe(true);
     expect(yield* Effect.promise(() => storage.getKeys("requests:400:"))).toEqual([]);
     yield* run("101", "reference");

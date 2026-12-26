@@ -5,8 +5,8 @@ import { ComponentType, MessageFlags } from "discord-api-types/v10";
 import { Effect, Layer, Option, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { interaction } from "./commandFixture";
-import { roomValue } from "./context";
-import { makeSendHandler } from "./checkinSend";
+import { choiceValue, roomValue } from "./context";
+import { currentCheckinTarget, makeSendHandler } from "./checkinSend";
 
 const server = { id: "123456789012345680", name: "North" };
 const room = {
@@ -33,10 +33,21 @@ const fixture = Effect.gen(function* () {
     recover: (number) =>
       Effect.succeed(
         number === "123"
-          ? { server: "north", room: roomValue(server, room), destination: "300" }
+          ? currentCheckinTarget(
+              server.id,
+              {
+                server: choiceValue({ ...server, name: server.id }),
+                room: roomValue(server, room),
+                destination: "300",
+              },
+              [server],
+            )
           : undefined,
       ),
-    resolve: () => Effect.succeed(state.allowed ? server : undefined),
+    resolve: (key) =>
+      Effect.succeed(
+        state.allowed && (key === "north" || key === choiceValue(server)) ? server : undefined,
+      ),
     rooms: () => Effect.succeed([state.room]),
     channels: () =>
       Effect.succeed(

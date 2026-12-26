@@ -975,7 +975,27 @@ it.effect(
         });
       const storage = yield* Unstorage;
       yield* Effect.tryPromise(() =>
-        storage.setItem(requestKey("400", original.id) + ":retry", { number: "222" }),
+        storage.setItem(requestKey("400", original.id) + ":retry", {
+          number: "222",
+          invocationId: "new-invocation",
+        }),
+      );
+      expect(yield* check(rejected(false))).toMatchObject({
+        components: [
+          { components: [{ label: "Check status", custom_id: "request:" + original.id }] },
+        ],
+      });
+      yield* Effect.tryPromise(() => storage.setItem(requestKey("400", "222"), record));
+      expect(yield* check(rejected(false))).toMatchObject({
+        components: [
+          { components: [{ label: "Check status", custom_id: "request:" + original.id }] },
+        ],
+      });
+      yield* Effect.tryPromise(() =>
+        storage.setItem(requestKey("400", "222"), {
+          ...record,
+          reference: { ...reference, invocationId: "new-invocation" },
+        }),
       );
       expect(yield* check(rejected(false))).toMatchObject({
         components: [{ components: [{ label: "Check status", custom_id: "request:222" }] }],

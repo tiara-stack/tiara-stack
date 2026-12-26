@@ -554,6 +554,33 @@ const makeProtectedEnqueue = <Enqueue extends RawWorkflowEnqueue>(
   return protectedEnqueue;
 };
 
+// Protected enqueue only replays after a transport failure. A rejected replay
+// cannot rule out acceptance of the first check-in, even if access changed.
+const protectCheckinEnqueue =
+  (enqueue: CheckinsOpenEnqueue): ProtectedWorkflowEnqueue<CheckinsOpenEnqueue> =>
+  (input, options) =>
+    Effect.suspend(() => {
+      let attempted = false;
+      const submit = makeProtectedEnqueue<CheckinsOpenEnqueue>((request, attemptOptions) => {
+        const replay = attempted;
+        attempted = true;
+        const attempt = enqueue(request, attemptOptions);
+        if (!replay) return attempt;
+        return attempt.pipe(
+          Effect.mapError((error) =>
+            Predicate.isTagged("WorkflowTransportUnavailable")(error)
+              ? error
+              : new WorkflowTransportUnavailable({
+                  operation: "Enqueue",
+                  retryable: false,
+                  message: "Check-in acceptance could not be confirmed after a replay",
+                }),
+          ),
+        );
+      });
+      return submit(input, options);
+    });
+
 export interface SheetWorkflowHttpClientShape {
   readonly observeRequest: ReturnType<typeof makeRequestObserver>;
   readonly enqueueSchedulesLoadRooms: SheetWorkflowHttpClients["schedules"]["loadRooms"]["enqueue"];
@@ -613,7 +640,7 @@ export const makeSheetWorkflowHttpClientShape = (
   enqueueSchedulesDeliverChannelFillers: makeProtectedEnqueue(
     clients.schedules.deliverChannelFillers.enqueue,
   ),
-  enqueueCheckinsOpen: makeProtectedEnqueue(clients.checkins.open.enqueue),
+  enqueueCheckinsOpen: protectCheckinEnqueue(clients.checkins.open.enqueue),
   enqueueCheckinsTestAuto: makeProtectedEnqueue(clients.checkins.testAuto.enqueue),
   enqueueCheckinsRespond: makeProtectedEnqueue(clients.checkins.respond.enqueue),
   checkinMessagesLoad: clients.checkinMessages.load,

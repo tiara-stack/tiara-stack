@@ -2,7 +2,7 @@ import { Interaction } from "dfx-discord-utils";
 import { targetingLayer } from "./context";
 import { runningRoomOption, checkinServices, roomAutocompleteDefinition } from "./room";
 import { makeRoomPicker } from "./scheduleRooms";
-import { makeSendHandler } from "./checkinSend";
+import { currentCheckinTarget, makeSendHandler } from "./checkinSend";
 import { terminalRunFromSubscription } from "../utils/workflowObservation";
 import { Effect, Layer, Option, Schema } from "effect";
 import { Ix } from "dfx/index";
@@ -84,22 +84,22 @@ export const enqueueCheckin = Effect.fn("checkin.enqueueWorkflow")(function* (
   } as const;
   const claimKey = retryNumber ? requestKey(user.id, retryNumber) + ":retry" : undefined;
   let dispatched = false;
-  let claimed = false;
+  const claim = { number, invocationId };
   const cleanup = Effect.gen(function* () {
     if (dispatched) return;
     // Never remove a different confirmation's receipt or retry claim.
     yield* Effect.tryPromise(() =>
       storage.compareAndRemoveItem(requestKey(user.id, number), record),
     ).pipe(Effect.ignore({ log: true }));
-    if (claimed && claimKey)
-      yield* Effect.tryPromise(() => storage.compareAndRemoveItem(claimKey, { number })).pipe(
+    if (claimKey)
+      yield* Effect.tryPromise(() => storage.compareAndRemoveItem(claimKey, claim)).pipe(
         Effect.ignore({ log: true }),
       );
   });
   yield* Effect.gen(function* () {
     if (claimKey) {
-      claimed = yield* Effect.tryPromise(() =>
-        storage.setItemIfAbsent(claimKey, { number }, { ttl: 30 * 24 * 60 * 60 }),
+      const claimed = yield* Effect.tryPromise(() =>
+        storage.setItemIfAbsent(claimKey, claim, { ttl: 30 * 24 * 60 * 60 }),
       ).pipe(
         Effect.uninterruptible,
         Effect.orElseSucceed(() => false),
@@ -191,6 +191,7 @@ const makeManualSubCommand = Effect.gen(function* () {
 
   const zero = yield* SheetZeroClient;
   const storage = yield* Unstorage;
+  const services = yield* checkinServices;
   const handler = yield* makeSendHandler({
     recover: (number) =>
       Effect.gen(function* () {
@@ -208,9 +209,10 @@ const makeManualSubCommand = Effect.gen(function* () {
         const result = yield* SheetWorkflowHttpRequestContext.asInteractionUser(() =>
           workflowClient.observeRequest(record.reference),
         )();
-        if (Option.isSome(result) && safeCheckinRetry(result.value)) return record.checkin;
+        if (Option.isSome(result) && safeCheckinRetry(result.value))
+          return currentCheckinTarget(record.workspaceId, record.checkin, yield* services.servers);
       }),
-    ...(yield* checkinServices),
+    ...services,
     review: (workspaceId, runningConversationId, hour) =>
       SheetWorkflowHttpRequestContext.asInteractionUser(() =>
         Effect.gen(function* () {

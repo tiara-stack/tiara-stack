@@ -198,6 +198,39 @@ export const requestHandlers = (deps: {
         ? { content: "My requests", components }
         : { content: "No recent requests available." };
     });
+    const retryStatus = (owner: string, number: string, record: typeof RequestRecord.Type) =>
+      Effect.gen(function* () {
+        const next = yield* Effect.tryPromise(() =>
+          storage.getItem(requestKey(owner, number) + ":retry"),
+        );
+        if (next === null) return;
+        const pending = {
+          content: `Request #${number} · Retry unconfirmed. Check status again.`,
+          components: statusButton(number),
+        };
+        if (!Predicate.hasProperty(next, "number") || !Predicate.isString(next.number))
+          return pending;
+        const nextNumber = next.number;
+        const receipt = yield* Effect.tryPromise(() =>
+          storage.getItem(requestKey(owner, nextNumber)),
+        );
+        const child = Schema.decodeUnknownOption(RequestRecord)(receipt);
+        if (
+          Option.isNone(child) ||
+          child.value.workspaceId !== record.workspaceId ||
+          child.value.reference.contractIdentity !== "checkins.open"
+        )
+          return pending;
+        if (
+          Predicate.hasProperty(next, "invocationId") &&
+          next.invocationId !== child.value.reference.invocationId
+        )
+          return pending;
+        return {
+          content: `Request #${number} was retried. Check status on request #${nextNumber}.`,
+          components: statusButton(nextNumber),
+        };
+      });
     const show = (input: Option.Option<unknown>) =>
       Effect.gen(function* () {
         const response = yield* InteractionResponse;
@@ -210,14 +243,8 @@ export const requestHandlers = (deps: {
           if (Option.isNone(entry)) return denial;
           const record = entry.value;
           if (record.reference.contractIdentity === "checkins.open") {
-            const next = yield* Effect.tryPromise(() =>
-              storage.getItem(requestKey(owner.id, number) + ":retry"),
-            );
-            if (Predicate.hasProperty(next, "number") && Predicate.isString(next.number))
-              return {
-                content: `Request #${number} was retried. Check status on request #${next.number}.`,
-                components: statusButton(next.number),
-              };
+            const redirect = yield* retryStatus(owner.id, number, record);
+            if (redirect) return redirect;
           }
           const result = yield* SheetWorkflowHttpRequestContext.asInteractionUser(() =>
             deps.observe(record.reference),
