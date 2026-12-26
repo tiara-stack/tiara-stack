@@ -378,7 +378,12 @@ const recordPrivateEdits = (edits: unknown[], sends?: string[]) =>
 
 class ConfirmationTranscript extends Context.Service<
   ConfirmationTranscript,
-  { edits: unknown[]; replies: unknown[]; queued: (CheckinsOpenInput | MembersKickInput)[] }
+  {
+    messages: string[];
+    edits: unknown[];
+    replies: unknown[];
+    queued: (CheckinsOpenInput | MembersKickInput)[];
+  }
 >()("test/ConfirmationTranscript") {}
 
 for (const command of ["kick", "checkin"] as const)
@@ -395,9 +400,8 @@ for (const command of ["kick", "checkin"] as const)
           roleId: command === "kick" ? "700" : null,
           checkinConversationId: "300",
         };
-        const { edits, replies, queued } = yield* ConfirmationTranscript;
+        const { messages, edits, replies, queued } = yield* ConfirmationTranscript;
         const store = yield* makeBotCapabilityStore;
-        const messages: string[] = [];
         const http = yield* makeDeliveryHttpClient(recordPrivateEdits(edits, messages), store);
         const response = Layer.mock(InteractionResponse, {
           deferReply: (flags) =>
@@ -669,7 +673,12 @@ for (const command of ["kick", "checkin"] as const)
         expect(queued).toHaveLength(1);
       }).pipe(
         Effect.provide(
-          Layer.sync(ConfirmationTranscript, () => ({ edits: [], replies: [], queued: [] })),
+          Layer.sync(ConfirmationTranscript, () => ({
+            messages: [],
+            edits: [],
+            replies: [],
+            queued: [],
+          })),
         ),
         Effect.provide(Unstorage.memoryLayer),
         Effect.provide(

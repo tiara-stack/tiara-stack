@@ -20,7 +20,7 @@ import {
   SheetZeroClient,
   makeSheetWorkflowHttpClientShape,
 } from "../services";
-import { queuedReceipt, requestIndexKey, requestKey } from "../utils/requestReceipt";
+import { queuedReceipt, requestIndexKey, requestKey, retryClaimKey } from "../utils/requestReceipt";
 import { interaction } from "./commandFixture";
 import { makeSheetCommand } from "./sheet";
 import { requestHandlers, makeRequests } from "./requests";
@@ -975,7 +975,7 @@ it.effect(
         });
       const storage = yield* Unstorage;
       yield* Effect.tryPromise(() =>
-        storage.setItem(requestKey("400", original.id) + ":retry", {
+        storage.setItem(retryClaimKey("400", original.id), {
           number: "222",
           invocationId: "new-invocation",
         }),
@@ -1006,9 +1006,7 @@ it.effect(
         [{ number: "222", invocationId: 42 }, "request:" + original.id],
         [{ number: "222:retry" }, "request:" + original.id],
       ] as const) {
-        yield* Effect.tryPromise(() =>
-          storage.setItem(requestKey("400", original.id) + ":retry", claim),
-        );
+        yield* Effect.tryPromise(() => storage.setItem(retryClaimKey("400", original.id), claim));
         expect(yield* check(rejected(false))).toMatchObject({
           components: [{ components: [{ label: "Check status", custom_id: expected }] }],
         });
