@@ -746,11 +746,13 @@ const changedSections = (
   return fields.filter((key) => !Equal.equals(live?.[key], draft?.[key]));
 };
 
-const statusWithoutDiff = (
-  state: SheetConfigurationState,
-  live: SheetConfigurationState["configuration"],
-  editor: string,
-) => {
+type StatusContext = {
+  readonly state: SheetConfigurationState;
+  readonly live: SheetConfigurationState["configuration"];
+  readonly editor: string;
+};
+
+const statusWithoutDiff = ({ state, live, editor }: StatusContext) => {
   if (state.source.kind !== "legacy") {
     const action = live === null ? "Connect spreadsheet" : "Replace spreadsheet";
     return ["No pending changes.", `[${action}](${editor})`];
@@ -762,19 +764,22 @@ const statusWithoutDiff = (
       `[Review or discard the incomplete import in SheetWeb](${editor})`,
     ];
   }
+  if (state.diagnostics.some(({ code }) => code === "LegacySourceChanged")) {
+    return [
+      "No pending changes.",
+      `[Restore or rebind the Settings tab before importing](${editor})`,
+    ];
+  }
   return ["No pending changes.", `[Import legacy settings in SheetWeb](${editor})`];
 };
 
-const pendingStatus = (
-  state: SheetConfigurationState,
-  live: typeof WebSheetConfiguration.Type | null,
-  editor: string,
-) => {
+const pendingStatus = (context: StatusContext) => {
+  const { state, live, editor } = context;
   const draft = state.configuration;
   const legacy = state.source.kind === "legacy";
   const changed = changedSections(live, draft);
   if (draft === null || changed.length === 0) {
-    return statusWithoutDiff(state, live, editor);
+    return statusWithoutDiff(context);
   }
   const summary =
     live === null ? formatSheetConfigurationSummary(draft) : `Changed: ${changed.join(", ")}`;
@@ -801,8 +806,11 @@ const loadLiveStatus = Effect.fn("sheet.loadLiveStatus")(function* (
 ) {
   const { source } = state;
   if (source.kind === "legacy") {
-    const bound =
-      source.binding.status === "bound" ? source.binding.spreadsheetId : state.legacySpreadsheetId;
+    const bound = Match.value(source.binding).pipe(
+      Match.when({ status: "bound" }, ({ spreadsheetId }) => spreadsheetId),
+      Match.when({ status: "unresolved" }, () => state.legacySpreadsheetId),
+      Match.exhaustive,
+    );
     const spreadsheet =
       bound ?? Option.getOrUndefined(yield* client.getWorkspaceConfig(workspaceId))?.sheetId;
     return { label: "legacy (Settings tab)", spreadsheet, revision: null, live: null };
@@ -842,7 +850,7 @@ export const runSheetStatus = (
         `Live source: ${label}`,
         `Live spreadsheet: ${spreadsheet ? statusId(spreadsheet) : "none"}`,
         `Live revision: ${revision ? statusId(revision) : "none"}`,
-        ...pendingStatus(state, live, editor),
+        ...pendingStatus({ state, live, editor }),
       ].join("\n");
       yield* response.editReply({ payload: { content } });
     }),
