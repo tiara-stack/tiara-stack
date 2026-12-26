@@ -65,7 +65,7 @@ const TicketCoordinatorConfigSchema = Schema.Struct({
   version: Schema.Literal(1),
   worker_backend: Schema.Union([Schema.Literal("subagent"), Schema.Literal("t3code-mcp")]),
   max_workers: PositiveIntegerSchema,
-  stack_backend: Schema.Union([Schema.Literal("github-native"), Schema.Literal("graphite")]),
+  stack_backend: Schema.Literal("github-native"),
   review_pools: Schema.Record(Schema.String, ReviewPoolSchema),
 });
 

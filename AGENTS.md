@@ -11,9 +11,9 @@ TiaraStack is a pnpm monorepo for Google Sheets integration, Discord automation,
 
 ## Workflow conventions
 
-- Use Graphite for branch management, commits, and pull-request submission. Follow [Git and Graphite](docs/agents/git-workflow.md) for branch names, commit format, staging, and submission.
+- Use Git for branches and commits and GitHub native stacks for dependent pull requests. Follow [Git and GitHub stacks](docs/agents/git-workflow.md) for branch names, commit format, staging, and submission.
 - The CI definition is [.github/workflows/ci.yml](.github/workflows/ci.yml). Keep the pull request in draft until required checks and hosted CodeRabbit review pass for its current head.
-- When autonomous development is selected, use [.agents/autonomous-development.yaml](.agents/autonomous-development.yaml) for local reviewers and merge readiness. Run `open-code-review-delegate` before CodeRabbit; follow [Open Code Review delegation](docs/agents/open-code-review-delegation.md). Apply `to merge` only after the current head passes those gates; Graphite uses the label to admit the pull request to its merge queue.
+- When autonomous development is selected, use [.agents/autonomous-development.yaml](.agents/autonomous-development.yaml) for local reviewers and merge readiness. Run `open-code-review-delegate` before CodeRabbit; follow [Open Code Review delegation](docs/agents/open-code-review-delegation.md). Apply `to merge` only after the current head passes those gates as a readiness signal. Verify merge status separately on GitHub.
 - Use [.agents/ticket-coordinator.yaml](.agents/ticket-coordinator.yaml) for coordinated ticket runs, [.agents/ticket-routing.yaml](.agents/ticket-routing.yaml) for task-level recommendations, and [.agents/agentic-review.yaml](.agents/agentic-review.yaml) for direct agentic reviews.
 
 ## Effect-first implementation
@@ -39,7 +39,7 @@ Read only the guidance relevant to the task:
 
 - [Development and validation](docs/agents/development.md): workspace commands and package scripts.
 - [Testing](docs/agents/testing.md): Effect and Vitest conventions.
-- [Git and Graphite](docs/agents/git-workflow.md): branches, incremental commits, and submission.
+- [Git and GitHub stacks](docs/agents/git-workflow.md): branches, incremental commits, and submission.
 - [Effect and library usage](docs/agents/effect-guidelines.md): mandatory Effect, Predicate, Match, platform, HTTP, testing, and type-safety rules.
 - [Domain documentation](docs/agents/domain.md): context maps, glossaries, and ADRs.
 - [Issue tracking](docs/agents/issue-tracker.md): Linear workflow and ticket operations.

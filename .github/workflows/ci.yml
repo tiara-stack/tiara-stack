@@ -9,29 +9,19 @@ on:
   push:
     branches: ["master"]
   pull_request:
-    types: [opened, reopened, synchronize]
-    branches-ignore:
-      - "*graphite-base*"
+    types: [opened, reopened, synchronize, edited]
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
-jobs:
-  optimize_ci:
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    permissions:
-      contents: read
-    outputs:
-      skip: ${{ steps.check_skip.outputs.skip }}
-    steps:
-      - name: Optimize CI
-        id: check_skip
-        uses: withgraphite/graphite-ci-action@9bc969adfd43bb790da3b64b543c78c75cef9689 # v0.0.9
-        with:
-          graphite_token: ${{ secrets.GRAPHITE_TOKEN }}
+# Retargeting can change the merge result without changing the head SHA.
+# Keep each stack layer independent and never cancel pushes or deployments.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+jobs:
   workspace_ci:
-    needs: optimize_ci
-    if: needs.optimize_ci.outputs.skip != 'true' || needs.optimize_ci.result != 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -190,8 +180,7 @@ jobs:
           if-no-files-found: error
 
   fallow:
-    needs: optimize_ci
-    if: github.event_name == 'pull_request' && (needs.optimize_ci.outputs.skip != 'true' || needs.optimize_ci.result != 'success')
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -226,14 +215,13 @@ jobs:
           version: 3.31.0
           fail-on-issues: true
           annotations: true
-          comment: true
-          review-comments: true
+          changed-since: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          comment: ${{ github.event_name == 'pull_request' }}
+          review-comments: ${{ github.event_name == 'pull_request' }}
           diff-filter: added
           max-comments: 50
 
   fallow_baseline:
-    needs: optimize_ci
-    if: needs.optimize_ci.outputs.skip != 'true' || needs.optimize_ci.result != 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
