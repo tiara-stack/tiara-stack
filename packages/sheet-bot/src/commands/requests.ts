@@ -38,6 +38,7 @@ import { loadInteractionWorkspaceCapabilities } from "./sheet";
 
 type Reference = typeof RequestRecord.Type.reference;
 
+const isIndexedNumber = Schema.is(Schema.String.check(Schema.isPattern(/^\d{20}$/)));
 const decodeRequestNumber = Schema.decodeUnknownEffect(
   Schema.String.check(Schema.isPattern(/^#?\d{1,20}$/)),
 );
@@ -115,7 +116,7 @@ export const requestHandlers = (deps: {
           storage.orderedPage(requestIndexKey(owner.id), before, pageSize),
         );
         for (const member of page) {
-          if (!/^\d{20}$/.test(member)) continue;
+          if (!isIndexedNumber(member)) continue;
           const number = member.replace(/^0+(?=\d)/, "");
           const entry = yield* accessibleRecord(owner.id, number, (server) =>
             Cache.get(capabilities, server),
