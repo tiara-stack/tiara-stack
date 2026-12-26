@@ -4,8 +4,7 @@ import { vi } from "vitest";
 import { Unstorage } from "./shared";
 
 const redis = vi.hoisted(() => ({
-  eval: vi.fn(async () => 1),
-  zrevrangebylex: vi.fn(async () => ["09"]),
+  eval: vi.fn<() => Promise<number | string[]>>(async () => 1),
 }));
 vi.mock("unstorage/drivers/redis", () => ({
   default: () => ({ name: "redis", getInstance: () => redis }),
@@ -23,24 +22,26 @@ it.effect("prefixes both Redis keys and pages below an exclusive lexical cursor"
       "10",
       60,
     );
-    yield* Effect.promise(() => storage.orderedPage("history:{400}", undefined, 5));
-    expect(redis.zrevrangebylex).toHaveBeenCalledWith(
+    // First candidate page is entirely expired, second contains one live entry.
+    redis.eval.mockResolvedValueOnce(["(10"]).mockResolvedValueOnce(["-", "09"]);
+    expect(yield* Effect.promise(() => storage.orderedPage("history:{400}", undefined, 5))).toEqual(
+      ["09"],
+    );
+    expect(redis.eval).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining("ZREVRANGEBYLEX"),
+      2,
       "base:bot:history:{400}",
+      "base:bot:history:{400}:expiry",
       "+",
-      "-",
-      "LIMIT",
-      0,
       5,
     );
-    expect(yield* Effect.promise(() => storage.orderedPage("history:{400}", "10", 5))).toEqual([
-      "09",
-    ]);
-    expect(redis.zrevrangebylex).toHaveBeenLastCalledWith(
+    expect(redis.eval).toHaveBeenLastCalledWith(
+      expect.stringContaining("ZSCORE"),
+      2,
       "base:bot:history:{400}",
+      "base:bot:history:{400}:expiry",
       "(10",
-      "-",
-      "LIMIT",
-      0,
       5,
     );
   }).pipe(

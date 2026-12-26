@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Predicate } from "effect";
+import { Context, Effect, Layer, Predicate, Schema } from "effect";
 import {
   createStorage,
   joinKeys,
@@ -219,6 +219,24 @@ redis.call("PEXPIREAT", KEYS[2], deadline)
 return 1
 `;
 
+// Bound each script to one candidate page. Advance past expired entries even
+// when none are live, so a short result never hides older live members.
+const orderedPageScript = `
+local limit = tonumber(ARGV[2])
+local members = redis.call("ZREVRANGEBYLEX", KEYS[1], ARGV[1], "-", "LIMIT", 0, limit)
+local clock = redis.call("TIME")
+local now = tonumber(clock[1]) + math.floor(tonumber(clock[2]) / 1000) / 1000
+local result = {"-"}
+if #members == limit then result[1] = "(" .. members[#members] end
+for _, member in ipairs(members) do
+  local expires = redis.call("ZSCORE", KEYS[2], member)
+  if expires and tonumber(expires) > now then table.insert(result, member) end
+end
+return result
+`;
+
+const decodeOrderedPage = Schema.decodeUnknownSync(Schema.Array(Schema.String));
+
 const makeRedisStorage = (options: RedisOptions): AtomicStorage => {
   const driver = redisDriver(options);
   const storage = createStorage({ driver });
@@ -273,14 +291,25 @@ const makeRedisStorage = (options: RedisOptions): AtomicStorage => {
     orderedPage: async (key, before, limit) => {
       const redis = driver.getInstance?.();
       if (redis === undefined) throw new Error("Redis driver instance is unavailable");
-      return redis.zrevrangebylex(
-        joinKeys(options.base ?? "", key),
-        before === undefined ? "+" : "(" + before,
-        "-",
-        "LIMIT",
-        0,
-        limit,
-      );
+      const index = joinKeys(options.base ?? "", key);
+      const members: string[] = [];
+      let upper = before === undefined ? "+" : "(" + before;
+      while (members.length < limit && upper !== "-") {
+        const [next, ...live] = decodeOrderedPage(
+          await redis.eval(
+            orderedPageScript,
+            2,
+            index,
+            index + ":expiry",
+            upper,
+            limit - members.length,
+          ),
+        );
+        if (!next || next === upper) throw new Error("Invalid ordered page cursor");
+        members.push(...live);
+        upper = next;
+      }
+      return members;
     },
     scanKeys: async (prefix, cursor, limit) => {
       const redis = driver.getInstance?.();
