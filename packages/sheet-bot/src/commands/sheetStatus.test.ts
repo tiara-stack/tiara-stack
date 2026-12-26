@@ -30,7 +30,10 @@ const live = {
   runners: [],
   event: { startTimeEpochMs: 0 },
 };
-const inspect = (mode: "pending" | "invalid" | "active" | "legacy" | "empty", manage = true) =>
+const inspect = (
+  mode: "pending" | "invalid" | "active" | "needs-review" | "legacy" | "empty",
+  manage = true,
+) =>
   Effect.gen(function* () {
     const done = yield* Deferred.make<void>();
     const replies: unknown[] = [];
@@ -108,6 +111,25 @@ const inspect = (mode: "pending" | "invalid" | "active" | "legacy" | "empty", ma
           ),
         getSheetConfiguration: (id) => {
           reads.push(id);
+          if (mode === "needs-review") {
+            return Effect.succeed(
+              Option.some({
+                ...row,
+                source: {
+                  kind: "legacy",
+                  binding: { status: "unresolved", expectedTitle: "Settings" },
+                },
+                activeRevisionId: null,
+                draftVersion: 5,
+                baseRevisionId: null,
+                baselineDigest: "private-baseline",
+                legacyBinding: null,
+                updatedBy: null,
+                diagnostics: [],
+                draft: null,
+              }),
+            );
+          }
           return Effect.succeed(
             mode === "legacy" || mode === "empty"
               ? Option.none()
@@ -140,7 +162,7 @@ const inspect = (mode: "pending" | "invalid" | "active" | "legacy" | "empty", ma
           return Effect.succeed(
             Option.some({
               ...row,
-              sheetId: mode === "legacy" ? "old-sheet" : null,
+              sheetId: mode === "legacy" || mode === "needs-review" ? "old-sheet" : null,
               autoCheckin: null,
               monitorConversationId: null,
               announcementConversationId: null,
@@ -228,5 +250,17 @@ it.effect("offers review without activation for a draft with errors", () =>
     expect(invalid).toContain("Review all changes");
     expect(invalid).not.toContain("Review and activate");
     expect(invalid).not.toContain("private details");
+  }),
+);
+
+it.effect("keeps an incomplete legacy import visible until it is discarded", () =>
+  Effect.gen(function* () {
+    const pending = yield* inspect("needs-review");
+    expect(pending).toContain("old-sheet");
+    expect(pending).toContain("Draft v5");
+    expect(pending).toContain("Review");
+    expect(pending).not.toContain("No pending changes");
+    expect(pending).not.toContain("activate");
+    expect(pending).not.toContain("private-baseline");
   }),
 );

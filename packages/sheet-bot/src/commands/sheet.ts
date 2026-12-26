@@ -737,6 +737,13 @@ const pendingStatus = (
 ) => {
   const draft = state.configuration;
   const legacy = state.source.kind === "legacy";
+  // A legacy import can save its baseline before it yields a usable configuration.
+  if (legacy && draft === null && state.baselineDigest !== null) {
+    return [
+      `Pending · Draft v${state.draftVersion} · Legacy import needs review.`,
+      `[Review or discard the incomplete import in SheetWeb](${editor})`,
+    ];
+  }
   const fields = [
     "spreadsheetId",
     "event",
