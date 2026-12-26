@@ -55,7 +55,17 @@ gates pass. Confirm the actual merge on GitHub before completing a ticket.
 
 GitHub's merge queue for `master` uses squash merging, one PR at a time.
 Queue only the bottom layer targeting `master` after its gates pass and
-when authorized to merge. The readiness label alone does not enqueue a PR
-in GitHub. The queue runs `workspace_ci`, `fallow` and `fallow_baseline` on
+when authorized to merge. A writer applies `to merge` to the ready PR to enqueue its
+reviewed head. Removing it requests dequeue. For a retargeted PR or a new
+head, remove the label, repeat the gates and reapply it. Check the queue
+on GitHub after each change. A failed admission requires a fresh label event.
+
+The label workflow uses the `merge-queue` environment restricted to `master`.
+Set `MERGE_QUEUE_TOKEN` there to a repository-scoped token with Contents and
+Pull requests read/write so queue events can trigger CI. Keep PR code out of
+this privileged workflow. Disable any external label-to-queue integration
+before enabling this trigger.
+
+The queue runs `workspace_ci`, `fallow` and `fallow_baseline` on
 the merge group. After a squash, use the recorded pre-merge parent SHA as
 the replay boundary so the next layer does not reintroduce parent commits.

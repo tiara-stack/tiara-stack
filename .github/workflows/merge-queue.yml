@@ -1,0 +1,77 @@
+name: Merge queue label
+
+on:
+  pull_request_target:
+    branches: [master]
+    types: [labeled, unlabeled]
+
+permissions:
+  pull-requests: read
+  checks: read
+
+jobs:
+  queue:
+    if: github.event.label.name == 'to merge'
+    runs-on: ubuntu-latest
+    environment: merge-queue
+    concurrency:
+      group: queue-label-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      # Use only the trusted base workflow. Never check out or run PR code here.
+      - name: Check label, permissions and reviewed head
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          SENDER: ${{ github.event.sender.login }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ACTION: ${{ github.event.action }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          permission=$(gh api "$repo/collaborators/$SENDER/permission" --jq .permission)
+          case "$permission" in
+            admin|write|maintain) ;;
+            *) echo "::error::Queue changes require write access"; exit 1 ;;
+          esac
+
+          pr=$(gh api "$repo/pulls/$PR")
+          jq -e '.state == "open" and .base.ref == "master"' <<<"$pr" || exit 0
+          labeled=$(jq 'any(.labels[]; .name == "to merge")' <<<"$pr")
+          if [[ "$ACTION" == labeled ]]; then
+            [[ "$labeled" == true ]] || exit 0
+            jq -e --arg sha "$HEAD_SHA" '.draft == false and .head.sha == $sha' <<<"$pr"
+            gh api "$repo/commits/$HEAD_SHA/check-runs?check_name=CodeRabbit&filter=latest" |
+              jq -e 'any(.check_runs[]; .app.slug == "coderabbitai" and .conclusion == "success")'
+          else
+            [[ "$labeled" == false ]] || exit 0
+          fi
+          echo "id=$(jq -r .node_id <<<"$pr")" >> "$GITHUB_OUTPUT"
+
+      - name: Update GitHub merge queue
+        if: steps.gate.outputs.id != ''
+        env:
+          GH_TOKEN: ${{ secrets.MERGE_QUEUE_TOKEN }}
+          PR_ID: ${{ steps.gate.outputs.id }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ACTION: ${{ github.event.action }}
+        run: |
+          set -euo pipefail
+          : "${GH_TOKEN:?Set MERGE_QUEUE_TOKEN in the merge-queue environment}"
+          queued=$(gh api graphql -f id="$PR_ID" -f query='
+            query($id: ID!) { node(id: $id) { ... on PullRequest { isInMergeQueue } } }' \
+            --jq '.data.node.isInMergeQueue')
+          if [[ "$ACTION" == labeled && "$queued" == false ]]; then
+            gh api graphql -f id="$PR_ID" -f sha="$HEAD_SHA" -f query='
+              mutation($id: ID!, $sha: GitObjectID!) {
+                enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $sha}) {
+                  clientMutationId
+                }
+              }'
+          elif [[ "$ACTION" == unlabeled && "$queued" == true ]]; then
+            gh api graphql -f id="$PR_ID" -f query='
+              mutation($id: ID!) {
+                dequeuePullRequest(input: {id: $id}) { clientMutationId }
+              }'
+          fi
