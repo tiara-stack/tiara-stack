@@ -1,3 +1,6 @@
+import { Unstorage } from "dfx-discord-utils/discord/cache";
+import { prefixedUnstorageLayer } from "../discord/cache";
+import { queuedReceipt } from "../utils/requestReceipt";
 import {
   ApplicationIntegrationType,
   InteractionContextType,
@@ -24,9 +27,6 @@ const featureFlagUnauthorizedMessage = "Only the TiaraBot owner can change featu
 const featureFlagPendingMessage =
   "The feature-flag update is still processing. I'll update the target server when it finishes.";
 
-const featureFlagQueuedMessage = (enabled: boolean) =>
-  `Feature flag ${enabled ? "enable" : "disable"} request queued. TiaraBot will announce the change in the target server when a sendable channel is available.`;
-
 export const enqueueFeatureFlag = Effect.fn("featureFlag.enqueueWorkflow")(function* (
   response: Pick<CommandInteractionResponseContext, "editReply">,
   workflowClient: Pick<SheetWorkflowHttpClientShape, "enqueueWorkspacesFeatureFlagsSetAndDeliver">,
@@ -36,10 +36,18 @@ export const enqueueFeatureFlag = Effect.fn("featureFlag.enqueueWorkflow")(funct
     workflowClient.enqueueWorkspacesFeatureFlagsSetAndDeliver(input),
   )().pipe(
     Effect.matchEffect({
-      onSuccess: () =>
-        response
-          .editReply({ payload: { content: featureFlagQueuedMessage(input.enabled) } })
-          .pipe(Effect.asVoid),
+      onSuccess: (reference) =>
+        queuedReceipt(
+          {
+            workspaceId: input.workspaceId,
+            operation: `Feature flag ${input.enabled ? "enable" : "disable"} request`,
+            reference,
+          },
+          "Announcement destination: a sendable channel in the target server, if available.",
+        ).pipe(
+          Effect.flatMap((payload) => response.editReply({ payload })),
+          Effect.asVoid,
+        ),
       onFailure: (error) => {
         const message = Match.value(error).pipe(
           Match.when(
@@ -108,6 +116,7 @@ const makeToggleSubCommand = (enabled: boolean) =>
   });
 
 export const makeFeatureFlagCommand = Effect.gen(function* () {
+  const storage = yield* Unstorage;
   const enableSubCommand = yield* makeToggleSubCommand(true);
   const disableSubCommand = yield* makeToggleSubCommand(false);
 
@@ -128,13 +137,15 @@ export const makeFeatureFlagCommand = Effect.gen(function* () {
           InteractionContextType.PrivateChannel,
         ),
     (command) =>
-      command.subCommands({
-        enable: enableSubCommand.handler,
-        disable: disableSubCommand.handler,
-      }),
+      command
+        .subCommands({
+          enable: enableSubCommand.handler,
+          disable: disableSubCommand.handler,
+        })
+        .pipe(Effect.provideService(Unstorage, storage)),
   );
 });
 
 export const featureFlagCommandLayer = registerGlobalCommandLayer(makeFeatureFlagCommand).pipe(
-  Layer.provide(SheetWorkflowHttpClient.layer),
+  Layer.provide([SheetWorkflowHttpClient.layer, prefixedUnstorageLayer]),
 );

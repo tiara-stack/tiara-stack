@@ -1,3 +1,6 @@
+import { Unstorage } from "dfx-discord-utils/discord/cache";
+import { prefixedUnstorageLayer } from "../discord/cache";
+import { queuedReceipt, type RequestRecord } from "../utils/requestReceipt";
 import {
   ApplicationIntegrationType,
   InteractionContextType,
@@ -421,9 +424,10 @@ const respondToConfigurationImport = (options: {
     );
     return yield* enqueueAndReport(
       options.response,
+      options.workspaceId,
       "Sheet Configuration import",
       options.workflowClient.enqueueSheetConfigurationSaveDraft(input),
-      `Saved ${summary} as the draft. The active source remains unchanged until activation.`,
+      `Saving ${summary} as the draft. The active source remains unchanged until activation.`,
     );
   });
 
@@ -620,20 +624,16 @@ const loadCommandState = (
     return { workspaceId, state };
   });
 
-const enqueueAndReport = <A extends { readonly invocationId: string }, E>(
+const enqueueAndReport = <E>(
   response: Pick<CommandInteractionResponseContext, "editReply">,
+  workspaceId: typeof WorkspaceId.Type,
   operation: string,
-  enqueue: Effect.Effect<A, E, never>,
+  enqueue: Effect.Effect<typeof RequestRecord.Type.reference, E>,
   details?: string,
 ) =>
   SheetWorkflowHttpRequestContext.asInteractionUser(() => enqueue)().pipe(
-    Effect.flatMap((reference) =>
-      response.editReply({
-        payload: {
-          content: `${operation} queued.${details === undefined ? "" : ` ${details}`} Workflow reference: ${reference.invocationId}`,
-        },
-      }),
-    ),
+    Effect.flatMap((reference) => queuedReceipt({ workspaceId, operation, reference }, details)),
+    Effect.flatMap((payload) => response.editReply({ payload })),
   );
 
 const resolveWorkspace = (serverId: Option.Option<string>) =>
@@ -918,6 +918,7 @@ const makeSetSubCommand = Effect.gen(function* () {
           const source = state.source;
           const editReply = yield* enqueueAndReport(
             response,
+            workspaceId,
             "Sheet Configuration draft update",
             workflowClient.enqueueSheetConfigurationSaveDraft({
               workspaceId,
@@ -1078,6 +1079,7 @@ const makeScalarEditSubCommand = Effect.gen(function* () {
           );
           return yield* enqueueAndReport(
             response,
+            workspaceId,
             "Sheet Configuration scalar edit",
             workflowClient.enqueueSheetConfigurationEditDraft(input),
           );
@@ -1143,6 +1145,7 @@ const makeRangeEditSubCommand = Effect.gen(function* () {
           );
           return yield* enqueueAndReport(
             response,
+            workspaceId,
             "Sheet Configuration range edit",
             workflowClient.enqueueSheetConfigurationEditDraft(input),
           );
@@ -1307,6 +1310,7 @@ const makeEntryEditSubCommand = Effect.gen(function* () {
           );
           return yield* enqueueAndReport(
             response,
+            workspaceId,
             `Sheet Configuration ${action} entry`,
             workflowClient.enqueueSheetConfigurationEditDraft(input),
             rawEntryId === undefined && action === "add"
@@ -1351,6 +1355,7 @@ const makeSaveSubCommand = Effect.gen(function* () {
           const revisionId = yield* Random.nextUUIDv4;
           return yield* enqueueAndReport(
             response,
+            workspaceId,
             "Sheet Configuration revision save",
             workflowClient.enqueueSheetConfigurationSaveRevision({
               workspaceId,
@@ -1392,6 +1397,7 @@ const makeActivateSubCommand = Effect.gen(function* () {
           );
           return yield* enqueueAndReport(
             response,
+            workspaceId,
             "Sheet Configuration activation",
             workflowClient.enqueueSheetConfigurationActivate({
               workspaceId,
@@ -1438,6 +1444,7 @@ const makeRollbackSubCommand = Effect.gen(function* () {
           const revisionId = revisionText.toLowerCase() === "legacy" ? null : revisionText;
           return yield* enqueueAndReport(
             response,
+            workspaceId,
             "Sheet Configuration rollback",
             workflowClient.enqueueSheetConfigurationRollback({
               workspaceId,
@@ -1479,6 +1486,7 @@ const makeDiscardSubCommand = Effect.gen(function* () {
           }
           return yield* enqueueAndReport(
             response,
+            workspaceId,
             "Sheet Configuration draft discard",
             workflowClient.enqueueSheetConfigurationDiscardDraft({
               workspaceId,
@@ -1492,6 +1500,7 @@ const makeDiscardSubCommand = Effect.gen(function* () {
 });
 
 const makeSheetCommand = Effect.gen(function* () {
+  const storage = yield* Unstorage;
   const listSubCommand = yield* makeListSubCommand;
   const exportSubCommand = yield* makeExportSubCommand;
   const importSubCommand = yield* makeImportSubCommand;
@@ -1530,22 +1539,26 @@ const makeSheetCommand = Effect.gen(function* () {
         .addSubcommand(() => rollbackSubCommand.data)
         .addSubcommand(() => discardSubCommand.data),
     (command) =>
-      command.subCommands({
-        list: listSubCommand.handler,
-        export: exportSubCommand.handler,
-        import: importSubCommand.handler,
-        set: setSubCommand.handler,
-        edit_scalar: scalarEditSubCommand.handler,
-        edit_range: rangeEditSubCommand.handler,
-        edit_entry: entryEditSubCommand.handler,
-        save: saveSubCommand.handler,
-        activate: activateSubCommand.handler,
-        rollback: rollbackSubCommand.handler,
-        discard: discardSubCommand.handler,
-      }),
+      command
+        .subCommands({
+          list: listSubCommand.handler,
+          export: exportSubCommand.handler,
+          import: importSubCommand.handler,
+          set: setSubCommand.handler,
+          edit_scalar: scalarEditSubCommand.handler,
+          edit_range: rangeEditSubCommand.handler,
+          edit_entry: entryEditSubCommand.handler,
+          save: saveSubCommand.handler,
+          activate: activateSubCommand.handler,
+          rollback: rollbackSubCommand.handler,
+          discard: discardSubCommand.handler,
+        })
+        .pipe(Effect.provideService(Unstorage, storage)),
   );
 });
 
 export const sheetCommandLayer = registerGlobalCommandLayer(makeSheetCommand).pipe(
-  Layer.provide(Layer.mergeAll(SheetWorkflowHttpClient.layer, SheetZeroClient.layer)),
+  Layer.provide(
+    Layer.mergeAll(SheetWorkflowHttpClient.layer, SheetZeroClient.layer, prefixedUnstorageLayer),
+  ),
 );

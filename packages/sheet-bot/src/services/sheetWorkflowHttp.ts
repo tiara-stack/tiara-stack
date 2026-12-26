@@ -29,6 +29,7 @@ import {
   type WorkflowInvocationId,
   type SheetWorkflowHttpClients,
 } from "sheet-workflow-http-client";
+import { makeRequestObserver } from "../utils/requestObservation";
 import { config } from "@/config";
 import { makeCachedBearerTokenHttpClient } from "./oauthHttpClient";
 import { SheetAuthClient } from "./sheetAuthClient";
@@ -554,6 +555,7 @@ const makeProtectedEnqueue = <Enqueue extends RawWorkflowEnqueue>(
 };
 
 export interface SheetWorkflowHttpClientShape {
+  readonly observeRequest: ReturnType<typeof makeRequestObserver>;
   readonly enqueueSchedulesLoadRooms: SheetWorkflowHttpClients["schedules"]["loadRooms"]["enqueue"];
   readonly authorizationLoadWorkspaceCapabilities: AuthorizationLoadWorkspaceCapabilitiesWorkflow;
   readonly enqueueServicesDeliverStatus: ProtectedWorkflowEnqueue<ServicesDeliverStatusEnqueue>;
@@ -601,6 +603,7 @@ export const makeSheetWorkflowHttpClientShape = (
   clients: SheetWorkflowHttpClients,
   serviceClients: SheetWorkflowHttpClients,
 ): SheetWorkflowHttpClientShape => ({
+  observeRequest: makeRequestObserver(clients),
   enqueueSchedulesLoadRooms: clients.schedules.loadRooms.enqueue,
   authorizationLoadWorkspaceCapabilities: clients.authorization.loadWorkspaceCapabilities,
   enqueueServicesDeliverStatus: makeProtectedEnqueue(clients.services.deliverStatus.enqueue),

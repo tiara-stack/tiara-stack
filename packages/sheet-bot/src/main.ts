@@ -11,6 +11,7 @@ import { kickCommandLayer } from "./commands/kick";
 import { preferenceCommandLayer } from "./commands/preference";
 import { roomOrderCommandLayer } from "./commands/roomOrder";
 import { scheduleCommandLayer } from "./commands/schedule";
+import { requestsCommandLayer } from "./commands/requests";
 import { sheetCommandLayer } from "./commands/sheet";
 import { screenshotCommandLayer } from "./commands/screenshot";
 import { serverCommandLayer } from "./commands/server";
@@ -42,6 +43,7 @@ const botLayer = Layer.mergeAll(
   screenshotCommandLayer,
   scheduleCommandLayer,
   sheetCommandLayer,
+  requestsCommandLayer,
   serverCommandLayer,
   slotCommandLayer,
   statusCommandLayer,

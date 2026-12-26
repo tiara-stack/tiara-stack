@@ -1,3 +1,4 @@
+import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { describe, expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
 import type { APIInteraction } from "dfx/types";
@@ -56,7 +57,13 @@ describe("feature flag command protected enqueue path", () => {
         workspaceId,
         flagName: "team-submission-confirmations",
         enabled: true,
-      }).pipe(Effect.provideService(Ix.Interaction, interaction("discord-user-1")));
+      }).pipe(
+        Effect.provide(Unstorage.memoryLayer),
+        Effect.provideService(Ix.Interaction, {
+          ...interaction("discord-user-1"),
+          id: "123456789012345678",
+        }),
+      );
 
       expect(calls).toEqual([
         {
@@ -69,7 +76,7 @@ describe("feature flag command protected enqueue path", () => {
         },
       ]);
       expect(messages).toEqual([
-        "Feature flag enable request queued. TiaraBot will announce the change in the target server when a sendable channel is available.",
+        expect.stringContaining("Request #123456789012345678 · Server workspace-1"),
       ]);
     }),
   );
@@ -95,7 +102,10 @@ describe("feature flag command protected enqueue path", () => {
         workspaceId,
         flagName: "team-submission-confirmations",
         enabled: false,
-      }).pipe(Effect.provideService(Ix.Interaction, interaction("discord-user-1")));
+      }).pipe(
+        Effect.provide(Unstorage.memoryLayer),
+        Effect.provideService(Ix.Interaction, interaction("discord-user-1")),
+      );
 
       expect(messages).toEqual([
         "The feature-flag update is still processing. I'll update the target server when it finishes.",

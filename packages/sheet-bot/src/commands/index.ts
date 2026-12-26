@@ -5,6 +5,7 @@ export * from "./featureFlags";
 export * from "./fillers";
 export * from "./kick";
 export * from "./preference";
+export * from "./requests";
 export * from "./room";
 export * from "./roomOrder";
 export * from "./screenshot";
