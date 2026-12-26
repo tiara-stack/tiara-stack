@@ -2,7 +2,9 @@ import { Ix } from "dfx";
 import { Interaction } from "dfx-discord-utils";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { ButtonStyle, ComponentType } from "discord-api-types/v10";
-import { Effect, Schema } from "effect";
+import { Effect, Predicate, Schema } from "effect";
+import { makeWorkflowInvocationId, type WorkflowInvocationId } from "sheet-workflow-http-client";
+import { SheetWorkflowHttpRequestContext } from "../services/sheetWorkflowHttp";
 import { WorkspaceId } from "sheet-workflow-contracts";
 
 export const requestPrefix = "request:";
@@ -40,7 +42,11 @@ export const statusButton = (number: string) => [
   },
 ];
 
-export const queuedReceipt = (record: typeof RequestRecord.Type, details?: string) =>
+export const queuedReceipt = (
+  record: typeof RequestRecord.Type,
+  details?: string,
+  confirmed = true,
+) =>
   Effect.gen(function* () {
     const storage = yield* Unstorage;
     const owner = yield* Interaction.user();
@@ -49,7 +55,9 @@ export const queuedReceipt = (record: typeof RequestRecord.Type, details?: strin
       storage.setItem(requestKey(owner.id, number), record, { ttl: 30 * 24 * 60 * 60 }),
     ).pipe(Effect.isSuccess);
     const content = [
-      `${record.operation} queued.`,
+      confirmed
+        ? `${record.operation} queued.`
+        : `I couldn't confirm whether ${record.operation} was queued. Check status before repeating this request.`,
       details,
       `Request #${number} · Server ${record.workspaceId}`,
       saved
@@ -59,4 +67,39 @@ export const queuedReceipt = (record: typeof RequestRecord.Type, details?: strin
       .filter(Boolean)
       .join("\n");
     return saved ? { content, components: statusButton(number) } : { content };
+  });
+
+type Reference = typeof RequestRecord.Type.reference;
+
+// Allocate the ID before dispatch so a lost acknowledgement can still be observed.
+export const enqueueWithReceipt = <const Identity extends Reference["contractIdentity"], E>(
+  workspaceId: typeof WorkspaceId.Type,
+  operation: string,
+  contractIdentity: Identity,
+  enqueue: (options: {
+    invocationId: WorkflowInvocationId;
+  }) => Effect.Effect<Reference & { contractIdentity: NoInfer<Identity> }, E>,
+  details?: string,
+) =>
+  Effect.gen(function* () {
+    const invocationId = yield* makeWorkflowInvocationId();
+    return yield* SheetWorkflowHttpRequestContext.asInteractionUser(() =>
+      enqueue({ invocationId }),
+    )().pipe(
+      Effect.matchEffect({
+        onSuccess: (reference) => queuedReceipt({ workspaceId, operation, reference }, details),
+        onFailure: (error) =>
+          Predicate.isTagged("WorkflowTransportUnavailable")(error)
+            ? queuedReceipt(
+                {
+                  workspaceId,
+                  operation,
+                  reference: { invocationId, contractIdentity, wireVersion: "1" },
+                },
+                details,
+                false,
+              )
+            : Effect.fail(error),
+      }),
+    );
   });

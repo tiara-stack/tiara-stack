@@ -1,6 +1,6 @@
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { prefixedUnstorageLayer } from "../discord/cache";
-import { queuedReceipt, type RequestRecord } from "../utils/requestReceipt";
+import { enqueueWithReceipt, type RequestRecord } from "../utils/requestReceipt";
 import {
   ApplicationIntegrationType,
   InteractionContextType,
@@ -426,7 +426,8 @@ const respondToConfigurationImport = (options: {
       options.response,
       options.workspaceId,
       "Sheet Configuration import",
-      options.workflowClient.enqueueSheetConfigurationSaveDraft(input),
+      "sheetConfiguration.saveDraft",
+      (dispatch) => options.workflowClient.enqueueSheetConfigurationSaveDraft(input, dispatch),
       `Saving ${summary} as the draft. The active source remains unchanged until activation.`,
     );
   });
@@ -624,15 +625,14 @@ const loadCommandState = (
     return { workspaceId, state };
   });
 
-const enqueueAndReport = <E>(
+const enqueueAndReport = <
+  const Identity extends typeof RequestRecord.Type.reference.contractIdentity,
+  E,
+>(
   response: Pick<CommandInteractionResponseContext, "editReply">,
-  workspaceId: typeof WorkspaceId.Type,
-  operation: string,
-  enqueue: Effect.Effect<typeof RequestRecord.Type.reference, E>,
-  details?: string,
+  ...args: Parameters<typeof enqueueWithReceipt<Identity, E>>
 ) =>
-  SheetWorkflowHttpRequestContext.asInteractionUser(() => enqueue)().pipe(
-    Effect.flatMap((reference) => queuedReceipt({ workspaceId, operation, reference }, details)),
+  enqueueWithReceipt<Identity, E>(...args).pipe(
     Effect.flatMap((payload) => response.editReply({ payload })),
   );
 
@@ -920,16 +920,21 @@ const makeSetSubCommand = Effect.gen(function* () {
             response,
             workspaceId,
             "Sheet Configuration draft update",
-            workflowClient.enqueueSheetConfigurationSaveDraft({
-              workspaceId,
-              expectedDraftVersion: state.draftVersion,
-              source,
-              legacyBinding: null,
-              baseRevisionId: state.baseRevisionId ?? state.activeRevisionId,
-              baselineDigest: state.baselineDigest,
-              configuration,
-              diagnostics: [],
-            }),
+            "sheetConfiguration.saveDraft",
+            (options) =>
+              workflowClient.enqueueSheetConfigurationSaveDraft(
+                {
+                  workspaceId,
+                  expectedDraftVersion: state.draftVersion,
+                  source,
+                  legacyBinding: null,
+                  baseRevisionId: state.baseRevisionId ?? state.activeRevisionId,
+                  baselineDigest: state.baselineDigest,
+                  configuration,
+                  diagnostics: [],
+                },
+                options,
+              ),
           );
           return editReply;
         }),
@@ -1081,7 +1086,8 @@ const makeScalarEditSubCommand = Effect.gen(function* () {
             response,
             workspaceId,
             "Sheet Configuration scalar edit",
-            workflowClient.enqueueSheetConfigurationEditDraft(input),
+            "sheetConfiguration.editDraft",
+            (options) => workflowClient.enqueueSheetConfigurationEditDraft(input, options),
           );
         }),
       );
@@ -1147,7 +1153,8 @@ const makeRangeEditSubCommand = Effect.gen(function* () {
             response,
             workspaceId,
             "Sheet Configuration range edit",
-            workflowClient.enqueueSheetConfigurationEditDraft(input),
+            "sheetConfiguration.editDraft",
+            (options) => workflowClient.enqueueSheetConfigurationEditDraft(input, options),
           );
         }),
       );
@@ -1312,7 +1319,8 @@ const makeEntryEditSubCommand = Effect.gen(function* () {
             response,
             workspaceId,
             `Sheet Configuration ${action} entry`,
-            workflowClient.enqueueSheetConfigurationEditDraft(input),
+            "sheetConfiguration.editDraft",
+            (options) => workflowClient.enqueueSheetConfigurationEditDraft(input, options),
             rawEntryId === undefined && action === "add"
               ? `Generated entry_id: ${entryId}.`
               : undefined,
@@ -1352,17 +1360,23 @@ const makeSaveSubCommand = Effect.gen(function* () {
               new SheetCommandError({ message: "Resolve configuration errors before saving." }),
             );
           }
+          const configuration = state.configuration;
           const revisionId = yield* Random.nextUUIDv4;
           return yield* enqueueAndReport(
             response,
             workspaceId,
             "Sheet Configuration revision save",
-            workflowClient.enqueueSheetConfigurationSaveRevision({
-              workspaceId,
-              expectedDraftVersion: state.draftVersion,
-              revisionId,
-              configuration: state.configuration,
-            }),
+            "sheetConfiguration.saveRevision",
+            (options) =>
+              workflowClient.enqueueSheetConfigurationSaveRevision(
+                {
+                  workspaceId,
+                  expectedDraftVersion: state.draftVersion,
+                  revisionId,
+                  configuration,
+                },
+                options,
+              ),
           );
         }),
       );
@@ -1399,12 +1413,17 @@ const makeActivateSubCommand = Effect.gen(function* () {
             response,
             workspaceId,
             "Sheet Configuration activation",
-            workflowClient.enqueueSheetConfigurationActivate({
-              workspaceId,
-              expectedDraftVersion: state.draftVersion,
-              revisionId,
-              expectedBaselineDigest: state.baselineDigest,
-            }),
+            "sheetConfiguration.activate",
+            (options) =>
+              workflowClient.enqueueSheetConfigurationActivate(
+                {
+                  workspaceId,
+                  expectedDraftVersion: state.draftVersion,
+                  revisionId,
+                  expectedBaselineDigest: state.baselineDigest,
+                },
+                options,
+              ),
           );
         }),
       );
@@ -1446,11 +1465,16 @@ const makeRollbackSubCommand = Effect.gen(function* () {
             response,
             workspaceId,
             "Sheet Configuration rollback",
-            workflowClient.enqueueSheetConfigurationRollback({
-              workspaceId,
-              expectedDraftVersion: state.draftVersion,
-              revisionId,
-            }),
+            "sheetConfiguration.rollback",
+            (options) =>
+              workflowClient.enqueueSheetConfigurationRollback(
+                {
+                  workspaceId,
+                  expectedDraftVersion: state.draftVersion,
+                  revisionId,
+                },
+                options,
+              ),
           );
         }),
       );
@@ -1488,10 +1512,15 @@ const makeDiscardSubCommand = Effect.gen(function* () {
             response,
             workspaceId,
             "Sheet Configuration draft discard",
-            workflowClient.enqueueSheetConfigurationDiscardDraft({
-              workspaceId,
-              expectedDraftVersion: state.draftVersion,
-            }),
+            "sheetConfiguration.discardDraft",
+            (options) =>
+              workflowClient.enqueueSheetConfigurationDiscardDraft(
+                {
+                  workspaceId,
+                  expectedDraftVersion: state.draftVersion,
+                },
+                options,
+              ),
           );
         }),
       );
