@@ -8,11 +8,20 @@ import { SheetWorkflowHttpRequestContext } from "../services/sheetWorkflowHttp";
 import { WorkspaceId } from "sheet-workflow-contracts";
 
 export const requestPrefix = "request:";
+export const CheckinTarget = Schema.Struct({
+  server: Schema.String,
+  room: Schema.String,
+  destination: Schema.String,
+  hour: Schema.optional(Schema.Number),
+  template: Schema.optional(Schema.String),
+});
 export const RequestRecord = Schema.Struct({
   workspaceId: WorkspaceId,
   operation: Schema.String,
+  checkin: Schema.optional(CheckinTarget),
   reference: Schema.Struct({
     contractIdentity: Schema.Literals([
+      "checkins.open",
       "sheetConfiguration.saveDraft",
       "sheetConfiguration.editDraft",
       "sheetConfiguration.saveRevision",
@@ -32,15 +41,15 @@ export const requestKey = (owner: string, number: string) => `requests:${owner}:
 export const requestIndexKey = (owner: string) => `request-history:{${owner}}`;
 const receiptTtl = 30 * 24 * 60 * 60;
 
-export const statusButton = (number: string) => [
+export const statusButton = (number: string, retry = false) => [
   {
     type: ComponentType.ActionRow as const,
     components: [
       {
         type: ComponentType.Button as const,
         style: ButtonStyle.Secondary as const,
-        custom_id: requestPrefix + number,
-        label: "Check status",
+        custom_id: (retry ? "checkin-send:retry:" : requestPrefix) + number,
+        label: retry ? "Retry" : "Check status",
       },
     ],
   },
@@ -49,7 +58,7 @@ export const statusButton = (number: string) => [
 export const queuedReceipt = (
   record: typeof RequestRecord.Type,
   details?: string,
-  confirmed = true,
+  confirmed: boolean | "starting" = true,
 ) =>
   Effect.gen(function* () {
     const storage = yield* Unstorage;
@@ -64,9 +73,13 @@ export const queuedReceipt = (
       (yield* Effect.tryPromise(() =>
         storage.addOrderedMember(requestIndexKey(owner.id), number.padStart(20, "0"), receiptTtl),
       ).pipe(Effect.isSuccess));
+    const heading =
+      confirmed === "starting"
+        ? "Starting check-in. Check status before sending again."
+        : `${record.operation} queued.`;
     const content = [
       confirmed
-        ? `${record.operation} queued.`
+        ? heading
         : `I couldn't confirm whether ${record.operation} was queued. Check status before repeating this request.`,
       details,
       `Request #${number} · Server ${record.workspaceId}`,

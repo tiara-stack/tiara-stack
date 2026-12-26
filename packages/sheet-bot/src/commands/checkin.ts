@@ -4,9 +4,17 @@ import { runningRoomOption, checkinServices, roomAutocompleteDefinition } from "
 import { makeRoomPicker } from "./scheduleRooms";
 import { makeSendHandler } from "./checkinSend";
 import { terminalRunFromSubscription } from "../utils/workflowObservation";
-import { Effect, Layer, Option } from "effect";
+import { Effect, Layer, Option, Schema } from "effect";
 import { Ix } from "dfx/index";
-import { MembersCache } from "dfx-discord-utils/discord/cache";
+import { makeWorkflowInvocationId } from "sheet-workflow-http-client";
+import { safeCheckinRetry } from "../utils/requestObservation";
+import {
+  type CheckinTarget,
+  RequestRecord,
+  requestKey,
+  queuedReceipt,
+} from "../utils/requestReceipt";
+import { MembersCache, Unstorage } from "dfx-discord-utils/discord/cache";
 import { InteractionsRegistry } from "dfx/gateway";
 import { ApplicationIntegrationType, InteractionContextType } from "discord-api-types/v10";
 import { loadInteractionWorkspaceCapabilities } from "./sheet";
@@ -50,8 +58,7 @@ const checkinTestAutoEnqueueRejectedMessage =
   "I couldn't start the auto check-in test. Please try again.";
 const checkinTestAutoEnqueueUnauthorizedMessage =
   "You aren't allowed to test auto check-in for that workspace.";
-const checkinEnqueuePendingMessage =
-  "The check-in is still processing. I'll update this message when it finishes.";
+const checkinEnqueuePendingMessage = "Delivery unconfirmed. Check status on the original request.";
 const checkinTestAutoEnqueuePendingMessage =
   "The auto check-in test is still processing. I'll update this message when it finishes.";
 
@@ -62,14 +69,56 @@ export const enqueueCheckin = Effect.fn("checkin.enqueueWorkflow")(function* (
   workflowClient: Pick<SheetWorkflowHttpClientShape, "enqueueCheckinsOpen">,
   capabilityStore: Pick<BotCapabilityStoreShape, "issueResponseReference">,
   input: CheckinWorkflowInput,
+  checkin: typeof CheckinTarget.Type,
+  retryNumber?: string,
 ) {
+  const invocationId = yield* makeWorkflowInvocationId();
+  const storage = yield* Unstorage;
+  const user = yield* Interaction.user();
+  const number = (yield* Ix.Interaction).id;
+  // Publish the lookup before dispatch so a fast workflow summary always wins the edit race.
+  const receipt = yield* queuedReceipt(
+    {
+      workspaceId: input.workspaceId,
+      operation: "Check-in",
+      checkin,
+      reference: { contractIdentity: "checkins.open", wireVersion: "1", invocationId },
+    },
+    undefined,
+    "starting",
+  );
+  if (!("components" in receipt))
+    return yield* response.editReply({
+      payload: { content: "Could not save the request. No check-in sent." },
+    });
+  if (retryNumber) {
+    const claimed = yield* Effect.tryPromise(() =>
+      storage.setItemIfAbsent(
+        requestKey(user.id, retryNumber) + ":retry",
+        { number },
+        {
+          ttl: 30 * 24 * 60 * 60,
+        },
+      ),
+    ).pipe(Effect.orElseSucceed(() => false));
+    if (!claimed)
+      return yield* response.editReply({
+        payload: { content: "Retry unavailable. Check status on the original request." },
+      });
+  }
+  yield* response.editReply({ payload: receipt });
+
   yield* enqueueSheetWorkflow({
     response,
     operation: "check-in",
     workspaceId: input.workspaceId,
     capabilityStore,
     makeInput: (responseReference) => ({ ...input, responseReference }),
-    enqueue: workflowClient.enqueueCheckinsOpen,
+    enqueue: (request) => workflowClient.enqueueCheckinsOpen(request, { invocationId }),
+    report: (content) =>
+      content === checkinEnqueuePendingMessage
+        ? Effect.void
+        : response.editReply({ payload: { content, components: [] } }),
     clientOwnsInvocationId: true,
     rejectedMessage: checkinEnqueueRejectedMessage,
     unauthorizedMessage: checkinEnqueueUnauthorizedMessage,
@@ -126,7 +175,26 @@ const makeManualSubCommand = Effect.gen(function* () {
   const capabilityStore = yield* BotCapabilityStore;
 
   const zero = yield* SheetZeroClient;
+  const storage = yield* Unstorage;
   const handler = yield* makeSendHandler({
+    recover: (number) =>
+      Effect.gen(function* () {
+        const owner = yield* Interaction.user();
+        const key = requestKey(owner.id, number);
+        const record = yield* Effect.tryPromise(() => storage.getItem(key)).pipe(
+          Effect.flatMap(Schema.decodeUnknownEffect(RequestRecord)),
+        );
+        if (
+          record.reference.contractIdentity !== "checkins.open" ||
+          !record.checkin ||
+          (yield* Effect.tryPromise(() => storage.hasItem(key + ":retry")))
+        )
+          return;
+        const result = yield* SheetWorkflowHttpRequestContext.asInteractionUser(() =>
+          workflowClient.observeRequest(record.reference),
+        )();
+        if (Option.isSome(result) && safeCheckinRetry(result.value)) return record.checkin;
+      }),
     ...(yield* checkinServices),
     review: (workspaceId, runningConversationId, hour) =>
       SheetWorkflowHttpRequestContext.asInteractionUser(() =>
@@ -148,9 +216,11 @@ const makeManualSubCommand = Effect.gen(function* () {
           return result.value.checkin;
         }),
       )(),
-    send: (input) =>
+    send: (input, target, retryNumber) =>
       Effect.flatMap(InteractionResponse, (response) =>
-        enqueueCheckin(response, workflowClient, capabilityStore, input),
+        enqueueCheckin(response, workflowClient, capabilityStore, input, target, retryNumber).pipe(
+          Effect.provideService(Unstorage, storage),
+        ),
       ),
   });
   yield* registerReview(handler);

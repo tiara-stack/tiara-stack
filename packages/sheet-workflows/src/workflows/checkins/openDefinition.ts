@@ -354,7 +354,18 @@ export const makeCheckinsOpenWorkflowBody =
         deliveryReceipts.push(yield* actions.finalizeCheckin({ ...execution, committed }));
       }
 
-      const primary = yield* actions.deliverPrimary(execution);
+      // A private summary can expire after the room message was finalized.
+      const primary = yield* actions
+        .deliverPrimary(execution)
+        .pipe(
+          Effect.mapError((error) =>
+            context.principalKind === "user" &&
+            checkinMessageId !== null &&
+            error._tag === "DeliveryRejected"
+              ? { ...error, recoveryRequired: true, committedReference: checkinMessageId }
+              : error,
+          ),
+        );
       const primaryId = primaryMessageId(primary.receipt);
       if (primaryId.length === 0) {
         return yield* Effect.fail({
