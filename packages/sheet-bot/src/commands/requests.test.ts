@@ -1000,5 +1000,18 @@ it.effect(
       expect(yield* check(rejected(false))).toMatchObject({
         components: [{ components: [{ label: "Check status", custom_id: "request:222" }] }],
       });
+      // Older claims have no invocation ID. Malformed claims must never redirect.
+      for (const [claim, expected] of [
+        [{ number: "222" }, "request:222"],
+        [{ number: "222", invocationId: 42 }, "request:" + original.id],
+        [{ number: "222:retry" }, "request:" + original.id],
+      ] as const) {
+        yield* Effect.tryPromise(() =>
+          storage.setItem(requestKey("400", original.id) + ":retry", claim),
+        );
+        expect(yield* check(rejected(false))).toMatchObject({
+          components: [{ components: [{ label: "Check status", custom_id: expected }] }],
+        });
+      }
     }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
