@@ -708,3 +708,59 @@ it.effect("denies failed and timed-out listing scans privately without workflow 
     }
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
+
+for (const scenario of [
+  "read failure",
+  "access failure",
+  "empty",
+  "expired",
+  "malformed",
+  "revoked",
+] as const) {
+  it.effect("responds privately when browsing receipts: " + scenario, () =>
+    Effect.gen(function* () {
+      const storage = yield* Unstorage;
+      const key = "requests:400:1";
+      if (scenario !== "empty" && scenario !== "expired") {
+        yield* Effect.promise(() =>
+          storage.setItem(key, scenario === "malformed" ? {} : activation),
+        );
+      }
+      const index = Unstorage.layer({
+        ...storage,
+        ...(scenario === "expired"
+          ? { scanKeys: () => Promise.resolve({ cursor: "0", keys: [key] }) }
+          : {}),
+        ...(scenario === "read failure"
+          ? { getItem: () => Promise.reject(new Error("index unavailable")) }
+          : {}),
+      });
+      const handlers = yield* requestHandlers({
+        access: () => {
+          if (scenario === "access failure")
+            return Effect.fail(new Error("permissions unavailable"));
+          if (scenario === "revoked")
+            return Effect.succeed({ workspaceId: activation.workspaceId, capabilities: [] });
+          return Effect.die("unexpected access check");
+        },
+        observe: () => Effect.die("listing must not observe workflows"),
+      }).pipe(Effect.provide(index));
+      const replies: unknown[] = [];
+      yield* handlers
+        .show(Option.none())
+        .pipe(
+          Effect.provideService(Ix.Interaction, interaction("300", "400", "requests")),
+          Effect.provide(recordReplies(replies)),
+        );
+      expect(replies).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        {
+          content:
+            scenario === "read failure" || scenario === "access failure"
+              ? "This request is unavailable."
+              : "No recent requests available.",
+        },
+      ]);
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+  );
+}

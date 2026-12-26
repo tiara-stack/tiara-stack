@@ -81,9 +81,10 @@ export const requestHandlers = (deps: {
     const storage = yield* Unstorage;
     const accessibleRecord = (owner: string, number: string, accessFor = deps.access) =>
       Effect.gen(function* () {
-        const record = yield* Effect.tryPromise(() =>
-          storage.getItem(requestKey(owner, number)),
-        ).pipe(Effect.flatMap(Schema.decodeUnknownEffect(RequestRecord)));
+        const raw = yield* Effect.tryPromise(() => storage.getItem(requestKey(owner, number)));
+        const decoded = Schema.decodeUnknownOption(RequestRecord)(raw);
+        if (Option.isNone(decoded)) return Option.none();
+        const record = decoded.value;
         const access = yield* accessFor(record.workspaceId);
         const capability =
           record.reference.contractIdentity === "workspaces.featureFlags.setAndDeliver"
@@ -116,7 +117,7 @@ export const requestHandlers = (deps: {
       for (const number of [...numbers].sort((a, b) => b.length - a.length || b.localeCompare(a))) {
         const entry = yield* accessibleRecord(owner.id, number, (server) =>
           Cache.get(capabilities, server),
-        ).pipe(Effect.catch(() => Effect.succeed(Option.none())));
+        );
         if (Option.isNone(entry)) continue;
         const { operation, workspaceId } = entry.value;
         const suffix = " · Server " + workspaceId;
