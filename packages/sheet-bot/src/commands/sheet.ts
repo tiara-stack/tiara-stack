@@ -730,20 +730,10 @@ const commandNumberOption = (value: Option.Option<unknown>, label: string) =>
 
 const statusId = (id: string) => id.replace(/[^a-zA-Z0-9_-]/gu, "�").slice(0, 160);
 
-const pendingStatus = (
-  state: SheetConfigurationState,
-  live: typeof WebSheetConfiguration.Type | null,
-  editor: string,
+const changedSections = (
+  live: SheetConfigurationState["configuration"],
+  draft: SheetConfigurationState["configuration"],
 ) => {
-  const draft = state.configuration;
-  const legacy = state.source.kind === "legacy";
-  // A legacy import can save its baseline before it yields a usable configuration.
-  if (legacy && draft === null && state.baselineDigest !== null) {
-    return [
-      `Pending · Draft v${state.draftVersion} · Legacy import needs review.`,
-      `[Review or discard the incomplete import in SheetWeb](${editor})`,
-    ];
-  }
   const fields = [
     "spreadsheetId",
     "event",
@@ -753,13 +743,38 @@ const pendingStatus = (
     "runners",
     "schemaVersion",
   ] as const;
-  const changed = fields.filter((key) => !Equal.equals(live?.[key], draft?.[key]));
-  if (draft === null || changed.length === 0) {
+  return fields.filter((key) => !Equal.equals(live?.[key], draft?.[key]));
+};
+
+const statusWithoutDiff = (
+  state: SheetConfigurationState,
+  live: SheetConfigurationState["configuration"],
+  editor: string,
+) => {
+  if (state.source.kind !== "legacy") {
     const action = live === null ? "Connect spreadsheet" : "Replace spreadsheet";
+    return ["No pending changes.", `[${action}](${editor})`];
+  }
+  // A legacy import can save its baseline before it yields a usable configuration.
+  if (state.baselineDigest !== null) {
     return [
-      "No pending changes.",
-      legacy ? `[Import legacy settings in SheetWeb](${editor})` : `[${action}](${editor})`,
+      `Pending · Draft v${state.draftVersion} · Legacy import needs review.`,
+      `[Review or discard the incomplete import in SheetWeb](${editor})`,
     ];
+  }
+  return ["No pending changes.", `[Import legacy settings in SheetWeb](${editor})`];
+};
+
+const pendingStatus = (
+  state: SheetConfigurationState,
+  live: typeof WebSheetConfiguration.Type | null,
+  editor: string,
+) => {
+  const draft = state.configuration;
+  const legacy = state.source.kind === "legacy";
+  const changed = changedSections(live, draft);
+  if (draft === null || changed.length === 0) {
+    return statusWithoutDiff(state, live, editor);
   }
   const summary =
     live === null ? formatSheetConfigurationSummary(draft) : `Changed: ${changed.join(", ")}`;
@@ -776,35 +791,50 @@ const pendingStatus = (
   return lines;
 };
 
+type StatusClient = SheetConfigurationZeroClient &
+  Pick<typeof SheetZeroClient.Service, "getSheetConfigurationRevisions">;
+
+const loadLiveStatus = Effect.fn("sheet.loadLiveStatus")(function* (
+  client: StatusClient,
+  workspaceId: string,
+  state: SheetConfigurationState,
+) {
+  const { source } = state;
+  if (source.kind === "legacy") {
+    const bound =
+      source.binding.status === "bound" ? source.binding.spreadsheetId : state.legacySpreadsheetId;
+    const spreadsheet =
+      bound ?? Option.getOrUndefined(yield* client.getWorkspaceConfig(workspaceId))?.sheetId;
+    return { label: "legacy (Settings tab)", spreadsheet, revision: null, live: null };
+  }
+  const revision = source.revisionId;
+  const live = yield* loadActiveConfiguration(client, workspaceId, revision);
+  if (revision !== null && live === null) {
+    return yield* Effect.fail(
+      new SheetCommandError({ message: "The live revision is unavailable. Try again." }),
+    );
+  }
+  return {
+    label: live === null ? "unconfigured" : "active (owned)",
+    spreadsheet: live?.spreadsheetId,
+    revision,
+    live,
+  };
+});
+
 export const runSheetStatus = (
   server: Option.Option<string>,
-  client: SheetConfigurationZeroClient &
-    Pick<typeof SheetZeroClient.Service, "getSheetConfigurationRevisions">,
+  client: StatusClient,
   workflow: SheetConfigurationAuthorizationClient,
 ) =>
   runDeferredCommand(server, (target, response) =>
     Effect.gen(function* () {
       const { workspaceId, state } = yield* loadCommandState(client, workflow, target);
-      const source = state.source;
-      const revision = source.kind === "owned" ? source.revisionId : null;
-      const live = yield* loadActiveConfiguration(client, workspaceId, revision);
-      if (revision !== null && live === null)
-        return yield* Effect.fail(
-          new SheetCommandError({ message: "The live revision is unavailable. Try again." }),
-        );
-      let spreadsheet = live?.spreadsheetId;
-      let label = live === null ? "unconfigured" : "active (owned)";
-      if (source.kind === "legacy") {
-        label = "legacy (Settings tab)";
-        spreadsheet =
-          source.binding.status === "bound"
-            ? source.binding.spreadsheetId
-            : state.legacySpreadsheetId;
-        if (!spreadsheet)
-          spreadsheet =
-            Option.getOrUndefined(yield* client.getWorkspaceConfig(workspaceId))?.sheetId ??
-            undefined;
-      }
+      const { label, spreadsheet, revision, live } = yield* loadLiveStatus(
+        client,
+        workspaceId,
+        state,
+      );
       const baseUrl = yield* config.sheetWebBaseUrl;
       const editor = new URL(`/dashboard/guilds/${workspaceId}/settings/sheet`, baseUrl).href;
       const content = [
