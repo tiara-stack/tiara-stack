@@ -1,3 +1,4 @@
+import { vi } from "vitest";
 import { expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
 import { CommandHelper } from "dfx/Interactions/commandHelper";
@@ -8,6 +9,7 @@ import { Deferred, Effect, Layer, Option, Schema, Stream } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import { AuthorizationLoadWorkspaceCapabilities, WorkspaceId } from "sheet-workflow-contracts";
 import {
+  WorkflowTransportUnavailable,
   makeSheetWorkflowHttpClients,
   workflowInvocationIdFromString,
 } from "sheet-workflow-http-client";
@@ -19,103 +21,131 @@ import {
 } from "../services";
 import { queuedReceipt } from "../utils/requestReceipt";
 import { interaction } from "./commandFixture";
+import { makeSheetCommand } from "./sheet";
 import { requestHandlers, makeRequests } from "./requests";
 
-it.effect("checks the original request privately from a button and by number after expiry", () =>
-  Effect.gen(function* () {
-    const workspaceId = Schema.decodeUnknownSync(WorkspaceId)("100");
-    const reference = {
-      contractIdentity: "sheetConfiguration.activate",
-      wireVersion: "1",
-      invocationId: "123e4567-e89b-42d3-a456-426614174000",
-    } as const;
-    const original = interaction("200", "400", "sheet");
-    const receipt = yield* queuedReceipt({
-      workspaceId,
-      reference,
-      operation: "Sheet Configuration activation",
-    }).pipe(Effect.provideService(Ix.Interaction, original));
-    expect(receipt.content).toContain("Request #123456789012345678 · Server 100");
-    const events: unknown[] = [];
-    let allowed = true;
-    let reads = 0;
-    const handlers = yield* requestHandlers({
-      access: (server) =>
-        Effect.succeed({
-          workspaceId,
-          capabilities: allowed && server === workspaceId ? ["manage"] : [],
-        }),
-      observe: (ref) =>
-        Effect.gen(function* () {
-          expect(ref).toEqual(reference);
-          expect(
-            Option.getOrThrow(yield* Effect.serviceOption(SheetWorkflowHttpRequestContext))
-              .discordUserId,
-          ).toBe("400");
-          reads++;
-          return Option.some(
-            reads === 1
-              ? { _tag: "Pending" as const, phase: "Running" as const }
-              : {
-                  _tag: "Success" as const,
-                  value: { workspaceId, draftVersion: 3, activeRevisionId: "revision-2" },
-                },
-          );
-        }),
-    });
-    const response = Layer.mock(InteractionResponse, {
-      deferReply: (payload) =>
-        Effect.sync(() => {
-          events.push(payload);
-          return true;
-        }),
-      editReply: ({ payload }) =>
-        Effect.sync(() => {
-          events.push(payload);
-        }),
-    });
-    const check = (user: string, number: string, button = false) =>
-      (button
-        ? handlers.button.pipe(
-            Effect.provideService(Ix.MessageComponentData, {
-              component_type: ComponentType.Button,
-              custom_id: "request:" + number,
-            }),
-          )
-        : handlers.byNumber(number)
-      ).pipe(
-        Effect.provide(response),
-        Effect.provideService(Ix.Interaction, {
-          ...interaction("300", user, "requests"),
-          id: "999999999999999999",
-          token: "fresh",
-        }),
-      );
-    yield* check("400", original.id, true);
-    yield* check("400", original.id);
-    yield* check("400", "999");
-    yield* check("401", original.id, true);
-    allowed = false;
-    yield* check("400", original.id);
-    const privateReply = { flags: MessageFlags.Ephemeral };
-    const denial = { content: "This request is unavailable." };
-    expect(events).toEqual([
-      privateReply,
-      expect.objectContaining({
-        content: expect.stringContaining("Running"),
-        components: receipt.components,
+const recordReplies = (events: unknown[], done?: Deferred.Deferred<void>) =>
+  Layer.mock(InteractionResponse, {
+    deferReply: (payload) =>
+      Effect.sync(() => {
+        events.push(payload);
+        return true;
       }),
-      privateReply,
-      expect.objectContaining({ content: expect.stringContaining("revision-2") }),
-      privateReply,
-      denial,
-      privateReply,
-      denial,
-      privateReply,
-      denial,
-    ]);
-    expect(reads).toBe(2);
-  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+    editReply: ({ payload }) =>
+      Effect.gen(function* () {
+        events.push(payload);
+        if (done) yield* Deferred.succeed(done, undefined);
+      }),
+    respondWithError: (error) => (done ? Deferred.die(done, error) : Effect.die(error)),
+    awaitInitialResponse: done
+      ? Deferred.await(done).pipe(Effect.as({ files: [], payload: { type: 5 as const } }))
+      : Effect.never,
+  });
+
+it.effect(
+  "checks a request from a fresh interaction and denies foreign, revoked or mismatched workspaces",
+  () =>
+    Effect.gen(function* () {
+      const workspaceId = Schema.decodeUnknownSync(WorkspaceId)("100");
+      const reference = {
+        contractIdentity: "sheetConfiguration.activate",
+        wireVersion: "1",
+        invocationId: "123e4567-e89b-42d3-a456-426614174000",
+      } as const;
+      const original = interaction("200", "400", "sheet");
+      const receipt = yield* queuedReceipt({
+        workspaceId,
+        reference,
+        operation: "Sheet Configuration activation",
+      }).pipe(Effect.provideService(Ix.Interaction, original));
+      expect(receipt.content).toContain("Request #123456789012345678 · Server 100");
+      const events: unknown[] = [];
+      const other = Schema.decodeUnknownSync(WorkspaceId)("101");
+      let accessWorkspace = workspaceId;
+      let resultWorkspace = workspaceId;
+      let allowed = true;
+      let reads = 0;
+      const handlers = yield* requestHandlers({
+        access: (server) =>
+          Effect.succeed({
+            workspaceId: accessWorkspace,
+            capabilities: allowed && server === workspaceId ? ["manage"] : [],
+          }),
+        observe: (ref) =>
+          Effect.gen(function* () {
+            expect(ref).toEqual(reference);
+            expect(
+              Option.getOrThrow(yield* Effect.serviceOption(SheetWorkflowHttpRequestContext))
+                .discordUserId,
+            ).toBe("400");
+            reads++;
+            return Option.some(
+              reads === 1
+                ? { _tag: "Pending" as const, phase: "Running" as const }
+                : {
+                    _tag: "Success" as const,
+                    value: {
+                      workspaceId: resultWorkspace,
+                      draftVersion: 3,
+                      activeRevisionId: "revision-2",
+                    },
+                  },
+            );
+          }),
+      });
+      const response = recordReplies(events);
+      const check = (user: string, number: string, button = false) =>
+        (button
+          ? handlers.button.pipe(
+              Effect.provideService(Ix.MessageComponentData, {
+                component_type: ComponentType.Button,
+                custom_id: "request:" + number,
+              }),
+            )
+          : handlers.byNumber(number)
+        ).pipe(
+          Effect.provide(response),
+          Effect.provideService(Ix.Interaction, {
+            ...interaction("300", user, "requests"),
+            id: "999999999999999999",
+            token: "fresh",
+          }),
+        );
+      yield* check("400", original.id, true);
+      yield* check("400", original.id);
+      yield* check("400", "999");
+      yield* check("401", original.id, true);
+      accessWorkspace = other;
+      yield* check("400", original.id);
+      expect(reads).toBe(2);
+      accessWorkspace = workspaceId;
+      resultWorkspace = other;
+      yield* check("400", original.id, true);
+      allowed = false;
+      yield* check("400", original.id);
+      const privateReply = { flags: MessageFlags.Ephemeral };
+      const denial = { content: "This request is unavailable." };
+      expect(events).toEqual([
+        privateReply,
+        expect.objectContaining({
+          content: expect.stringContaining("Running"),
+          components: receipt.components,
+        }),
+        privateReply,
+        expect.objectContaining({ content: expect.stringContaining("revision-2") }),
+        privateReply,
+        denial,
+        privateReply,
+        denial,
+        privateReply,
+        denial,
+        privateReply,
+        denial,
+        privateReply,
+        denial,
+      ]);
+      expect(reads).toBe(3);
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
 
 it.effect(
@@ -222,26 +252,12 @@ it.effect(
       };
       const done = yield* Deferred.make<void>();
       const replies: unknown[] = [];
-      yield* command.handler(new CommandHelper(ix)).pipe(
-        Effect.provideService(Ix.Interaction, ix),
-        Effect.provide(
-          Layer.mock(InteractionResponse, {
-            deferReply: (payload) =>
-              Effect.sync(() => {
-                replies.push(payload);
-                return true;
-              }),
-            editReply: ({ payload }) => {
-              replies.push(payload);
-              return Deferred.succeed(done, undefined);
-            },
-            respondWithError: (error) => Deferred.die(done, error),
-            awaitInitialResponse: Deferred.await(done).pipe(
-              Effect.as({ files: [], payload: { type: 5 as const } }),
-            ),
-          }),
-        ),
-      );
+      yield* command
+        .handler(new CommandHelper(ix))
+        .pipe(
+          Effect.provideService(Ix.Interaction, ix),
+          Effect.provide(recordReplies(replies, done)),
+        );
       yield* Deferred.await(done);
       expect(requests).toEqual([
         "GET https://workflows.example.test/workflows/workspaces.featureFlags.setAndDeliver/v/1/runs/123e4567-e89b-42d3-a456-426614174000/events",
@@ -282,22 +298,181 @@ it.effect("keeps an accepted request private when the index cannot save or read 
       observe: () => Effect.die("Unexpected workflow observation"),
     }).pipe(Effect.provide(index));
     const replies: unknown[] = [];
-    yield* handlers.byNumber(original.id).pipe(
-      Effect.provideService(Ix.Interaction, interaction("300", "400", "requests")),
+    yield* handlers
+      .byNumber(original.id)
+      .pipe(
+        Effect.provideService(Ix.Interaction, interaction("300", "400", "requests")),
+        Effect.provide(recordReplies(replies)),
+      );
+    expect(replies).toEqual([
+      { flags: MessageFlags.Ephemeral },
+      { content: "This request is unavailable." },
+    ]);
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("recovers /sheet set after a lost acknowledgement without submitting another draft", () =>
+  Effect.gen(function* () {
+    const workspaceId = Schema.decodeUnknownSync(WorkspaceId)("123456789012345680");
+    const original = interaction("200", "400", "sheet");
+    const ix = {
+      ...original,
+      guild_id: workspaceId,
+      data: {
+        ...original.data,
+        options: [
+          {
+            type: ApplicationCommandOptionType.Subcommand as const,
+            name: "set",
+            options: [
+              {
+                type: ApplicationCommandOptionType.String as const,
+                name: "spreadsheet_id",
+                value: "sheet-123",
+              },
+              {
+                type: ApplicationCommandOptionType.String as const,
+                name: "server_id",
+                value: workspaceId,
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const accessRef = {
+      contractIdentity: AuthorizationLoadWorkspaceCapabilities.identity,
+      wireVersion: AuthorizationLoadWorkspaceCapabilities.wireVersion,
+      invocationId: workflowInvocationIdFromString("223e4567-e89b-42d3-a456-426614174000"),
+    } as const;
+    const now = new Date(0);
+    const submissions: unknown[] = [];
+    const unused = {
+      enqueue: () => Effect.die("unexpected enqueue"),
+      get: () => Stream.never,
+      list: () => Stream.never,
+    };
+    const command = yield* makeSheetCommand.pipe(
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make(() => Effect.die("Unexpected HTTP request")),
+      ),
       Effect.provide(
-        Layer.mock(InteractionResponse, {
-          deferReply: (payload) =>
-            Effect.sync(() => {
-              replies.push(payload);
-              return true;
-            }),
-          editReply: ({ payload }) =>
-            Effect.sync(() => {
-              replies.push(payload);
-            }),
-        }),
+        Layer.merge(
+          Layer.mock(SheetWorkflowHttpClient, {
+            checkinMessagesLoad: unused,
+            checkinMessagesSave: unused,
+            authorizationLoadWorkspaceCapabilities: {
+              ...unused,
+              enqueue: () => Effect.succeed(accessRef),
+            },
+            enqueueSheetConfigurationSaveDraft: (input, options) => {
+              submissions.push({
+                workspaceId: input.workspaceId,
+                invocationId: options?.invocationId,
+              });
+              return Effect.fail(
+                new WorkflowTransportUnavailable({
+                  operation: "Enqueue",
+                  retryable: true,
+                  message: "acknowledgement lost",
+                }),
+              );
+            },
+          }),
+          Layer.mock(SheetZeroClient, {
+            getSheetConfiguration: () => Effect.succeed(Option.none()),
+            getWorkspaceConfig: () => Effect.succeed(Option.none()),
+            observeAuthorizationLoadWorkspaceCapabilities: () =>
+              Stream.succeed(
+                Option.some({
+                  reference: accessRef,
+                  submittedAt: now,
+                  updatedAt: now,
+                  result: {
+                    _tag: "Success" as const,
+                    completedAt: now,
+                    value: { workspaceId, capabilities: ["manage" as const] },
+                  },
+                }),
+              ),
+          }),
+        ),
       ),
     );
+    const done = yield* Deferred.make<void>();
+    const replies: unknown[] = [];
+    yield* command
+      .handler(new CommandHelper(ix))
+      .pipe(
+        Effect.provideService(Ix.Interaction, ix),
+        Effect.provide(recordReplies(replies, done)),
+      );
+    yield* Deferred.await(done);
+    expect(submissions).toEqual([{ workspaceId, invocationId: expect.any(String) }]);
+    const observed: unknown[] = [];
+    const handlers = yield* requestHandlers({
+      access: () => Effect.succeed({ workspaceId, capabilities: ["manage"] }),
+      observe: (reference) =>
+        Effect.sync(() => {
+          expect(reference.contractIdentity).toBe("sheetConfiguration.saveDraft");
+          observed.push({ workspaceId, invocationId: reference.invocationId });
+          return Option.some({ _tag: "Success" as const, value: { workspaceId, draftVersion: 4 } });
+        }),
+    });
+    yield* handlers.byNumber("#" + ix.id).pipe(
+      Effect.provideService(Ix.Interaction, {
+        ...interaction("300", "400", "requests"),
+        id: "999999999999999999",
+        token: "fresh",
+      }),
+      Effect.provide(recordReplies(replies)),
+    );
+    expect(observed).toEqual(submissions);
+    expect(submissions).toHaveLength(1);
+    const ephemeral = { flags: MessageFlags.Ephemeral };
+    expect(replies).toEqual([
+      ephemeral,
+      expect.objectContaining({
+        content: expect.stringContaining(
+          "couldn't confirm whether Sheet Configuration draft update was queued",
+        ),
+      }),
+      ephemeral,
+      { content: expect.stringContaining("Draft version 4.") },
+    ]);
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("sets a 30-day retention period and denies lookup after index eviction", () =>
+  Effect.gen(function* () {
+    const storage = yield* Unstorage;
+    const original = interaction("200", "400", "sheet");
+    const save = vi.spyOn(storage, "setItem");
+    const receipt = yield* queuedReceipt({
+      workspaceId: Schema.decodeUnknownSync(WorkspaceId)("100"),
+      operation: "Sheet Configuration activation",
+      reference: {
+        contractIdentity: "sheetConfiguration.activate",
+        wireVersion: "1",
+        invocationId: "123e4567-e89b-42d3-a456-426614174000",
+      },
+    }).pipe(Effect.provideService(Ix.Interaction, original));
+    expect(save).toHaveBeenCalledWith(expect.any(String), expect.any(Object), { ttl: 2592000 });
+    expect(receipt.components).toBeDefined();
+    // The memory driver has no Redis expiration timer. Simulate the key eviction.
+    yield* Effect.promise(() => storage.clear());
+    const handlers = yield* requestHandlers({
+      access: () => Effect.die("expired record must not trigger an access check"),
+      observe: () => Effect.die("expired record must not trigger observation"),
+    });
+    const replies: unknown[] = [];
+    yield* handlers
+      .byNumber(original.id)
+      .pipe(
+        Effect.provideService(Ix.Interaction, interaction("300", "400", "requests")),
+        Effect.provide(recordReplies(replies)),
+      );
     expect(replies).toEqual([
       { flags: MessageFlags.Ephemeral },
       { content: "This request is unavailable." },

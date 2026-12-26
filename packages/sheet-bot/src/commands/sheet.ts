@@ -636,6 +636,22 @@ const enqueueAndReport = <
     Effect.flatMap((payload) => response.editReply({ payload })),
   );
 
+const enqueueDraftEdit = (
+  response: Pick<CommandInteractionResponseContext, "editReply">,
+  client: Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationEditDraft">,
+  input: typeof SheetConfigurationEditDraftInput.Type,
+  operation: string,
+  details?: string,
+) =>
+  enqueueAndReport(
+    response,
+    input.workspaceId,
+    operation,
+    "sheetConfiguration.editDraft",
+    (options) => client.enqueueSheetConfigurationEditDraft(input, options),
+    details,
+  );
+
 const resolveWorkspace = (serverId: Option.Option<string>) =>
   resolveGuildId(serverId).pipe(Effect.flatMap(decodeWorkflowWorkspaceId));
 
@@ -1082,12 +1098,11 @@ const makeScalarEditSubCommand = Effect.gen(function* () {
             { workspaceId, expectedDraftVersion: state.draftVersion, edit },
             "edit",
           );
-          return yield* enqueueAndReport(
+          return yield* enqueueDraftEdit(
             response,
-            workspaceId,
+            workflowClient,
+            input,
             "Sheet Configuration scalar edit",
-            "sheetConfiguration.editDraft",
-            (options) => workflowClient.enqueueSheetConfigurationEditDraft(input, options),
           );
         }),
       );
@@ -1149,12 +1164,11 @@ const makeRangeEditSubCommand = Effect.gen(function* () {
             },
             "edit",
           );
-          return yield* enqueueAndReport(
+          return yield* enqueueDraftEdit(
             response,
-            workspaceId,
+            workflowClient,
+            input,
             "Sheet Configuration range edit",
-            "sheetConfiguration.editDraft",
-            (options) => workflowClient.enqueueSheetConfigurationEditDraft(input, options),
           );
         }),
       );
@@ -1315,12 +1329,11 @@ const makeEntryEditSubCommand = Effect.gen(function* () {
             { workspaceId, expectedDraftVersion: state.draftVersion, edit },
             "edit",
           );
-          return yield* enqueueAndReport(
+          return yield* enqueueDraftEdit(
             response,
-            workspaceId,
+            workflowClient,
+            input,
             `Sheet Configuration ${action} entry`,
-            "sheetConfiguration.editDraft",
-            (options) => workflowClient.enqueueSheetConfigurationEditDraft(input, options),
             rawEntryId === undefined && action === "add"
               ? `Generated entry_id: ${entryId}.`
               : undefined,
@@ -1528,7 +1541,7 @@ const makeDiscardSubCommand = Effect.gen(function* () {
   );
 });
 
-const makeSheetCommand = Effect.gen(function* () {
+export const makeSheetCommand = Effect.gen(function* () {
   const storage = yield* Unstorage;
   const listSubCommand = yield* makeListSubCommand;
   const exportSubCommand = yield* makeExportSubCommand;

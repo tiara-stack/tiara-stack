@@ -12,7 +12,7 @@ import {
   InteractionContextType,
   MessageFlags,
 } from "discord-api-types/v10";
-import { Effect, Layer, Match, Option, Schema } from "effect";
+import { Effect, Layer, Match, Option, Predicate, Schema } from "effect";
 import type { WorkspaceCapabilities } from "sheet-workflow-contracts";
 import { prefixedUnstorageLayer } from "../discord/cache";
 import {
@@ -30,6 +30,9 @@ import { loadInteractionWorkspaceCapabilities } from "./sheet";
 
 type Reference = typeof RequestRecord.Type.reference;
 
+const decodeRequestNumber = Schema.decodeUnknownEffect(
+  Schema.String.check(Schema.isPattern(/^#?\d{1,20}$/)),
+);
 const denial = { content: "This request is unavailable." };
 const outcomeReply = (number: string, record: typeof RequestRecord.Type, result: Outcome) => {
   const title = `Request #${number} · Server ${record.workspaceId}\n${record.operation}`;
@@ -39,18 +42,17 @@ const outcomeReply = (number: string, record: typeof RequestRecord.Type, result:
         content: `${title} · ${phase}`,
         components: statusButton(number),
       }),
-      Failure: ({ failure }) => {
-        if (failure._tag === "Declared" && failure.error._tag === "AuthorizationRevoked")
-          return denial;
-        if (failure._tag === "Declared" && failure.error._tag === "DeliveryRejected")
-          return {
+      Failure: ({ failure }) =>
+        Match.value(failure).pipe(
+          Match.when({ _tag: "Declared", error: { _tag: "AuthorizationRevoked" } }, () => denial),
+          Match.when({ _tag: "Declared", error: { _tag: "DeliveryRejected" } }, () => ({
             content: `${title} · Delivery failed. Check the server before repeating any changes.`,
-          };
-        return { content: `${title} · Failed.` };
-      },
+          })),
+          Match.orElse(() => ({ content: `${title} · Failed.` })),
+        ),
       Success: ({ value }) => {
         if (value.workspaceId !== record.workspaceId) return denial;
-        if ("flagName" in value) {
+        if (Predicate.hasProperty(value, "flagName")) {
           const destination =
             value.announcementConversationId && value.announcementMessageId
               ? `Announcement sent to <#${value.announcementConversationId}>.`
@@ -80,8 +82,7 @@ export const requestHandlers = (deps: {
         const response = yield* InteractionResponse;
         yield* response.deferReply({ flags: MessageFlags.Ephemeral });
         const payload = yield* Effect.gen(function* () {
-          if (typeof input !== "string" || !/^#?\d{1,20}$/.test(input)) return denial;
-          const number = input.replace(/^#/, "");
+          const number = (yield* decodeRequestNumber(input)).replace(/^#/, "");
           const owner = yield* Interaction.user();
           const record = yield* Effect.tryPromise(() =>
             storage.getItem(requestKey(owner.id, number)),
