@@ -362,11 +362,16 @@ describe("CheckinsOpen Workflow Definition slice", () => {
 
   it.effect("sends a manual check-in with only a private receipt even for a full room", () =>
     Effect.gen(function* () {
+      const sent: string[] = [];
       const extra: string[] = [];
       const receipt = sendReceipt(invocationId, "deliver-checkin", "checkin-1", "checkin-1");
       const result = yield* withConfig(
         makeCheckinsOpenWorkflowBody({
-          deliverCheckin: () => Effect.succeed({ message: receipt.target.message, receipt }),
+          deliverCheckin: () =>
+            Effect.sync(() => {
+              sent.push(receipt.target.message.messageId);
+              return { message: receipt.target.message, receipt };
+            }),
           finalizeCheckin: () => Effect.succeed(editReceipt(invocationId, "checkin-1")),
           deliverPrimary: () =>
             Effect.succeed({ receipt: responseReceipt, additionalReceipts: [] }),
@@ -380,6 +385,7 @@ describe("CheckinsOpen Workflow Definition slice", () => {
             ),
         })(makeExecution({ principalKind: "user" })),
       );
+      expect(sent).toEqual(["checkin-1"]);
       expect(extra).toEqual([]);
       expect(result.tentativeRoomOrderMessageId).toBeNull();
       expect(result.deliveryReceipts).toHaveLength(3);

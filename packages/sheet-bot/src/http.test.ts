@@ -360,9 +360,15 @@ it.effect("anchors a confirmed test in a public follow-up and returns its receip
   ),
 );
 
-const recordPrivateEdits = (edits: unknown[]) =>
+const recordPrivateEdits = (edits: unknown[], sends?: string[]) =>
   Layer.mock(DiscordREST, {
     ...noDiscordRequests,
+    createMessage: (channel) =>
+      Effect.sync(() => {
+        if (!sends) throw new Error("Unexpected room send");
+        sends.push(channel);
+        return { ...webhookReceipt(0), id: "500", channel_id: channel };
+      }),
     updateOriginalWebhookMessage: (application, token, edit) =>
       Effect.sync(() => {
         edits.push([application, token, edit]);
@@ -374,11 +380,6 @@ class ConfirmationTranscript extends Context.Service<
   ConfirmationTranscript,
   { edits: unknown[]; replies: unknown[]; queued: (CheckinsOpenInput | MembersKickInput)[] }
 >()("test/ConfirmationTranscript") {}
-
-const deliveredCheckinChannels = (queued: readonly (CheckinsOpenInput | MembersKickInput)[]) =>
-  queued.flatMap(({ reviewed }) =>
-    reviewed && "checkinConversationId" in reviewed ? [reviewed.checkinConversationId] : [],
-  );
 
 for (const command of ["kick", "checkin"] as const)
   it.effect(
@@ -396,7 +397,8 @@ for (const command of ["kick", "checkin"] as const)
         };
         const { edits, replies, queued } = yield* ConfirmationTranscript;
         const store = yield* makeBotCapabilityStore;
-        const http = yield* makeDeliveryHttpClient(recordPrivateEdits(edits), store);
+        const messages: string[] = [];
+        const http = yield* makeDeliveryHttpClient(recordPrivateEdits(edits, messages), store);
         const response = Layer.mock(InteractionResponse, {
           deferReply: (flags) =>
             Effect.sync(() => {
@@ -579,7 +581,7 @@ for (const command of ["kick", "checkin"] as const)
           return;
         }
         expect(invocationId).toBeDefined();
-        const messages: string[] = [];
+        let delivered: { checkinMessageId: string; checkinConversationId: string } | undefined;
         const handlers = yield* requestHandlers({
           access: () => Effect.succeed({ workspaceId, capabilities: ["monitor"] }),
           observe: (ref) => {
@@ -590,14 +592,11 @@ for (const command of ["kick", "checkin"] as const)
             });
             return Effect.succeed(
               Option.some(
-                messages.length === 0
+                !delivered
                   ? { _tag: "Pending" as const, phase: "Running" }
                   : {
                       _tag: "Success" as const,
-                      value: {
-                        checkinConversationId: reviewed.checkinConversationId,
-                        checkinMessageId: "500",
-                      },
+                      value: delivered,
                     },
               ),
             );
@@ -615,14 +614,28 @@ for (const command of ["kick", "checkin"] as const)
         expect(replies.at(-1)).toMatchObject({
           components: [{ components: [{ label: "Check status" }] }],
         });
-        // Complete the queued room deliveries after the enqueue acknowledgement was lost.
-        messages.push(...deliveredCheckinChannels(queued));
+        expect(messages).toEqual([]);
         expect(command).toBe("checkin");
         const destination = conversationRefFrom(
           client,
           workspaceId,
           reviewed.checkinConversationId,
         );
+        // Replay the same room delivery after losing its acknowledgement.
+        const send = http.delivery.sendMessage({
+          payload: {
+            deliveryKey: Schema.decodeUnknownSync(DeliveryKey)(invocationId + "-deliver-checkin"),
+            conversation: destination,
+            message: { content: "Opening check-in" },
+          },
+        });
+        const receipt = yield* send;
+        expect(yield* send).toEqual(receipt);
+        delivered = {
+          checkinConversationId: receipt.target.message.conversation.conversationId,
+          checkinMessageId: receipt.target.message.messageId,
+        };
+        expect(messages).toEqual(["300"]);
         // Simulate the workflow callback through the bot's actual delivery endpoint.
         yield* http.delivery.respond({
           payload: {
