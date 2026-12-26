@@ -13,7 +13,7 @@ TiaraStack is a pnpm monorepo for Google Sheets integration, Discord automation,
 
 - Use Git for branches and commits and GitHub native stacks for dependent pull requests. Follow [Git and GitHub stacks](docs/agents/git-workflow.md) for branch names, commit format, staging, and submission.
 - The CI definition is [.github/workflows/ci.yml](.github/workflows/ci.yml). Keep the pull request in draft until required checks and hosted CodeRabbit review pass for its current head.
-- When autonomous development is selected, use [.agents/autonomous-development.yaml](.agents/autonomous-development.yaml) for local reviewers and merge readiness. Run `open-code-review-delegate` before CodeRabbit; follow [Open Code Review delegation](docs/agents/open-code-review-delegation.md). Apply `to merge` only after the current head passes those gates as a readiness signal. Verify merge status separately on GitHub.
+- When autonomous development is selected, use [.agents/autonomous-development.yaml](.agents/autonomous-development.yaml) for local reviewers and merge readiness. Run `open-code-review-delegate` before CodeRabbit; follow [Open Code Review delegation](docs/agents/open-code-review-delegation.md). Apply `to merge` only after the current head passes those gates as a readiness signal. On ready PRs targeting `master`, this requests GitHub queue admission. Verify merge status separately on GitHub.
 - Use [.agents/ticket-coordinator.yaml](.agents/ticket-coordinator.yaml) for coordinated ticket runs, [.agents/ticket-routing.yaml](.agents/ticket-routing.yaml) for task-level recommendations, and [.agents/agentic-review.yaml](.agents/agentic-review.yaml) for direct agentic reviews.
 
 ## Effect-first implementation
