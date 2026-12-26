@@ -27,7 +27,13 @@ import {
   registerGlobalCommandLayer,
 } from "../utils/registerGlobalCommandLayer";
 import type { Outcome } from "../utils/requestObservation";
-import { RequestRecord, requestKey, requestPrefix, statusButton } from "../utils/requestReceipt";
+import {
+  RequestRecord,
+  requestIndexKey,
+  requestKey,
+  requestPrefix,
+  statusButton,
+} from "../utils/requestReceipt";
 import { loadInteractionWorkspaceCapabilities } from "./sheet";
 
 type Reference = typeof RequestRecord.Type.reference;
@@ -96,43 +102,42 @@ export const requestHandlers = (deps: {
       });
     const recent = Effect.gen(function* () {
       const owner = yield* Interaction.user();
-      const prefix = requestKey(owner.id, "");
-      const numbers = new Set<string>();
-      let cursor = "0";
-      do {
-        const page = yield* Effect.tryPromise(() => storage.scanKeys(prefix, cursor, 500));
-        for (const key of page.keys) {
-          const number = key.slice(prefix.length);
-          if (key.startsWith(prefix) && /^\d{1,20}$/.test(number)) numbers.add(number);
-        }
-        cursor = page.cursor;
-      } while (cursor !== "0");
-      // Share capability checks only within this listing. Selection always authorizes again.
+      // Each listing owns its cache. Button selection always authorizes again.
       const capabilities = yield* Cache.make({
         lookup: deps.access,
-        capacity: Math.max(1, numbers.size),
+        capacity: Number.POSITIVE_INFINITY,
       });
-      // Discord interaction snowflakes sort chronologically without losing integer precision.
       const components = [];
-      for (const number of [...numbers].sort((a, b) => b.length - a.length || b.localeCompare(a))) {
-        const entry = yield* accessibleRecord(owner.id, number, (server) =>
-          Cache.get(capabilities, server),
+      const pageSize = 32;
+      let before: string | undefined;
+      while (components.length < 5) {
+        const page = yield* Effect.tryPromise(() =>
+          storage.orderedPage(requestIndexKey(owner.id), before, pageSize),
         );
-        if (Option.isNone(entry)) continue;
-        const { operation, workspaceId } = entry.value;
-        const suffix = " · Server " + workspaceId;
-        components.push({
-          type: ComponentType.ActionRow as const,
-          components: [
-            {
-              type: ComponentType.Button as const,
-              style: ButtonStyle.Secondary as const,
-              custom_id: requestPrefix + number,
-              label: ("#" + number + " · " + operation).slice(0, 80 - suffix.length) + suffix,
-            },
-          ],
-        });
-        if (components.length === 5) break;
+        for (const member of page) {
+          if (!/^\d{20}$/.test(member)) continue;
+          const number = member.replace(/^0+(?=\d)/, "");
+          const entry = yield* accessibleRecord(owner.id, number, (server) =>
+            Cache.get(capabilities, server),
+          );
+          if (Option.isNone(entry)) continue;
+          const { operation, workspaceId } = entry.value;
+          const suffix = " · Server " + workspaceId;
+          components.push({
+            type: ComponentType.ActionRow as const,
+            components: [
+              {
+                type: ComponentType.Button as const,
+                style: ButtonStyle.Secondary as const,
+                custom_id: requestPrefix + number,
+                label: ("#" + number + " · " + operation).slice(0, 80 - suffix.length) + suffix,
+              },
+            ],
+          });
+          if (components.length === 5) break;
+        }
+        if (page.length < pageSize) break;
+        before = page[page.length - 1];
       }
       return components.length
         ? { content: "My requests", components }
