@@ -42,22 +42,118 @@ const recordReplies = (events: unknown[], done?: Deferred.Deferred<void>) =>
       : Effect.never,
   });
 
+const activation = {
+  workspaceId: Schema.decodeUnknownSync(WorkspaceId)("100"),
+  operation: "Sheet Configuration activation",
+  reference: {
+    contractIdentity: "sheetConfiguration.activate",
+    wireVersion: "1",
+    invocationId: "123e4567-e89b-42d3-a456-426614174000",
+  },
+} as const;
+
+const accessRef = {
+  contractIdentity: AuthorizationLoadWorkspaceCapabilities.identity,
+  wireVersion: AuthorizationLoadWorkspaceCapabilities.wireVersion,
+  invocationId: workflowInvocationIdFromString("223e4567-e89b-42d3-a456-426614174000"),
+} as const;
+
+const capabilityRun = (
+  workspaceId: typeof WorkspaceId.Type,
+  capability: "manage" | "app_owner",
+) => {
+  const now = new Date(0);
+  return Stream.succeed(
+    Option.some({
+      reference: accessRef,
+      submittedAt: now,
+      updatedAt: now,
+      result: {
+        _tag: "Success" as const,
+        completedAt: now,
+        value: { workspaceId, capabilities: [capability] },
+      },
+    }),
+  );
+};
+
+const lookup = (handlers: Effect.Success<ReturnType<typeof requestHandlers>>, number: string) =>
+  Effect.gen(function* () {
+    const replies: unknown[] = [];
+    yield* handlers
+      .byNumber(number)
+      .pipe(
+        Effect.provideService(Ix.Interaction, interaction("300", "400", "requests")),
+        Effect.provide(recordReplies(replies)),
+      );
+    return replies;
+  });
+
+const expectUnavailable = (
+  handlers: Effect.Success<ReturnType<typeof requestHandlers>>,
+  number: string,
+) =>
+  Effect.gen(function* () {
+    expect(yield* lookup(handlers, number)).toEqual([
+      { flags: MessageFlags.Ephemeral },
+      { content: "This request is unavailable." },
+    ]);
+  });
+
+it.effect("rejects malformed numbers privately before reading the index", () =>
+  Effect.gen(function* () {
+    const read = vi.spyOn(yield* Unstorage, "getItem");
+    const handlers = yield* requestHandlers({
+      access: () => Effect.die("unexpected authorization"),
+      observe: () => Effect.die("unexpected observation"),
+    });
+    for (const number of ["", "#", "##1", "-1", "1.2", "123x", "123456789012345678901"])
+      yield* expectUnavailable(handlers, number);
+    expect(read).not.toHaveBeenCalled();
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect(
+  "keeps revoked and failed workflow outcomes private without exposing failure details",
+  () =>
+    Effect.gen(function* () {
+      const workspaceId = Schema.decodeUnknownSync(WorkspaceId)("100");
+      const original = interaction("200", "400", "sheet");
+      yield* queuedReceipt(activation).pipe(Effect.provideService(Ix.Interaction, original));
+      const title = "Request #123456789012345678 · Server 100\nSheet Configuration activation · ";
+      for (const [failure, content] of [
+        [
+          { _tag: "Declared", error: { _tag: "AuthorizationRevoked" } },
+          "This request is unavailable.",
+        ],
+        [
+          { _tag: "Declared", error: { _tag: "DeliveryRejected" } },
+          title + "Delivery failed. Check the server before repeating any changes.",
+        ],
+        [{ _tag: "Declared", error: { _tag: "InvalidRequest" } }, title + "Failed."],
+        [{ _tag: "System" }, title + "Failed."],
+      ] as const) {
+        const handlers = yield* requestHandlers({
+          access: () => Effect.succeed({ workspaceId, capabilities: ["manage"] }),
+          observe: () => Effect.succeed(Option.some({ _tag: "Failure" as const, failure })),
+        });
+        expect(yield* lookup(handlers, original.id)).toEqual([
+          { flags: MessageFlags.Ephemeral },
+          { content },
+        ]);
+      }
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
 it.effect(
   "checks a request from a fresh interaction and denies foreign, revoked or mismatched workspaces",
   () =>
     Effect.gen(function* () {
-      const workspaceId = Schema.decodeUnknownSync(WorkspaceId)("100");
-      const reference = {
-        contractIdentity: "sheetConfiguration.activate",
-        wireVersion: "1",
-        invocationId: "123e4567-e89b-42d3-a456-426614174000",
-      } as const;
+      const { workspaceId, reference } = activation;
       const original = interaction("200", "400", "sheet");
-      const receipt = yield* queuedReceipt({
-        workspaceId,
-        reference,
-        operation: "Sheet Configuration activation",
-      }).pipe(Effect.provideService(Ix.Interaction, original));
+      const receipt = yield* queuedReceipt(activation).pipe(
+        Effect.provideService(Ix.Interaction, original),
+      );
       expect(receipt.content).toContain("Request #123456789012345678 · Server 100");
       const events: unknown[] = [];
       const other = Schema.decodeUnknownSync(WorkspaceId)("101");
@@ -200,11 +296,6 @@ it.effect(
         { baseUrl: "https://workflows.example.test" },
       );
       const workflow = makeSheetWorkflowHttpClientShape(clients, clients);
-      const accessRef = {
-        contractIdentity: AuthorizationLoadWorkspaceCapabilities.identity,
-        wireVersion: AuthorizationLoadWorkspaceCapabilities.wireVersion,
-        invocationId: workflowInvocationIdFromString("223e4567-e89b-42d3-a456-426614174000"),
-      } as const;
       const command = yield* makeRequests.pipe(
         Effect.provideService(SheetWorkflowHttpClient, {
           ...workflow,
@@ -218,18 +309,7 @@ it.effect(
             observeAuthorizationLoadWorkspaceCapabilities: (user, ref) => {
               expect(user).toBe("400");
               expect(ref).toEqual(accessRef);
-              return Stream.succeed(
-                Option.some({
-                  reference: accessRef,
-                  submittedAt: now,
-                  updatedAt: now,
-                  result: {
-                    _tag: "Success" as const,
-                    completedAt: now,
-                    value: { workspaceId, capabilities: ["app_owner" as const] },
-                  },
-                }),
-              );
+              return capabilityRun(workspaceId, "app_owner");
             },
           }),
         ),
@@ -279,15 +359,10 @@ it.effect("keeps an accepted request private when the index cannot save or read 
     const unavailable = () => Promise.reject(new Error("index unavailable"));
     const index = Unstorage.layer({ ...storage, setItem: unavailable, getItem: unavailable });
     const original = interaction("200", "400", "sheet");
-    const receipt = yield* queuedReceipt({
-      workspaceId: Schema.decodeUnknownSync(WorkspaceId)("100"),
-      operation: "Sheet Configuration activation",
-      reference: {
-        contractIdentity: "sheetConfiguration.activate",
-        wireVersion: "1",
-        invocationId: "123e4567-e89b-42d3-a456-426614174000",
-      },
-    }).pipe(Effect.provide(index), Effect.provideService(Ix.Interaction, original));
+    const receipt = yield* queuedReceipt(activation).pipe(
+      Effect.provide(index),
+      Effect.provideService(Ix.Interaction, original),
+    );
     expect(receipt).toEqual({
       content:
         "Sheet Configuration activation queued.\nRequest #123456789012345678 · Server 100\nStatus lookup is unavailable. Do not repeat this request.",
@@ -297,17 +372,7 @@ it.effect("keeps an accepted request private when the index cannot save or read 
       access: () => Effect.die("Unexpected access check without a target"),
       observe: () => Effect.die("Unexpected workflow observation"),
     }).pipe(Effect.provide(index));
-    const replies: unknown[] = [];
-    yield* handlers
-      .byNumber(original.id)
-      .pipe(
-        Effect.provideService(Ix.Interaction, interaction("300", "400", "requests")),
-        Effect.provide(recordReplies(replies)),
-      );
-    expect(replies).toEqual([
-      { flags: MessageFlags.Ephemeral },
-      { content: "This request is unavailable." },
-    ]);
+    yield* expectUnavailable(handlers, original.id);
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
 
@@ -340,12 +405,6 @@ it.effect("recovers /sheet set after a lost acknowledgement without submitting a
         ],
       },
     };
-    const accessRef = {
-      contractIdentity: AuthorizationLoadWorkspaceCapabilities.identity,
-      wireVersion: AuthorizationLoadWorkspaceCapabilities.wireVersion,
-      invocationId: workflowInvocationIdFromString("223e4567-e89b-42d3-a456-426614174000"),
-    } as const;
-    const now = new Date(0);
     const submissions: unknown[] = [];
     const unused = {
       enqueue: () => Effect.die("unexpected enqueue"),
@@ -384,18 +443,7 @@ it.effect("recovers /sheet set after a lost acknowledgement without submitting a
             getSheetConfiguration: () => Effect.succeed(Option.none()),
             getWorkspaceConfig: () => Effect.succeed(Option.none()),
             observeAuthorizationLoadWorkspaceCapabilities: () =>
-              Stream.succeed(
-                Option.some({
-                  reference: accessRef,
-                  submittedAt: now,
-                  updatedAt: now,
-                  result: {
-                    _tag: "Success" as const,
-                    completedAt: now,
-                    value: { workspaceId, capabilities: ["manage" as const] },
-                  },
-                }),
-              ),
+              capabilityRun(workspaceId, "manage"),
           }),
         ),
       ),
@@ -449,15 +497,9 @@ it.effect("sets a 30-day retention period and denies lookup after index eviction
     const storage = yield* Unstorage;
     const original = interaction("200", "400", "sheet");
     const save = vi.spyOn(storage, "setItem");
-    const receipt = yield* queuedReceipt({
-      workspaceId: Schema.decodeUnknownSync(WorkspaceId)("100"),
-      operation: "Sheet Configuration activation",
-      reference: {
-        contractIdentity: "sheetConfiguration.activate",
-        wireVersion: "1",
-        invocationId: "123e4567-e89b-42d3-a456-426614174000",
-      },
-    }).pipe(Effect.provideService(Ix.Interaction, original));
+    const receipt = yield* queuedReceipt(activation).pipe(
+      Effect.provideService(Ix.Interaction, original),
+    );
     expect(save).toHaveBeenCalledWith(expect.any(String), expect.any(Object), { ttl: 2592000 });
     expect(receipt.components).toBeDefined();
     // The memory driver has no Redis expiration timer. Simulate the key eviction.
@@ -466,16 +508,6 @@ it.effect("sets a 30-day retention period and denies lookup after index eviction
       access: () => Effect.die("expired record must not trigger an access check"),
       observe: () => Effect.die("expired record must not trigger observation"),
     });
-    const replies: unknown[] = [];
-    yield* handlers
-      .byNumber(original.id)
-      .pipe(
-        Effect.provideService(Ix.Interaction, interaction("300", "400", "requests")),
-        Effect.provide(recordReplies(replies)),
-      );
-    expect(replies).toEqual([
-      { flags: MessageFlags.Ephemeral },
-      { content: "This request is unavailable." },
-    ]);
+    yield* expectUnavailable(handlers, original.id);
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
