@@ -5,7 +5,8 @@ import { CommandHelper } from "dfx/Interactions/commandHelper";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { InteractionResponse } from "dfx-discord-utils/utils";
 import { ApplicationCommandOptionType, ComponentType, MessageFlags } from "discord-api-types/v10";
-import { Deferred, Effect, Layer, Option, Schema, Stream } from "effect";
+import { Deferred, Effect, Fiber, Layer, Option, Schema, Stream } from "effect";
+import { TestClock } from "effect/testing";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import { AuthorizationLoadWorkspaceCapabilities, WorkspaceId } from "sheet-workflow-contracts";
 import {
@@ -19,7 +20,7 @@ import {
   SheetZeroClient,
   makeSheetWorkflowHttpClientShape,
 } from "../services";
-import { queuedReceipt } from "../utils/requestReceipt";
+import { queuedReceipt, requestIndexKey } from "../utils/requestReceipt";
 import { interaction } from "./commandFixture";
 import { makeSheetCommand } from "./sheet";
 import { requestHandlers, makeRequests } from "./requests";
@@ -315,6 +316,33 @@ it.effect(
         ),
       );
       const fresh = interaction("300", "400", "requests");
+      const browseDone = yield* Deferred.make<void>();
+      const browseReplies: unknown[] = [];
+      yield* command
+        .handler(new CommandHelper(fresh))
+        .pipe(
+          Effect.provideService(Ix.Interaction, fresh),
+          Effect.provide(recordReplies(browseReplies, browseDone)),
+        );
+      yield* Deferred.await(browseDone);
+      expect(browseReplies).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        {
+          content: "My requests",
+          components: [
+            {
+              type: ComponentType.ActionRow,
+              components: [
+                expect.objectContaining({
+                  custom_id: "request:" + original.id,
+                  label: "#123456789012345678 · Feature flag enable request · Server 100",
+                }),
+              ],
+            },
+          ],
+        },
+      ]);
+      expect(requests).toEqual([]);
       const ix = {
         ...fresh,
         id: "999999999999999999",
@@ -339,9 +367,36 @@ it.effect(
           Effect.provide(recordReplies(replies, done)),
         );
       yield* Deferred.await(done);
-      expect(requests).toEqual([
-        "GET https://workflows.example.test/workflows/workspaces.featureFlags.setAndDeliver/v/1/runs/123e4567-e89b-42d3-a456-426614174000/events",
-      ]);
+      const listed = yield* Schema.decodeUnknownEffect(
+        Schema.Struct({
+          components: Schema.Tuple([
+            Schema.Struct({
+              components: Schema.Tuple([Schema.Struct({ custom_id: Schema.String })]),
+            }),
+          ]),
+        }),
+      )(browseReplies[1]);
+      const selected: unknown[] = [];
+      const handlers = yield* requestHandlers({
+        access: () => Effect.succeed({ workspaceId, capabilities: ["app_owner"] }),
+        observe: workflow.observeRequest,
+      });
+      yield* handlers.button.pipe(
+        Effect.provideService(Ix.MessageComponentData, {
+          component_type: ComponentType.Button,
+          custom_id: listed.components[0].components[0].custom_id,
+        }),
+        Effect.provideService(Ix.Interaction, {
+          ...fresh,
+          id: "888888888888888888",
+          token: "selection",
+        }),
+        Effect.provide(recordReplies(selected)),
+      );
+      expect(selected).toEqual(replies);
+      const observation =
+        "GET https://workflows.example.test/workflows/workspaces.featureFlags.setAndDeliver/v/1/runs/123e4567-e89b-42d3-a456-426614174000/events";
+      expect(requests).toEqual([observation, observation]);
       expect(replies).toEqual([
         { flags: MessageFlags.Ephemeral },
         {
@@ -509,5 +564,312 @@ it.effect("sets a 30-day retention period and denies lookup after index eviction
       observe: () => Effect.die("expired record must not trigger observation"),
     });
     yield* expectUnavailable(handlers, original.id);
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("lists only recent accessible work and rechecks access on selection", () =>
+  Effect.gen(function* () {
+    for (const [id, user, server] of [
+      ["9", "400", "100"],
+      ["10", "400", "100"],
+      ["11", "400", "101"],
+      ["12", "401", "100"],
+    ] as const) {
+      yield* queuedReceipt({
+        ...activation,
+        workspaceId: Schema.decodeUnknownSync(WorkspaceId)(server),
+      }).pipe(Effect.provideService(Ix.Interaction, { ...interaction("200", user, "sheet"), id }));
+    }
+    let allowed = true;
+    const handlers = yield* requestHandlers({
+      access: () =>
+        Effect.succeed({
+          workspaceId: activation.workspaceId,
+          capabilities: allowed ? ["manage"] : [],
+        }),
+      observe: () => Effect.die("listing and denied selections must not observe or repeat work"),
+    });
+    const events: unknown[] = [];
+    const browse = handlers.show(Option.none());
+    yield* browse.pipe(Effect.provide(recordReplies(events)));
+    allowed = false;
+    yield* handlers.button.pipe(
+      Effect.provideService(Ix.MessageComponentData, {
+        component_type: ComponentType.Button,
+        custom_id: "request:10",
+      }),
+      Effect.provide(recordReplies(events)),
+    );
+    yield* browse.pipe(Effect.provide(recordReplies(events)));
+    const ephemeral = { flags: MessageFlags.Ephemeral };
+    expect(events).toEqual([
+      ephemeral,
+      {
+        content: "My requests",
+        components: ["10", "9"].map((number) => ({
+          type: ComponentType.ActionRow,
+          components: [expect.objectContaining({ custom_id: "request:" + number })],
+        })),
+      },
+      ephemeral,
+      { content: "This request is unavailable." },
+      ephemeral,
+      { content: "No recent requests available." },
+    ]);
+  }).pipe(
+    Effect.provideService(Ix.Interaction, {
+      ...interaction("300", "400", "requests"),
+      token: "fresh",
+      id: "99",
+    }),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect("checks a workspace once when browsing past a page of restricted receipts", () =>
+  Effect.gen(function* () {
+    const storage = yield* Unstorage;
+    const restricted = {
+      ...activation,
+      reference: {
+        ...activation.reference,
+        contractIdentity: "workspaces.featureFlags.setAndDeliver",
+      },
+    };
+    yield* Effect.promise(async () => {
+      for (let i = 1; i <= 505; i++) {
+        await storage.setItem("requests:400:" + i, i === 1 ? activation : restricted);
+        await storage.addOrderedMember(requestIndexKey("400"), String(i).padStart(20, "0"), 3600);
+      }
+    });
+    const access = vi.fn(() =>
+      Effect.succeed({
+        workspaceId: activation.workspaceId,
+        capabilities: ["manage" as const],
+      }),
+    );
+    const handlers = yield* requestHandlers({
+      access,
+      observe: () => Effect.die("browsing must not observe runs"),
+    });
+    const events: unknown[] = [];
+    yield* handlers
+      .show(Option.none())
+      .pipe(
+        Effect.provide(recordReplies(events)),
+        Effect.provideService(Ix.Interaction, interaction("300", "400", "requests")),
+      );
+    expect(access).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([
+      { flags: MessageFlags.Ephemeral },
+      {
+        content: "My requests",
+        components: [
+          {
+            type: ComponentType.ActionRow,
+            components: [expect.objectContaining({ custom_id: "request:1" })],
+          },
+        ],
+      },
+    ]);
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("denies failed and timed-out index pages privately without workflow effects", () =>
+  Effect.gen(function* () {
+    const storage = yield* Unstorage;
+    for (const stalled of [false, true]) {
+      const handlers = yield* requestHandlers({
+        access: () => Effect.die("unexpected permission check"),
+        observe: () => Effect.die("unexpected workflow observation"),
+      }).pipe(
+        Effect.provide(
+          Unstorage.layer({
+            ...storage,
+            orderedPage: () =>
+              stalled
+                ? new Promise<never>(() => {})
+                : Promise.reject(new Error("index unavailable")),
+          }),
+        ),
+      );
+      const events: unknown[] = [];
+      const fiber = yield* handlers
+        .show(Option.none())
+        .pipe(
+          Effect.provideService(Ix.Interaction, interaction("300", "400", "requests")),
+          Effect.provide(recordReplies(events)),
+          Effect.forkChild,
+        );
+      if (stalled) yield* TestClock.adjust("16 seconds");
+      yield* Fiber.join(fiber);
+      expect(events).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        { content: "This request is unavailable." },
+      ]);
+    }
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const scenario of [
+  "read failure",
+  "access failure",
+  "empty",
+  "expired",
+  "malformed",
+  "revoked",
+] as const) {
+  it.effect("responds privately when browsing receipts: " + scenario, () =>
+    Effect.gen(function* () {
+      const storage = yield* Unstorage;
+      const key = "requests:400:1";
+      if (scenario !== "empty" && scenario !== "expired") {
+        yield* Effect.promise(() =>
+          storage.setItem(key, scenario === "malformed" ? {} : activation),
+        );
+      }
+      if (scenario !== "empty")
+        yield* Effect.promise(() =>
+          storage.addOrderedMember(requestIndexKey("400"), "1".padStart(20, "0"), 3600),
+        );
+      const index = Unstorage.layer({
+        ...storage,
+        ...(scenario === "read failure"
+          ? { getItem: () => Promise.reject(new Error("index unavailable")) }
+          : {}),
+      });
+      const handlers = yield* requestHandlers({
+        access: () => {
+          if (scenario === "access failure")
+            return Effect.fail(new Error("permissions unavailable"));
+          if (scenario === "revoked")
+            return Effect.succeed({ workspaceId: activation.workspaceId, capabilities: [] });
+          return Effect.die("unexpected access check");
+        },
+        observe: () => Effect.die("listing must not observe workflows"),
+      }).pipe(Effect.provide(index));
+      const replies: unknown[] = [];
+      yield* handlers
+        .show(Option.none())
+        .pipe(
+          Effect.provideService(Ix.Interaction, interaction("300", "400", "requests")),
+          Effect.provide(recordReplies(replies)),
+        );
+      expect(replies).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        {
+          content:
+            scenario === "read failure" || scenario === "access failure"
+              ? "This request is unavailable."
+              : "No recent requests available.",
+        },
+      ]);
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect(
+  "indexes concurrent receipts without scanning and orders adjacent large snowflakes exactly",
+  () =>
+    Effect.gen(function* () {
+      const storage = yield* Unstorage;
+      const scan = vi.spyOn(storage, "scanKeys");
+      const ids = ["1200000000000000001", "1200000000000000003", "1200000000000000002"];
+      yield* Effect.forEach(
+        ids,
+        (id) =>
+          queuedReceipt(activation).pipe(
+            Effect.provideService(Ix.Interaction, { ...interaction("200", "400", "sheet"), id }),
+          ),
+        { concurrency: "unbounded" },
+      );
+      const handlers = yield* requestHandlers({
+        access: () =>
+          Effect.succeed({ workspaceId: activation.workspaceId, capabilities: ["manage"] }),
+        observe: () => Effect.die("unexpected observation"),
+      });
+      const events: unknown[] = [];
+      yield* handlers
+        .show(Option.none())
+        .pipe(
+          Effect.provideService(Ix.Interaction, interaction("300", "400", "requests")),
+          Effect.provide(recordReplies(events)),
+        );
+      expect(scan).not.toHaveBeenCalled();
+      expect(events).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        {
+          content: "My requests",
+          components: [ids[1], ids[2], ids[0]].map((id) => ({
+            type: ComponentType.ActionRow,
+            components: [expect.objectContaining({ custom_id: "request:" + id })],
+          })),
+        },
+      ]);
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("keeps unindexed receipts available by number when indexing fails", () =>
+  Effect.gen(function* () {
+    const storage = yield* Unstorage;
+    const original = interaction("200", "400", "sheet");
+    const receipt = yield* queuedReceipt(activation).pipe(
+      Effect.provideService(Ix.Interaction, original),
+      Effect.provide(
+        Unstorage.layer({
+          ...storage,
+          addOrderedMember: () => Promise.reject(new Error("unavailable")),
+        }),
+      ),
+    );
+    expect(receipt.content).toContain("may be missing from My requests");
+    expect(receipt.components).toBeDefined();
+    const handlers = yield* requestHandlers({
+      access: () =>
+        Effect.succeed({ workspaceId: activation.workspaceId, capabilities: ["manage"] }),
+      observe: () =>
+        Effect.succeed(Option.some({ _tag: "Pending" as const, phase: "Running" as const })),
+    });
+    expect(yield* lookup(handlers, original.id)).toEqual([
+      { flags: MessageFlags.Ephemeral },
+      expect.objectContaining({ content: expect.stringContaining("Running") }),
+    ]);
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("stops paging once five accessible requests are found", () =>
+  Effect.gen(function* () {
+    const storage = yield* Unstorage;
+    const page = vi.spyOn(storage, "orderedPage");
+    yield* Effect.forEach(
+      Array.from({ length: 40 }, (_, i) => String(i + 1)),
+      (id) =>
+        queuedReceipt(activation).pipe(
+          Effect.provideService(Ix.Interaction, { ...interaction("200", "400", "sheet"), id }),
+        ),
+    );
+    const handlers = yield* requestHandlers({
+      access: () =>
+        Effect.succeed({ workspaceId: activation.workspaceId, capabilities: ["manage"] }),
+      observe: () => Effect.die("unexpected observation"),
+    });
+    const events: unknown[] = [];
+    yield* handlers
+      .show(Option.none())
+      .pipe(
+        Effect.provideService(Ix.Interaction, interaction("300", "400", "requests")),
+        Effect.provide(recordReplies(events)),
+      );
+    expect(page).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([
+      { flags: MessageFlags.Ephemeral },
+      {
+        content: "My requests",
+        components: ["40", "39", "38", "37", "36"].map((id) => ({
+          type: ComponentType.ActionRow,
+          components: [expect.objectContaining({ custom_id: "request:" + id })],
+        })),
+      },
+    ]);
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
