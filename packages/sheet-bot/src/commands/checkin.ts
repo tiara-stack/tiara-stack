@@ -76,54 +76,69 @@ export const enqueueCheckin = Effect.fn("checkin.enqueueWorkflow")(function* (
   const storage = yield* Unstorage;
   const user = yield* Interaction.user();
   const number = (yield* Ix.Interaction).id;
-  // Publish the lookup before dispatch so a fast workflow summary always wins the edit race.
-  const receipt = yield* queuedReceipt(
-    {
-      workspaceId: input.workspaceId,
-      operation: "Check-in",
-      checkin,
-      reference: { contractIdentity: "checkins.open", wireVersion: "1", invocationId },
-    },
-    undefined,
-    "starting",
-  );
-  if (!("components" in receipt))
-    return yield* response.editReply({
-      payload: { content: "Could not save the request. No check-in sent." },
-    });
-  if (retryNumber) {
-    const claimed = yield* Effect.tryPromise(() =>
-      storage.setItemIfAbsent(
-        requestKey(user.id, retryNumber) + ":retry",
-        { number },
-        {
-          ttl: 30 * 24 * 60 * 60,
-        },
-      ),
-    ).pipe(Effect.orElseSucceed(() => false));
-    if (!claimed)
-      return yield* response.editReply({
-        payload: { content: "Retry unavailable. Check status on the original request." },
-      });
-  }
-  yield* response.editReply({ payload: receipt });
-
-  yield* enqueueSheetWorkflow({
-    response,
-    operation: "check-in",
+  const record = {
     workspaceId: input.workspaceId,
-    capabilityStore,
-    makeInput: (responseReference) => ({ ...input, responseReference }),
-    enqueue: (request) => workflowClient.enqueueCheckinsOpen(request, { invocationId }),
-    report: (content) =>
-      content === checkinEnqueuePendingMessage
-        ? Effect.void
-        : response.editReply({ payload: { content, components: [] } }),
-    clientOwnsInvocationId: true,
-    rejectedMessage: checkinEnqueueRejectedMessage,
-    unauthorizedMessage: checkinEnqueueUnauthorizedMessage,
-    pendingMessage: checkinEnqueuePendingMessage,
+    operation: "Check-in",
+    checkin,
+    reference: { contractIdentity: "checkins.open", wireVersion: "1", invocationId },
+  } as const;
+  const claimKey = retryNumber ? requestKey(user.id, retryNumber) + ":retry" : undefined;
+  let dispatched = false;
+  let claimed = false;
+  const cleanup = Effect.gen(function* () {
+    if (dispatched) return;
+    // Never remove a different confirmation's receipt or retry claim.
+    yield* Effect.tryPromise(() =>
+      storage.compareAndRemoveItem(requestKey(user.id, number), record),
+    ).pipe(Effect.ignore({ log: true }));
+    if (claimed && claimKey)
+      yield* Effect.tryPromise(() => storage.compareAndRemoveItem(claimKey, { number })).pipe(
+        Effect.ignore({ log: true }),
+      );
   });
+  yield* Effect.gen(function* () {
+    if (claimKey) {
+      claimed = yield* Effect.tryPromise(() =>
+        storage.setItemIfAbsent(claimKey, { number }, { ttl: 30 * 24 * 60 * 60 }),
+      ).pipe(
+        Effect.uninterruptible,
+        Effect.orElseSucceed(() => false),
+      );
+      if (!claimed)
+        return yield* response.editReply({
+          payload: { content: "Retry unavailable. Check status on the original request." },
+        });
+    }
+    // Publish before dispatch so a fast workflow summary always wins the edit race.
+    const receipt = yield* queuedReceipt(record, undefined, "starting");
+    if (!("components" in receipt))
+      return yield* response.editReply({
+        payload: { content: "Could not save the request. No check-in sent." },
+      });
+    yield* response.editReply({ payload: receipt });
+
+    yield* enqueueSheetWorkflow({
+      response,
+      operation: "check-in",
+      workspaceId: input.workspaceId,
+      capabilityStore,
+      makeInput: (responseReference) => ({ ...input, responseReference }),
+      enqueue: (request) =>
+        Effect.suspend(() => {
+          dispatched = true;
+          return workflowClient.enqueueCheckinsOpen(request, { invocationId });
+        }),
+      report: (content) => {
+        if (content === checkinEnqueuePendingMessage) return Effect.void;
+        dispatched = false;
+        return response.editReply({ payload: { content, components: [] } });
+      },
+      clientOwnsInvocationId: true,
+      rejectedMessage: checkinEnqueueRejectedMessage,
+      unauthorizedMessage: checkinEnqueueUnauthorizedMessage,
+      pendingMessage: checkinEnqueuePendingMessage,
+    });
+  }).pipe(Effect.ensuring(cleanup));
 });
 
 export const enqueueCheckinTestAuto = Effect.fn("checkin.testAutoEnqueueWorkflow")(function* (
