@@ -4,12 +4,13 @@ import { runningRoomOption, checkinServices, roomAutocompleteDefinition } from "
 import { makeRoomPicker } from "./scheduleRooms";
 import { makeSendHandler } from "./checkinSend";
 import { terminalRunFromSubscription } from "../utils/workflowObservation";
-import { Effect, Layer, Option, Schema, pipe } from "effect";
+import { Effect, Layer, Option } from "effect";
 import { Ix } from "dfx/index";
 import { MembersCache } from "dfx-discord-utils/discord/cache";
 import { InteractionsRegistry } from "dfx/gateway";
 import { ApplicationIntegrationType, InteractionContextType } from "discord-api-types/v10";
-import { WorkspaceId } from "sheet-workflow-contracts/values";
+import { loadInteractionWorkspaceCapabilities } from "./sheet";
+import { makeTestHandler } from "./checkinTest";
 import { discordGatewayLayer } from "../discord/gateway";
 import { discordConfigLayer } from "../discord/config";
 import {
@@ -29,11 +30,7 @@ import {
   SheetWorkflowHttpRequestContext,
 } from "../services";
 import { discordApplicationLayer } from "../discord/application";
-import {
-  makeResponseReferenceInput,
-  resolveChannelId,
-  resolveGuildId,
-} from "../utils/commandHelpers";
+import { makeResponseReferenceInput } from "../utils/commandHelpers";
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 import { makeChannelNameAutocomplete } from "../utils/channelNameAutocomplete";
 import { registerGlobalAutocompleteLayer } from "../utils/registerGlobalCommandLayer";
@@ -86,12 +83,18 @@ export const enqueueCheckinTestAuto = Effect.fn("checkin.testAutoEnqueueWorkflow
   capabilityStore: Pick<BotCapabilityStoreShape, "issueResponseReference">,
   input: CheckinTestAutoWorkflowInput,
 ) {
-  // fallow-ignore-next-line code-duplication
+  // Complete the private defer before Discord can treat a follow-up as its edit.
+  yield* response.editReply({
+    payload: { content: "Starting the test. The summary will appear in this channel." },
+  });
   yield* enqueueSheetWorkflow({
     response,
     operation: "auto check-in test",
     workspaceId: input.workspaceId,
-    capabilityStore,
+    capabilityStore: {
+      issueResponseReference: (details) =>
+        capabilityStore.issueResponseReference({ ...details, publicFollowUp: true }),
+    },
     makeInput: (responseReference) => ({ ...input, responseReference }),
     enqueue: workflowClient.enqueueCheckinsTestAuto,
     clientOwnsInvocationId: true,
@@ -103,6 +106,20 @@ export const enqueueCheckinTestAuto = Effect.fn("checkin.testAutoEnqueueWorkflow
 
 const previewQuery = (runningConversationId: string, hour: number | undefined) =>
   hour === undefined ? { runningConversationId } : { runningConversationId, hour };
+
+const registerReview = (
+  handler: Parameters<
+    typeof makeRoomPicker<
+      Ix.Interaction | Ix.MessageComponentData | InteractionResponse | Interaction.InteractionToken,
+      unknown
+    >
+  >[0],
+) =>
+  Effect.gen(function* () {
+    const registry = yield* InteractionsRegistry;
+    const button = yield* makeRoomPicker(handler);
+    yield* registry.register(Ix.builder.add(button).catchAllCause(Effect.log));
+  });
 
 const makeManualSubCommand = Effect.gen(function* () {
   const workflowClient = yield* SheetWorkflowHttpClient;
@@ -136,9 +153,7 @@ const makeManualSubCommand = Effect.gen(function* () {
         enqueueCheckin(response, workflowClient, capabilityStore, input),
       ),
   });
-  const registry = yield* InteractionsRegistry;
-  const button = yield* makeRoomPicker(handler);
-  yield* registry.register(Ix.builder.add(button).catchAllCause(Effect.log));
+  yield* registerReview(handler);
   return yield* CommandHelper.makeSubCommand(
     (builder) =>
       builder
@@ -162,39 +177,39 @@ const makeTestAutoSubCommand = Effect.gen(function* () {
   const workflowClient = yield* SheetWorkflowHttpClient;
   const capabilityStore = yield* BotCapabilityStore;
 
-  return yield* CommandHelper.makeSubCommand(
+  const zero = yield* SheetZeroClient;
+  const { rooms, monitor } = yield* checkinServices;
+  const handler = yield* makeTestHandler({
+    rooms,
+    monitor,
+    capabilities: (server) =>
+      loadInteractionWorkspaceCapabilities(
+        workflowClient,
+        zero.observeAuthorizationLoadWorkspaceCapabilities,
+        server,
+      ),
+    send: (input) =>
+      Effect.flatMap(InteractionResponse, (response) =>
+        enqueueCheckinTestAuto(response, workflowClient, capabilityStore, input),
+      ),
+  });
+  yield* registerReview(handler);
+  return yield* testSubCommand(handler.submit);
+});
+
+export const testSubCommand = <R, E>(
+  submit: (hour: number | undefined) => Effect.Effect<unknown, E, R>,
+) =>
+  CommandHelper.makeSubCommand(
     (builder) =>
       builder
-        .setName("test_auto")
-        .setDescription("Test automatic check-in configuration")
-        .addStringOption((option) =>
-          option.setName("server_id").setDescription("The server to test auto check-in for"),
-        )
-        .addNumberOption((option) =>
+        .setName("test")
+        .setDescription("Review and test automatic check-in delivery in this server")
+        .addIntegerOption((option) =>
           option.setName("hour").setDescription("The hour to test automatic check-in for"),
         ),
-    Effect.fn("checkin.test_auto")(function* (command) {
-      const response = yield* InteractionResponse;
-      yield* response.deferReply({});
-
-      const guildId = yield* resolveGuildId(command.optionValueOptional("server_id"));
-      const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(guildId);
-      const anchorChannelId = yield* resolveChannelId(Option.none());
-
-      yield* enqueueCheckinTestAuto(response, workflowClient, capabilityStore, {
-        workspaceId,
-        anchorConversationId: anchorChannelId,
-        ...pipe(
-          command.optionValueOptional("hour"),
-          Option.match({
-            onSome: (hour) => ({ hour }),
-            onNone: () => ({}),
-          }),
-        ),
-      });
-    }),
+    (command) => submit(Option.getOrUndefined(command.optionValueOptional("hour"))),
   );
-});
 
 const makeCheckinCommand = Effect.gen(function* () {
   const manualSubCommand = yield* makeManualSubCommand;
@@ -222,7 +237,7 @@ const makeCheckinCommand = Effect.gen(function* () {
       command.subCommands({
         send: manualSubCommand.handler,
         edit: savedMessageSubCommand.handler,
-        test_auto: testAutoSubCommand.handler,
+        test: testAutoSubCommand.handler,
       }),
   );
 });

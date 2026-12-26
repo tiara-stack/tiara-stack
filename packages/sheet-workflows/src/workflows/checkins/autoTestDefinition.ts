@@ -11,11 +11,11 @@ import {
   type DeliveryReceipt,
 } from "sheet-bot-api";
 import {
+  autoCheckinTestHour,
   CheckinsTestAuto,
   type CheckinsTestAutoConversationResult,
   InteractiveDeclaredFailure,
 } from "sheet-workflow-contracts";
-import { autoCheckinTestHour } from "sheet-message-content/rendering";
 import { decodeWorkflowContractInputOrDie } from "../shared/execution";
 import { preserveInteractiveDeclaredFailure as preserveDeclaredFailure } from "../shared/interactive";
 import { autoCheckinTestActionVersion } from "./catalog";

@@ -737,10 +737,23 @@ export const CheckinsOpenSuccess = Schema.Struct({
 });
 export type CheckinsOpenSuccess = Schema.Schema.Type<typeof CheckinsOpenSuccess>;
 
+export const autoCheckinTestHour = 1;
+
 export const CheckinsTestAutoInput = Schema.Struct({
   ...WorkspaceFields,
   ...ResponseFields,
   anchorConversationId: Schema.String,
+  // Previously queued tests have no review snapshot.
+  reviewedRoutes: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        conversationName: Schema.String,
+        runningConversationId: Schema.String,
+        checkinConversationId: Schema.String,
+        monitorConversationId: Schema.String,
+      }),
+    ),
+  ),
   hour: Schema.optional(Schema.Int),
 });
 export type CheckinsTestAutoInput = Schema.Schema.Type<typeof CheckinsTestAutoInput>;

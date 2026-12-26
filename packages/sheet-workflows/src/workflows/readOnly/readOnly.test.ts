@@ -34,6 +34,8 @@ import {
 import { EffectivePrincipal } from "sheet-auth/identity";
 import {
   DataAcquisitionDeclaredFailure,
+  CheckinsTestAuto,
+  CheckinsOpen,
   CheckinMessagesLoad,
   CheckinMessagesSave,
   DiscordLoadProfile,
@@ -721,6 +723,39 @@ describe("read-only Sheet Workflow Definition slice", () => {
         expect(
           yield* invalidPermissionsAuthorization.workspaceCapabilities(principal, "workspace-1"),
         ).toMatchObject({ member: true, manage: false, participant: false });
+      }
+    }),
+  );
+
+  it.effect("keeps automatic tests manager-only and live check-ins monitor-only", () =>
+    Effect.gen(function* () {
+      const input = { workspaceId: "workspace-1" };
+      const monitorRole = {
+        ...input,
+        roleId: "monitor-role",
+        createdAt: 1,
+        updatedAt: 1,
+        deletedAt: null,
+      };
+      for (const roleIds of [
+        [],
+        ["member-role"],
+        ["monitor-role"],
+        ["member-role", "monitor-role"],
+      ]) {
+        const auth = yield* authorizationWithBot(
+          makeAuthorizationBotClient(() => Effect.succeed({ userId: accountId, roleIds }), "32"),
+          [monitorRole],
+        );
+        const request = { ...input, responseReference: "test-response" };
+        for (const [contract, role, payload] of [
+          [CheckinsTestAuto, "member-role", { ...request, anchorConversationId: "anchor" }],
+          [CheckinsOpen, "monitor-role", { ...request, conversationId: "running" }],
+        ] as const) {
+          const check = auth.authorize(contract, principal, payload);
+          if (roleIds.includes(role)) yield* check;
+          else expectUnauthorized(yield* Effect.exit(check));
+        }
       }
     }),
   );

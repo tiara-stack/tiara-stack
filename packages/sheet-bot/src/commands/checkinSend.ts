@@ -1,5 +1,4 @@
 import { Ix } from "dfx";
-import { ButtonStyle, ComponentType } from "discord-api-types/v10";
 import { Effect, Option, Predicate } from "effect";
 import {
   type WorkspaceId,
@@ -10,6 +9,7 @@ import { roomValue } from "./context";
 import type { checkinServices } from "./room";
 
 import {
+  reviewButtons,
   beginRoomReview,
   reply,
   type Room,
@@ -109,25 +109,7 @@ export const makeSendHandler = <R>(deps: Dependencies<R>) =>
         yield* response.editReply({
           payload: {
             content: `Send check-in to ${target.label}? Confirm within five minutes.`,
-            components: [
-              {
-                type: ComponentType.ActionRow,
-                components: [
-                  {
-                    type: ComponentType.Button,
-                    style: ButtonStyle.Primary,
-                    label: "Confirm",
-                    custom_id: prefix + "confirm:" + ix.id,
-                  },
-                  {
-                    type: ComponentType.Button,
-                    style: ButtonStyle.Secondary,
-                    label: "Cancel",
-                    custom_id: prefix + "cancel:" + ix.id,
-                  },
-                ],
-              },
-            ],
+            components: [reviewButtons(prefix, ix.id)],
           },
         });
       });

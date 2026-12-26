@@ -17,7 +17,6 @@ import {
 } from "sheet-message-content/roomOrderContent";
 import { tentativeRoomOrderContent } from "sheet-message-content/roomOrderMessage";
 import {
-  autoCheckinTestHour,
   autoCheckinTestNotice,
   boundEmbedDescription,
   conversationMentionValue,
@@ -28,6 +27,7 @@ import {
 import * as MessageText from "sheet-message-content/text";
 import { TrustedSheetPersistence } from "sheet-zero-server/persistence";
 import {
+  autoCheckinTestHour,
   CheckinsTestAuto,
   type CheckinsTestAutoConversationResult,
 } from "sheet-workflow-contracts";
@@ -642,6 +642,24 @@ export const autoCheckinTestWorkflowOperationsLayer = Layer.effect(
             ),
           );
         }
+        if (
+          input.reviewedRoutes &&
+          !input.reviewedRoutes.some(
+            (route) =>
+              route.conversationName === execution.conversationName &&
+              route.runningConversationId === conversation.conversationId &&
+              route.checkinConversationId ===
+                (conversation.checkinConversationId ?? conversation.conversationId) &&
+              route.monitorConversationId ===
+                (workspace.monitorConversationId ?? conversation.conversationId),
+          )
+        )
+          return yield* Effect.fail(
+            interactiveBusinessRuleRejected(
+              "AutoCheckinRouteChanged",
+              "Destinations changed. Review /checkin test again.",
+            ),
+          );
         const active = yield* resolveAuthoritativeSheetConfiguration(
           persistence,
           input.workspaceId,
