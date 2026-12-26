@@ -17,6 +17,7 @@ import {
   Data,
   Duration,
   Effect,
+  Equal,
   Layer,
   Match,
   Option,
@@ -63,7 +64,9 @@ import {
   requireString,
   resolveGuildId,
   serverIdOption,
+  serverOption,
 } from "../utils/commandHelpers";
+import { config } from "../config";
 import { registerGlobalCommandLayer } from "../utils/registerGlobalCommandLayer";
 import { terminalRunFromSubscription } from "../utils/workflowObservation";
 
@@ -73,6 +76,7 @@ class SheetCommandError extends Data.TaggedError("SheetCommandError")<{
 }> {}
 
 type SheetConfigurationState = {
+  readonly legacySpreadsheetId?: string | undefined;
   readonly draftVersion: number;
   readonly source: typeof SheetConfigurationSource.Type;
   readonly baseRevisionId: string | null;
@@ -130,7 +134,7 @@ const loadConfigurationState = Effect.fn("sheet.loadConfigurationState")(functio
       onNone: () => makeDefaultState({ kind: "owned", revisionId: null }),
       onSome: ({ sheetId }) =>
         Predicate.isString(sheetId) && sheetId.trim().length > 0
-          ? makeDefaultState(sourceForLegacySettings())
+          ? { ...makeDefaultState(sourceForLegacySettings()), legacySpreadsheetId: sheetId }
           : makeDefaultState({ kind: "owned", revisionId: null }),
     });
   }
@@ -151,6 +155,7 @@ const loadConfigurationState = Effect.fn("sheet.loadConfigurationState")(functio
   );
 
   return {
+    legacySpreadsheetId: undefined,
     draftVersion: row.value.draftVersion,
     source,
     baseRevisionId: row.value.baseRevisionId,
@@ -557,7 +562,7 @@ export const requireSheetConfigurationManageAccess = (
       observe,
       workspaceId,
     );
-    if (!capabilities.capabilities.includes("manage")) {
+    if (capabilities.workspaceId !== workspaceId || !capabilities.capabilities.includes("manage")) {
       return yield* Effect.fail(
         new SheetCommandError({
           message: "You aren't allowed to manage Sheet Configuration in that server.",
@@ -722,6 +727,147 @@ const commandNumberOption = (value: Option.Option<unknown>, label: string) =>
         Effect.mapError(() => new SheetCommandError({ message: `${label} must be an integer.` })),
       ),
   });
+
+const statusId = (id: string) => id.replace(/[^a-zA-Z0-9_-]/gu, "�").slice(0, 160);
+
+const changedSections = (
+  live: SheetConfigurationState["configuration"],
+  draft: SheetConfigurationState["configuration"],
+) => {
+  const fields = [
+    "spreadsheetId",
+    "event",
+    "users",
+    "teams",
+    "schedules",
+    "runners",
+    "schemaVersion",
+  ] as const;
+  return fields.filter((key) => !Equal.equals(live?.[key], draft?.[key]));
+};
+
+type StatusContext = {
+  readonly state: SheetConfigurationState;
+  readonly live: SheetConfigurationState["configuration"];
+  readonly editor: string;
+};
+
+const statusWithoutDiff = ({ state, live, editor }: StatusContext) => {
+  if (state.source.kind !== "legacy") {
+    const action = live === null ? "Connect spreadsheet" : "Replace spreadsheet";
+    return ["No pending changes.", `[${action}](${editor})`];
+  }
+  // A legacy import can save its baseline before it yields a usable configuration.
+  if (state.baselineDigest !== null) {
+    return [
+      `Pending · Draft v${state.draftVersion} · Legacy import needs review.`,
+      `[Review or discard the incomplete import in SheetWeb](${editor})`,
+    ];
+  }
+  if (state.diagnostics.some(({ code }) => code === "LegacySourceChanged")) {
+    return [
+      "No pending changes.",
+      `[Restore or rebind the Settings tab before importing](${editor})`,
+    ];
+  }
+  return ["No pending changes.", `[Import legacy settings in SheetWeb](${editor})`];
+};
+
+const pendingStatus = (context: StatusContext) => {
+  const { state, live, editor } = context;
+  const draft = state.configuration;
+  const legacy = state.source.kind === "legacy";
+  const changed = changedSections(live, draft);
+  if (draft === null || changed.length === 0) {
+    return statusWithoutDiff(context);
+  }
+  const summary =
+    live === null ? formatSheetConfigurationSummary(draft) : `Changed: ${changed.join(", ")}`;
+  const lines = [
+    `Pending · Draft v${state.draftVersion} · Spreadsheet: ${statusId(draft.spreadsheetId)}`,
+    summary,
+    `Resume in SheetWeb · [Review all changes](${editor})`,
+  ];
+  if (hasConfigurationErrors(state.diagnostics)) {
+    lines.push("Resolve draft errors before activation.");
+  } else if (!legacy) {
+    lines.push("Review and activate in SheetWeb when ready.");
+  }
+  return lines;
+};
+
+type StatusClient = SheetConfigurationZeroClient &
+  Pick<typeof SheetZeroClient.Service, "getSheetConfigurationRevisions">;
+
+const loadLiveStatus = Effect.fn("sheet.loadLiveStatus")(function* (
+  client: StatusClient,
+  workspaceId: string,
+  state: SheetConfigurationState,
+) {
+  const { source } = state;
+  if (source.kind === "legacy") {
+    const bound = Match.value(source.binding).pipe(
+      Match.when({ status: "bound" }, ({ spreadsheetId }) => spreadsheetId),
+      Match.when({ status: "unresolved" }, () => state.legacySpreadsheetId),
+      Match.exhaustive,
+    );
+    const spreadsheet =
+      bound ?? Option.getOrUndefined(yield* client.getWorkspaceConfig(workspaceId))?.sheetId;
+    return { label: "legacy (Settings tab)", spreadsheet, revision: null, live: null };
+  }
+  const revision = source.revisionId;
+  const live = yield* loadActiveConfiguration(client, workspaceId, revision);
+  if (revision !== null && live === null) {
+    return yield* Effect.fail(
+      new SheetCommandError({ message: "The live revision is unavailable. Try again." }),
+    );
+  }
+  return {
+    label: live === null ? "unconfigured" : "active (owned)",
+    spreadsheet: live?.spreadsheetId,
+    revision,
+    live,
+  };
+});
+
+export const runSheetStatus = (
+  server: Option.Option<string>,
+  client: StatusClient,
+  workflow: SheetConfigurationAuthorizationClient,
+) =>
+  runDeferredCommand(server, (target, response) =>
+    Effect.gen(function* () {
+      const { workspaceId, state } = yield* loadCommandState(client, workflow, target);
+      const { label, spreadsheet, revision, live } = yield* loadLiveStatus(
+        client,
+        workspaceId,
+        state,
+      );
+      const baseUrl = yield* config.sheetWebBaseUrl;
+      const editor = new URL(`/dashboard/guilds/${workspaceId}/settings/sheet`, baseUrl).href;
+      const content = [
+        `Sheet Configuration · Server ${workspaceId}`,
+        `Live source: ${label}`,
+        `Live spreadsheet: ${spreadsheet ? statusId(spreadsheet) : "none"}`,
+        `Live revision: ${revision ? statusId(revision) : "none"}`,
+        ...pendingStatus({ state, live, editor }),
+      ].join("\n");
+      yield* response.editReply({ payload: { content } });
+    }),
+  );
+
+const makeStatusSubCommand = Effect.gen(function* () {
+  const client = yield* SheetZeroClient;
+  const workflow = yield* SheetWorkflowHttpClient;
+  return yield* CommandHelper.makeSubCommand(
+    (builder) =>
+      builder
+        .setName("status")
+        .setDescription("Inspect live and pending Sheet Configuration privately")
+        .addStringOption(serverOption),
+    (command) => runSheetStatus(command.optionValueOptional("server"), client, workflow),
+  );
+});
 
 const makeListSubCommand = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
@@ -1543,6 +1689,7 @@ const makeDiscardSubCommand = Effect.gen(function* () {
 
 export const makeSheetCommand = Effect.gen(function* () {
   const storage = yield* Unstorage;
+  const statusSubCommand = yield* makeStatusSubCommand;
   const listSubCommand = yield* makeListSubCommand;
   const exportSubCommand = yield* makeExportSubCommand;
   const importSubCommand = yield* makeImportSubCommand;
@@ -1569,6 +1716,7 @@ export const makeSheetCommand = Effect.gen(function* () {
           InteractionContextType.Guild,
           InteractionContextType.PrivateChannel,
         )
+        .addSubcommand(() => statusSubCommand.data)
         .addSubcommand(() => listSubCommand.data)
         .addSubcommand(() => exportSubCommand.data)
         .addSubcommand(() => importSubCommand.data)
@@ -1583,6 +1731,7 @@ export const makeSheetCommand = Effect.gen(function* () {
     (command) =>
       command
         .subCommands({
+          status: statusSubCommand.handler,
           list: listSubCommand.handler,
           export: exportSubCommand.handler,
           import: importSubCommand.handler,
