@@ -441,6 +441,45 @@ describe("SheetWorkflowHttpClient protected enqueue boundary", () => {
     ),
   );
 
+  it.effect(
+    "keeps check-in delivery ambiguous when an acknowledgement is lost before access is revoked",
+    () =>
+      Effect.gen(function* () {
+        const statuses = [503, 403];
+        const http = HttpClient.make((request) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response(null, { status: statuses.shift() ?? 500 }),
+            ),
+          ),
+        );
+        const clients = makeSheetWorkflowHttpClients(http, {
+          baseUrl: "https://workflows.example.test",
+        });
+        const client = makeSheetWorkflowHttpClientShape(clients, clients);
+        const fiber = yield* client
+          .enqueueCheckinsOpen({ workspaceId: slotsRefreshInput.workspaceId })
+          .pipe(Effect.exit, Effect.forkChild);
+        yield* TestClock.adjust("1 second");
+        const exit = yield* Fiber.join(fiber);
+        expect(statuses).toEqual([]);
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit))
+          expect(Cause.squash(exit.cause)).toMatchObject({ _tag: "WorkflowTransportUnavailable" });
+        // A first-attempt rejection for a separate invocation remains definitive.
+        statuses.push(403);
+        const denied = yield* Effect.exit(
+          client.enqueueCheckinsOpen({ workspaceId: slotsRefreshInput.workspaceId }),
+        );
+        expect(Exit.isFailure(denied)).toBe(true);
+        if (Exit.isFailure(denied))
+          expect(Cause.squash(denied.cause)).toMatchObject({
+            _tag: "WorkflowInvocationUnauthorized",
+          });
+      }),
+  );
+
   it.live("leaves an exhausted retryable transport failure ambiguous", () =>
     Effect.gen(function* () {
       let attempts = 0;

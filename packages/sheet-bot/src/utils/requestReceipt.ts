@@ -8,11 +8,20 @@ import { SheetWorkflowHttpRequestContext } from "../services/sheetWorkflowHttp";
 import { WorkspaceId } from "sheet-workflow-contracts";
 
 export const requestPrefix = "request:";
+export const CheckinTarget = Schema.Struct({
+  server: Schema.String,
+  room: Schema.String,
+  destination: Schema.String,
+  hour: Schema.optional(Schema.Number),
+  template: Schema.optional(Schema.String),
+});
 export const RequestRecord = Schema.Struct({
   workspaceId: WorkspaceId,
   operation: Schema.String,
+  checkin: Schema.optional(CheckinTarget),
   reference: Schema.Struct({
     contractIdentity: Schema.Literals([
+      "checkins.open",
       "sheetConfiguration.saveDraft",
       "sheetConfiguration.editDraft",
       "sheetConfiguration.saveRevision",
@@ -28,19 +37,26 @@ export const RequestRecord = Schema.Struct({
 
 export const requestKey = (owner: string, number: string) => `requests:${owner}:${number}`;
 
+export const retryClaimKey = (owner: string, number: string) =>
+  requestKey(owner, number) + ":retry";
+export const RetryClaim = Schema.Struct({
+  number: Schema.String.check(Schema.isPattern(/^\d{1,20}$/)),
+  invocationId: Schema.optional(Schema.String),
+});
+
 // Redis Cluster must place the ordered set and its expiry set in the same slot.
 export const requestIndexKey = (owner: string) => `request-history:{${owner}}`;
 const receiptTtl = 30 * 24 * 60 * 60;
 
-export const statusButton = (number: string) => [
+export const statusButton = (number: string, retry = false) => [
   {
     type: ComponentType.ActionRow as const,
     components: [
       {
         type: ComponentType.Button as const,
         style: ButtonStyle.Secondary as const,
-        custom_id: requestPrefix + number,
-        label: "Check status",
+        custom_id: (retry ? "checkin-send:retry:" : requestPrefix) + number,
+        label: retry ? "Retry" : "Check status",
       },
     ],
   },
@@ -49,7 +65,7 @@ export const statusButton = (number: string) => [
 export const queuedReceipt = (
   record: typeof RequestRecord.Type,
   details?: string,
-  confirmed = true,
+  state: "queued" | "starting" | "uncertain" = "queued",
 ) =>
   Effect.gen(function* () {
     const storage = yield* Unstorage;
@@ -64,10 +80,13 @@ export const queuedReceipt = (
       (yield* Effect.tryPromise(() =>
         storage.addOrderedMember(requestIndexKey(owner.id), number.padStart(20, "0"), receiptTtl),
       ).pipe(Effect.isSuccess));
+    const heading = {
+      starting: "Starting check-in. Check status before sending again.",
+      queued: `${record.operation} queued.`,
+      uncertain: `I couldn't confirm whether ${record.operation} was queued. Check status before repeating this request.`,
+    }[state];
     const content = [
-      confirmed
-        ? `${record.operation} queued.`
-        : `I couldn't confirm whether ${record.operation} was queued. Check status before repeating this request.`,
+      heading,
       details,
       `Request #${number} · Server ${record.workspaceId}`,
       saved && !indexed ? "This request may be missing from My requests." : undefined,
@@ -108,7 +127,7 @@ export const enqueueWithReceipt = <const Identity extends Reference["contractIde
                   reference: { invocationId, contractIdentity, wireVersion: "1" },
                 },
                 details,
-                false,
+                "uncertain",
               )
             : Effect.fail(error),
       }),

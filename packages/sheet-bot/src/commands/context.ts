@@ -79,7 +79,7 @@ const labelPrefix = (name: string, limit: number) =>
   name.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "");
 
 // A choice is bound to the exact server and name. Its value is not a permission grant.
-const choiceValue = ({ id, name }: Server) =>
+export const choiceValue = ({ id, name }: Server) =>
   createHash("sha256")
     .update(JSON.stringify([id, name]))
     .digest("hex");

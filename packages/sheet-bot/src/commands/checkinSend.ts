@@ -5,7 +5,8 @@ import {
   type CheckinReview,
   type CheckinsOpenInput,
 } from "sheet-workflow-contracts";
-import { roomValue } from "./context";
+import type { CheckinTarget } from "../utils/requestReceipt";
+import { choiceValue, roomValue } from "./context";
 import type { checkinServices } from "./room";
 
 import {
@@ -17,7 +18,20 @@ import {
   makeRoomConfirmation,
 } from "./roomConfirmation";
 
+type Target = typeof CheckinTarget.Type;
+// A local send may have used the workspace ID as its display name.
+// Rebuild the explicit choice from the current guild before reviewing a retry.
+export const currentCheckinTarget = (
+  workspaceId: string,
+  target: Target,
+  servers: readonly Parameters<typeof choiceValue>[0][],
+) => {
+  const server = servers.find((candidate) => candidate.id === workspaceId);
+  return server ? { ...target, server: choiceValue(server) } : undefined;
+};
+
 type Request = {
+  retryNumber?: string;
   server: unknown;
   room: unknown;
   hour: number | undefined;
@@ -30,7 +44,12 @@ type Dependencies<R> = Pick<Effect.Success<typeof checkinServices>, "resolve" | 
     room: string,
     hour: number | undefined,
   ) => Effect.Effect<CheckinReview, unknown, Ix.Interaction>;
-  send: (input: Omit<CheckinsOpenInput, "responseReference">) => Effect.Effect<unknown, unknown, R>;
+  recover?: (number: string) => Effect.Effect<Target | undefined, unknown, Ix.Interaction>;
+  send: (
+    input: Omit<CheckinsOpenInput, "responseReference">,
+    target: Target,
+    retryNumber?: string,
+  ) => Effect.Effect<unknown, unknown, R>;
 };
 const prefix = "checkin-send:";
 const retry =
@@ -68,43 +87,42 @@ export const makeSendHandler = <R>(deps: Dependencies<R>) =>
           label: `${server.name} · ${reviewed.room} · hour ${reviewed.hour} → #${channel.name} (${destination})`,
           key: roomValue(server, room),
           input: {
-            workspaceId,
-            conversationId: room.conversationId,
-            reviewed,
-            ...overrides(request),
+            retryNumber: request.retryNumber,
+            target: {
+              server: choiceValue(server),
+              room: roomValue(server, room),
+              destination,
+              ...overrides(request),
+            },
+            workflow: {
+              workspaceId,
+              conversationId: room.conversationId,
+              reviewed,
+              ...overrides(request),
+            },
           },
         };
       }).pipe(
         Effect.timeout("30 seconds"),
         Effect.catch(() => Effect.succeed(undefined)),
       );
+    const send = (input: NonNullable<Effect.Success<ReturnType<typeof resolve>>>["input"]) =>
+      deps.send(input.workflow, input.target, input.retryNumber);
     const { save, select } = yield* makeRoomConfirmation({
       prefix,
       command: "/checkin send",
       cancelled: "Cancelled. No check-in sent.",
       retry,
       resolve,
-      send: deps.send,
+      send,
     });
-    const submit = (command: {
-      optionValueOptional: (name: keyof Request) => Option.Option<unknown>;
-    }) =>
+    const start = (review: Effect.Success<typeof beginRoomReview>, request: Request) =>
       Effect.gen(function* () {
-        const { response, ix, user } = yield* beginRoomReview;
-        const read = (key: keyof Request) =>
-          Option.getOrUndefined(command.optionValueOptional(key));
-        const hour = read("hour");
-        const template = read("template");
-        if (
-          !user ||
-          (hour !== undefined && !Predicate.isNumber(hour)) ||
-          (template !== undefined && !Predicate.isString(template))
-        )
-          return yield* reply(retry);
-        const request = { server: read("server"), room: read("room"), hour, template };
+        const { response, ix, user } = review;
+        if (!user) return yield* reply(retry);
         const target = yield* resolve(request);
         if (!target) return yield* reply(retry);
-        if (target.local) return yield* deps.send(target.input);
+        if (target.local && !request.retryNumber) return yield* send(target.input);
         yield* save(ix.id, user, request, target);
         yield* response.editReply({
           payload: {
@@ -113,5 +131,41 @@ export const makeSendHandler = <R>(deps: Dependencies<R>) =>
           },
         });
       });
-    return { submit, select, prefix };
+    const submit = (command: {
+      optionValueOptional: (name: Exclude<keyof Request, "retryNumber">) => Option.Option<unknown>;
+    }) =>
+      Effect.gen(function* () {
+        const review = yield* beginRoomReview;
+        const read = (key: Exclude<keyof Request, "retryNumber">) =>
+          Option.getOrUndefined(command.optionValueOptional(key));
+        const hour = read("hour");
+        const template = read("template");
+        if (
+          (hour !== undefined && !Predicate.isNumber(hour)) ||
+          (template !== undefined && !Predicate.isString(template))
+        )
+          return yield* reply(retry);
+        return yield* start(review, { server: read("server"), room: read("room"), hour, template });
+      });
+    const followUp = Effect.gen(function* () {
+      const id = (yield* Ix.MessageComponentData).custom_id;
+      const number = /^checkin-send:retry:(\d{1,20})$/.exec(id)?.[1];
+      if (!number || !deps.recover) return yield* select;
+      const review = yield* beginRoomReview;
+      const target = yield* deps.recover(number).pipe(
+        Effect.timeout("10 seconds"),
+        Effect.catch(() => Effect.succeed(undefined)),
+      );
+      if (!target) {
+        return yield* reply("Retry unavailable. Check status on the original request.");
+      }
+      return yield* start(review, {
+        server: target.server,
+        room: target.room,
+        hour: target.hour,
+        template: target.template,
+        retryNumber: number,
+      });
+    });
+    return { submit, select: followUp, prefix };
   });

@@ -5,8 +5,8 @@ import { ComponentType, MessageFlags } from "discord-api-types/v10";
 import { Effect, Layer, Option, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { interaction } from "./commandFixture";
-import { roomValue } from "./context";
-import { makeSendHandler } from "./checkinSend";
+import { choiceValue, roomValue } from "./context";
+import { currentCheckinTarget, makeSendHandler } from "./checkinSend";
 
 const server = { id: "123456789012345680", name: "North" };
 const room = {
@@ -30,7 +30,24 @@ const fixture = Effect.gen(function* () {
   const events: unknown[] = [];
   const sends: unknown[] = [];
   const handler = yield* makeSendHandler({
-    resolve: () => Effect.succeed(state.allowed ? server : undefined),
+    recover: (number) =>
+      Effect.succeed(
+        number === "123"
+          ? currentCheckinTarget(
+              server.id,
+              {
+                server: choiceValue({ ...server, name: server.id }),
+                room: roomValue(server, room),
+                destination: "300",
+              },
+              [server],
+            )
+          : undefined,
+      ),
+    resolve: (key) =>
+      Effect.succeed(
+        state.allowed && (key === "north" || key === choiceValue(server)) ? server : undefined,
+      ),
     rooms: () => Effect.succeed([state.room]),
     channels: () =>
       Effect.succeed(
@@ -201,6 +218,19 @@ it.effect("rejects a missing channel or a disagreement between the workflow and 
     state.reviewedDestination = Option.some("200");
     yield* run();
     expect(events.at(-1)).toEqual({ content: expect.stringContaining("/checkin send") });
+    expect(sends).toEqual([]);
+  }),
+);
+
+it.effect("requires fresh confirmation even for a local Retry and rechecks monitor access", () =>
+  Effect.gen(function* () {
+    const { run, buttons, events, state, sends } = yield* fixture;
+    yield* run("checkin-send:retry:123", "400", true);
+    expect(events[1]).toMatchObject({ content: expect.stringContaining("#arrival") });
+    expect(sends).toEqual([]);
+    state.allowed = false;
+    yield* run(buttons()[0], "400", true);
+    expect(events.at(-1)).toEqual({ content: expect.stringContaining("monitor access") });
     expect(sends).toEqual([]);
   }),
 );

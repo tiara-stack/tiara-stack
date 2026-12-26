@@ -26,11 +26,13 @@ import {
   registerGlobalAutocompleteLayer,
   registerGlobalCommandLayer,
 } from "../utils/registerGlobalCommandLayer";
-import type { Outcome } from "../utils/requestObservation";
+import { safeCheckinRetry, type Outcome } from "../utils/requestObservation";
 import {
   RequestRecord,
   requestIndexKey,
   requestKey,
+  retryClaimKey,
+  RetryClaim,
   requestPrefix,
   statusButton,
 } from "../utils/requestReceipt";
@@ -43,8 +45,62 @@ const decodeRequestNumber = Schema.decodeUnknownEffect(
   Schema.String.check(Schema.isPattern(/^#?\d{1,20}$/)),
 );
 const denial = { content: "This request is unavailable." };
+const revisionDetails = (value: {
+  revision?: { revisionId: string };
+  activeRevisionId?: string | null;
+}) => {
+  if (value.revision) return ` Saved revision ${value.revision.revisionId}.`;
+  if (value.activeRevisionId !== undefined)
+    return ` Active revision: ${value.activeRevisionId ?? "none"}.`;
+  return "";
+};
+const checkinReply = (
+  number: string,
+  title: string,
+  record: typeof RequestRecord.Type,
+  result: Outcome,
+) => {
+  const target = record.checkin;
+  if (!target) return denial;
+  const sent = { content: `${title} · Sent to <#${target.destination}>.` };
+  const pending = {
+    content: `${title} · Delivery unconfirmed. Check status before sending again.`,
+    components: statusButton(number),
+  };
+  return Match.value(result).pipe(
+    Match.tagsExhaustive({
+      Success: ({ value }) => {
+        if (!("checkinMessageId" in value) || value.checkinConversationId !== target.destination)
+          return denial;
+        return value.checkinMessageId
+          ? sent
+          : { content: `${title} · No check-in message was needed.` };
+      },
+      Pending: () => pending,
+      Failure: (outcome) => {
+        if (outcome.failure._tag !== "Declared") return pending;
+        const error = outcome.failure.error;
+        if (error._tag === "AuthorizationRevoked") return denial;
+        if (
+          error._tag === "DeliveryRejected" &&
+          error.operation === "checkins.open.deliver-primary" &&
+          error.committedReference
+        )
+          return sent;
+        if (!safeCheckinRetry(outcome)) return pending;
+        return {
+          content: `${title} · No message sent. Retry to review the check-in again.`,
+          components: statusButton(number, true),
+        };
+      },
+    }),
+  );
+};
+
 const outcomeReply = (number: string, record: typeof RequestRecord.Type, result: Outcome) => {
   const title = `Request #${number} · Server ${record.workspaceId}\n${record.operation}`;
+  if (record.reference.contractIdentity === "checkins.open")
+    return checkinReply(number, title, record, result);
   return Match.value(result).pipe(
     Match.tagsExhaustive({
       Pending: ({ phase }) => ({
@@ -60,6 +116,7 @@ const outcomeReply = (number: string, record: typeof RequestRecord.Type, result:
           Match.orElse(() => ({ content: `${title} · Failed.` })),
         ),
       Success: ({ value }) => {
+        if ("checkinMessageId" in value) return denial;
         if (value.workspaceId !== record.workspaceId) return denial;
         if (Predicate.hasProperty(value, "flagName")) {
           const destination =
@@ -70,11 +127,9 @@ const outcomeReply = (number: string, record: typeof RequestRecord.Type, result:
             content: `${title} · ${value.flagName} ${value.enabled ? "enabled" : "disabled"}. ${destination}`,
           };
         }
-        let revision = "";
-        if (value.revision) revision = ` Saved revision ${value.revision.revisionId}.`;
-        else if (value.activeRevisionId !== undefined)
-          revision = ` Active revision: ${value.activeRevisionId ?? "none"}.`;
-        return { content: `${title} · Completed. Draft version ${value.draftVersion}.${revision}` };
+        return {
+          content: `${title} · Completed. Draft version ${value.draftVersion}.${revisionDetails(value)}`,
+        };
       },
     }),
   );
@@ -93,10 +148,11 @@ export const requestHandlers = (deps: {
         if (Option.isNone(decoded)) return Option.none();
         const record = decoded.value;
         const access = yield* accessFor(record.workspaceId);
-        const capability =
-          record.reference.contractIdentity === "workspaces.featureFlags.setAndDeliver"
-            ? "app_owner"
-            : "manage";
+        const capability = Match.value(record.reference.contractIdentity).pipe(
+          Match.when("checkins.open", () => "monitor" as const),
+          Match.when("workspaces.featureFlags.setAndDeliver", () => "app_owner" as const),
+          Match.orElse(() => "manage" as const),
+        );
         if (access.workspaceId !== record.workspaceId || !access.capabilities.includes(capability))
           return Option.none();
         return Option.some(record);
@@ -144,6 +200,34 @@ export const requestHandlers = (deps: {
         ? { content: "My requests", components }
         : { content: "No recent requests available." };
     });
+    const retryStatus = (owner: string, number: string, record: typeof RequestRecord.Type) =>
+      Effect.gen(function* () {
+        const next = yield* Effect.tryPromise(() => storage.getItem(retryClaimKey(owner, number)));
+        if (next === null) return;
+        const pending = {
+          content: `Request #${number} · Retry unconfirmed. Check status again.`,
+          components: statusButton(number),
+        };
+        const claim = Schema.decodeUnknownOption(RetryClaim)(next);
+        if (Option.isNone(claim)) return pending;
+        const { number: nextNumber, invocationId } = claim.value;
+        const receipt = yield* Effect.tryPromise(() =>
+          storage.getItem(requestKey(owner, nextNumber)),
+        );
+        const child = Schema.decodeUnknownOption(RequestRecord)(receipt);
+        if (
+          Option.isNone(child) ||
+          child.value.workspaceId !== record.workspaceId ||
+          child.value.reference.contractIdentity !== "checkins.open"
+        )
+          return pending;
+        if (invocationId !== undefined && invocationId !== child.value.reference.invocationId)
+          return pending;
+        return {
+          content: `Request #${number} was retried. Check status on request #${nextNumber}.`,
+          components: statusButton(nextNumber),
+        };
+      });
     const show = (input: Option.Option<unknown>) =>
       Effect.gen(function* () {
         const response = yield* InteractionResponse;
@@ -155,9 +239,18 @@ export const requestHandlers = (deps: {
           const entry = yield* accessibleRecord(owner.id, number);
           if (Option.isNone(entry)) return denial;
           const record = entry.value;
+          if (record.reference.contractIdentity === "checkins.open") {
+            const redirect = yield* retryStatus(owner.id, number, record);
+            if (redirect) return redirect;
+          }
           const result = yield* SheetWorkflowHttpRequestContext.asInteractionUser(() =>
             deps.observe(record.reference),
-          )();
+          )().pipe(
+            Effect.timeout("10 seconds"),
+            Effect.catch(() => Effect.succeed(Option.none<Outcome>())),
+          );
+          if (Option.isNone(result) && record.reference.contractIdentity === "checkins.open")
+            return outcomeReply(number, record, { _tag: "Pending", phase: "Unknown" });
           return Option.isNone(result) ? denial : outcomeReply(number, record, result.value);
         }).pipe(
           Effect.timeout("15 seconds"),
