@@ -83,12 +83,18 @@ export const enqueueCheckinTestAuto = Effect.fn("checkin.testAutoEnqueueWorkflow
   capabilityStore: Pick<BotCapabilityStoreShape, "issueResponseReference">,
   input: CheckinTestAutoWorkflowInput,
 ) {
-  // fallow-ignore-next-line code-duplication
+  // Complete the private defer before Discord can treat a follow-up as its edit.
+  yield* response.editReply({
+    payload: { content: "Starting the test. The summary will appear in this channel." },
+  });
   yield* enqueueSheetWorkflow({
     response,
     operation: "auto check-in test",
     workspaceId: input.workspaceId,
-    capabilityStore,
+    capabilityStore: {
+      issueResponseReference: (details) =>
+        capabilityStore.issueResponseReference({ ...details, publicFollowUp: true }),
+    },
     makeInput: (responseReference) => ({ ...input, responseReference }),
     enqueue: workflowClient.enqueueCheckinsTestAuto,
     clientOwnsInvocationId: true,

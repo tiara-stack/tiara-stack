@@ -496,11 +496,16 @@ export const botCapabilityDeliveryHandlersLayer = HttpApiBuilder.group(
                 yield* validateResponseWorkspaceBinding(response, payload.workspace);
               }
               const files = renderFiles(payload.message);
-              const update = rest.updateOriginalWebhookMessage(
-                response.applicationId,
-                response.interactionToken,
-                { payload: toDiscordMessagePayload(payload.message) },
-              );
+              const update = response.publicFollowUp
+                ? rest.executeWebhook(response.applicationId, response.interactionToken, {
+                    params: { wait: true },
+                    payload: toDiscordMessagePayload(payload.message),
+                  })
+                : rest.updateOriginalWebhookMessage(
+                    response.applicationId,
+                    response.interactionToken,
+                    { payload: toDiscordMessagePayload(payload.message) },
+                  );
               const message = yield* handleBotRestError(
                 files.length > 0 ? rest.withFiles(files)(update) : update,
                 "Failed to respond to interaction",

@@ -68,6 +68,7 @@ describe("BotCapabilityStore", () => {
         client,
         interactionToken: "provider-token-must-stay-secret",
         permittedOperations: ["respond"],
+        publicFollowUp: true,
         workspaceId: "workspace-1",
         expiresAt: now + 5_000,
       });
@@ -82,6 +83,7 @@ describe("BotCapabilityStore", () => {
         client,
         interactionToken: "provider-token-must-stay-secret",
         permittedOperations: ["respond"],
+        publicFollowUp: true,
         workspaceId: "workspace-1",
         expiresAt: now + 5_000,
       });

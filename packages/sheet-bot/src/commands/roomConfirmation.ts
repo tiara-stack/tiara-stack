@@ -90,7 +90,7 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
   cancelled: string;
   retry: string;
   resolve: (request: Request) => Effect.Effect<unknown, unknown, Ix.Interaction>;
-  publicConfirmation?: (input: Input, ix: typeof Ix.Interaction.Service) => boolean;
+  matchesLocation?: (input: Input, ix: typeof Ix.Interaction.Service) => boolean;
   send: (input: Input) => Effect.Effect<unknown, unknown, R>;
 }) =>
   Effect.gen(function* () {
@@ -123,10 +123,9 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
         const entry = Option.getOrUndefined(yield* Cache.getOption(pending, match.id));
         const ix = yield* Ix.Interaction;
         if (!entry || entry.caller !== caller(ix)) return;
-        const canPublish = match.action === "confirm" && options.publicConfirmation;
-        if (canPublish && !canPublish(entry.target.input, ix)) return;
+        if (options.matchesLocation && !options.matchesLocation(entry.target.input, ix)) return;
         if (yield* Ref.getAndSet(entry.claimed, true)) return;
-        return { entry, action: match.action, publish: Boolean(canPublish) };
+        return { entry, action: match.action };
       });
     const stillCurrent = (entry: Pending) =>
       Effect.gen(function* () {
@@ -138,16 +137,6 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
     const select = Effect.gen(function* () {
       const response = yield* InteractionResponse;
       const claimed = yield* claim((yield* Ix.MessageComponentData).custom_id);
-      if (claimed?.publish) {
-        // Discord fixes reply visibility at acknowledgement. Fail privately before its deadline.
-        const valid = yield* stillCurrent(claimed.entry).pipe(
-          Effect.timeout("2 seconds"),
-          Effect.catch(() => Effect.succeed(false)),
-        );
-        yield* response.deferReply(valid ? {} : { flags: MessageFlags.Ephemeral });
-        if (!valid) return yield* reply(options.retry);
-        return yield* options.send(claimed.entry.target.input);
-      }
       yield* response.deferReply({ flags: MessageFlags.Ephemeral });
       if (!claimed)
         return yield* reply(`This review is unavailable or expired. Run ${options.command} again.`);

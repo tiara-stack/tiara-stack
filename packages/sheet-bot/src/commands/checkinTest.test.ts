@@ -1,3 +1,4 @@
+import { TestClock } from "effect/testing";
 import { CommandHelper as DiscordCommand } from "dfx/Interactions/commandHelper";
 import { ResponseReference } from "sheet-bot-api";
 import { CheckinsTestAuto } from "sheet-workflow-contracts";
@@ -15,7 +16,7 @@ import {
   ComponentType,
   MessageFlags,
 } from "discord-api-types/v10";
-import { ConfigProvider, Context, Deferred, Effect, Layer, Schema } from "effect";
+import { ConfigProvider, Context, Deferred, Effect, Fiber, Layer, Schema } from "effect";
 import { interaction } from "./commandFixture";
 import { makeTestHandler } from "./checkinTest";
 
@@ -33,19 +34,32 @@ class TestTranscript extends Context.Service<
   {
     events: unknown[];
     sends: unknown[];
-    state: { capabilities: string[]; workspaceId: string; reads: number; monitor: string };
+    state: {
+      capabilities: string[];
+      workspaceId: string;
+      reads: number;
+      slow: boolean;
+      monitor: string;
+    };
   }
 >()("test/CheckinTestTranscript") {}
 const transcriptLayer = Layer.sync(TestTranscript, () => ({
   events: [],
   sends: [],
-  state: { capabilities: ["manage"], workspaceId: server.id, reads: 0, monitor: "400" },
+  state: {
+    capabilities: ["manage"],
+    workspaceId: server.id,
+    reads: 0,
+    slow: false,
+    monitor: "400",
+  },
 }));
 const reference = Schema.decodeSync(ResponseReference)("test-reference");
 const fixture = Effect.gen(function* () {
   const { events, sends, state } = yield* TestTranscript;
   const handler = yield* makeTestHandler({
-    capabilities: () => Effect.succeed(state),
+    capabilities: () =>
+      state.slow ? Effect.sleep("3 seconds").pipe(Effect.as(state)) : Effect.succeed(state),
     monitor: () =>
       Effect.sync(() => {
         state.reads++;
@@ -79,7 +93,12 @@ const fixture = Effect.gen(function* () {
                 };
               }),
           },
-          { issueResponseReference: () => Effect.succeed(reference) },
+          {
+            issueResponseReference: (details) => {
+              expect(details.publicFollowUp).toBe(true);
+              return Effect.succeed(reference);
+            },
+          },
           input,
         ),
       ),
@@ -174,7 +193,7 @@ it.effect(
       ]);
       expect(sends).toEqual([]);
       yield* run("confirm");
-      expect(events[2]).toEqual({});
+      expect(events[2]).toEqual(privateReply);
       yield* run("confirm");
       expect(sends).toEqual([
         {
@@ -233,7 +252,7 @@ for (const capabilities of [["monitor"], [], ["manage"], ["manage", "monitor"]])
         }
         expect(events[0]).toEqual(privateReply);
         yield* run("confirm");
-        expect(events[2]).toEqual({});
+        expect(events[2]).toEqual(privateReply);
         expect(sends).toHaveLength(1);
       }),
   );
@@ -276,5 +295,20 @@ it.effect("rejects changed routes and cancellation and preserves omitted hour", 
         reviewedRoutes: reviewedRoutes("401"),
       },
     ]);
+  }),
+);
+
+it.effect("acknowledges privately while a slow confirmation rechecks access", () =>
+  Effect.gen(function* () {
+    const { state, events, run, sends } = yield* fixture;
+    yield* run();
+    state.slow = true;
+    const click = yield* Effect.forkChild(run("confirm"));
+    yield* TestClock.adjust("2 seconds");
+    expect(events.slice(2)).toEqual([privateReply]);
+    expect(sends).toEqual([]);
+    yield* TestClock.adjust("1 second");
+    yield* Fiber.join(click);
+    expect(sends).toHaveLength(1);
   }),
 );

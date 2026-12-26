@@ -44,6 +44,7 @@ const responseRecordSchema = Schema.Struct({
   client: ClientRef,
   interactionToken: Schema.String,
   permittedOperations: Schema.Array(Schema.Literal("respond")),
+  publicFollowUp: Schema.optional(Schema.Boolean),
   expiresAt: Schema.Number,
   workspaceId: Schema.optional(Schema.String),
 });
@@ -304,6 +305,7 @@ interface IssueResponseReferenceInput {
   readonly client: ClientRefType;
   readonly interactionToken: string;
   readonly permittedOperations: ReadonlyArray<"respond">;
+  readonly publicFollowUp?: boolean;
   readonly expiresAt: number;
   readonly workspaceId?: string | undefined;
 }

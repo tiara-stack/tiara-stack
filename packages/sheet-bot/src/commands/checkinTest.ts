@@ -78,7 +78,7 @@ export const makeTestHandler = <R>(deps: Dependencies<R>) =>
       retry,
       resolve,
       send: deps.send,
-      publicConfirmation: matchesReviewLocation,
+      matchesLocation: matchesReviewLocation,
     });
     const submit = (hour: number | undefined) =>
       Effect.gen(function* () {

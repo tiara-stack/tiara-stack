@@ -278,39 +278,90 @@ describe("discordInteractionMessageToRef", () => {
   );
 });
 
+const webhookReceipt = (flags: number): Discord.MessageResponse => ({
+  id: "message-1",
+  channel_id: "channel-1",
+  type: 0,
+  content: "",
+  mentions: [],
+  mention_roles: [],
+  attachments: [],
+  embeds: [],
+  timestamp: "2026-01-01T00:00:00Z",
+  edited_timestamp: null,
+  flags,
+  components: [],
+  pinned: false,
+  mention_everyone: false,
+  tts: false,
+  author: {
+    id: "bot",
+    username: "bot",
+    avatar: null,
+    discriminator: "0",
+    public_flags: 0,
+    flags: 0,
+    global_name: null,
+    primary_guild: null,
+  },
+});
+
+it.effect("anchors a confirmed test in a public follow-up and returns its receipt", () =>
+  Effect.gen(function* () {
+    const store = yield* makeBotCapabilityStore;
+    const responseReference = yield* store.issueResponseReference({
+      applicationId: "app",
+      client,
+      interactionToken: "test-token",
+      workspaceId: "guild-1",
+      permittedOperations: ["respond"],
+      publicFollowUp: true,
+      expiresAt: Number.MAX_SAFE_INTEGER,
+    });
+    const rest = Layer.mock(DiscordREST, {
+      ...noDiscordRequests,
+      executeWebhook: (app, token, options) =>
+        Effect.sync(() => {
+          expect([app, token]).toEqual(["app", "test-token"]);
+          expect(options).toMatchObject({
+            params: { wait: true },
+            payload: { content: "TEST RUN", flags: undefined },
+          });
+          return webhookReceipt(0);
+        }),
+    });
+    const http = yield* makeDeliveryHttpClient(rest, store);
+    const receipt = yield* http.delivery.respond({
+      payload: {
+        responseReference,
+        workspace: { client, workspaceId: "guild-1" },
+        deliveryKey: Schema.decodeUnknownSync(DeliveryKey)("test-anchor"),
+        message: { content: "TEST RUN" },
+      },
+    });
+    expect(receipt.target.message).toMatchObject({
+      messageId: "message-1",
+      conversation: { conversationId: "channel-1" },
+    });
+  }).pipe(
+    Effect.provide(Unstorage.memoryLayer),
+    Effect.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromUnknown({
+          SHEET_BOT_CAPABILITY_ENCRYPTION_SECRET: "test-sheet-bot-capability-encryption-secret",
+        }),
+      ),
+    ),
+  ),
+);
+
 const recordPrivateEdits = (edits: unknown[]) =>
   Layer.mock(DiscordREST, {
     ...noDiscordRequests,
     updateOriginalWebhookMessage: (application, token, edit) =>
       Effect.sync(() => {
         edits.push([application, token, edit]);
-        return {
-          id: "message-1",
-          channel_id: "channel-1",
-          type: 0,
-          content: "",
-          mentions: [],
-          mention_roles: [],
-          attachments: [],
-          embeds: [],
-          timestamp: "2026-01-01T00:00:00Z",
-          edited_timestamp: null,
-          flags: 64,
-          components: [],
-          pinned: false,
-          mention_everyone: false,
-          tts: false,
-          author: {
-            id: "bot",
-            username: "bot",
-            avatar: null,
-            discriminator: "0",
-            public_flags: 0,
-            flags: 0,
-            global_name: null,
-            primary_guild: null,
-          },
-        };
+        return webhookReceipt(64);
       }),
   });
 
