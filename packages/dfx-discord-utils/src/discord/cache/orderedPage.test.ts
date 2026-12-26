@@ -67,3 +67,23 @@ it.effect("keeps owner pages stable across concurrent inserts and repeated write
     expect(yield* Effect.promise(() => storage.orderedPage("other", undefined, 2))).toEqual([]);
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
+
+it.effect("retains a longer-lived member after a later short-lived member expires", () =>
+  Effect.gen(function* () {
+    const storage = yield* Unstorage;
+    const now = vi.spyOn(Date, "now").mockReturnValue(100000);
+    try {
+      yield* Effect.promise(() => storage.addOrderedMember("owner", "A", 60));
+      now.mockReturnValue(101000);
+      yield* Effect.promise(() => storage.addOrderedMember("owner", "B", 1));
+      now.mockReturnValue(103000);
+      expect(yield* Effect.promise(() => storage.orderedPage("owner", undefined, 5))).toEqual([
+        "A",
+      ]);
+      now.mockReturnValue(160000);
+      expect(yield* Effect.promise(() => storage.orderedPage("owner", undefined, 5))).toEqual([]);
+    } finally {
+      now.mockRestore();
+    }
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);

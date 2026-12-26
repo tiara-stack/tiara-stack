@@ -202,16 +202,20 @@ return 1
 // All members have score zero for exact lexicographic paging. A second set
 // tracks expiry independently of sort order. Bound cleanup work per insertion.
 const addOrderedMemberScript = `
-local now = tonumber(redis.call("TIME")[1])
+local clock = redis.call("TIME")
+local now = tonumber(clock[1]) + math.floor(tonumber(clock[2]) / 1000) / 1000
 local expired = redis.call("ZRANGEBYSCORE", KEYS[2], "-inf", now, "LIMIT", 0, 128)
 for _, member in ipairs(expired) do
   redis.call("ZREM", KEYS[1], member)
   redis.call("ZREM", KEYS[2], member)
 end
 redis.call("ZADD", KEYS[1], 0, ARGV[1])
-redis.call("ZADD", KEYS[2], now + tonumber(ARGV[2]) + 1, ARGV[1])
-redis.call("EXPIRE", KEYS[1], ARGV[2])
-redis.call("EXPIRE", KEYS[2], ARGV[2])
+redis.call("ZADD", KEYS[2], now + tonumber(ARGV[2]), ARGV[1])
+-- A shorter-lived insertion must not truncate another member's lifetime.
+local latest = redis.call("ZREVRANGE", KEYS[2], 0, 0, "WITHSCORES")[2]
+local deadline = math.floor(tonumber(latest) * 1000 + 0.5)
+redis.call("PEXPIREAT", KEYS[1], deadline)
+redis.call("PEXPIREAT", KEYS[2], deadline)
 return 1
 `;
 
