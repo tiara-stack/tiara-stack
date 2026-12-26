@@ -30,6 +30,12 @@ const fixture = Effect.gen(function* () {
   const events: unknown[] = [];
   const sends: unknown[] = [];
   const handler = yield* makeSendHandler({
+    recover: (number) =>
+      Effect.succeed(
+        number === "123"
+          ? { server: "north", room: roomValue(server, room), destination: "300" }
+          : undefined,
+      ),
     resolve: () => Effect.succeed(state.allowed ? server : undefined),
     rooms: () => Effect.succeed([state.room]),
     channels: () =>
@@ -201,6 +207,19 @@ it.effect("rejects a missing channel or a disagreement between the workflow and 
     state.reviewedDestination = Option.some("200");
     yield* run();
     expect(events.at(-1)).toEqual({ content: expect.stringContaining("/checkin send") });
+    expect(sends).toEqual([]);
+  }),
+);
+
+it.effect("requires fresh confirmation even for a local Retry and rechecks monitor access", () =>
+  Effect.gen(function* () {
+    const { run, buttons, events, state, sends } = yield* fixture;
+    yield* run("checkin-send:retry:123", "400", true);
+    expect(events[1]).toMatchObject({ content: expect.stringContaining("#arrival") });
+    expect(sends).toEqual([]);
+    state.allowed = false;
+    yield* run(buttons()[0], "400", true);
+    expect(events.at(-1)).toEqual({ content: expect.stringContaining("monitor access") });
     expect(sends).toEqual([]);
   }),
 );

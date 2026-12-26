@@ -3,7 +3,13 @@ import { NodeFileSystem, NodeHttpPlatform, NodePath } from "@effect/platform-nod
 import { DiscordREST, Ix } from "dfx";
 import { InteractionResponse, provideInteractionToken } from "dfx-discord-utils/utils";
 import { ComponentType, MessageFlags } from "discord-api-types/v10";
-import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
+import { requestHandlers } from "./commands/requests";
+import { TestClock } from "effect/testing";
+import {
+  WorkflowTransportUnavailable,
+  type WorkflowInvocationId,
+  workflowInvocationIdFromString,
+} from "sheet-workflow-http-client";
 import { enqueueKick } from "./commands/kick";
 import { makeKickHandler } from "./commands/kickReview";
 import { enqueueCheckin } from "./commands/checkin";
@@ -21,7 +27,6 @@ import {
   SemanticFileIdentity,
 } from "sheet-bot-api";
 import {
-  CheckinsOpen,
   MembersKick,
   type MembersKickInput,
   lockdownReply,
@@ -370,6 +375,11 @@ class ConfirmationTranscript extends Context.Service<
   { edits: unknown[]; replies: unknown[]; queued: (CheckinsOpenInput | MembersKickInput)[] }
 >()("test/ConfirmationTranscript") {}
 
+const deliveredCheckinChannels = (queued: readonly (CheckinsOpenInput | MembersKickInput)[]) =>
+  queued.flatMap(({ reviewed }) =>
+    reviewed && "checkinConversationId" in reviewed ? [reviewed.checkinConversationId] : [],
+  );
+
 for (const command of ["kick", "checkin"] as const)
   it.effect(
     `routes the ${command} receipt to the private confirmation in South for North’s room`,
@@ -398,6 +408,7 @@ for (const command of ["kick", "checkin"] as const)
               replies.push(payload);
             }),
         });
+        let invocationId: WorkflowInvocationId | undefined;
         const workflow = {
           enqueueMembersKick: (request: MembersKickInput) =>
             Effect.sync(() => {
@@ -410,16 +421,20 @@ for (const command of ["kick", "checkin"] as const)
                 wireVersion: MembersKick.wireVersion,
               };
             }),
-          enqueueCheckinsOpen: (request: CheckinsOpenInput) =>
-            Effect.sync(() => {
+          enqueueCheckinsOpen: (
+            request: CheckinsOpenInput,
+            options?: { readonly invocationId?: WorkflowInvocationId },
+          ) =>
+            Effect.gen(function* () {
               queued.push(request);
-              return {
-                invocationId: workflowInvocationIdFromString(
-                  "123e4567-e89b-42d3-a456-426614174000",
-                ),
-                contractIdentity: CheckinsOpen.identity,
-                wireVersion: CheckinsOpen.wireVersion,
-              };
+              invocationId = options?.invocationId;
+              return yield* Effect.fail(
+                new WorkflowTransportUnavailable({
+                  operation: "Enqueue",
+                  retryable: true,
+                  message: "timeout after acceptance",
+                }),
+              );
             }),
         };
         const handler = yield* command === "kick"
@@ -455,9 +470,9 @@ for (const command of ["kick", "checkin"] as const)
                   hour: 3,
                   roster: "first",
                 }),
-              send: (input) =>
+              send: (input, target) =>
                 Effect.flatMap(InteractionResponse, (response) =>
-                  enqueueCheckin(response, workflow, store, input),
+                  enqueueCheckin(response, workflow, store, input, target),
                 ),
             });
         const south = interaction("500", "400", command);
@@ -508,6 +523,24 @@ for (const command of ["kick", "checkin"] as const)
             content: expect.stringContaining(command === "kick" ? "<@800>" : "#arrival"),
           }),
           { flags: MessageFlags.Ephemeral },
+          ...(command === "checkin"
+            ? [
+                expect.objectContaining({
+                  content: expect.stringContaining("Request #123456789012345679"),
+                  components: [
+                    {
+                      type: 1,
+                      components: [
+                        expect.objectContaining({
+                          label: "Check status",
+                          custom_id: "request:123456789012345679",
+                        }),
+                      ],
+                    },
+                  ],
+                }),
+              ]
+            : []),
         ]);
         expect(queued).toHaveLength(1);
         const { workspaceId, reviewed, responseReference } = queued[0]!;
@@ -545,6 +578,45 @@ for (const command of ["kick", "checkin"] as const)
           ]);
           return;
         }
+        expect(invocationId).toBeDefined();
+        const messages: string[] = [];
+        const handlers = yield* requestHandlers({
+          access: () => Effect.succeed({ workspaceId, capabilities: ["monitor"] }),
+          observe: (ref) => {
+            expect(ref).toEqual({
+              invocationId,
+              contractIdentity: "checkins.open",
+              wireVersion: "1",
+            });
+            return Effect.succeed(
+              Option.some(
+                messages.length === 0
+                  ? { _tag: "Pending" as const, phase: "Running" }
+                  : {
+                      _tag: "Success" as const,
+                      value: {
+                        checkinConversationId: reviewed.checkinConversationId,
+                        checkinMessageId: "500",
+                      },
+                    },
+              ),
+            );
+          },
+        });
+        const status = handlers.button.pipe(
+          Effect.provideService(Ix.MessageComponentData, {
+            component_type: ComponentType.Button,
+            custom_id: "request:123456789012345679",
+          }),
+          Effect.provideService(Ix.Interaction, { ...south, id: "999", token: "fresh" }),
+          Effect.provide(response),
+        );
+        yield* status;
+        expect(replies.at(-1)).toMatchObject({
+          components: [{ components: [{ label: "Check status" }] }],
+        });
+        // Complete the queued room deliveries after the enqueue acknowledgement was lost.
+        messages.push(...deliveredCheckinChannels(queued));
         expect(command).toBe("checkin");
         const destination = conversationRefFrom(
           client,
@@ -575,6 +647,13 @@ for (const command of ["kick", "checkin"] as const)
             },
           ],
         ]);
+        yield* TestClock.adjust("16 minutes");
+        for (let i = 0; i < 2; i++) {
+          yield* status;
+          expect(replies.at(-1)).toEqual({ content: expect.stringContaining("Sent to <#300>") });
+        }
+        expect(messages).toEqual(["300"]);
+        expect(queued).toHaveLength(1);
       }).pipe(
         Effect.provide(
           Layer.sync(ConfirmationTranscript, () => ({ edits: [], replies: [], queued: [] })),

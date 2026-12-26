@@ -7,22 +7,37 @@ import type { RequestRecord } from "./requestReceipt";
 type Reference = typeof RequestRecord.Type.reference;
 export type Outcome =
   | { _tag: "Pending"; phase: string }
-  | { _tag: "Failure"; failure: { _tag: "System" } | { _tag: "Declared"; error: { _tag: string } } }
+  | {
+      _tag: "Failure";
+      failure:
+        | { _tag: "System" }
+        | {
+            _tag: "Declared";
+            error: {
+              _tag: string;
+              operation?: string;
+              committedReference?: string | undefined;
+              recoveryRequired?: boolean;
+            };
+          };
+    }
   | {
       _tag: "Success";
-      value: { workspaceId: string } & (
-        | {
-            draftVersion: number;
-            activeRevisionId?: string | null;
-            revision?: { revisionId: string };
-          }
-        | {
-            flagName: string;
-            enabled: boolean;
-            announcementConversationId: string | null;
-            announcementMessageId: string | null;
-          }
-      );
+      value:
+        | { checkinConversationId: string; checkinMessageId: string | null }
+        | ({ workspaceId: string } & (
+            | {
+                draftVersion: number;
+                activeRevisionId?: string | null;
+                revision?: { revisionId: string };
+              }
+            | {
+                flagName: string;
+                enabled: boolean;
+                announcementConversationId: string | null;
+                announcementMessageId: string | null;
+              }
+          ));
     };
 
 export const makeRequestObserver = (clients: SheetWorkflowHttpClients) => (reference: Reference) =>
@@ -56,6 +71,9 @@ export const makeRequestObserver = (clients: SheetWorkflowHttpClients) => (refer
       Match.when("workspaces.featureFlags.setAndDeliver", (contractIdentity) =>
         feature.get({ ...base, contractIdentity }),
       ),
+      Match.when("checkins.open", (contractIdentity) =>
+        clients.checkins.open.get({ ...base, contractIdentity }),
+      ),
       Match.exhaustive,
     );
     const run = Option.flatten(yield* Stream.runHead(stream));
@@ -63,3 +81,11 @@ export const makeRequestObserver = (clients: SheetWorkflowHttpClients) => (refer
       return Option.none<Outcome>();
     return Option.some(run.value.result);
   });
+
+export const safeCheckinRetry = (result: Outcome) =>
+  result._tag === "Failure" &&
+  result.failure._tag === "Declared" &&
+  result.failure.error._tag === "DeliveryRejected" &&
+  result.failure.error.operation === "checkins.open.deliver-checkin" &&
+  result.failure.error.recoveryRequired === false &&
+  result.failure.error.committedReference === undefined;

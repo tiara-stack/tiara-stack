@@ -420,7 +420,7 @@ describe("CheckinsOpen Workflow Definition slice", () => {
 
   it.effect("returns a recovery barrier when required primary delivery fails after commit", () =>
     Effect.gen(function* () {
-      const execution = makeExecution();
+      const execution = makeExecution({ principalKind: "user" });
       const commitReceipt = sendReceipt(invocationId, "deliver-checkin", "checkin-1", "checkin-1");
       const commit = { message: commitReceipt.target.message, receipt: commitReceipt };
       const failure = {
@@ -435,7 +435,13 @@ describe("CheckinsOpen Workflow Definition slice", () => {
           makeCheckinsOpenWorkflowBody({
             deliverCheckin: () => Effect.succeed(commit),
             finalizeCheckin: () => Effect.succeed(editReceipt(invocationId, "checkin-1")),
-            deliverPrimary: () => Effect.fail(failure),
+            deliverPrimary: () =>
+              Effect.fail({
+                _tag: failure._tag,
+                operation: failure.operation,
+                message: failure.message,
+                recoveryRequired: true,
+              }),
             deliverParticipantDm: () => Effect.die("post-commit tail must not start"),
             deliverMonitorDm: () => Effect.die("post-commit tail must not start"),
             deliverTentativeRoomOrder: () => Effect.die("post-commit tail must not start"),
