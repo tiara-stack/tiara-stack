@@ -1,6 +1,10 @@
 import { Ix } from "dfx";
 import { Effect, Schema } from "effect";
-import { WorkspaceId, type CheckinsTestAutoInput } from "sheet-workflow-contracts";
+import {
+  autoCheckinTestHour,
+  WorkspaceId,
+  type CheckinsTestAutoInput,
+} from "sheet-workflow-contracts";
 import type { checkinServices } from "./room";
 import {
   reviewButtons,
@@ -78,7 +82,7 @@ export const makeTestHandler = <R>(deps: Dependencies<R>) =>
           (route) =>
             `Check-in <#${route.checkinConversationId}> · monitor <#${route.monitorConversationId}> · running <#${route.runningConversationId}> (if applicable)`,
         );
-        const content = `TEST RUN · ${hour === undefined ? "automatic hour" : "hour " + hour} · public summary in <#${target.input.anchorConversationId}>\n${routes.join("\n")}\nSend these previews? Confirm within five minutes.`;
+        const content = `TEST RUN · hour ${hour ?? autoCheckinTestHour} · public summary in <#${target.input.anchorConversationId}>\n${routes.join("\n")}\nSend these previews? Confirm within five minutes.`;
         const attachment =
           content.length > 2000
             ? new File([content], "checkin-destinations.txt", { type: "text/plain" })

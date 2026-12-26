@@ -103,8 +103,9 @@ it.effect("rejects DMs, missing monitor access and cross-server confirmation pri
 );
 it.effect("rejects changed routes and cancellation and preserves omitted hour", () =>
   Effect.gen(function* () {
-    const { sends, run, state } = yield* fixture;
+    const { events, sends, run, state } = yield* fixture;
     yield* run();
+    expect(events[1]).toMatchObject({ content: expect.stringContaining("TEST RUN · hour 1 ·") });
     state.monitor = "401";
     yield* run("confirm");
     yield* run();

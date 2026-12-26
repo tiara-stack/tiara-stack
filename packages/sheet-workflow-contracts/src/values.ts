@@ -737,6 +737,8 @@ export const CheckinsOpenSuccess = Schema.Struct({
 });
 export type CheckinsOpenSuccess = Schema.Schema.Type<typeof CheckinsOpenSuccess>;
 
+export const autoCheckinTestHour = 1;
+
 export const CheckinsTestAutoInput = Schema.Struct({
   ...WorkspaceFields,
   ...ResponseFields,

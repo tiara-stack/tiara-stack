@@ -17,7 +17,6 @@ import {
 } from "sheet-message-content/roomOrderContent";
 import { tentativeRoomOrderContent } from "sheet-message-content/roomOrderMessage";
 import {
-  autoCheckinTestHour,
   autoCheckinTestNotice,
   boundEmbedDescription,
   conversationMentionValue,
@@ -28,6 +27,7 @@ import {
 import * as MessageText from "sheet-message-content/text";
 import { TrustedSheetPersistence } from "sheet-zero-server/persistence";
 import {
+  autoCheckinTestHour,
   CheckinsTestAuto,
   type CheckinsTestAutoConversationResult,
 } from "sheet-workflow-contracts";

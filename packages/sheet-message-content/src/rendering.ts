@@ -110,7 +110,6 @@ export const makeEmbed = (embed: {
   ...(embed.footer === undefined ? {} : { footer: { text: textValue(embed.footer.text) } }),
 });
 
-export const autoCheckinTestHour = 1;
 const autoCheckinTestColor = 0xf59e0b;
 export const autoCheckinTestNotice =
   "TEST RUN - no check-ins, room orders, roles, or persistent message records were created.";
