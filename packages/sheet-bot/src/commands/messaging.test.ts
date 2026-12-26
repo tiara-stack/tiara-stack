@@ -215,7 +215,12 @@ for (const action of ["enable", "disable"] as const) {
         },
       ]);
       expect(result.replies[1]).toEqual({
-        content: expect.stringContaining(`Request #123456789012345678 · Server ${targetGuildId}`),
+        content: [
+          `Feature flag ${action} request queued.`,
+          "Announcement destination: a sendable channel in the target server, if available.",
+          `Request #123456789012345678 · Server ${targetGuildId}`,
+          "Use /requests with this number to check later.",
+        ].join("\n"),
         components: [
           expect.objectContaining({
             components: [
