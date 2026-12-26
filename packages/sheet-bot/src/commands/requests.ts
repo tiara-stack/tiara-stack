@@ -9,10 +9,12 @@ import {
 } from "dfx-discord-utils/utils";
 import {
   ApplicationIntegrationType,
+  ButtonStyle,
+  ComponentType,
   InteractionContextType,
   MessageFlags,
 } from "discord-api-types/v10";
-import { Effect, Layer, Match, Option, Predicate, Schema } from "effect";
+import { Cache, Effect, Layer, Match, Option, Predicate, Schema } from "effect";
 import type { WorkspaceCapabilities } from "sheet-workflow-contracts";
 import { prefixedUnstorageLayer } from "../discord/cache";
 import {
@@ -25,11 +27,18 @@ import {
   registerGlobalCommandLayer,
 } from "../utils/registerGlobalCommandLayer";
 import type { Outcome } from "../utils/requestObservation";
-import { RequestRecord, requestKey, requestPrefix, statusButton } from "../utils/requestReceipt";
+import {
+  RequestRecord,
+  requestIndexKey,
+  requestKey,
+  requestPrefix,
+  statusButton,
+} from "../utils/requestReceipt";
 import { loadInteractionWorkspaceCapabilities } from "./sheet";
 
 type Reference = typeof RequestRecord.Type.reference;
 
+const isIndexedNumber = Schema.is(Schema.String.check(Schema.isPattern(/^\d{20}$/)));
 const decodeRequestNumber = Schema.decodeUnknownEffect(
   Schema.String.check(Schema.isPattern(/^#?\d{1,20}$/)),
 );
@@ -77,26 +86,75 @@ export const requestHandlers = (deps: {
 }) =>
   Effect.gen(function* () {
     const storage = yield* Unstorage;
-    const byNumber = (input: unknown) =>
+    const accessibleRecord = (owner: string, number: string, accessFor = deps.access) =>
+      Effect.gen(function* () {
+        const raw = yield* Effect.tryPromise(() => storage.getItem(requestKey(owner, number)));
+        const decoded = Schema.decodeUnknownOption(RequestRecord)(raw);
+        if (Option.isNone(decoded)) return Option.none();
+        const record = decoded.value;
+        const access = yield* accessFor(record.workspaceId);
+        const capability =
+          record.reference.contractIdentity === "workspaces.featureFlags.setAndDeliver"
+            ? "app_owner"
+            : "manage";
+        if (access.workspaceId !== record.workspaceId || !access.capabilities.includes(capability))
+          return Option.none();
+        return Option.some(record);
+      });
+    const recent = Effect.gen(function* () {
+      const owner = yield* Interaction.user();
+      // Each listing owns its cache. Button selection always authorizes again.
+      const capabilities = yield* Cache.make({
+        lookup: deps.access,
+        capacity: Number.POSITIVE_INFINITY,
+      });
+      const components = [];
+      const pageSize = 32;
+      let before: string | undefined;
+      while (components.length < 5) {
+        const page = yield* Effect.tryPromise(() =>
+          storage.orderedPage(requestIndexKey(owner.id), before, pageSize),
+        );
+        for (const member of page) {
+          if (!isIndexedNumber(member)) continue;
+          const number = member.replace(/^0+(?=\d)/, "");
+          const entry = yield* accessibleRecord(owner.id, number, (server) =>
+            Cache.get(capabilities, server),
+          );
+          if (Option.isNone(entry)) continue;
+          const { operation, workspaceId } = entry.value;
+          const suffix = " · Server " + workspaceId;
+          components.push({
+            type: ComponentType.ActionRow as const,
+            components: [
+              {
+                type: ComponentType.Button as const,
+                style: ButtonStyle.Secondary as const,
+                custom_id: requestPrefix + number,
+                label: ("#" + number + " · " + operation).slice(0, 80 - suffix.length) + suffix,
+              },
+            ],
+          });
+          if (components.length === 5) break;
+        }
+        if (page.length < pageSize) break;
+        before = page[page.length - 1];
+      }
+      return components.length
+        ? { content: "My requests", components }
+        : { content: "No recent requests available." };
+    });
+    const show = (input: Option.Option<unknown>) =>
       Effect.gen(function* () {
         const response = yield* InteractionResponse;
         yield* response.deferReply({ flags: MessageFlags.Ephemeral });
         const payload = yield* Effect.gen(function* () {
-          const number = (yield* decodeRequestNumber(input)).replace(/^#/, "");
+          if (Option.isNone(input)) return yield* recent;
+          const number = (yield* decodeRequestNumber(input.value)).replace(/^#/, "");
           const owner = yield* Interaction.user();
-          const record = yield* Effect.tryPromise(() =>
-            storage.getItem(requestKey(owner.id, number)),
-          ).pipe(Effect.flatMap(Schema.decodeUnknownEffect(RequestRecord)));
-          const access = yield* deps.access(record.workspaceId);
-          const capability =
-            record.reference.contractIdentity === "workspaces.featureFlags.setAndDeliver"
-              ? "app_owner"
-              : "manage";
-          if (
-            access.workspaceId !== record.workspaceId ||
-            !access.capabilities.includes(capability)
-          )
-            return denial;
+          const entry = yield* accessibleRecord(owner.id, number);
+          if (Option.isNone(entry)) return denial;
+          const record = entry.value;
           const result = yield* SheetWorkflowHttpRequestContext.asInteractionUser(() =>
             deps.observe(record.reference),
           )();
@@ -107,10 +165,11 @@ export const requestHandlers = (deps: {
         );
         yield* response.editReply({ payload });
       });
+    const byNumber = (input: unknown) => show(Option.some(input));
     const button = Effect.flatMap(Ix.MessageComponentData, (data) =>
       byNumber(data.custom_id.slice(requestPrefix.length)),
     );
-    return { byNumber, button };
+    return { byNumber, button, show };
   });
 
 const makeHandlers = Effect.gen(function* () {
@@ -133,7 +192,7 @@ export const makeRequests = Effect.gen(function* () {
     (builder) =>
       builder
         .setName("requests")
-        .setDescription("Check a queued request privately")
+        .setDescription("Browse My requests or check a request privately")
         .setIntegrationTypes(
           ApplicationIntegrationType.GuildInstall,
           ApplicationIntegrationType.UserInstall,
@@ -147,9 +206,9 @@ export const makeRequests = Effect.gen(function* () {
           option
             .setName("number")
             .setDescription("Request number from the queued receipt")
-            .setRequired(true),
+            .setRequired(false),
         ),
-    (command) => handlers.byNumber(command.optionValue("number")),
+    (command) => handlers.show(command.optionValueOptional("number")),
   );
 });
 const makeCheckStatus = Effect.gen(function* () {

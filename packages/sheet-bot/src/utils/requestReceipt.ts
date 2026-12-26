@@ -28,6 +28,10 @@ export const RequestRecord = Schema.Struct({
 
 export const requestKey = (owner: string, number: string) => `requests:${owner}:${number}`;
 
+// Redis Cluster must place the ordered set and its expiry set in the same slot.
+export const requestIndexKey = (owner: string) => `request-history:{${owner}}`;
+const receiptTtl = 30 * 24 * 60 * 60;
+
 export const statusButton = (number: string) => [
   {
     type: ComponentType.ActionRow as const,
@@ -52,14 +56,21 @@ export const queuedReceipt = (
     const owner = yield* Interaction.user();
     const number = (yield* Ix.Interaction).id;
     const saved = yield* Effect.tryPromise(() =>
-      storage.setItem(requestKey(owner.id, number), record, { ttl: 30 * 24 * 60 * 60 }),
+      storage.setItem(requestKey(owner.id, number), record, { ttl: receiptTtl }),
     ).pipe(Effect.isSuccess);
+    // A failed secondary index must not invalidate a saved direct lookup.
+    const indexed =
+      saved &&
+      (yield* Effect.tryPromise(() =>
+        storage.addOrderedMember(requestIndexKey(owner.id), number.padStart(20, "0"), receiptTtl),
+      ).pipe(Effect.isSuccess));
     const content = [
       confirmed
         ? `${record.operation} queued.`
         : `I couldn't confirm whether ${record.operation} was queued. Check status before repeating this request.`,
       details,
       `Request #${number} · Server ${record.workspaceId}`,
+      saved && !indexed ? "This request may be missing from My requests." : undefined,
       saved
         ? "Use /requests with this number to check later."
         : "Status lookup is unavailable. Do not repeat this request.",
