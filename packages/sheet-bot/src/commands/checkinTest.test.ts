@@ -183,6 +183,19 @@ it.effect(
       ]);
     }),
 );
+it.effect(
+  "privately rejects a command when the resolved server differs from the invoking guild",
+  () =>
+    Effect.gen(function* () {
+      const { events, sends, run } = yield* fixture;
+      yield* run(undefined, "123456789012345681");
+      expect(events).toEqual([
+        privateReply,
+        { content: expect.stringContaining("monitor access") },
+      ]);
+      expect(sends).toEqual([]);
+    }),
+);
 it.effect("rejects DMs, missing monitor access and cross-server confirmation privately", () =>
   Effect.gen(function* () {
     const { events, sends, run, state } = yield* fixture;
