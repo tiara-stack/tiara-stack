@@ -1,4 +1,4 @@
-import { Effect, Match, Option, Stream } from "effect";
+import { Effect, Match, Option, Predicate, Stream } from "effect";
 import {
   decodeWorkflowInvocationId,
   type SheetWorkflowHttpClients,
@@ -83,9 +83,9 @@ export const makeRequestObserver = (clients: SheetWorkflowHttpClients) => (refer
   });
 
 export const safeCheckinRetry = (result: Outcome) =>
-  result._tag === "Failure" &&
-  result.failure._tag === "Declared" &&
-  result.failure.error._tag === "DeliveryRejected" &&
+  Predicate.isTagged("Failure")(result) &&
+  Predicate.isTagged("Declared")(result.failure) &&
   result.failure.error.operation === "checkins.open.deliver-checkin" &&
   result.failure.error.recoveryRequired === false &&
-  result.failure.error.committedReference === undefined;
+  result.failure.error.committedReference === undefined &&
+  Predicate.isTagged("DeliveryRejected")(result.failure.error);

@@ -12,6 +12,8 @@ import {
   type CheckinTarget,
   RequestRecord,
   requestKey,
+  retryClaimKey,
+  RetryClaim,
   queuedReceipt,
 } from "../utils/requestReceipt";
 import { MembersCache, Unstorage } from "dfx-discord-utils/discord/cache";
@@ -82,9 +84,9 @@ export const enqueueCheckin = Effect.fn("checkin.enqueueWorkflow")(function* (
     checkin,
     reference: { contractIdentity: "checkins.open", wireVersion: "1", invocationId },
   } as const;
-  const claimKey = retryNumber ? requestKey(user.id, retryNumber) + ":retry" : undefined;
+  const claimKey = retryNumber ? retryClaimKey(user.id, retryNumber) : undefined;
   let dispatched = false;
-  const claim = { number, invocationId };
+  const claim = { number, invocationId } satisfies typeof RetryClaim.Type;
   const cleanup = Effect.gen(function* () {
     if (dispatched) return;
     // Never remove a different confirmation's receipt or retry claim.
@@ -203,7 +205,7 @@ const makeManualSubCommand = Effect.gen(function* () {
         if (
           record.reference.contractIdentity !== "checkins.open" ||
           !record.checkin ||
-          (yield* Effect.tryPromise(() => storage.hasItem(key + ":retry")))
+          (yield* Effect.tryPromise(() => storage.hasItem(retryClaimKey(owner.id, number))))
         )
           return;
         const result = yield* SheetWorkflowHttpRequestContext.asInteractionUser(() =>

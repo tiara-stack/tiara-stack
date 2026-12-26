@@ -31,6 +31,8 @@ import {
   RequestRecord,
   requestIndexKey,
   requestKey,
+  retryClaimKey,
+  RetryClaim,
   requestPrefix,
   statusButton,
 } from "../utils/requestReceipt";
@@ -200,17 +202,15 @@ export const requestHandlers = (deps: {
     });
     const retryStatus = (owner: string, number: string, record: typeof RequestRecord.Type) =>
       Effect.gen(function* () {
-        const next = yield* Effect.tryPromise(() =>
-          storage.getItem(requestKey(owner, number) + ":retry"),
-        );
+        const next = yield* Effect.tryPromise(() => storage.getItem(retryClaimKey(owner, number)));
         if (next === null) return;
         const pending = {
           content: `Request #${number} · Retry unconfirmed. Check status again.`,
           components: statusButton(number),
         };
-        if (!Predicate.hasProperty(next, "number") || !Predicate.isString(next.number))
-          return pending;
-        const nextNumber = next.number;
+        const claim = Schema.decodeUnknownOption(RetryClaim)(next);
+        if (Option.isNone(claim)) return pending;
+        const { number: nextNumber, invocationId } = claim.value;
         const receipt = yield* Effect.tryPromise(() =>
           storage.getItem(requestKey(owner, nextNumber)),
         );
@@ -221,10 +221,7 @@ export const requestHandlers = (deps: {
           child.value.reference.contractIdentity !== "checkins.open"
         )
           return pending;
-        if (
-          Predicate.hasProperty(next, "invocationId") &&
-          next.invocationId !== child.value.reference.invocationId
-        )
+        if (invocationId !== undefined && invocationId !== child.value.reference.invocationId)
           return pending;
         return {
           content: `Request #${number} was retried. Check status on request #${nextNumber}.`,
