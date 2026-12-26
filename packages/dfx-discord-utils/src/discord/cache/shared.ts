@@ -230,7 +230,14 @@ local result = {"-"}
 if #members == limit then result[1] = "(" .. members[#members] end
 for _, member in ipairs(members) do
   local expires = redis.call("ZSCORE", KEYS[2], member)
-  if expires and tonumber(expires) > now then table.insert(result, member) end
+  if expires and tonumber(expires) > now then
+    table.insert(result, member)
+  else
+    -- The cursor is already captured. Prune atomically so a later browse
+    -- does not traverse the same expired or orphaned members again.
+    redis.call("ZREM", KEYS[1], member)
+    redis.call("ZREM", KEYS[2], member)
+  end
 end
 return result
 `;
