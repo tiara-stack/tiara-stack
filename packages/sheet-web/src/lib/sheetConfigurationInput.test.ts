@@ -5,6 +5,7 @@ import {
   formatRunnerHours,
   parseRunnerHoursInput,
   matchesGridEntry,
+  gridLocationAfterChange,
   gridEntryNotice,
 } from "./sheetConfigurationInput";
 
@@ -74,6 +75,30 @@ describe("indexed grid handoffs", () => {
     ["teams", "userNames"],
     ["schedules", "hourRange"],
   ] as const) {
+    it(`keeps the selected ${sheetSection} entry after local reorder and save refresh`, () => {
+      const a = { entryId: "001" },
+        b = { entryId: "002" };
+      const before = { teams: [a, b], schedules: [a, b] };
+      const saved = { ...before, [sheetSection]: [b, a] };
+      const sheetField = `${sheetSection}[0].${field}`;
+      const link = { sheetSection, sheetField, sheetEntry: "entry:001" };
+      const targets = [{ path: sheetField }, { path: `${sheetSection}[1].${field}` }];
+      expect(matchesGridEntry(link, before, targets)).toBe(true);
+      const location = gridLocationAfterChange(sheetSection, sheetField, before, saved);
+      expect(location).toEqual({ sheetSection, sheetField: targets[1]?.path });
+      expect(matchesGridEntry({ ...location, sheetEntry: link.sheetEntry }, saved, targets)).toBe(
+        true,
+      );
+      expect(matchesGridEntry(link, saved, targets)).toBe(false);
+      expect(gridLocationAfterChange(sheetSection, sheetField, before, before)).toBeUndefined();
+      expect(
+        gridLocationAfterChange(sheetSection, sheetField, before, {
+          ...before,
+          [sheetSection]: [b],
+        }),
+      ).toEqual({ sheetSection: "overview" });
+    });
+
     it(`rejects reordered or removed ${sheetSection} even when another entry occupies the position`, () => {
       const a = { entryId: "001" },
         b = { entryId: "002" };

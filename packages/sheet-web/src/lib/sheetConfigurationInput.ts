@@ -47,6 +47,28 @@ export const parseRunnerHoursInput = (value: string): RunnerHoursInputResult => 
 export const formatRunnerHours = (hours: ReadonlyArray<RunnerHourInterval>): string =>
   hours.map(({ start, end }) => `${start}-${end}`).join(", ");
 
+type GridEntries = Record<"teams" | "schedules", ReadonlyArray<{ readonly entryId: string }>>;
+
+/** Follow the selected entry across local moves. The replacement URL is ordinary studio navigation,
+ * so a save refresh cannot revalidate the original handoff against its old position. */
+export const gridLocationAfterChange = (
+  section: string,
+  path: string,
+  before: GridEntries,
+  after: GridEntries,
+): { sheetSection: "teams" | "schedules" | "overview"; sheetField?: string } | undefined => {
+  if (section !== "teams" && section !== "schedules") return undefined;
+  const index = before[section].findIndex((_, position) =>
+    path.startsWith(`${section}[${position}].`),
+  );
+  const selected = before[section][index];
+  if (!selected) return undefined;
+  const nextIndex = after[section].findIndex((entry) => entry.entryId === selected.entryId);
+  if (nextIndex === index) return undefined;
+  if (nextIndex < 0) return { sheetSection: "overview" };
+  return { sheetSection: section, sheetField: path.replace(`[${index}]`, `[${nextIndex}]`) };
+};
+
 /** Validate explicit grid links against the loaded fields and, for lists, the original entry. */
 export const matchesGridEntry = (
   search: {
@@ -55,7 +77,7 @@ export const matchesGridEntry = (
     readonly sheetEntry?: string | undefined;
     readonly sheetField?: string | undefined;
   },
-  configuration: Record<"teams" | "schedules", ReadonlyArray<{ readonly entryId: string }>>,
+  configuration: GridEntries,
   targets: ReadonlyArray<{ readonly path: string }>,
 ): boolean => {
   const { sheetSection, sheetEntry, sheetField } = search;

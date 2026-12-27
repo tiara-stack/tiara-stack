@@ -69,6 +69,7 @@ import {
   formatRunnerHours,
   parseRunnerHoursInput,
   matchesGridEntry,
+  gridLocationAfterChange,
   gridEntryNotice,
 } from "#/lib/sheetConfigurationInput";
 import {
@@ -1529,6 +1530,10 @@ function StudioLoaded({
   };
 
   const handleConfigurationChange = (next: Configuration) => {
+    if (editing !== null) {
+      const location = gridLocationAfterChange(section, selectedPath, editing, next);
+      if (location) updateStudioLocation(location.sheetSection, location.sheetField);
+    }
     setRangeUndoStack([]);
     setEditing(next);
   };
