@@ -9,7 +9,12 @@ import {
   SetMemberRoleReceipt,
   type BotOutboundMessage,
 } from "sheet-bot-api";
-import { InteractiveDeclaredFailure, MembersKick } from "sheet-workflow-contracts";
+import {
+  InteractiveDeclaredFailure,
+  MembersKick,
+  type KickReport,
+  formatKickReport,
+} from "sheet-workflow-contracts";
 import { config } from "@/config";
 import { MemberKickEntity } from "@/entities/memberKick";
 import {
@@ -67,11 +72,25 @@ const executeRemoveRoleAction = (execution: typeof MemberKickRemovalExecution.Ty
   Effect.gen(function* () {
     const operations = yield* MemberKickWorkflowOperations;
     return yield* preserveDeclaredFailure(
-      operations.removeRole(
-        execution,
-        execution.memberId,
-        makeMemberKickRemovalDeliveryKey(execution.invocationId, execution.memberId),
-      ),
+      operations
+        .removeRole(
+          execution,
+          execution.memberId,
+          makeMemberKickRemovalDeliveryKey(execution.invocationId, execution.memberId),
+        )
+        .pipe(
+          Effect.catchTag("MemberKickWorkflowOperationsError", (error) =>
+            execution.principal.kind === "user"
+              ? Effect.fail(
+                  interactiveDeliveryRejected(
+                    "members.kick.remove-member-role",
+                    "Removal outcome unknown",
+                    true,
+                  ),
+                )
+              : Effect.die(error),
+          ),
+        ),
     );
   });
 
@@ -333,16 +352,38 @@ export const makeMembersKickSerializedWorkflowBody = <
     );
     const removedMemberIds = removalReceipts.map((receipt) => receipt.target.userId);
     const failedCount = removals.length - removalReceipts.length;
-    const message = responseMessageFor(
-      context,
-      schedule.scheduleFound,
-      removedMemberIds,
-      failedCount,
-    );
+    const failedMemberIds: string[] = [];
+    const uncertainMemberIds: string[] = [];
+    for (const { memberId, exit } of removals) {
+      if (Exit.isSuccess(exit)) continue;
+      const error = failureFrom(exit);
+      if (!error || (error._tag === "DeliveryRejected" && error.recoveryRequired))
+        uncertainMemberIds.push(memberId);
+      else failedMemberIds.push(memberId);
+    }
+    const report: KickReport | undefined =
+      input.reviewed && failedCount > 0
+        ? {
+            workspaceId: context.workspaceId,
+            conversationId: context.runningConversationId,
+            reviewed: input.reviewed,
+            ...(input.hour === undefined ? {} : { hour: input.hour }),
+            removedMemberIds,
+            failedMemberIds,
+            uncertainMemberIds,
+          }
+        : undefined;
+    const message =
+      report && input.requestNumber
+        ? {
+            content: formatKickReport(report, input.requestNumber),
+            allowedMentions: "none" as const,
+          }
+        : responseMessageFor(context, schedule.scheduleFound, removedMemberIds, failedCount);
     const response = yield* respondIfUser(
       execution,
       message,
-      removedMemberIds.length > 0,
+      removedMemberIds.length > 0 || uncertainMemberIds.length > 0,
       actions.respond,
     );
 
@@ -354,7 +395,10 @@ export const makeMembersKickSerializedWorkflowBody = <
           removedMemberIds,
           dispositions: removals.map(({ exit, memberId }) => ({
             memberId,
-            status: Exit.isSuccess(exit) ? "confirmed" : "failed",
+            status: Exit.match(exit, {
+              onSuccess: () => "confirmed",
+              onFailure: () => (uncertainMemberIds.includes(memberId) ? "uncertain" : "failed"),
+            }),
             ...(Exit.isFailure(exit) ? { failureTag: failureFrom(exit)?._tag ?? "Defect" } : {}),
           })),
           responseStatus: response.attempted
@@ -366,7 +410,14 @@ export const makeMembersKickSerializedWorkflowBody = <
             : "not-applicable",
         }),
       );
-      return yield* Effect.fail(roleRemovalFailure(context, removedMemberIds));
+      const failure = roleRemovalFailure(context, removedMemberIds);
+      if (report && failure._tag === "DeliveryRejected")
+        return yield* Effect.fail({
+          ...failure,
+          recoveryRequired: failure.recoveryRequired || uncertainMemberIds.length > 0,
+          kickReport: report,
+        });
+      return yield* Effect.fail(failure);
     }
 
     if (response.attempted && Exit.isFailure(response.exit)) {

@@ -15,7 +15,7 @@ import {
   MessageFlags,
 } from "discord-api-types/v10";
 import { Cache, Effect, Layer, Match, Option, Predicate, Schema } from "effect";
-import type { WorkspaceCapabilities } from "sheet-workflow-contracts";
+import { formatKickReport, type WorkspaceCapabilities } from "sheet-workflow-contracts";
 import { prefixedUnstorageLayer } from "../discord/cache";
 import {
   SheetWorkflowHttpClient,
@@ -110,14 +110,28 @@ const outcomeReply = (number: string, record: typeof RequestRecord.Type, result:
       Failure: ({ failure }) =>
         Match.value(failure).pipe(
           Match.when({ _tag: "Declared", error: { _tag: "AuthorizationRevoked" } }, () => denial),
-          Match.when({ _tag: "Declared", error: { _tag: "DeliveryRejected" } }, () => ({
-            content: `${title} · Delivery failed. Check the server before repeating any changes.`,
-          })),
+          Match.when({ _tag: "Declared", error: { _tag: "DeliveryRejected" } }, ({ error }) => {
+            if (
+              record.reference.contractIdentity === "members.kick" &&
+              error.kickReport?.workspaceId === record.workspaceId
+            )
+              return {
+                content: formatKickReport(error.kickReport, number),
+                allowed_mentions: { parse: [] },
+              };
+            return {
+              content: `${title} · Delivery failed. Check the server before repeating any changes.`,
+            };
+          }),
           Match.orElse(() => ({ content: `${title} · Failed.` })),
         ),
       Success: ({ value }) => {
         if ("checkinMessageId" in value) return denial;
         if (value.workspaceId !== record.workspaceId) return denial;
+        if (Predicate.hasProperty(value, "removedMemberIds"))
+          return {
+            content: title + " · " + value.removedMemberIds.length + " lockdown roles removed.",
+          };
         if (Predicate.hasProperty(value, "flagName")) {
           const destination =
             value.announcementConversationId && value.announcementMessageId
@@ -150,6 +164,7 @@ export const requestHandlers = (deps: {
         const access = yield* accessFor(record.workspaceId);
         const capability = Match.value(record.reference.contractIdentity).pipe(
           Match.when("checkins.open", () => "monitor" as const),
+          Match.when("members.kick", () => "monitor" as const),
           Match.when("workspaces.featureFlags.setAndDeliver", () => "app_owner" as const),
           Match.orElse(() => "manage" as const),
         );

@@ -484,13 +484,14 @@ for (const command of ["kick", "checkin"] as const)
         const south = interaction("500", "400", command);
         yield* handler
           .submit({
-            optionValueOptional: (key: "server" | "room" | "hour" | "template") =>
+            optionValueOptional: (key: "server" | "room" | "hour" | "template" | "retry") =>
               Option.fromNullishOr(
                 {
                   server: "north",
                   room: roomValue(server, room),
                   hour: undefined,
                   template: undefined,
+                  retry: undefined,
                 }[key],
               ),
           })
@@ -529,24 +530,24 @@ for (const command of ["kick", "checkin"] as const)
             content: expect.stringContaining(command === "kick" ? "<@800>" : "#arrival"),
           }),
           { flags: MessageFlags.Ephemeral },
-          ...(command === "checkin"
-            ? [
-                expect.objectContaining({
-                  content: expect.stringContaining("Request #123456789012345679"),
-                  components: [
-                    {
-                      type: 1,
-                      components: [
-                        expect.objectContaining({
-                          label: "Check status",
-                          custom_id: "request:123456789012345679",
-                        }),
-                      ],
-                    },
-                  ],
-                }),
-              ]
-            : []),
+          expect.objectContaining({
+            content: expect.stringContaining(
+              command === "kick"
+                ? "Submitting lockdown request #123456789012345679"
+                : "Request #123456789012345679",
+            ),
+            components: [
+              {
+                type: 1,
+                components: [
+                  expect.objectContaining({
+                    label: "Check status",
+                    custom_id: "request:123456789012345679",
+                  }),
+                ],
+              },
+            ],
+          }),
         ]);
         expect(queued).toHaveLength(1);
         const { workspaceId, reviewed, responseReference } = queued[0]!;

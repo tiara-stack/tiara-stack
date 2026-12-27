@@ -29,7 +29,7 @@ import {
 } from "../shared/interactive";
 import { providerCauseKind } from "../shared/providerFailure";
 import { ReadOnlyWorkflowAuthorization } from "../readOnly/authorization";
-import { makeMemberKickSerializationKey } from "./keys";
+import { makeMemberKickRemovalDeliveryKey, makeMemberKickSerializationKey } from "./keys";
 import { MemberKickProvider, MemberKickProviderError } from "./provider";
 import type { MemberKickContext } from "./schema";
 import { MemberKickWorkflowOperations, MemberKickWorkflowOperationsError } from "./service";
@@ -72,6 +72,8 @@ export const validateMemberKickInput = (
     Match.when(
       "service",
       () =>
+        !input.recovery &&
+        !input.requestNumber &&
         !input.preview &&
         !input.reviewed &&
         !hasResponse &&
@@ -501,7 +503,34 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
             ) {
               return { memberIds: [] };
             }
-            return { memberIds: canonicalSort(targetIds) };
+            const { recovery } = yield* decodeMemberKickInput(execution.input);
+            if (!recovery) return { memberIds: canonicalSort(targetIds) };
+            const outstanding = new Set(recovery.memberIds);
+            const roleId = context.roleId;
+            // A missing or explicitly retryable reservation is safe. A completed,
+            // ambiguous or unreadable reservation must never lead to another write.
+            const safe = yield* Effect.filter(
+              targetIds.filter((id) => outstanding.has(id)),
+              (userId) =>
+                delivery
+                  .get()
+                  .delivery.findMemberRoleReceipt({
+                    payload: {
+                      workspace: workspaceRefFrom(client, context.workspaceId),
+                      roleId,
+                      userId,
+                      present: false,
+                      deliveryKey: makeMemberKickRemovalDeliveryKey(recovery.invocationId, userId),
+                    },
+                  })
+                  .pipe(
+                    Effect.timeout("10 seconds"),
+                    Effect.map(Predicate.isNull),
+                    Effect.catch(() => Effect.succeed(false)),
+                  ),
+              { concurrency: 8 },
+            );
+            return { memberIds: canonicalSort(safe) };
           }
           if (seenCursors.has(page.nextCursor)) {
             return yield* Effect.fail(
@@ -605,10 +634,14 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
     const removeRole: typeof MemberKickWorkflowOperations.Service.removeRole = (
       execution,
       memberId,
-      deliveryKey,
+      attemptKey,
     ) =>
       Effect.gen(function* () {
         const { context } = execution;
+        const { recovery } = yield* decodeMemberKickInput(execution.input);
+        const deliveryKey = recovery
+          ? makeMemberKickRemovalDeliveryKey(recovery.invocationId, memberId)
+          : attemptKey;
         if (Predicate.isNull(context.roleId)) {
           return yield* Effect.fail(
             operationError(removeOperation, "Resolved member cleanup role is missing"),
@@ -672,7 +705,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
               interactiveDeliveryRejected(
                 removeOperation,
                 "The member role removal receipt conflicted with the request",
-                false,
+                true,
               ),
             );
       });

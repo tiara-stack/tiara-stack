@@ -1,3 +1,4 @@
+import { InvocationId } from "effect-zero-workflow/contract";
 import { RoomAssignment } from "./roomAssignment";
 import { Schema } from "effect";
 import {
@@ -936,7 +937,46 @@ export const KickReview = Schema.Struct({
 });
 export type KickReview = typeof KickReview.Type;
 
+export const KickRecovery = Schema.Struct({
+  invocationId: InvocationId,
+  memberIds: Schema.Array(Schema.String),
+});
+export type KickRecovery = typeof KickRecovery.Type;
+export const KickReport = Schema.Struct({
+  workspaceId: WorkspaceId,
+  conversationId: Schema.String,
+  reviewed: KickReview,
+  hour: Schema.optional(Schema.Number),
+  removedMemberIds: Schema.Array(Schema.String),
+  failedMemberIds: Schema.Array(Schema.String),
+  uncertainMemberIds: Schema.Array(Schema.String),
+});
+export type KickReport = typeof KickReport.Type;
+export const formatKickReport = (report: KickReport, number: string) => {
+  const groups = [
+    ["Succeeded", report.removedMemberIds],
+    ["Failed", report.failedMemberIds],
+    ["Uncertain", report.uncertainMemberIds],
+  ] as const;
+  const summary = (details: boolean) =>
+    [
+      `Lockdown request #${number} · <#${report.conversationId}> · hour ${report.reviewed.hour}`,
+      ...groups.map(
+        ([label, ids]) =>
+          label +
+          " (" +
+          ids.length +
+          ")" +
+          (details ? " " + ids.map((id) => "<@" + id + ">").join(" ") : ""),
+      ),
+      `Use /kick manual retry:${number} in the same room to check outstanding removals before confirming again.`,
+    ].join("\n");
+  const full = summary(true);
+  return full.length <= 1900 ? full : summary(false);
+};
 export const MembersKickInput = Schema.Struct({
+  requestNumber: Schema.optional(Schema.String.check(Schema.isPattern(/^\d{1,20}$/))),
+  recovery: Schema.optional(KickRecovery),
   preview: Schema.optional(Schema.Boolean),
   reviewed: Schema.optional(KickReview),
   ...WorkspaceFields,

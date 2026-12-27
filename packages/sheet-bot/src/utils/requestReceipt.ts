@@ -22,6 +22,7 @@ export const RequestRecord = Schema.Struct({
   reference: Schema.Struct({
     contractIdentity: Schema.Literals([
       "checkins.open",
+      "members.kick",
       "sheetConfiguration.saveDraft",
       "sheetConfiguration.editDraft",
       "sheetConfiguration.saveRevision",

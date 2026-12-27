@@ -1,3 +1,4 @@
+import { KickReport } from "./values";
 import { Schema } from "effect";
 
 export const AuthorizationRevoked = Schema.TaggedStruct("AuthorizationRevoked", {
@@ -38,6 +39,7 @@ export type ExternalOperationRejected = Schema.Schema.Type<typeof ExternalOperat
 export const DeliveryRejected = Schema.TaggedStruct("DeliveryRejected", {
   operation: Schema.String,
   message: Schema.String,
+  kickReport: Schema.optional(KickReport),
   committedReference: Schema.optional(Schema.String),
   recoveryRequired: Schema.Boolean,
 });

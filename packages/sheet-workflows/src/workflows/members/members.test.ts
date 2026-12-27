@@ -173,8 +173,10 @@ const makeResolutionOperations = (
   const receipts = new Map<string, SetMemberRoleReceipt>();
   Object.assign(bot, {
     delivery: {
-      findMemberRoleReceipt: ({ payload }: { payload: { deliveryKey: string } }) =>
-        Effect.sync(() => receipts.get(payload.deliveryKey) ?? null),
+      findMemberRoleReceipt: ({ payload }: { payload: { deliveryKey: string; userId: string } }) =>
+        payload.userId === "blocked"
+          ? Effect.fail(new Error("unresolved"))
+          : Effect.sync(() => receipts.get(payload.deliveryKey) ?? null),
       setMemberRole: ({ payload }: { payload: { userId: string } }) =>
         Effect.suspend(() => {
           deliveries.push(payload);
@@ -845,6 +847,11 @@ describe("member cleanup serialized body", () => {
           expect(Option.getOrThrow(Cause.findErrorOption(exit.cause))).toMatchObject({
             _tag: "DeliveryRejected",
             operation: "members.kick.remove-member-role",
+            kickReport: {
+              removedMemberIds: ["member-a"],
+              failedMemberIds: ["member-b"],
+              uncertainMemberIds: [],
+            },
             recoveryRequired: true,
           });
         }
@@ -1040,3 +1047,87 @@ describe("member cleanup Sheets provider", () => {
     }),
   );
 });
+
+it.effect(
+  "checks original receipts and skips unresolved, completed and unrelated role holders",
+  () =>
+    Effect.gen(function* () {
+      const deliveries: unknown[] = [];
+      const operations = yield* makeResolutionOperations(undefined, deliveries, [
+        "done",
+        "blocked",
+        "safe",
+        "new",
+      ]);
+      const original = approved(["done", "blocked", "safe"]);
+      yield* operations.removeRole(
+        original,
+        "done",
+        makeMemberKickRemovalDeliveryKey(invocationId, "done"),
+      );
+      const retry = {
+        ...original,
+        input: {
+          ...original.input,
+          recovery: { invocationId, memberIds: ["done", "blocked", "safe"] },
+        },
+      };
+      expect(
+        yield* operations.discoverTargets(retry, { scheduleFound: true, scheduledMemberIds: [] }),
+      ).toEqual({ memberIds: ["safe"] });
+      const nextKey = makeMemberKickRemovalDeliveryKey(
+        makeMemberKickUserInvocationId(client.clientId, "retry"),
+        "safe",
+      );
+      yield* operations.removeRole(retry, "safe", nextKey);
+      yield* operations.removeRole(retry, "safe", nextKey);
+      expect(deliveries).toMatchObject([
+        { userId: "done" },
+        { userId: "safe", deliveryKey: makeMemberKickRemovalDeliveryKey(invocationId, "safe") },
+      ]);
+      expect(
+        yield* operations.discoverTargets(retry, { scheduleFound: true, scheduledMemberIds: [] }),
+      ).toEqual({ memberIds: [] });
+    }),
+);
+
+it.effect("keeps unknown deliveries distinct from rejected removals on the private request", () =>
+  Effect.gen(function* () {
+    const request = approved(["a", "b", "c"]);
+    const replies: unknown[] = [];
+    const run = makeMembersKickSerializedWorkflowBody({
+      completedRemoval: () => Effect.succeed(Option.none()),
+      loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
+      discoverTargets: () => Effect.succeed({ memberIds: ["a", "b", "c"] }),
+      removeRole: ({ memberId }) =>
+        memberId === "a"
+          ? Effect.succeed(removalReceipt(memberId))
+          : Effect.fail({
+              _tag: "DeliveryRejected" as const,
+              operation: "members.kick.remove-member-role",
+              message: "private provider detail",
+              recoveryRequired: memberId === "c",
+            }),
+      respond: ({ message }) =>
+        Effect.sync(() => {
+          replies.push(message);
+          return responseReceipt;
+        }),
+      removalConcurrency: 2,
+    });
+    const error = yield* Effect.flip(
+      run({ ...request, input: { ...request.input, requestNumber: "123" } }),
+    );
+    expect(error).toMatchObject({
+      kickReport: { removedMemberIds: ["a"], failedMemberIds: ["b"], uncertainMemberIds: ["c"] },
+    });
+    expect(replies).toEqual([
+      {
+        allowedMentions: "none",
+        content: expect.stringMatching(
+          /#123.*Succeeded .*<@a>.*Failed .*<@b>.*Uncertain .*<@c>.*retry:123/s,
+        ),
+      },
+    ]);
+  }),
+);

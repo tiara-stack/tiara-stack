@@ -22,6 +22,7 @@ import {
 } from "../services";
 import { queuedReceipt, requestIndexKey, requestKey, retryClaimKey } from "../utils/requestReceipt";
 import { interaction } from "./commandFixture";
+import { loadKickRecovery } from "./kick";
 import { makeSheetCommand } from "./sheet";
 import { requestHandlers, makeRequests } from "./requests";
 
@@ -1011,5 +1012,61 @@ it.effect(
           components: [{ components: [{ label: "Check status", custom_id: expected }] }],
         });
       }
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect(
+  "shows the owner all three lockdown outcomes privately and binds retry to the original request",
+  () =>
+    Effect.gen(function* () {
+      const { workspaceId } = activation;
+      const original = interaction("200", "400", "kick");
+      const reference = { ...activation.reference, contractIdentity: "members.kick" as const };
+      yield* queuedReceipt({ workspaceId, reference, operation: "Lockdown cleanup" }).pipe(
+        Effect.provideService(Ix.Interaction, original),
+      );
+      const kickReport = {
+        workspaceId,
+        conversationId: "200",
+        reviewed: {
+          roleId: "700",
+          room: "North",
+          hour: 3,
+          scheduledMemberIds: [],
+          memberIds: ["800", "900", "901"],
+        },
+        removedMemberIds: ["800"],
+        failedMemberIds: ["900"],
+        uncertainMemberIds: ["901"],
+      };
+      const observe = () =>
+        Effect.succeed(
+          Option.some({
+            _tag: "Failure",
+            failure: { _tag: "Declared", error: { _tag: "DeliveryRejected", kickReport } },
+          } as const),
+        );
+      const handlers = yield* requestHandlers({
+        access: () => Effect.succeed({ workspaceId, capabilities: ["monitor"] }),
+        observe,
+      });
+      expect(yield* lookup(handlers, original.id)).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        {
+          content: expect.stringMatching(
+            /#123456789012345678.*<#200>.*Succeeded .*<@800>.*Failed .*<@900>.*Uncertain .*<@901>.*retry:123456789012345678/s,
+          ),
+          allowed_mentions: { parse: [] },
+        },
+      ]);
+      const load = loadKickRecovery(yield* Unstorage, observe);
+      expect(
+        yield* load(original.id).pipe(Effect.provideService(Ix.Interaction, original)),
+      ).toEqual({ invocationId: reference.invocationId, report: kickReport });
+      expect(
+        yield* load(original.id).pipe(
+          Effect.provideService(Ix.Interaction, interaction("200", "other", "kick")),
+        ),
+      ).toBeUndefined();
     }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
