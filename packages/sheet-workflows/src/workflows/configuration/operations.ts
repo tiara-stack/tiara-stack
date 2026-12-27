@@ -458,7 +458,10 @@ export const configurationWorkflowOperationsLayer = Layer.effect(
           input.patch.spreadsheetId !== current.sheetId
         )
           return yield* Effect.fail(
-            invalidRequest("ConsentRequired", "Use /sheet connect to verify a new spreadsheet."),
+            invalidRequest(
+              "ConsentRequired",
+              "Use /sheet connect for initial setup. Replacement is unavailable until mapping review is supported.",
+            ),
           );
         const projectedPatch = definedWorkspacePatch(input.patch);
         if (Predicate.isString(input.patch.monitorConversationId)) {

@@ -23,7 +23,9 @@ const retainedSheetId = (
   current: string | null | undefined,
 ) => {
   if (requested !== undefined && requested !== (current ?? null))
-    throw makeArgumentError("Use /sheet connect to verify a new spreadsheet.");
+    throw makeArgumentError(
+      "Use /sheet connect for initial setup. Replacement is unavailable until mapping review is supported.",
+    );
   return current ?? null;
 };
 

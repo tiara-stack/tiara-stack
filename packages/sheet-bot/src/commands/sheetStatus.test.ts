@@ -375,7 +375,7 @@ it.effect("offers only applicable actions for unchanged, legacy and empty worksp
   Effect.gen(function* () {
     const active = yield* inspect("active");
     expect(active).toContain("No pending changes");
-    expect(active).toContain("Replace");
+    expect(active).toContain("Inspect live settings");
     expect(active).not.toContain("Review");
     const legacy = yield* inspect("legacy");
     expect(legacy).toContain("old-sheet");
@@ -819,6 +819,7 @@ it.effect(
         const result = yield* connect("preview", mode, true, "ok", "new-sheet");
         expect(result.reads).toEqual(["new-sheet"]);
         expect(result.reply).toContain("/dashboard/?connect=google#");
+        expect(result.reply).toContain("preview-only");
         expect(result.reply).not.toMatch(/live-sheet|next-sheet|new-sheet/);
       }
     }),

@@ -1,4 +1,3 @@
-import { replacementDiagnostics } from "../../services/sheetReplacement";
 import { consentStore } from "../../services/sheetConsent";
 import { createHash } from "node:crypto";
 import {
@@ -1360,19 +1359,6 @@ export class SheetConfigurationWorkflowOperations extends Context.Service<
   SheetConfigurationWorkflowOperationsShape
 >()("sheet-workflows/SheetConfigurationWorkflowOperations") {}
 
-const requireMappingApproval = Effect.fn("configuration.requireMappingApproval")(function* (
-  consent: Effect.Success<typeof consentStore>,
-  workspaceId: WorkspaceId,
-  spreadsheetId: string,
-) {
-  if (yield* consent.needsReview({ workspaceId, spreadsheetId }))
-    return yield* Effect.fail(
-      interactiveBusinessRuleRejected(
-        "ReplacementReviewRequired",
-        "Review each replacement mapping before publication.",
-      ),
-    );
-});
 export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
   SheetConfigurationWorkflowOperations,
   Effect.gen(function* () {
@@ -1404,7 +1390,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
       return yield* Effect.fail(
         interactiveInvalidRequest(
           "ConsentRequired",
-          "Verify this spreadsheet with /sheet connect first.",
+          "Use /sheet connect for initial setup or same-file verification. Replacement is unavailable until mapping review is supported.",
         ),
       );
     });
@@ -1736,14 +1722,6 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
                 snapshotProvider,
               });
         const validation = [...semanticDiagnostics, ...bindingDiagnostics];
-        if (
-          configuration &&
-          (yield* consent.needsReview({
-            workspaceId: input.workspaceId,
-            spreadsheetId: configuration.spreadsheetId,
-          }))
-        )
-          validation.push(...replacementDiagnostics(configuration));
         yield* configurationPersistence
           .upsertSheetConfigurationDraft({
             workspaceId: input.workspaceId,
@@ -1896,9 +1874,6 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
         const source = yield* sourceForDraft(persistence, input.workspaceId).pipe(
           Effect.tap((source) =>
             requireBinding(input.workspaceId, input.configuration.spreadsheetId, source),
-          ),
-          Effect.tap(() =>
-            requireMappingApproval(consent, input.workspaceId, input.configuration.spreadsheetId),
           ),
         );
         const sourceReference = scheduleTimeReferenceMetadataForSource(source);
@@ -2055,11 +2030,6 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
         ).pipe(
           Effect.mapError((error) => operationError("sheetConfiguration.decodeRevision", error)),
         );
-        yield* requireMappingApproval(
-          consent,
-          input.workspaceId,
-          candidateConfiguration.spreadsheetId,
-        );
         const bindingDiagnostics = yield* validateConfigurationBindings({
           configuration: candidateConfiguration,
           snapshotProvider,
@@ -2212,7 +2182,6 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
         ).pipe(
           Effect.mapError((error) => operationError("sheetConfiguration.decodeRevision", error)),
         );
-        yield* requireMappingApproval(consent, input.workspaceId, configuration.spreadsheetId);
         const bindingDiagnostics = yield* validateConfigurationBindings({
           configuration,
           snapshotProvider,

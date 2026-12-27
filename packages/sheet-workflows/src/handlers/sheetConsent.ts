@@ -1,4 +1,3 @@
-import { replacementSource } from "../services/sheetReplacement";
 import { connectFields, connectMetadata } from "../workflows/shared/connectMetadata";
 import { stageSheetConsent } from "../services/stageSheetConsent";
 import { createHash } from "node:crypto";
@@ -22,7 +21,7 @@ import { ReadOnlyWorkflowAuthorization } from "@/workflows/readOnly/authorizatio
 const uuid = Schema.String.check(Schema.isUUID());
 const body = Schema.Struct({
   ticket: uuid,
-  action: Schema.Literals(["begin", "preview", "stage", "replace", "cancel"]),
+  action: Schema.Literals(["begin", "preview", "stage", "cancel"]),
   state: Schema.optional(uuid),
   code: Schema.optional(Schema.NonEmptyString),
 });
@@ -85,16 +84,26 @@ const run = <R, C extends AnyWorkflowContract>(
   });
 export const consentCandidate = (sql: SqlClient.SqlClient, ticket: string, owner: string) =>
   Effect.gen(function* () {
-    const rows =
-      yield* sql<ConsentRow>`SELECT c.workspace_id AS "workspaceId", c.spreadsheet_id AS "spreadsheetId", c.draft_version AS version
- FROM sheet_connect_consent c WHERE c.ticket=${ticket} AND c.discord_id=${owner} AND c.expires_at>CURRENT_TIMESTAMP AND c.stage_id IS NULL`;
+    const rows = yield* sql<
+      ConsentRow & { live: string | null; pending: string | null }
+    >`SELECT c.workspace_id AS "workspaceId", c.spreadsheet_id AS "spreadsheetId", c.draft_version AS version,
+ r.spreadsheet_id AS live,s.draft->>'spreadsheetId' AS pending
+ FROM sheet_connect_consent c
+ LEFT JOIN sheet_db_config_workspace_sheet s ON s.workspace_id=c.workspace_id AND s.deleted_at IS NULL
+ LEFT JOIN sheet_db_config_workspace w ON w.workspace_id=c.workspace_id AND w.deleted_at IS NULL
+ LEFT JOIN sheet_db_config_workspace_sheet_revision r ON r.workspace_id=s.workspace_id AND r.revision_id=s.active_revision_id AND r.deleted_at IS NULL
+ WHERE c.ticket=${ticket} AND c.discord_id=${owner} AND c.expires_at>CURRENT_TIMESTAMP AND c.stage_id IS NULL AND coalesce(s.draft_version,0)=c.draft_version
+ AND coalesce(s.active_revision_id,'')=coalesce(c.active_revision_id,'')
+ AND ((s.workspace_id IS NULL AND coalesce(w.sheet_id,'')='') OR
+ (s.source->>'kind'='owned' AND coalesce(s.source->>'revisionId','')=coalesce(s.active_revision_id,'')))
+ AND (s.active_revision_id IS NULL OR (r.spreadsheet_id=r.configuration->>'spreadsheetId' AND r.spreadsheet_id<>c.spreadsheet_id))`;
     if (!rows[0]) return yield* consentDenied();
-    const input = yield* Schema.decodeUnknownEffect(SheetsVerifyMetadataInput)(rows[0]);
-    const source = yield* replacementSource(sql, ticket);
-    const previous = source.pending ?? source.live;
-    if (source.live !== null || (previous !== null && previous !== input.spreadsheetId))
-      return { ...input, replacement: { live: source.live, pending: source.pending } };
-    return { ...input, replacement: undefined };
+    const { live, pending, ...values } = rows[0];
+    const input = yield* Schema.decodeUnknownEffect(SheetsVerifyMetadataInput)(values);
+    return {
+      ...input,
+      previewOnly: live !== null || (pending !== null && pending !== input.spreadsheetId),
+    };
   });
 const newId = () => Schema.decodeUnknownSync(InvocationId)(crypto.randomUUID());
 export const claimConsent = (
@@ -124,19 +133,26 @@ export const completePreview = (
   ticket: string,
   owner: string,
   probe: string,
+  previewOnly = false,
 ) =>
   Effect.gen(function* () {
     const updated =
-      yield* sql`UPDATE sheet_connect_consent SET verified=true,probe_id=NULL WHERE ticket=${ticket} AND discord_id=${owner} AND probe_id=${probe} AND expires_at>CURRENT_TIMESTAMP AND stage_id IS NULL RETURNING ticket`;
+      yield* sql`UPDATE sheet_connect_consent SET verified=(${previewOnly ? 1 : 0}=0),probe_id=NULL WHERE ticket=${ticket} AND discord_id=${owner} AND probe_id=${probe} AND expires_at>CURRENT_TIMESTAMP AND stage_id IS NULL RETURNING ticket`;
     if (!updated.length) return yield* consentDenied();
   });
-const beginConsent = (sql: SqlClient.SqlClient, ticket: string, owner: string, clientId: string) =>
+const beginConsent = (
+  sql: SqlClient.SqlClient,
+  ticket: string,
+  owner: string,
+  clientId: string,
+  previewOnly: boolean,
+) =>
   Effect.gen(function* () {
     const nonce = crypto.randomUUID();
     const rows =
       yield* sql`UPDATE sheet_connect_consent SET state_hash=${hash(nonce)} WHERE ticket=${ticket} AND discord_id=${owner} AND stage_id IS NULL RETURNING ticket`;
     if (!rows.length) return yield* consentDenied();
-    return yield* json({ state: nonce, clientId });
+    return yield* json({ state: nonce, clientId, previewOnly });
   });
 export const cancelConsent = (sql: SqlClient.SqlClient, ticket: string, owner: string) =>
   Effect.gen(function* () {
@@ -152,20 +168,13 @@ const claimAction = (
   sql: SqlClient.SqlClient,
   owner: string,
   request: typeof body.Type,
-  replacement: boolean,
+  previewOnly: boolean,
 ) =>
   Effect.gen(function* () {
     const { ticket, action, state, code } = request;
     if (!state || !code) return yield* consentDenied();
-    const expected = replacement ? "replace" : "stage";
-    if (action !== "preview" && action !== expected) return yield* consentDenied();
-    const probe = yield* claimConsent(
-      sql,
-      ticket,
-      owner,
-      state,
-      action === "preview" ? "preview" : "stage",
-    );
+    if (action !== "preview" && (action !== "stage" || previewOnly)) return yield* consentDenied();
+    const probe = yield* claimConsent(sql, ticket, owner, state, action);
     return { probe, code };
   });
 type Authenticate = (
@@ -202,27 +211,22 @@ export const makeConsentRoute = <R>(
       const sql = yield* SqlClient.SqlClient;
       if (action === "cancel") return yield* json(yield* cancelConsent(sql, ticket, owner));
       const { clientId, secret } = yield* credentials;
-      const { replacement, ...input } = yield* consentCandidate(sql, ticket, owner);
+      const { previewOnly, ...input } = yield* consentCandidate(sql, ticket, owner);
       const auth = yield* ReadOnlyWorkflowAuthorization;
       const authorize = auth.authorize(SheetsVerifyMetadata, context.principal, input);
       yield* authorize;
-      if (action === "begin") return yield* beginConsent(sql, ticket, owner, clientId);
-      const proof = yield* claimAction(
-        sql,
-        owner,
-        { ticket, state, code, action },
-        Boolean(replacement),
-      );
+      if (action === "begin") return yield* beginConsent(sql, ticket, owner, clientId, previewOnly);
+      const proof = yield* claimAction(sql, owner, { ticket, state, code, action }, previewOnly);
       const probe = proof.probe;
       const info = yield* personal(input.spreadsheetId, clientId, secret, origin, proof.code);
       yield* runner(context, input, probe);
       yield* consentCandidate(sql, ticket, owner);
       yield* authorize;
       if (action === "preview") {
-        yield* completePreview(sql, ticket, owner, probe);
+        yield* completePreview(sql, ticket, owner, probe, previewOnly);
         return yield* json({
           ...info,
-          replacement,
+          previewOnly,
           spreadsheetId: input.spreadsheetId,
           verifiedAt: new Date().toISOString(),
         });
@@ -231,7 +235,6 @@ export const makeConsentRoute = <R>(
         ticket,
         probe,
         principal: context.principal,
-        replacement: action === "replace",
         workspaceId: input.workspaceId,
         spreadsheetId: input.spreadsheetId,
         version: input.version ?? 0,

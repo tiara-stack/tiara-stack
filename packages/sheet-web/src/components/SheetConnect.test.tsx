@@ -143,24 +143,26 @@ it("removes previously disclosed details when access is revoked before staging",
   );
 });
 
-it("shows the live and pending IDs and requires a distinct replacement confirmation", async () => {
+it("explains preview-only access before Google consent and never offers a replacement write", async () => {
   const { fetch, callbacks } = setup();
-  fireEvent.click(await load());
+  fetch.mockResolvedValueOnce(Response.json({ ...begin, previewOnly: true }));
+  const button = await load();
+  expect(screen.getByText(/Preview only.*mapping review/)).toBeTruthy();
+  fireEvent.click(button);
   fetch.mockResolvedValueOnce(
     Response.json({
-      title: "Same title",
-      spreadsheetId: "target",
-      verifiedAt: "now",
+      title: "Other file",
+      spreadsheetId: "new-file",
       tabNames: ["Roster"],
-      replacement: { live: "active-id", pending: "pending-id" },
+      verifiedAt: "now",
+      previewOnly: true,
     }),
   );
   await act(async () => callbacks[0]?.({ code: "preview" }));
-  await screen.findByText("Live ID: active-id");
-  expect(screen.getByText("Pending ID: pending-id")).toBeTruthy();
-  expect(screen.getByText(/Copied ranges are unapproved/)).toBeTruthy();
-  fireEvent.click(screen.getByText("Verify and stage replacement"));
-  fetch.mockResolvedValueOnce(Response.json({ staged: true }));
-  await act(async () => callbacks[1]?.({ code: "confirm" }));
-  await screen.findByText(/Replacement staged. Live is unchanged/);
+  await screen.findByText("Other file");
+  expect(screen.queryByText(/Verify and stage/)).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(2);
+  fetch.mockResolvedValueOnce(Response.json({ cancelled: true }));
+  fireEvent.click(screen.getByText("Cancel"));
+  await screen.findByText("Cancelled. Nothing was staged.");
 });

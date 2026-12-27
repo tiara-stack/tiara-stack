@@ -1,5 +1,3 @@
-import { SqliteClient } from "@effect/sql-sqlite-node";
-import { SqlClient } from "effect/unstable/sql";
 import { Context, Effect, Exit, Layer, Option, Schema } from "effect";
 import { describe, expect, it } from "@effect/vitest";
 import {
@@ -769,72 +767,45 @@ describe("Sheet Configuration timing reference lifecycle", () => {
 });
 
 it.effect(
-  "verified replacement grants draft access but cannot save or activate unapproved matching ranges",
-  () =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      const configuration = makeOwnedConfiguration();
-      yield* sql`CREATE TABLE sheet_verified_binding(workspace_id text, spreadsheet_id text,review_required boolean)`;
-      yield* sql`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,draft text,draft_version integer,deleted_at integer)`;
-      yield* sql`INSERT INTO sheet_db_config_workspace_sheet VALUES (${workspaceId},${JSON.stringify(configuration)},4,NULL)`;
-      yield* sql`INSERT INTO sheet_verified_binding VALUES (${workspaceId},${spreadsheetId},true)`;
-      const source = { kind: "owned" as const, revisionId: null };
-      const persistence = makePersistence({
-        row: { ...makeSheetRow(source), draft: configuration },
-        revision: {
-          workspaceId,
-          revisionId: "target",
-          spreadsheetId,
-          configuration,
-          createdBy: "user-1",
-          createdAt: 0,
-          updatedAt: 0,
-          deletedAt: null,
-        },
-      });
-      const snapshot = makeSnapshotProvider();
-      const reads: string[] = [];
-      yield* runWith(
-        Effect.gen(function* () {
-          const operations = yield* SheetConfigurationWorkflowOperations;
-          const request = { workspaceId, expectedDraftVersion: 4, revisionId: "target" };
-          expect(
-            yield* Effect.isFailure(
-              operations.saveRevision({ ...request, configuration }, attribution),
+  "keeps rollback to a trusted historical spreadsheet available after a blocked replacement",
+  () => {
+    const configuration = makeOwnedConfiguration();
+    const row = makeSheetRow({ kind: "owned", revisionId: "live" });
+    const revision = {
+      workspaceId,
+      revisionId: "history",
+      spreadsheetId,
+      configuration,
+      createdBy: "user-1",
+      createdAt: 0,
+      updatedAt: 0,
+      deletedAt: null,
+    };
+    return runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const input = { workspaceId, expectedDraftVersion: row.draftVersion };
+        expect(
+          yield* Effect.isFailure(
+            operations.saveRevision(
+              {
+                ...input,
+                revisionId: "untrusted",
+                configuration: { ...configuration, spreadsheetId: "untrusted" },
+              },
+              attribution,
             ),
-          ).toBe(true);
-          expect(
-            yield* Effect.isFailure(
-              operations.activate({ ...request, expectedBaselineDigest: null }, attribution),
-            ),
-          ).toBe(true);
-          expect(reads).toEqual([]);
-          const saved = yield* operations.saveDraft(
-            {
-              workspaceId,
-              expectedDraftVersion: 4,
-              configuration,
-              source,
-              baseRevisionId: null,
-              baselineDigest: null,
-              legacyBinding: null,
-              diagnostics: [],
-            },
-            attribution,
-          );
-          expect(saved.diagnostics).toContainEqual(
-            expect.objectContaining({ path: "spreadsheetId", code: "Conflict" }),
-          );
-          expect(reads).toEqual([spreadsheetId]);
-        }),
-        persistence,
-        {
-          ...snapshot,
-          describe: (id, policy) => {
-            reads.push(id);
-            return snapshot.describe(id, policy);
-          },
-        },
-      );
-    }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+          ),
+        ).toBe(true);
+        const restored = yield* operations.rollback(
+          { ...input, revisionId: "history" },
+          attribution,
+        );
+        expect(restored.activeRevisionId).toBe("history");
+        expect(restored.draftVersion).toBe(row.draftVersion + 1);
+      }),
+      makePersistence({ row, revision }),
+      makeSnapshotProvider(),
+    );
+  },
 );

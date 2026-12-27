@@ -505,7 +505,7 @@ function ServerEditor({
         <Field
           id="sheet-id"
           label="Google Sheet ID"
-          hint="Use /sheet connect in Discord to verify a new spreadsheet."
+          hint="Use /sheet connect for initial setup. Replacement is unavailable until mapping review is supported."
         >
           <input
             id="sheet-id"

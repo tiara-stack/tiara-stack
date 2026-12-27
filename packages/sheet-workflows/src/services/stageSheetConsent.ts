@@ -1,4 +1,3 @@
-import { saveReplacement } from "./sheetReplacement";
 import { Effect } from "effect";
 import type { SqlClient } from "effect/unstable/sql";
 import { validateDecodedWebSheetConfiguration } from "sheet-domain";
@@ -6,7 +5,6 @@ import type { EffectivePrincipal } from "sheet-auth/identity";
 import { verifiedDraftVersion, consentDenied, discordOwner, type ConsentRow } from "./sheetConsent";
 
 type Stage = ConsentRow & {
-  readonly replacement?: boolean;
   readonly ticket: string;
   readonly probe: string;
   readonly principal: EffectivePrincipal;
@@ -66,7 +64,7 @@ export const stageSheetConsent = (sql: SqlClient.SqlClient, stage: Stage) =>
       const claimed =
         yield* sql`UPDATE sheet_connect_consent SET stage_id=${probe},probe_id=NULL,state_hash=NULL
  WHERE ticket=${ticket} AND discord_id=${owner} AND workspace_id=${workspaceId}
- AND spreadsheet_id=${spreadsheetId} AND draft_version=${version} AND verified
+ AND spreadsheet_id=${spreadsheetId} AND draft_version=${version} AND active_revision_id IS NULL AND verified
  AND expires_at>CURRENT_TIMESTAMP AND probe_id=${probe} AND stage_id IS NULL RETURNING ticket`;
       if (!claimed.length) {
         const receipt =
@@ -78,9 +76,8 @@ export const stageSheetConsent = (sql: SqlClient.SqlClient, stage: Stage) =>
       }
       // A ticket issued before another tab verified this version cannot restage it.
       if ((yield* verifiedDraftVersion(sql, stage)) === version) return;
-      if (stage.replacement) yield* saveReplacement(sql, stage);
-      else yield* savePending(sql, stage);
-      yield* sql`INSERT INTO sheet_verified_binding(workspace_id,spreadsheet_id,review_required) VALUES(${workspaceId},${spreadsheetId},${stage.replacement ? 1 : 0}=1) ON CONFLICT(workspace_id,spreadsheet_id) DO UPDATE SET review_required=sheet_verified_binding.review_required OR excluded.review_required`;
+      yield* savePending(sql, stage);
+      yield* sql`INSERT INTO sheet_verified_binding(workspace_id,spreadsheet_id) VALUES(${workspaceId},${spreadsheetId}) ON CONFLICT DO NOTHING`;
       const eventId = ["connect", workspaceId, probe].map(encodeURIComponent).join(":");
       const actor = JSON.stringify({ kind: "user", id: principal.userId });
       yield* sql`INSERT INTO sheet_db_audit_sheet_configuration

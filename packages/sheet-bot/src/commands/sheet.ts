@@ -774,7 +774,7 @@ type StatusContext = {
 
 const statusWithoutDiff = ({ state, live, editor }: StatusContext) => {
   if (state.source.kind !== "legacy") {
-    const action = live === null ? "Connect spreadsheet" : "Replace spreadsheet";
+    const action = live === null ? "Connect spreadsheet" : "Inspect live settings";
     return ["No pending changes.", `[${action}](${editor})`];
   }
   // A legacy import can save its baseline before it yields a usable configuration.
@@ -791,18 +791,6 @@ const statusWithoutDiff = ({ state, live, editor }: StatusContext) => {
     ];
   }
   return ["No pending changes.", `[Import legacy settings in SheetWeb](${editor})`];
-};
-
-const draftRepairHints = ({ state, live }: StatusContext) => {
-  if (state.diagnostics.some((d) => d.code === "Conflict" && d.path === "spreadsheetId"))
-    return ["Replacement ranges need individual review. Publication is blocked."];
-  if (
-    live === null &&
-    state.source.kind !== "legacy" &&
-    state.diagnostics.some((d) => d.code === "InvalidRange" && d.path.startsWith("users."))
-  )
-    return ["Finish configuring the user ranges in SheetWeb."];
-  return [];
 };
 
 const pendingStatus = (context: StatusContext) => {
@@ -822,7 +810,15 @@ const pendingStatus = (context: StatusContext) => {
   ];
   if (hasConfigurationErrors(state.diagnostics)) {
     lines.push("Resolve draft errors before activation.");
-    lines.push(...draftRepairHints(context));
+    if (
+      live === null &&
+      !legacy &&
+      state.diagnostics.some(
+        ({ code, path }) => code === "InvalidRange" && path.startsWith("users."),
+      )
+    ) {
+      lines.push("Finish configuring the user ranges in SheetWeb.");
+    }
   } else if (!legacy) {
     lines.push("Review and activate in SheetWeb when ready.");
   }
@@ -1172,7 +1168,7 @@ export const runSheetConnect = (
       return yield* reply(
         "[Continue privately in SheetWeb](" +
           url.href +
-          "). Sign in with this Discord account and grant one-time Google read access within five minutes. Nothing is staged until you confirm. Resume with /sheet status.",
+          "). Other files are preview-only until mapping review is available. Sign in with this Discord account and grant one-time Google read access within five minutes. Nothing is staged until you confirm. Resume with /sheet status.",
       );
     }),
   );
