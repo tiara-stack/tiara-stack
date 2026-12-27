@@ -1,3 +1,4 @@
+import { AsyncResult } from "effect/unstable/reactivity";
 export type RunnerHourInterval = {
   readonly start: number;
   readonly end: number;
@@ -66,4 +67,26 @@ export const matchesGridEntry = (
     sheetField?.startsWith(`${sheetSection}[${index}].`) === true &&
     targets.some(({ path }) => path === sheetField)
   );
+};
+
+/** An unavailable configuration cannot establish whether the linked field still exists. */
+export const gridEntryNotice = (
+  matches: boolean | undefined,
+  revisions: AsyncResult.AsyncResult<unknown, unknown>,
+  refreshRevisions: () => void,
+) => {
+  if (matches === undefined && revisions.waiting)
+    return { label: "Loading Sheet Mappings", busy: true };
+  if (matches === undefined && AsyncResult.isFailure(revisions)) {
+    return {
+      label: "Could not load the sheet revision for this link.",
+      retryLabel: "RETRY HISTORY",
+      onRetry: refreshRevisions,
+    };
+  }
+  if (!matches)
+    return {
+      label: "This sheet link is out of date. Request a new grid link with /sheet edit_range.",
+    };
+  return undefined;
 };

@@ -1,8 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { Cause } from "effect";
+import { AsyncResult } from "effect/unstable/reactivity";
+import { describe, expect, it, vi } from "vitest";
 import {
   formatRunnerHours,
   parseRunnerHoursInput,
   matchesGridEntry,
+  gridEntryNotice,
 } from "./sheetConfigurationInput";
 
 describe("parseRunnerHoursInput", () => {
@@ -84,4 +87,27 @@ describe("indexed grid handoffs", () => {
       expect(matches([a, b], [])).toBe(false);
     });
   }
+});
+
+it("retries failed history before deciding whether an indexed link is stale", () => {
+  const refresh = vi.fn();
+  const failure = AsyncResult.failure(Cause.empty);
+  const notice = gridEntryNotice(undefined, failure, refresh);
+  expect(notice?.retryLabel).toBe("RETRY HISTORY");
+  expect(refresh).not.toHaveBeenCalled();
+  notice?.onRetry?.();
+  expect(refresh).toHaveBeenCalledTimes(1);
+  expect(gridEntryNotice(undefined, AsyncResult.waiting(failure), refresh)?.busy).toBe(true);
+  const sheetField = "teams[0].userNames";
+  const search = { sheetSection: "teams", sheetEntry: "entry:001", sheetField };
+  const recovered = (entryId: string) => {
+    const configuration = { teams: [{ entryId }], schedules: [] };
+    const matches = matchesGridEntry(search, configuration, [{ path: sheetField }]);
+    return gridEntryNotice(matches, AsyncResult.success([configuration]), refresh);
+  };
+  expect(recovered("001")).toBeUndefined();
+  expect(recovered("002")?.label).toContain("out of date");
+  expect(gridEntryNotice(true, failure, refresh)).toBeUndefined();
+  const history = AsyncResult.success([]);
+  expect(gridEntryNotice(undefined, history, refresh)?.label).toContain("out of date");
 });

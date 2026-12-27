@@ -68,6 +68,7 @@ import {
   formatRunnerHours,
   parseRunnerHoursInput,
   matchesGridEntry,
+  gridEntryNotice,
 } from "#/lib/sheetConfigurationInput";
 import {
   LegacySourceBinding,
@@ -1098,16 +1099,12 @@ function ConfigurationStudio({ workspaceId }: { readonly workspaceId: typeof Wor
   // Check the link before the studio can fall back to another entry's first field.
   if (search.sheetEntry !== undefined) {
     const configuration = configurationState.configuration ?? activeConfiguration;
-    if (!configuration && revisionsResult.waiting)
-      return <FullState label="Loading Sheet Mappings" busy />;
-    if (
-      !configuration ||
-      !matchesGridEntry(search, configuration, configurationRanges(configuration))
-    ) {
-      return (
-        <FullState label="This sheet link is out of date. Request a new grid link with /sheet edit_range." />
-      );
-    }
+    const matches =
+      configuration === undefined
+        ? undefined
+        : matchesGridEntry(search, configuration, configurationRanges(configuration));
+    const notice = gridEntryNotice(matches, revisionsResult, refreshRevisions);
+    if (notice) return <FullState {...notice} />;
   }
 
   return (
