@@ -1,3 +1,18 @@
+import { Schema } from "effect";
+import { OwnedPreviewRuntimeBindingsSchema } from "sheet-workflow-contracts";
+import {
+  workflowExecutionGroupIdentity,
+  workflowExecutionEvidenceBinding,
+} from "./owned-workflow-execution";
+import {
+  repositoryOwnedWorkflowProviderPlanMatchesAttempt,
+  RepositoryOwnedWorkflowProviderPlanSchema,
+  type RepositoryOwnedWorkflowProviderPlan,
+} from "./owned-workflow-provider-plan";
+import {
+  ownedWorkflowPostgresIdentityForPlan,
+  ownedPostgresPlaneForIdentity,
+} from "./owned-workflow-postgres";
 import { expect, it } from "@effect/vitest";
 import { Cause, Deferred, Effect, Fiber, Redacted, Stream, Semaphore, Duration } from "effect";
 
@@ -1210,3 +1225,206 @@ for (const mode of ["legacy", "PG16", "masked", "exhausted"] as const)
       expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true);
     }),
   );
+
+const authorityId = "workflow-postgres-authority-test";
+const serverEndpoint =
+  "postgres://workflow.tiara-stack-dev.svc.cluster.local:5432/workflow_control";
+const sourceRevision = "sha256:" + "a".repeat(64);
+const attempt = {
+  sessionId: "session-workflow-postgres-test",
+  generation: 4,
+  attemptId: "attempt-workflow-postgres-test",
+  sourceRevision,
+  checkout: "/tmp/tiara-workflow-postgres-test",
+} as const;
+const providerResourceId = "execution-resource-test";
+const expectedIdentity = {
+  serverIdentity: "sha256:4adb945a61697985ff9e7b902588a19e6149420a1797cf30bbedf9ce37a833c7",
+  database: "p257d9ee5866e9c87c10ce3c4d224c126_db",
+  app: "p257d9ee5866e9c87c10ce3c4d224c126",
+  apiRole: "p257d9ee5866e9c87c10ce3c4d224c126_api",
+  runnerRole: "p257d9ee5866e9c87c10ce3c4d224c126_runner",
+  migrationRole: "p257d9ee5866e9c87c10ce3c4d224c126_migrate",
+  applicationStore: "w19cf05cd85cf6f372474fbc5_application",
+  commandStore: "w19cf05cd85cf6f372474fbc5_command",
+  runStore: "w19cf05cd85cf6f372474fbc5_run",
+  clusterStore: "w19cf05cd85cf6f372474fbc5_cluster",
+  groupDigest: "17fd6264f99bcdfe65dae8fd108db2d0f1cd9129bcce48b664e43b8abc0202fb",
+  executionDatabaseIdentity:
+    "sha256:56abf950f6a803aeff347453ea99952097f932c9eeed073c6a323369efbff449",
+  ownerMarker:
+    '{"session":"session-workflow-postgres-test","owner":"sha256:56abf950f6a803aeff347453ea99952097f932c9eeed073c6a323369efbff449","app":"p257d9ee5866e9c87c10ce3c4d224c126","server":"workflow-postgres-authority-test"}',
+};
+const database = expectedIdentity.database;
+const group = workflowExecutionGroupIdentity({
+  sessionId: attempt.sessionId,
+  ownerToken: "fixture-owner-token",
+  generation: attempt.generation,
+  database,
+  apiEndpoint: "https://workflow-api.dev.tiara-stack.moe",
+  observationEndpoint: "https://workflow-observe.dev.tiara-stack.moe",
+  artifacts: {
+    api: "1".repeat(64),
+    runner: "2".repeat(64),
+    contracts: "3".repeat(64),
+    deployment: "4".repeat(64),
+    workflowVersion: "1",
+    actionVersions: { "checkins.open": "1" },
+  },
+  workloadOAuthClientIds: { ordinary: "fixture-client" },
+});
+const workflowStateBinding = workflowExecutionEvidenceBinding(group, sourceRevision);
+const resourceBindings = [{ resource: "workflow-execution", providerResourceId }] as const;
+const runtimeBindings = Schema.decodeUnknownSync(OwnedPreviewRuntimeBindingsSchema)({
+  schemaVersion: 1,
+  statePlanePolicy: "owned-admission",
+  sessionId: attempt.sessionId,
+  generation: attempt.generation,
+  owner: attempt.sessionId,
+  attemptId: attempt.attemptId,
+  sourceRevision,
+  workflowClusterStorePrefix: workflowStateBinding.ownershipRecordIds.clusterStore,
+  controllerUrl: "",
+  triggers: [],
+  smokeEnabled: false,
+  smokeTargets: [],
+});
+const plan: RepositoryOwnedWorkflowProviderPlan = {
+  attempt,
+  resourceBindings,
+  providerAuthorityId: authorityId,
+  executionDatabaseIdentity: expectedIdentity.executionDatabaseIdentity,
+  workflowStateBinding,
+  workflowRuntime: {
+    sessionId: attempt.sessionId,
+    generation: attempt.generation,
+    sourceRevision,
+    role: "ordinary-runner",
+    apiEndpoint: "https://workflow-api.dev.tiara-stack.moe",
+    workflowGroupTarget: `workflow-execution:${workflowStateBinding.groupDigest}`,
+    apiArtifactDigest: "sha256:" + "7".repeat(64),
+    deployedManifestDigest: "sha256:" + "8".repeat(64),
+    schemaArtifactDigest: "sha256:" + "9".repeat(64),
+    workflowContractCatalogDigest: "sha256:" + "a".repeat(64),
+    runnerAudience: "sheet-workflows",
+    databaseCredentialSecretName: "wfpg-9aae987732ea5972191b321d",
+    runtimeBindings,
+  },
+  runnerImageDigest: "sha256:" + "5".repeat(64),
+  sourceSnapshotDigest: "6".repeat(64),
+};
+const config = { authorityId, serverEndpoint, controlDatabase: "workflow_control" };
+it.effect("reconstructs the exact non-secret workflow plane from reordered bindings", () =>
+  Effect.gen(function* () {
+    const bindings = [...resourceBindings, { resource: "other", providerResourceId: "other-id" }];
+    const restored = yield* Schema.decodeUnknownEffect(RepositoryOwnedWorkflowProviderPlanSchema)(
+      JSON.parse(JSON.stringify({ ...plan, resourceBindings: [...bindings].reverse() })),
+    );
+    expect(repositoryOwnedWorkflowProviderPlanMatchesAttempt(restored, attempt, bindings)).toBe(
+      true,
+    );
+    expect(
+      repositoryOwnedWorkflowProviderPlanMatchesAttempt(restored, attempt, resourceBindings),
+    ).toBe(false);
+    expect(
+      repositoryOwnedWorkflowProviderPlanMatchesAttempt(
+        restored,
+        { ...attempt, checkout: "/other" },
+        bindings,
+      ),
+    ).toBe(false);
+    const identity = yield* ownedWorkflowPostgresIdentityForPlan(config, restored);
+    expect(identity).toEqual({
+      ...expectedIdentity,
+      ...attempt,
+      schemaVersion: 1,
+      resource: "workflow-execution",
+      providerResourceId,
+      authorityId,
+    });
+    expect(identity).toEqual(yield* ownedWorkflowPostgresIdentityForPlan(config, plan));
+    const mapped = ownedPostgresPlaneForIdentity(identity);
+    expect(mapped).toMatchObject({
+      server: authorityId,
+      ownerToken: expectedIdentity.executionDatabaseIdentity,
+      role: expectedIdentity.apiRole,
+      replicationRole: expectedIdentity.runnerRole,
+      migrationOwner: expectedIdentity.migrationRole,
+      database,
+    });
+    expect(mapped.resources.map((r) => r.name)).toEqual([
+      database,
+      identity.apiRole,
+      identity.runnerRole,
+      identity.migrationRole,
+    ]);
+  }),
+);
+it.effect("denies unapproved workflow control targets", () =>
+  Effect.gen(function* () {
+    for (const endpoint of [
+      "bad",
+      serverEndpoint + "?host=other",
+      serverEndpoint + "#x",
+      serverEndpoint + "/other",
+      "postgres://localhost/workflow_control",
+      serverEndpoint.replace("://", "://user@"),
+    ]) {
+      expect(
+        yield* Effect.flip(
+          ownedWorkflowPostgresIdentityForPlan({ ...config, serverEndpoint: endpoint }, plan),
+        ),
+      ).toMatchObject({ reason: "postgres-control-target-not-approved" });
+    }
+  }),
+);
+it.effect("refuses substituted plans and ambiguous workflow resources", () =>
+  Effect.gen(function* () {
+    const runtime = plan.workflowRuntime;
+    const ids = workflowStateBinding.ownershipRecordIds;
+    const invalid: Partial<RepositoryOwnedWorkflowProviderPlan>[] = [
+      { providerAuthorityId: "other" },
+      { resourceBindings: [] },
+      { resourceBindings: [{ resource: "workflow-execution", providerResourceId: null }] },
+      {
+        resourceBindings: [
+          ...resourceBindings,
+          { resource: "workflow-execution", providerResourceId: "other" },
+        ],
+      },
+      { resourceBindings: [...resourceBindings, { resource: "other", providerResourceId }] },
+      { resourceBindings: [{ resource: "workflow-execution", providerResourceId: "new" }] },
+      { attempt: { ...attempt, attemptId: "other" } },
+      { attempt: { ...attempt, checkout: "/different" } },
+      { workflowStateBinding: { ...workflowStateBinding, generation: 5 } },
+      {
+        workflowStateBinding: {
+          ...workflowStateBinding,
+          ownershipRecordIds: { ...ids, runStore: ids.commandStore },
+        },
+      },
+      {
+        workflowStateBinding: {
+          ...workflowStateBinding,
+          ownershipRecordIds: { ...ids, database: "shared" },
+        },
+      },
+      { workflowRuntime: { ...runtime, workflowGroupTarget: "workflow-execution:other" } },
+      { workflowRuntime: { ...runtime, runtimeBindings: { ...runtimeBindings, owner: "other" } } },
+      {
+        workflowRuntime: {
+          ...runtime,
+          runtimeBindings: { ...runtimeBindings, workflowClusterStorePrefix: "other" },
+        },
+      },
+      { workflowRuntime: { ...runtime, databaseCredentialSecretName: "wfpg-" + "0".repeat(24) } },
+      { executionDatabaseIdentity: "sha256:" + "0".repeat(64) },
+    ];
+    for (const patch of invalid)
+      expect(
+        yield* Effect.isFailure(
+          ownedWorkflowPostgresIdentityForPlan(config, { ...plan, ...patch }),
+        ),
+      ).toBe(true);
+  }),
+);
