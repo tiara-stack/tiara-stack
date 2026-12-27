@@ -123,20 +123,22 @@ const dispositions = (result: Outcome | undefined, original: KickReport) => {
 
 type AttemptOutcome = { invocationId: string; ids: readonly string[]; result: Outcome | undefined };
 
+const isTerminal = (result: Outcome | undefined) =>
+  Predicate.isNotUndefined(result) && !Predicate.isTagged("Pending")(result);
+
 const unresolvedMembers = (report: KickReport, attempts: readonly AttemptOutcome[] | undefined) => {
   // An unreadable index cannot prove that any outstanding member is safe.
   if (!attempts) return new Set([...report.failedMemberIds, ...report.uncertainMemberIds]);
-  return new Set(
-    attempts.flatMap(({ result, ids }) => (!result || result._tag === "Pending" ? ids : [])),
-  );
+  return new Set(attempts.flatMap(({ result, ids }) => (isTerminal(result) ? [] : ids)));
 };
 
 const reconcile = (
   report: KickReport,
   attempts: readonly AttemptOutcome[] | undefined,
   retry: boolean,
+  confirmed: ReadonlySet<string>,
 ): KickReport => {
-  const done = new Set(report.removedMemberIds);
+  const done = new Set([...report.removedMemberIds, ...confirmed]);
   const failed = new Set(report.failedMemberIds);
   const unresolved = unresolvedMembers(report, attempts);
   for (const { ids, result } of attempts ?? []) {
@@ -165,7 +167,13 @@ type Lookup = BotCapabilityStoreShape["findMemberRoleReceipt"];
 
 // The store can acquire a completed receipt after the original workflow has
 // finished, including when there was never another confirmation.
-const confirmedRemovals = (report: KickReport, root: string, lookup: Lookup, duration: number) =>
+const confirmedRemovals = (
+  report: KickReport,
+  root: string,
+  lookup: Lookup,
+  duration: number,
+  state: RequestProgress,
+) =>
   Effect.gen(function* () {
     const roleId = report.reviewed.roleId;
     if (!roleId) return [];
@@ -174,10 +182,11 @@ const confirmedRemovals = (report: KickReport, root: string, lookup: Lookup, dur
     const workspace = workspaceRefFrom({ platform: "discord", clientId }, report.workspaceId);
     const outstanding = [...report.failedMemberIds, ...report.uncertainMemberIds];
     // Keep completed lookups when the shared deadline interrupts the remaining reads.
-    const confirmed = new Set<string>();
+    const confirmed = state.confirmed;
     yield* Effect.forEach(
-      outstanding,
-      (userId) => {
+      readOrder(outstanding, state.nextReceipt),
+      ({ value: userId, index }) => {
+        state.nextReceipt = (index + 1) % outstanding.length;
         const deliveryKey = makeMemberKickRemovalDeliveryKey(invocationId, userId);
         return lookup({ workspace, userId, roleId, deliveryKey, present: false }).pipe(
           Effect.map(
@@ -202,12 +211,32 @@ const confirmedRemovals = (report: KickReport, root: string, lookup: Lookup, dur
     return outstanding.filter((id) => confirmed.has(id));
   });
 
+const readOrder = <A>(items: readonly A[], next: number) => {
+  const queue = items.map((value, index) => ({ value, index }));
+  return [...queue.slice(next), ...queue.slice(0, next)];
+};
+
+type RequestProgress = {
+  next: number;
+  nextReceipt: number;
+  terminal: Map<string, Outcome>;
+  confirmed: Set<string>;
+};
+
 // Retain terminal observations in memory only. Every lookup still verifies the
 // original request, authorizes the caller and reads the latest attempt list.
 export const makeKickProgress = Cache.make({
   capacity: 128,
   timeToLive: "10 minutes",
-  lookup: (_key: string) => Effect.sync(() => ({ next: 0, terminal: new Map<string, Outcome>() })),
+  lookup: (_key: string) =>
+    Effect.sync(
+      (): RequestProgress => ({
+        next: 0,
+        nextReceipt: 0,
+        terminal: new Map(),
+        confirmed: new Set(),
+      }),
+    ),
 });
 type Progress = Effect.Success<typeof makeKickProgress>;
 
@@ -217,7 +246,7 @@ const observeAttempts = (
   reference: Reference,
   observe: Observe,
   deadline: number,
-  progress: Progress,
+  state: RequestProgress,
 ) =>
   Effect.gen(function* () {
     // Fill slots in confirmation order. A timed-out or unstarted observation
@@ -225,27 +254,22 @@ const observeAttempts = (
     let outcomes: AttemptOutcome[] | undefined;
     const collect = Effect.gen(function* () {
       const attempts = yield* readAttempts(storage, key);
-      const state = yield* Cache.get(progress, key);
       outcomes = attempts.map(({ invocationId, ids }) => ({
         invocationId,
         ids,
         result: state.terminal.get(invocationId),
       }));
       // Rotate only the read order. Reconciliation always uses confirmation order.
-      const queue = outcomes
-        .map((attempt, index) => ({ attempt, index }))
-        .filter(({ attempt }) => !attempt.result);
-      const pivot = queue.findIndex(({ index }) => index >= state.next);
-      const ordered = pivot > 0 ? [...queue.slice(pivot), ...queue.slice(0, pivot)] : queue;
+      const ordered = readOrder(outcomes, state.next).filter(({ value }) => !value.result);
       yield* Effect.forEach(
         ordered,
-        ({ attempt, index }) => {
+        ({ value: attempt, index }) => {
           state.next = (index + 1) % attempts.length;
           return observe({ ...reference, invocationId: attempt.invocationId }).pipe(
             Effect.tap((value) =>
               Effect.sync(() => {
                 attempt.result = Option.getOrUndefined(value);
-                if (attempt.result && attempt.result._tag !== "Pending")
+                if (isTerminal(attempt.result))
                   state.terminal.set(attempt.invocationId, attempt.result);
               }),
             ),
@@ -282,17 +306,24 @@ export const observeWithKickAttempts = (
     if (!failure) return original;
     const { error, report } = failure;
     // Both optional phases must finish before the outer response timeout.
-    const deadline =
-      mode.kind === "status" ? mode.deadline - 500 : (yield* Clock.currentTimeMillis) + 7_000;
+    const now = yield* Clock.currentTimeMillis;
+    const { deadline, retry } = Match.value(mode).pipe(
+      Match.discriminatorsExhaustive("kind")({
+        status: ({ deadline }) => ({ deadline: deadline - 500, retry: false }),
+        retry: () => ({ deadline: now + 7_000, retry: true }),
+      }),
+    );
+    const key = attemptKey(owner, number, record.reference.invocationId);
+    const state = yield* Cache.get(progress, key);
     const outcomes = yield* observeAttempts(
       storage,
-      attemptKey(owner, number, record.reference.invocationId),
+      key,
       record.reference,
       observe,
       deadline,
-      progress,
+      state,
     );
-    const latest = reconcile(report, outcomes, mode.kind === "retry");
+    const latest = reconcile(report, outcomes, retry, state.confirmed);
     const remaining = deadline - (yield* Clock.currentTimeMillis);
     const confirmed =
       lookup && remaining > 0
@@ -301,6 +332,7 @@ export const observeWithKickAttempts = (
             record.reference.invocationId,
             lookup,
             Math.min(remaining, 2_000),
+            state,
           )
         : [];
     const updated = confirmed.length

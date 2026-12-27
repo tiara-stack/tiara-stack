@@ -1517,20 +1517,29 @@ for (const ambiguous of [false, true]) {
   );
 }
 
+const seedRetries = Effect.fnUntraced(function* (
+  fixture: Effect.Success<typeof retryFixture>,
+  count: number,
+) {
+  const { storage, original, reference } = fixture;
+  for (let i = 0; i < count; i++)
+    yield* recordKickAttempt(storage, {
+      owner: "400",
+      number: original.id,
+      root: reference.invocationId,
+      confirmation: String(300 + i),
+      invocationId: "323e4567-e89b-42d3-a456-" + String(i).padStart(12, "0"),
+      ids: ["900"],
+    });
+});
+
 it.effect(
   "advances through slow retries without exposing members until every attempt settles",
   () =>
     Effect.gen(function* () {
-      const { storage, original, reference, failed } = yield* retryFixture;
-      for (let i = 0; i < 24; i++)
-        yield* recordKickAttempt(storage, {
-          owner: "400",
-          number: original.id,
-          root: reference.invocationId,
-          confirmation: String(300 + i),
-          invocationId: "323e4567-e89b-42d3-a456-" + String(i).padStart(12, "0"),
-          ids: ["900"],
-        });
+      const fixture = yield* retryFixture;
+      const { storage, original, reference, failed } = fixture;
+      yield* seedRetries(fixture, 24);
       const load = loadKickRecovery(
         storage,
         (ref) =>
@@ -1553,17 +1562,10 @@ it.effect(
 
 it.effect("reaches later confirmations even when the oldest four observations never return", () =>
   Effect.gen(function* () {
-    const { storage, original, reference, failed, workspaceId } = yield* retryFixture;
+    const fixture = yield* retryFixture;
+    const { original, reference, failed, workspaceId } = fixture;
+    yield* seedRetries(fixture, 5);
     const last = "323e4567-e89b-42d3-a456-000000000004";
-    for (let i = 0; i < 5; i++)
-      yield* recordKickAttempt(storage, {
-        owner: "400",
-        number: original.id,
-        root: reference.invocationId,
-        confirmation: String(300 + i),
-        invocationId: "323e4567-e89b-42d3-a456-" + String(i).padStart(12, "0"),
-        ids: ["900"],
-      });
     const handlers = yield* requestHandlers({
       access: () => Effect.succeed({ workspaceId, capabilities: ["monitor"] }),
       observe: ({ invocationId }) => {
@@ -1593,4 +1595,48 @@ it.effect("reaches later confirmations even when the oldest four observations ne
       });
     }
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect(
+  "reaches late receipts behind eight stalled lookups and preserves confirmation across reads",
+  () =>
+    Effect.gen(function* () {
+      const { original, workspaceId, reviewed } = yield* retryFixture;
+      const memberIds = Array.from({ length: 9 }, (_, i) => String(900 + i));
+      const kickReport = {
+        workspaceId,
+        conversationId: "200",
+        reviewed: { ...reviewed, memberIds },
+        removedMemberIds: [],
+        failedMemberIds: [],
+        uncertainMemberIds: memberIds,
+      };
+      const observe = () =>
+        Effect.succeed(
+          Option.some<Outcome>({
+            _tag: "Failure",
+            failure: { _tag: "Declared", error: { _tag: "DeliveryRejected", kickReport } },
+          }),
+        );
+      const handlers = yield* requestHandlers({
+        access: () => Effect.succeed({ workspaceId, capabilities: ["monitor"] }),
+        observe,
+        findMemberRoleReceipt: ({ deliveryKey, workspace, userId, roleId }) =>
+          userId !== "908"
+            ? Effect.never
+            : Effect.succeed({
+                deliveryKey,
+                operation: "setMemberRole",
+                target: { _tag: "MemberRole", workspace, userId, roleId },
+              }),
+      });
+      for (const summary of ["Succeeded (0)", "Succeeded (1) <@908>", "Succeeded (1) <@908>"]) {
+        const fiber = yield* lookup(handlers, original.id).pipe(Effect.forkChild);
+        yield* TestClock.adjust("3 seconds");
+        expect(yield* Fiber.join(fiber)).toEqual([
+          { flags: MessageFlags.Ephemeral },
+          { content: expect.stringContaining(summary), allowed_mentions: { parse: [] } },
+        ]);
+      }
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
