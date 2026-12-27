@@ -1922,7 +1922,14 @@ const makeDiscardSubCommand = Effect.gen(function* () {
   );
 });
 
-type Target = Effect.Effect<{ id: string; name: string } | undefined, unknown, Ix.Interaction>;
+type EditServer = { id: string; name: string };
+type Target = Effect.Effect<EditServer | undefined, unknown, Ix.Interaction>;
+
+const previewHeading = (server: EditServer, pending: boolean) => {
+  const name = server.name === server.id ? "Current server" : server.name;
+  return `${name} · ${pending ? "Shared draft" : "Live"} · Preview only. Nothing was saved.`;
+};
+
 export const runSheetEdit = (
   target: Target,
   client: StatusClient,
@@ -1964,12 +1971,7 @@ export const runSheetEdit = (
         workspaceId,
       );
       const preview = schedulePreview(input, draft, live, tabs, liveTabs);
-      return yield* reply(
-        `${server.name === server.id ? "Current server" : server.name} · ${draft ? "Shared draft" : "Live"} · Preview only. Nothing was saved.\n${preview}`.slice(
-          0,
-          2000,
-        ),
-      );
+      return yield* reply(`${previewHeading(server, draft !== null)}\n${preview}`.slice(0, 2000));
     }),
   );
 
