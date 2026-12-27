@@ -1,6 +1,7 @@
 import type { sheets_v4 } from "@googleapis/sheets";
 import { describe, expect, it } from "@effect/vitest";
-import { Cause, ConfigProvider, Effect, Exit, Option, Ref, Schema } from "effect";
+import { TestClock } from "effect/testing";
+import { Cause, Clock, ConfigProvider, Effect, Exit, Fiber, Option, Ref, Schema } from "effect";
 import {
   ResponseReference,
   type SheetBotHttpClient,
@@ -182,10 +183,15 @@ const makeResolutionOperations = (
   const receipts = new Map<string, SetMemberRoleReceipt>();
   Object.assign(bot, {
     delivery: {
-      findMemberRoleReceipt: ({ payload }: { payload: { deliveryKey: string; userId: string } }) =>
-        payload.userId === "blocked"
-          ? Effect.fail(new Error("unresolved"))
-          : Effect.sync(() => receipts.get(payload.deliveryKey) ?? null),
+      findMemberRoleReceipt: ({
+        payload,
+      }: {
+        payload: { deliveryKey: string; userId: string };
+      }) => {
+        if (payload.userId.startsWith("stalled-")) return Effect.never;
+        if (payload.userId === "blocked") return Effect.fail(new Error("unresolved"));
+        return Effect.sync(() => receipts.get(payload.deliveryKey) ?? null);
+      },
       setMemberRole: ({ payload }: { payload: { userId: string } }) =>
         Effect.suspend(() => {
           deliveries.push(payload);
@@ -1257,5 +1263,49 @@ it.effect(
         },
       ]);
       expect(JSON.stringify(replies)).not.toContain("All removals confirmed");
+    }),
+);
+
+it.effect(
+  "returns only verified recovery targets before the original preview deadline across stalled batches",
+  () =>
+    Effect.gen(function* () {
+      const deliveries: unknown[] = [];
+      const stalled = Array.from({ length: 40 }, (_, i) => "stalled-" + i);
+      const memberIds = [
+        "z-safe",
+        "blocked",
+        "done",
+        ...stalled.slice(0, 17),
+        "a-safe",
+        ...stalled.slice(17),
+      ];
+      const operations = yield* makeResolutionOperations(undefined, deliveries, [
+        ...memberIds,
+        "new",
+      ]);
+      yield* operations.removeRole(
+        approved(["done"]),
+        "done",
+        makeMemberKickRemovalDeliveryKey(invocationId, "done"),
+      );
+      const deadline = (yield* Clock.currentTimeMillis) + 30_000;
+      yield* TestClock.adjust("25 seconds");
+      const preview = {
+        ...execution,
+        input: {
+          workspaceId: input.workspaceId,
+          conversationId: "conversation-1",
+          preview: true,
+          recovery: { invocationId, memberIds, receiptDeadline: deadline },
+        },
+      };
+      const discover = () =>
+        operations.discoverTargets(preview, { scheduleFound: true, scheduledMemberIds: [] });
+      const fiber = yield* discover().pipe(Effect.timeoutOption("5 seconds"), Effect.forkChild);
+      yield* TestClock.adjust("5 seconds");
+      expect(yield* Fiber.join(fiber)).toEqual(Option.some({ memberIds: ["a-safe", "z-safe"] }));
+      expect(yield* discover()).toEqual({ memberIds: [] });
+      expect(deliveries).toMatchObject([{ userId: "done" }]);
     }),
 );

@@ -1,6 +1,6 @@
 import { Ix } from "dfx";
 import { ButtonStyle, ComponentType } from "discord-api-types/v10";
-import { Effect, Equal, Option, Predicate } from "effect";
+import { Clock, Effect, Equal, Option, Predicate } from "effect";
 import {
   type KickRecovery,
   type KickReport,
@@ -44,16 +44,18 @@ type Dependencies<R> = Pick<Effect.Success<typeof checkinServices>, "resolve"> &
 const prefix = "kick-review:";
 const retry =
   "Check monitor access, the running room and the schedule, then review /kick manual again.";
+const reviewTimeoutMs = 30_000;
 const resolveCleanup =
   <R>(deps: Dependencies<R>) =>
   (request: Request) =>
     Effect.gen(function* () {
+      const deadline = (yield* Clock.currentTimeMillis) + reviewTimeoutMs;
       const resolved = yield* resolveReviewRoom(deps, request);
       if (!resolved) return;
       const { server, workspaceId, room } = resolved;
-      return yield* reviewRoom(deps, request, server, workspaceId, room);
+      return yield* reviewRoom(deps, request, server, workspaceId, room, deadline);
     }).pipe(
-      Effect.timeout("30 seconds"),
+      Effect.timeout(reviewTimeoutMs),
       Effect.catch(() => Effect.succeed(undefined)),
     );
 
@@ -68,6 +70,7 @@ const reviewRoom = <R>(
   server: Parameters<typeof roomValue>[0],
   workspaceId: WorkspaceId,
   room: Room,
+  deadline: number,
 ) =>
   Effect.gen(function* () {
     const label =
@@ -78,7 +81,11 @@ const reviewRoom = <R>(
     const scope = yield* cleanupScope(deps, request, workspaceId, room);
     if (!scope) return;
     const { hour, recovery, report } = scope;
-    const reviewed = yield* deps.review(target, hour, recovery);
+    const reviewed = yield* deps.review(
+      target,
+      hour,
+      recovery ? { ...recovery, receiptDeadline: deadline } : undefined,
+    );
     if (!reviewed) return;
     if (reviewed === "tooEarly")
       return { notice: "Cleanup is unavailable until the next hour. No roles removed." };

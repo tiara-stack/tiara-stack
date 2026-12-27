@@ -4,7 +4,7 @@ import { WorkspaceId } from "sheet-workflow-contracts";
 import { Ix } from "dfx";
 import { InteractionResponse, InteractionToken } from "dfx-discord-utils/utils";
 import { ComponentType, MessageFlags } from "discord-api-types/v10";
-import { ConfigProvider, Effect, Layer, Option, Schema } from "effect";
+import { Clock, ConfigProvider, Effect, Layer, Option, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { interaction } from "./commandFixture";
 import { roomValue } from "./context";
@@ -26,6 +26,7 @@ const fixture = Effect.gen(function* () {
   const state = {
     allowed: true,
     retry: undefined as string | undefined,
+    deadlines: Array<number | undefined>(),
     configured: true,
     members: ["800", "900"],
     room: { ...room },
@@ -61,8 +62,9 @@ const fixture = Effect.gen(function* () {
             }
           : undefined,
       ),
-    review: (_, hour, recovery) =>
-      state.configured
+    review: (_, hour, recovery) => {
+      if (recovery) state.deadlines.push(recovery.receiptDeadline);
+      return state.configured
         ? Effect.succeed({
             room: state.room.name,
             roleId: state.room.roleId,
@@ -72,7 +74,8 @@ const fixture = Effect.gen(function* () {
               ? state.members.filter((id) => recovery.memberIds.includes(id) && id !== "901")
               : state.members,
           })
-        : Effect.fail(new Error("unconfigured")),
+        : Effect.fail(new Error("unconfigured"));
+    },
     send: (input) =>
       Effect.flatMap(InteractionResponse, (response) =>
         enqueueKick(
@@ -308,12 +311,17 @@ it.effect("privately reconfirms only outstanding safe members on the original re
     const { state, run, buttons, events, sends } = yield* fixture;
     state.retry = "123";
     state.members = ["800", "900", "901", "new"];
+    const started = yield* Clock.currentTimeMillis;
     yield* run();
     expect(events[0]).toEqual(ephemeral);
     expect(events[1]).toMatchObject({ content: expect.stringMatching(/#123.*<@900>/) });
     expect(JSON.stringify(events[1])).not.toMatch(/<@(800|901|new)>/);
     expect(sends).toEqual([]);
+    expect(state.deadlines).toEqual([started + 30_000]);
+    yield* TestClock.adjust("4 seconds");
     yield* run(buttons()[0]);
+    expect(state.deadlines).toEqual([started + 30_000, started + 34_000]);
+    expect(sends[0]).not.toHaveProperty("recovery.receiptDeadline");
     expect(events[2]).toEqual(ephemeral);
     expect(sends).toMatchObject([
       {

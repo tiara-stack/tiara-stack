@@ -949,6 +949,8 @@ export const makeMemberKickRemovalDeliveryKey = (
   );
 
 export const KickRecovery = Schema.Struct({
+  // Absolute preview deadline in epoch milliseconds. Never reused for confirmed removals.
+  receiptDeadline: Schema.optional(Schema.Int),
   invocationId: InvocationId,
   memberIds: Schema.Array(Schema.String),
 });

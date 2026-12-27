@@ -507,13 +507,18 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
             ) {
               return { memberIds: [] };
             }
-            const { recovery } = yield* decodeMemberKickInput(execution.input);
+            const { recovery, preview } = yield* decodeMemberKickInput(execution.input);
             if (!recovery) return { memberIds: canonicalSort(targetIds) };
             const outstanding = new Set(recovery.memberIds);
             const roleId = context.roleId;
-            // A missing or explicitly retryable reservation is safe. A completed,
-            // ambiguous or unreadable reservation must never lead to another write.
-            const safe = yield* Effect.filter(
+            // Reserve time for workflow completion and the private reply. Older
+            // previews and confirmed executions also have a bounded receipt pass.
+            const deadline = preview ? recovery.receiptDeadline : undefined;
+            const remaining =
+              deadline === undefined ? 5000 : deadline - (yield* Clock.currentTimeMillis) - 1000;
+            if (remaining <= 0) return { memberIds: [] };
+            const safe: string[] = [];
+            yield* Effect.forEach(
               targetIds.filter((id) => outstanding.has(id)),
               (userId) =>
                 delivery
@@ -528,11 +533,21 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
                     },
                   })
                   .pipe(
-                    Effect.timeout("10 seconds"),
-                    Effect.map(Predicate.isNull),
-                    Effect.catch(() => Effect.succeed(false)),
+                    Effect.timeout("1 second"),
+                    Effect.tap((receipt) =>
+                      Effect.sync(() => {
+                        // Only missing or explicitly retryable reservations are safe.
+                        if (receipt === null) safe.push(userId);
+                      }),
+                    ),
+                    Effect.catch(() => Effect.void),
                   ),
-              { concurrency: 8 },
+              { concurrency: 8, discard: true },
+            ).pipe(
+              Effect.timeoutOrElse({
+                duration: Math.min(remaining, 5000),
+                orElse: () => Effect.void,
+              }),
             );
             return { memberIds: canonicalSort(safe) };
           }
