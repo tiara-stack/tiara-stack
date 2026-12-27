@@ -1095,10 +1095,10 @@ it.effect(
         yield* makeKickProgress,
       );
       expect(
-        yield* load(original.id).pipe(Effect.provideService(Ix.Interaction, original)),
+        yield* load(original.id, () => true).pipe(Effect.provideService(Ix.Interaction, original)),
       ).toEqual({ invocationId: reference.invocationId, report: kickReport });
       expect(
-        yield* load(original.id).pipe(
+        yield* load(original.id, () => true).pipe(
           Effect.provideService(Ix.Interaction, interaction("200", "other", "kick")),
         ),
       ).toBeUndefined();
@@ -1181,7 +1181,7 @@ it.effect(
         ),
       });
       expect(
-        yield* load(original.id).pipe(Effect.provideService(Ix.Interaction, original)),
+        yield* load(original.id, () => true).pipe(Effect.provideService(Ix.Interaction, original)),
       ).toMatchObject({
         invocationId: reference.invocationId,
         report: {
@@ -1212,7 +1212,7 @@ it.effect(
         ),
       });
       expect(
-        yield* load(original.id).pipe(Effect.provideService(Ix.Interaction, original)),
+        yield* load(original.id, () => true).pipe(Effect.provideService(Ix.Interaction, original)),
       ).toMatchObject({
         report: {
           removedMemberIds: ["800", "900", "901"],
@@ -1406,7 +1406,10 @@ it.effect("keeps original and completed removals private when a retry observatio
       observe,
       () => Effect.succeed(null),
       yield* makeKickProgress,
-    )(original.id).pipe(Effect.provideService(Ix.Interaction, original), Effect.forkChild);
+    )(original.id, () => true).pipe(
+      Effect.provideService(Ix.Interaction, original),
+      Effect.forkChild,
+    );
     yield* TestClock.adjust("11 seconds");
     expect(yield* Fiber.join(recovery)).toMatchObject({
       report: {
@@ -1509,7 +1512,9 @@ for (const ambiguous of [false, true]) {
           yield* makeKickProgress,
         );
         expect(
-          yield* load(original.id).pipe(Effect.provideService(Ix.Interaction, original)),
+          yield* load(original.id, () => true).pipe(
+            Effect.provideService(Ix.Interaction, original),
+          ),
         ).toMatchObject({ report: { failedMemberIds: ambiguous ? [] : ["900"] } });
         expect(replies).toMatchObject([
           { content: expect.stringContaining(ambiguous ? "processing" : "aren't allowed") },
@@ -1551,7 +1556,7 @@ it.effect(
         yield* makeKickProgress,
       );
       for (const expected of [[], ["900"]]) {
-        const fiber = yield* load(original.id).pipe(
+        const fiber = yield* load(original.id, () => true).pipe(
           Effect.provideService(Ix.Interaction, original),
           Effect.forkChild,
         );
@@ -1696,7 +1701,9 @@ it.effect(
           () => Effect.succeed(null),
           yield* makeKickProgress,
         );
-        return yield* load(original.id).pipe(Effect.provideService(Ix.Interaction, original));
+        return yield* load(original.id, () => true).pipe(
+          Effect.provideService(Ix.Interaction, original),
+        );
       });
       expect(yield* restart).toMatchObject({ report: { failedMemberIds: ["900"] } });
       expect(yield* restart).toMatchObject({ report: { failedMemberIds: ["900"] } });
@@ -1763,7 +1770,11 @@ it.effect("a concurrent retry must fence an unfinished save before releasing its
       () => Effect.succeed(null),
       yield* makeKickProgress,
     );
-    const recovered = yield* load(original.id).pipe(
+    expect(
+      yield* load(original.id, () => false).pipe(Effect.provideService(Ix.Interaction, original)),
+    ).toBeUndefined();
+    expect(spy).toHaveBeenCalledTimes(1);
+    const recovered = yield* load(original.id, () => true).pipe(
       Effect.provideService(Ix.Interaction, original),
     );
     resume();
@@ -1830,21 +1841,26 @@ for (const accepted of [false, true]) {
             contractIdentity: "members.kick" as const,
           });
         });
-        const restart = Effect.gen(function* () {
-          const load = loadKickRecovery(
-            storage,
-            observe,
-            () => Effect.succeed(null),
-            yield* makeKickProgress,
-            reserve,
-          );
-          return yield* load(original.id).pipe(Effect.provideService(Ix.Interaction, original));
-        });
+        const restart = (matches: boolean) =>
+          Effect.gen(function* () {
+            const load = loadKickRecovery(
+              storage,
+              observe,
+              () => Effect.succeed(null),
+              yield* makeKickProgress,
+              reserve,
+            );
+            return yield* load(original.id, () => matches).pipe(
+              Effect.provideService(Ix.Interaction, original),
+            );
+          });
+        expect(yield* restart(false)).toBeUndefined();
+        expect(reserve).not.toHaveBeenCalled();
         const expected = {
           report: { failedMemberIds: accepted ? [] : ["900"], uncertainMemberIds: [] },
         };
-        expect(yield* restart).toMatchObject(expected);
-        expect(yield* restart).toMatchObject(expected);
+        expect(yield* restart(true)).toMatchObject(expected);
+        expect(yield* restart(true)).toMatchObject(expected);
         expect(reserve).toHaveBeenCalledTimes(accepted ? 2 : 1);
       }).pipe(Effect.provide(Unstorage.memoryLayer)),
   );

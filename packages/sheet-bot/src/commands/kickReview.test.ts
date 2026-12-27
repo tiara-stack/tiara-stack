@@ -42,7 +42,7 @@ const fixture = Effect.gen(function* () {
   const handler = yield* makeKickHandler({
     resolve: () => Effect.succeed(state.allowed ? server : undefined),
     rooms: () => Effect.succeed([state.room]),
-    recover: (number) =>
+    recover: (number, matchesTarget) =>
       Effect.succeed(
         number === "123"
           ? {
@@ -63,6 +63,10 @@ const fixture = Effect.gen(function* () {
               },
             }
           : undefined,
+      ).pipe(
+        Effect.map((original) =>
+          original && matchesTarget(original.report) ? original : undefined,
+        ),
       ),
     review: (_, hour, recovery) => {
       if (recovery) state.deadlines.push(recovery.receiptDeadline);
@@ -138,7 +142,7 @@ const fixture = Effect.gen(function* () {
               {
                 retry: state.retry,
                 server: "north",
-                room: local ? undefined : roomValue(server, room),
+                room: local ? undefined : roomValue(server, state.room),
                 hour: local ? 7 : state.requestedHour,
               }[key],
             ),
@@ -381,6 +385,18 @@ it.effect("rejects a retry hour different from the original review before discov
     const { state, run, events, sends } = yield* fixture;
     state.retry = "123";
     state.requestedHour = 4;
+    yield* run();
+    expect(events).toEqual([ephemeral, { content: expect.stringContaining("/kick manual") }]);
+    expect(state.deadlines).toEqual([]);
+    expect(sends).toEqual([]);
+  }),
+);
+
+it.effect("rejects a different running room before recovering a retry", () =>
+  Effect.gen(function* () {
+    const { state, run, events, sends } = yield* fixture;
+    state.retry = "123";
+    state.room.conversationId = "201";
     yield* run();
     expect(events).toEqual([ephemeral, { content: expect.stringContaining("/kick manual") }]);
     expect(state.deadlines).toEqual([]);

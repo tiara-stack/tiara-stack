@@ -30,6 +30,7 @@ type Dependencies<R> = Pick<Effect.Success<typeof checkinServices>, "resolve"> &
   rooms: (server: string) => Effect.Effect<readonly Room[], unknown>;
   recover?: (
     number: string,
+    matchesTarget: (report: KickReport) => boolean,
   ) => Effect.Effect<
     { invocationId: KickRecovery["invocationId"]; report: KickReport } | undefined,
     unknown,
@@ -155,10 +156,11 @@ const cleanupScope = <R>(
   Effect.gen(function* () {
     if (!request.retry) return { hour: request.hour, report: undefined, recovery: undefined };
     if (!deps.recover) return;
-    const original = yield* deps.recover(request.retry);
+    const original = yield* deps.recover(request.retry, (report) =>
+      matchesOriginalRequest(report, workspaceId, room, request.hour),
+    );
     if (!original) return;
     const { report, invocationId } = original;
-    if (!matchesOriginalRequest(report, workspaceId, room, request.hour)) return;
     // A fresh receipt can make additional members safe, but the approval only
     // covers the members shown on the original confirmation screen.
     const outstanding = [...report.failedMemberIds, ...report.uncertainMemberIds];

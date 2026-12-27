@@ -1,3 +1,4 @@
+import type { KickReport } from "sheet-workflow-contracts";
 import {
   makeKickProgress,
   kickFailure,
@@ -120,7 +121,7 @@ export const loadKickRecovery =
     progress: Effect.Success<typeof makeKickProgress>,
     reservePreview?: SheetWorkflowHttpClientShape["enqueueMembersKick"],
   ) =>
-  (number: string) =>
+  (number: string, matchesTarget: (report: KickReport) => boolean) =>
     Effect.gen(function* () {
       const owner = yield* Interaction.user();
       const raw = yield* Effect.tryPromise(() => storage.getItem(requestKey(owner.id, number)));
@@ -137,6 +138,7 @@ export const loadKickRecovery =
             lookup,
             {
               kind: "retry",
+              matchesTarget,
               reservePreview,
             },
             progress,

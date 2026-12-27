@@ -22,6 +22,7 @@ type ObservationMode =
   | { kind: "status"; deadline: number }
   | {
       kind: "retry";
+      matchesTarget: (report: KickReport) => boolean;
       reservePreview?: SheetWorkflowHttpClientShape["enqueueMembersKick"] | undefined;
     };
 
@@ -395,6 +396,8 @@ export const observeWithKickAttempts = (
     const failure = kickFailure(original.value, record.workspaceId);
     if (!failure) return original;
     const { error, report } = failure;
+    // Recovery can cancel a prepared send or reserve its invocation before dispatch.
+    if (mode.kind === "retry" && !mode.matchesTarget(report)) return Option.none<Outcome>();
     // Both optional phases must finish before the outer response timeout.
     const now = yield* Clock.currentTimeMillis;
     const { deadline, retry } = Match.value(mode).pipe(
