@@ -1,5 +1,13 @@
-import { describe, expect, it } from "vitest";
-import { formatRunnerHours, parseRunnerHoursInput } from "./sheetConfigurationInput";
+import { Cause } from "effect";
+import { AsyncResult } from "effect/unstable/reactivity";
+import { describe, expect, it, vi } from "vitest";
+import {
+  formatRunnerHours,
+  parseRunnerHoursInput,
+  matchesGridEntry,
+  gridLocationAfterChange,
+  gridEntryNotice,
+} from "./sheetConfigurationInput";
 
 describe("parseRunnerHoursInput", () => {
   it("accepts comma-separated inclusive intervals", () => {
@@ -60,4 +68,83 @@ describe("formatRunnerHours", () => {
       ]),
     ).toBe("8-10, 12-14");
   });
+});
+
+describe("indexed grid handoffs", () => {
+  for (const [sheetSection, field] of [
+    ["teams", "userNames"],
+    ["schedules", "hourRange"],
+  ] as const) {
+    it(`keeps the selected ${sheetSection} entry after local reorder and save refresh`, () => {
+      const a = { entryId: "001" },
+        b = { entryId: "002" };
+      const before = { teams: [a, b], schedules: [a, b] };
+      const saved = { ...before, [sheetSection]: [b, a] };
+      const sheetField = `${sheetSection}[0].${field}`;
+      const link = { sheetSection, sheetField, sheetEntry: "entry:001" };
+      const targets = [{ path: sheetField }, { path: `${sheetSection}[1].${field}` }];
+      expect(matchesGridEntry(link, before, targets)).toBe(true);
+      const location = gridLocationAfterChange(sheetSection, sheetField, before, saved);
+      expect(location).toEqual({ sheetSection, sheetField: targets[1]?.path });
+      expect(matchesGridEntry({ ...location, sheetEntry: link.sheetEntry }, saved, targets)).toBe(
+        true,
+      );
+      expect(matchesGridEntry(link, saved, targets)).toBe(false);
+      expect(gridLocationAfterChange(sheetSection, sheetField, before, before)).toBeUndefined();
+      expect(
+        gridLocationAfterChange(sheetSection, sheetField, before, {
+          ...before,
+          [sheetSection]: [b],
+        }),
+      ).toEqual({ sheetSection: "overview" });
+    });
+
+    it(`rejects reordered or removed ${sheetSection} even when another entry occupies the position`, () => {
+      const a = { entryId: "001" },
+        b = { entryId: "002" };
+      const sheetField = `${sheetSection}[0].${field}`;
+      const search = { sheetSection, sheetField, sheetEntry: "entry:001" };
+      const matches = (entries: (typeof a)[], targets = [{ path: sheetField }]) =>
+        matchesGridEntry(search, { teams: entries, schedules: entries }, targets);
+      expect(matches([a, b])).toBe(true);
+      expect(matches([b, a])).toBe(false);
+      expect(matches([b])).toBe(false);
+      expect(matches([a, b], [])).toBe(false);
+    });
+  }
+});
+
+it("retries failed history before deciding whether an indexed link is stale", () => {
+  const refresh = vi.fn();
+  const failure = AsyncResult.failure(Cause.empty);
+  const notice = gridEntryNotice(undefined, failure, refresh);
+  expect(notice?.retryLabel).toBe("RETRY HISTORY");
+  expect(refresh).not.toHaveBeenCalled();
+  notice?.onRetry?.();
+  expect(refresh).toHaveBeenCalledTimes(1);
+  expect(gridEntryNotice(undefined, AsyncResult.waiting(failure), refresh)?.busy).toBe(true);
+  const sheetField = "teams[0].userNames";
+  const search = { sheetSection: "teams", sheetEntry: "entry:001", sheetField };
+  const recovered = (entryId: string) => {
+    const configuration = { teams: [{ entryId }], schedules: [] };
+    const matches = matchesGridEntry(search, configuration, [{ path: sheetField }]);
+    return gridEntryNotice(matches, AsyncResult.success([configuration]), refresh);
+  };
+  expect(recovered("001")).toBeUndefined();
+  expect(recovered("002")?.label).toContain("out of date");
+  expect(gridEntryNotice(true, failure, refresh)).toBeUndefined();
+  const history = AsyncResult.success([]);
+  expect(gridEntryNotice(undefined, history, refresh)?.label).toContain("out of date");
+});
+
+it("rejects a removed user handoff field even when User IDs are still selectable", () => {
+  const search = { sheetHandoff: "grid", sheetSection: "users", sheetField: "users.userNotes" };
+  const configuration = { teams: [], schedules: [] };
+  const ids = { path: "users.userIds" };
+  expect(matchesGridEntry(search, configuration, [ids, { path: "users.userNotes" }])).toBe(true);
+  const missing = matchesGridEntry(search, configuration, [ids]);
+  expect(missing).toBe(false);
+  expect(gridEntryNotice(missing, AsyncResult.success([]), vi.fn())?.label).toContain(
+    "out of date",
+  );
 });

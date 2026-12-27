@@ -40,6 +40,7 @@ import {
   Users,
 } from "lucide-react";
 import { ensureResultAtomData, isBrowserRuntime } from "#/lib/atomRegistry";
+import { useActiveSheetRevision } from "#/lib/useActiveSheetRevision";
 import { resultValue } from "#/lib/asyncResult";
 import {
   guildCapabilities,
@@ -64,7 +65,13 @@ import {
   type SheetConfigurationState,
 } from "#/lib/sheetConfiguration";
 import { useSheetDescriptionResult, useSheetSnapshotResult } from "#/lib/sheetSnapshot";
-import { formatRunnerHours, parseRunnerHoursInput } from "#/lib/sheetConfigurationInput";
+import {
+  formatRunnerHours,
+  parseRunnerHoursInput,
+  matchesGridEntry,
+  requestGridChange,
+  gridEntryNotice,
+} from "#/lib/sheetConfigurationInput";
 import {
   LegacySourceBinding,
   ScheduleTimeReferenceMetadata,
@@ -103,6 +110,8 @@ const SheetConfigurationSearch = Schema.Struct({
     Schema.Literals(["overview", "users", "teams", "schedules", "runners"]),
   ),
   sheetField: Schema.optional(Schema.String),
+  sheetEntry: Schema.optional(Schema.String),
+  sheetHandoff: Schema.optional(Schema.Literal("grid")),
 });
 
 export const Route = createFileRoute("/_authenticated/dashboard/guilds/$guildId/settings/sheet")({
@@ -1059,12 +1068,14 @@ function SheetConfigurationRoute() {
 // This component coordinates the atom-backed loading state before mounting the editable studio.
 // fallow-ignore-next-line complexity
 function ConfigurationStudio({ workspaceId }: { readonly workspaceId: typeof WorkspaceId.Type }) {
+  const search = Route.useSearch();
   const configurationResult = useSheetConfigurationResult(workspaceId);
   const revisionsResult = useSheetConfigurationRevisionsResult(workspaceId);
   const refreshConfiguration = useRefreshSheetConfiguration(workspaceId);
   const refreshRevisions = useRefreshSheetConfigurationRevisions(workspaceId);
   const configurationState = resultValue(configurationResult);
   const revisions = resultValue(revisionsResult) ?? [];
+  const activeConfiguration = useActiveSheetRevision(configurationState, revisionsResult);
 
   if (configurationState === undefined) {
     return (
@@ -1083,11 +1094,16 @@ function ConfigurationStudio({ workspaceId }: { readonly workspaceId: typeof Wor
     );
   }
 
-  const activeConfiguration =
-    configurationState.activeRevisionId === null
-      ? undefined
-      : revisions.find(({ revisionId }) => revisionId === configurationState.activeRevisionId)
-          ?.configuration;
+  // Check the link before the studio can fall back to another entry's first field.
+  if (search.sheetEntry !== undefined || search.sheetHandoff === "grid") {
+    const configuration = configurationState.configuration ?? activeConfiguration;
+    const matches =
+      configuration === undefined
+        ? undefined
+        : matchesGridEntry(search, configuration, configurationRanges(configuration));
+    const notice = gridEntryNotice(matches, revisionsResult, refreshRevisions);
+    if (notice) return <FullState {...notice} />;
+  }
 
   return (
     <StudioLoaded
@@ -1514,8 +1530,28 @@ function StudioLoaded({
   };
 
   const handleConfigurationChange = (next: Configuration) => {
-    setRangeUndoStack([]);
-    setEditing(next);
+    requestGridChange({
+      section,
+      selectedPath,
+      editing,
+      next,
+      hasPendingEditorState,
+      clearPendingEditorState,
+      updateStudioLocation,
+      confirmDiscard: (onConfirm) =>
+        setConfirmation({
+          title: "Discard staged editor changes?",
+          description:
+            "Moving or removing this entry will clear the pending A1 edit or grid selection. Cancel to apply or revert it first.",
+          confirmLabel: "DISCARD & CONTINUE",
+          tone: "warning",
+          onConfirm,
+        }),
+      apply: (configuration) => {
+        setRangeUndoStack([]);
+        setEditing(configuration);
+      },
+    });
   };
 
   // fallow-ignore-next-line complexity
