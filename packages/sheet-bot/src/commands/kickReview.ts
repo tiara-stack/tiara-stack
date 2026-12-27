@@ -136,6 +136,16 @@ const describeReview = (
   };
 };
 
+const matchesOriginalRequest = (
+  report: KickReport,
+  workspaceId: WorkspaceId,
+  room: Room,
+  hour: number | undefined,
+) =>
+  report.workspaceId === workspaceId &&
+  report.conversationId === room.conversationId &&
+  matchesCleanup(report.reviewed, room, hour);
+
 const cleanupScope = <R>(
   deps: Dependencies<R>,
   request: ReviewRequest,
@@ -148,18 +158,13 @@ const cleanupScope = <R>(
     const original = yield* deps.recover(request.retry);
     if (!original) return;
     const { report, invocationId } = original;
-    if (
-      report.workspaceId !== workspaceId ||
-      report.conversationId !== room.conversationId ||
-      !matchesCleanup(report.reviewed, room, request.hour)
-    )
-      return;
+    if (!matchesOriginalRequest(report, workspaceId, room, request.hour)) return;
     // A fresh receipt can make additional members safe, but the approval only
     // covers the members shown on the original confirmation screen.
     const outstanding = [...report.failedMemberIds, ...report.uncertainMemberIds];
     if (request.previewIds?.some((id) => !outstanding.includes(id))) return;
     return {
-      hour: report.hour,
+      hour: request.hour ?? report.hour,
       report,
       recovery: {
         invocationId,

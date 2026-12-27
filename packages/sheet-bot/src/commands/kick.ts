@@ -98,7 +98,7 @@ export const enqueueKick = Effect.fn("kick.enqueueWorkflow")(function* (
             Effect.tapError((error) =>
               Predicate.isTagged("WorkflowInvocationUnauthorized")(error) ||
               Predicate.isTagged("WorkflowInputRejected")(error)
-                ? reject.pipe(Effect.ignore({ log: true }))
+                ? reject
                 : Effect.void,
             ),
           ),

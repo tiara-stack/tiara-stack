@@ -26,6 +26,7 @@ const fixture = Effect.gen(function* () {
   const state = {
     allowed: true,
     retry: undefined as string | undefined,
+    requestedHour: undefined as number | undefined,
     deadlines: Array<number | undefined>(),
     configured: true,
     slowReceipt: true,
@@ -138,7 +139,7 @@ const fixture = Effect.gen(function* () {
                 retry: state.retry,
                 server: "north",
                 room: local ? undefined : roomValue(server, room),
-                hour: local ? 7 : undefined,
+                hour: local ? 7 : state.requestedHour,
               }[key],
             ),
         })
@@ -359,3 +360,30 @@ for (const reason of ["access", "role", "hour", "roster", "members"] as const) {
     }),
   );
 }
+
+it.effect(
+  "honors a retry hour matching the original implicit review after the clock advances",
+  () =>
+    Effect.gen(function* () {
+      const { state, run, buttons, events, sends } = yield* fixture;
+      state.retry = "123";
+      state.hour = 4;
+      state.requestedHour = 3;
+      yield* run();
+      expect(events[1]).toMatchObject({ content: expect.stringContaining("hour 3") });
+      expect(sends).toEqual([]);
+      yield* run(buttons()[0]);
+      expect(sends).toMatchObject([{ hour: 3, reviewed: { hour: 3, memberIds: ["900"] } }]);
+    }),
+);
+it.effect("rejects a retry hour different from the original review before discovery", () =>
+  Effect.gen(function* () {
+    const { state, run, events, sends } = yield* fixture;
+    state.retry = "123";
+    state.requestedHour = 4;
+    yield* run();
+    expect(events).toEqual([ephemeral, { content: expect.stringContaining("/kick manual") }]);
+    expect(state.deadlines).toEqual([]);
+    expect(sends).toEqual([]);
+  }),
+);

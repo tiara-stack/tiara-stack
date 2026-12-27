@@ -188,6 +188,8 @@ const makeResolutionOperations = (
       }: {
         payload: { deliveryKey: string; userId: string };
       }) => {
+        if (payload.userId.startsWith("delayed-"))
+          return Effect.delay(Effect.succeed(null), "600 millis");
         if (payload.userId === "slow") return Effect.delay(Effect.succeed(null), "800 millis");
         if (payload.userId.startsWith("stalled-")) return Effect.never;
         if (payload.userId === "blocked") return Effect.fail(new Error("unresolved"));
@@ -1357,3 +1359,36 @@ it.effect("rechecks only approved recovery members when a slow receipt misses th
     expect(deliveries).toEqual([]);
   }),
 );
+
+for (const stalls of [0, 8])
+  it.effect(`keeps verified results from 80 delayed receipt reads after ${stalls} stalls`, () =>
+    Effect.gen(function* () {
+      const deliveries: unknown[] = [];
+      const delayed = Array.from({ length: 80 }, (_, i) => "delayed-" + String(i).padStart(2, "0"));
+      const memberIds = [...Array.from({ length: stalls }, (_, i) => "stalled-" + i), ...delayed];
+      const operations = yield* makeResolutionOperations(undefined, deliveries, memberIds);
+      const preview = {
+        ...execution,
+        input: {
+          workspaceId: input.workspaceId,
+          conversationId: "conversation-1",
+          preview: true,
+          recovery: {
+            invocationId,
+            memberIds,
+            receiptDeadline: (yield* Clock.currentTimeMillis) + 30_000,
+          },
+        },
+      };
+      const fiber = yield* operations
+        .discoverTargets(preview, { scheduleFound: true, scheduledMemberIds: [] })
+        .pipe(Effect.timeout("5100 millis"), Effect.forkChild);
+      yield* TestClock.adjust("5100 millis");
+      const result = yield* Fiber.join(fiber);
+      expect(result.memberIds.length).toBeGreaterThan(0);
+      expect(result.memberIds.every((id) => delayed.includes(id))).toBe(true);
+      expect(result.memberIds).toEqual([...result.memberIds].sort());
+      if (!stalls) expect(result.memberIds).toEqual(delayed.slice(0, 64));
+      expect(deliveries).toEqual([]);
+    }),
+  );

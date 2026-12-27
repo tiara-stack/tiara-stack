@@ -47,6 +47,21 @@ const maximumMemberPageCount = 10_000;
 const receiptBudgetMs = 5_000;
 const receiptConcurrency = 8;
 
+// After a stall, share time across remaining batches while still giving one
+// read in each group the normal timeout. Otherwise a large list can time out
+// every healthy but slower read, even with seconds left on the clock.
+const receiptReadTimeout = (
+  normal: number,
+  remaining: number,
+  count: number,
+  index: number,
+  stalled: boolean,
+) => {
+  if (!stalled || index % receiptConcurrency === 0) return normal;
+  const batches = Math.ceil((count - index) / receiptConcurrency);
+  return Math.min(normal, Math.max(1, Math.floor(remaining / (batches + 1))));
+};
+
 const sourceIdentity = (source: SheetConfigurationSource) => ({
   kind: source.kind,
   revisionId: source.kind === "owned" ? source.revisionId : null,
@@ -527,35 +542,51 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
             const candidates = targetIds.filter(
               (id) => outstanding.has(id) && (!approved || approved.has(id)),
             );
-            // Give the last batch time even when every earlier read stalls.
-            // Reserve one extra slice for scheduling and cancellation overhead.
-            const batches = Math.ceil(candidates.length / receiptConcurrency);
-            const readTimeoutMs = Math.max(1, Math.min(1_000, Math.floor(budget / (batches + 1))));
+            // A large roster alone does not imply stalled reads. Keep a useful
+            // timeout until a read stalls, then share the time left across batches.
+            const started = yield* Clock.currentTimeMillis;
+            const normalTimeout = Math.max(1, Math.min(1_000, Math.floor(budget / 3)));
+            let stalled = false;
             const safe: string[] = [];
             yield* Effect.forEach(
               candidates,
-              (userId) =>
-                delivery
-                  .get()
-                  .delivery.findMemberRoleReceipt({
-                    payload: {
-                      workspace: workspaceRefFrom(client, context.workspaceId),
-                      roleId,
-                      userId,
-                      present: false,
-                      deliveryKey: makeMemberKickRemovalDeliveryKey(recovery.invocationId, userId),
-                    },
-                  })
-                  .pipe(
-                    Effect.timeout(readTimeoutMs),
-                    Effect.tap((receipt) =>
-                      Effect.sync(() => {
-                        // Only missing or explicitly retryable reservations are safe.
-                        if (receipt === null) safe.push(userId);
-                      }),
-                    ),
-                    Effect.catch(() => Effect.void),
-                  ),
+              (userId, index) =>
+                Effect.gen(function* () {
+                  const remaining = started + budget - (yield* Clock.currentTimeMillis);
+                  if (remaining <= 0) return;
+                  const timeout = receiptReadTimeout(
+                    normalTimeout,
+                    remaining,
+                    candidates.length,
+                    index,
+                    stalled,
+                  );
+                  yield* delivery
+                    .get()
+                    .delivery.findMemberRoleReceipt({
+                      payload: {
+                        workspace: workspaceRefFrom(client, context.workspaceId),
+                        roleId,
+                        userId,
+                        present: false,
+                        deliveryKey: makeMemberKickRemovalDeliveryKey(
+                          recovery.invocationId,
+                          userId,
+                        ),
+                      },
+                    })
+                    .pipe(
+                      Effect.timeoutOption(timeout),
+                      Effect.tap((receipt) =>
+                        Effect.sync(() => {
+                          if (Option.isNone(receipt)) stalled = true;
+                          // Only missing or explicitly retryable reservations are safe.
+                          else if (receipt.value === null) safe.push(userId);
+                        }),
+                      ),
+                      Effect.catch(() => Effect.void),
+                    );
+                }),
               { concurrency: receiptConcurrency, discard: true },
             ).pipe(
               Effect.timeoutOrElse({

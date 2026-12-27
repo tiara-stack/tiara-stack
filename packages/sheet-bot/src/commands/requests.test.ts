@@ -1643,3 +1643,65 @@ it.effect(
       }
     }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
+
+it.effect(
+  "releases only the unsent retry when its attempt save commits but loses acknowledgement",
+  () =>
+    Effect.gen(function* () {
+      const { storage, workspaceId, original, reference, reviewed, failed } = yield* retryFixture;
+      const append = storage.addOrderedMember.bind(storage);
+      const spy = vi.spyOn(storage, "addOrderedMember").mockImplementationOnce(async (...args) => {
+        await append(...args);
+        throw new Error("save acknowledgement lost");
+      });
+      const replies: unknown[] = [];
+      yield* enqueueKick(
+        {
+          editReply: ({ payload }) =>
+            Effect.sync(() => {
+              replies.push(payload);
+            }),
+        },
+        { enqueueMembersKick: () => Effect.die("must not send") },
+        {
+          issueResponseReference: () =>
+            Effect.succeed(Schema.decodeUnknownSync(ResponseReference)("retry-response")),
+        },
+        {
+          workspaceId,
+          conversationId: "200",
+          reviewed,
+          requestNumber: original.id,
+          recovery: {
+            invocationId: workflowInvocationIdFromString(reference.invocationId),
+            memberIds: ["900"],
+          },
+        },
+      ).pipe(
+        provideInteractionToken,
+        Effect.provideService(Ix.Interaction, { ...original, id: "224" }),
+      );
+      spy.mockRestore();
+      expect(replies).toMatchObject([{ content: expect.stringContaining("couldn't start") }]);
+      const load = loadKickRecovery(
+        storage,
+        (ref) =>
+          Effect.succeed(ref.invocationId === reference.invocationId ? failed : Option.none()),
+        () => Effect.succeed(null),
+        yield* makeKickProgress,
+      );
+      const read = load(original.id).pipe(Effect.provideService(Ix.Interaction, original));
+      expect(yield* read).toMatchObject({ report: { failedMemberIds: ["900"] } });
+      yield* recordKickAttempt(storage, {
+        owner: "400",
+        number: original.id,
+        root: reference.invocationId,
+        confirmation: "225",
+        invocationId: "323e4567-e89b-42d3-a456-426614174000",
+        ids: ["900"],
+      });
+      expect(yield* read).toMatchObject({
+        report: { failedMemberIds: [], uncertainMemberIds: [] },
+      });
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);

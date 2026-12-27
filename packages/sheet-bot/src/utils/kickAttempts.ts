@@ -49,9 +49,14 @@ export const recordKickAttempt = (
           ),
         ),
       );
-    yield* append(ids);
-    // Append a marker for this invocation only. Never remove another concurrent attempt.
-    return { reject: append("rejected") };
+    // A lost save acknowledgement can leave an entry even though dispatch
+    // never started. The marker is idempotent and scoped to this invocation.
+    const reject = append("rejected").pipe(
+      Effect.retry({ times: 2 }),
+      Effect.ignore({ log: true }),
+    );
+    yield* append(ids).pipe(Effect.onError(() => reject));
+    return { reject };
   });
 
 const readAttempts = (storage: Storage, key: string) =>
