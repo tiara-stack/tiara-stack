@@ -1,3 +1,4 @@
+import type { KickReport, MembersKickSuccess } from "sheet-workflow-contracts";
 import { Effect, Match, Option, Predicate, Stream } from "effect";
 import {
   decodeWorkflowInvocationId,
@@ -15,6 +16,7 @@ export type Outcome =
             _tag: "Declared";
             error: {
               _tag: string;
+              kickReport?: KickReport | undefined;
               operation?: string;
               committedReference?: string | undefined;
               recoveryRequired?: boolean;
@@ -24,6 +26,7 @@ export type Outcome =
   | {
       _tag: "Success";
       value:
+        | MembersKickSuccess
         | { checkinConversationId: string; checkinMessageId: string | null }
         | ({ workspaceId: string } & (
             | {
@@ -50,6 +53,9 @@ export const makeRequestObserver = (clients: SheetWorkflowHttpClients) => (refer
       Option.Option<{ reference: Reference; result: Outcome }>,
       unknown
     > = Match.value(reference.contractIdentity).pipe(
+      Match.when("members.kick", (contractIdentity) =>
+        clients.members.kick.get({ ...base, contractIdentity }),
+      ),
       Match.when("sheetConfiguration.saveDraft", (contractIdentity) =>
         sheet.saveDraft.get({ ...base, contractIdentity }),
       ),
@@ -77,7 +83,11 @@ export const makeRequestObserver = (clients: SheetWorkflowHttpClients) => (refer
       Match.exhaustive,
     );
     const run = Option.flatten(yield* Stream.runHead(stream));
-    if (Option.isNone(run) || run.value.reference.invocationId !== invocationId)
+    if (
+      Option.isNone(run) ||
+      run.value.reference.invocationId !== invocationId ||
+      run.value.reference.contractIdentity !== reference.contractIdentity
+    )
       return Option.none<Outcome>();
     return Option.some(run.value.result);
   });

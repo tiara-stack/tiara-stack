@@ -1,6 +1,8 @@
+import { InvocationId } from "effect-zero-workflow/contract";
 import { RoomAssignment } from "./roomAssignment";
 import { Schema } from "effect";
 import {
+  DeliveryKey,
   DeliveryReceipt,
   MessageRef,
   ResponseReference,
@@ -936,7 +938,69 @@ export const KickReview = Schema.Struct({
 });
 export type KickReview = typeof KickReview.Type;
 
+// Persisted v1 identity shared by the workflow writer and private status lookup.
+// A retry always uses the original invocation, even after a workflow upgrade.
+export const makeMemberKickRemovalDeliveryKey = (
+  invocationId: typeof InvocationId.Type,
+  memberId: string,
+) =>
+  Schema.decodeUnknownSync(DeliveryKey)(
+    `members.kick:1:${invocationId}:remove-member-role:${memberId}`,
+  );
+
+export const KickRecovery = Schema.Struct({
+  // Absolute preview deadline in epoch milliseconds. Never reused for confirmed removals.
+  receiptDeadline: Schema.optional(Schema.Int),
+  invocationId: InvocationId,
+  memberIds: Schema.Array(Schema.String),
+});
+export type KickRecovery = typeof KickRecovery.Type;
+export const KickReport = Schema.Struct({
+  workspaceId: WorkspaceId,
+  conversationId: Schema.String,
+  reviewed: KickReview,
+  hour: Schema.optional(Schema.Number),
+  removedMemberIds: Schema.Array(Schema.String),
+  failedMemberIds: Schema.Array(Schema.String),
+  uncertainMemberIds: Schema.Array(Schema.String),
+});
+export type KickReport = typeof KickReport.Type;
+export const formatKickReport = (
+  report: KickReport,
+  number: string,
+  scope: "request" | "retry" = "request",
+) => {
+  const groups = [
+    ["Succeeded", report.removedMemberIds],
+    ["Failed", report.failedMemberIds],
+    ["Uncertain", report.uncertainMemberIds],
+  ] as const;
+  const nextStep = () => {
+    if (scope === "retry")
+      return `Check /requests number:${number} for all removals, including any skipped by this retry.`;
+    return report.failedMemberIds.length + report.uncertainMemberIds.length === 0
+      ? "All removals confirmed."
+      : `Use /kick manual retry:${number} in the same room to check outstanding removals before confirming again.`;
+  };
+  const summary = (details: boolean) =>
+    [
+      `${scope === "retry" ? "Retry for lockdown request" : "Lockdown request"} #${number} · <#${report.conversationId}> · hour ${report.reviewed.hour}`,
+      ...groups.map(
+        ([label, ids]) =>
+          label +
+          " (" +
+          ids.length +
+          ")" +
+          (details ? " " + ids.map((id) => "<@" + id + ">").join(" ") : ""),
+      ),
+      nextStep(),
+    ].join("\n");
+  const full = summary(true);
+  return full.length <= 1900 ? full : summary(false);
+};
 export const MembersKickInput = Schema.Struct({
+  requestNumber: Schema.optional(Schema.String.check(Schema.isPattern(/^\d{1,20}$/))),
+  recovery: Schema.optional(KickRecovery),
   preview: Schema.optional(Schema.Boolean),
   reviewed: Schema.optional(KickReview),
   ...WorkspaceFields,

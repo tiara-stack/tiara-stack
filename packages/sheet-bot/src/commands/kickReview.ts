@@ -1,7 +1,13 @@
 import { Ix } from "dfx";
 import { ButtonStyle, ComponentType } from "discord-api-types/v10";
-import { Effect, Option, Predicate } from "effect";
-import { type WorkspaceId, type KickReview, type MembersKickInput } from "sheet-workflow-contracts";
+import { Clock, Effect, Equal, Option, Predicate } from "effect";
+import {
+  type KickRecovery,
+  type KickReport,
+  type WorkspaceId,
+  type KickReview,
+  type MembersKickInput,
+} from "sheet-workflow-contracts";
 import { roomValue } from "./context";
 import type { checkinServices } from "./room";
 
@@ -14,31 +20,44 @@ import {
 } from "./roomConfirmation";
 
 type Request = {
+  retry: string | undefined;
   server: unknown;
   room: unknown;
   hour: number | undefined;
 };
+type ReviewRequest = Request & { previewIds?: readonly string[] };
 type Dependencies<R> = Pick<Effect.Success<typeof checkinServices>, "resolve"> & {
   rooms: (server: string) => Effect.Effect<readonly Room[], unknown>;
+  recover?: (
+    number: string,
+    matchesTarget: (report: KickReport) => boolean,
+  ) => Effect.Effect<
+    { invocationId: KickRecovery["invocationId"]; report: KickReport } | undefined,
+    unknown,
+    Ix.Interaction
+  >;
   review: (
     target: { workspaceId: WorkspaceId; conversationId: string },
     hour: number | undefined,
+    recovery?: KickRecovery,
   ) => Effect.Effect<KickReview | "missingRole" | "tooEarly" | undefined, unknown, Ix.Interaction>;
   send: (input: Omit<MembersKickInput, "responseReference">) => Effect.Effect<unknown, unknown, R>;
 };
 const prefix = "kick-review:";
 const retry =
   "Check monitor access, the running room and the schedule, then review /kick manual again.";
+const reviewTimeoutMs = 30_000;
 const resolveCleanup =
   <R>(deps: Dependencies<R>) =>
-  (request: Request) =>
+  (request: ReviewRequest) =>
     Effect.gen(function* () {
+      const deadline = (yield* Clock.currentTimeMillis) + reviewTimeoutMs;
       const resolved = yield* resolveReviewRoom(deps, request);
       if (!resolved) return;
       const { server, workspaceId, room } = resolved;
-      return yield* reviewRoom(deps, request, server, workspaceId, room);
+      return yield* reviewRoom(deps, request, server, workspaceId, room, deadline);
     }).pipe(
-      Effect.timeout("30 seconds"),
+      Effect.timeout(reviewTimeoutMs),
       Effect.catch(() => Effect.succeed(undefined)),
     );
 
@@ -49,10 +68,11 @@ const matchesCleanup = (reviewed: KickReview, room: Room, hour: number | undefin
 
 const reviewRoom = <R>(
   deps: Dependencies<R>,
-  request: Request,
+  request: ReviewRequest,
   server: Parameters<typeof roomValue>[0],
   workspaceId: WorkspaceId,
   room: Room,
+  deadline: number,
 ) =>
   Effect.gen(function* () {
     const label =
@@ -60,26 +80,132 @@ const reviewRoom = <R>(
     if (!room.roleId)
       return { notice: label + " · No lockdown role configured. No roles removed." };
     const target = { workspaceId, conversationId: room.conversationId };
-    const reviewed = yield* deps.review(target, request.hour);
+    const scope = yield* cleanupScope(deps, request, workspaceId, room);
+    if (!scope) return;
+    const { hour, recovery, report } = scope;
+    const reviewed = yield* deps.review(
+      target,
+      hour,
+      recovery ? { ...recovery, receiptDeadline: deadline } : undefined,
+    );
     if (!reviewed) return;
     if (reviewed === "tooEarly")
       return { notice: "Cleanup is unavailable until the next hour. No roles removed." };
     if (reviewed === "missingRole")
       return { notice: label + " · No lockdown role configured. No roles removed." };
     if (!matchesCleanup(reviewed, room, request.hour)) return;
-    const summary = label + " · hour " + reviewed.hour + " · <@&" + reviewed.roleId + ">";
-    if (!reviewed.memberIds.length)
-      return { notice: summary + " · No members to remove. No roles changed." };
+    if (!matchesRecovery(reviewed, report, recovery)) return;
+    return describeReview(server, room, label, { ...target, reviewed }, scope, request.retry);
+  });
+
+const describeReview = (
+  server: Parameters<typeof roomValue>[0],
+  room: Room,
+  label: string,
+  target: { workspaceId: WorkspaceId; conversationId: string; reviewed: KickReview },
+  { hour, recovery }: { hour: number | undefined; recovery: KickRecovery | undefined },
+  number: string | undefined,
+) => {
+  const { reviewed } = target;
+  if (number && !reviewed.memberIds.length)
     return {
-      label: summary,
-      key: roomValue(server, room),
-      input: {
-        ...target,
-        reviewed,
-        ...(request.hour === undefined ? {} : { hour: request.hour }),
+      notice:
+        "No safe outstanding removals for request #" +
+        number +
+        ". Completed or unresolved deliveries were skipped.",
+    };
+  const summary =
+    (number ? "Request #" + number + " · " : "") +
+    label +
+    " · hour " +
+    reviewed.hour +
+    " · <@&" +
+    reviewed.roleId +
+    ">";
+  if (!reviewed.memberIds.length)
+    return { notice: summary + " · No members to remove. No roles changed." };
+  return {
+    label: summary,
+    key: roomValue(server, room),
+    input: {
+      ...target,
+      ...(hour === undefined ? {} : { hour }),
+      ...(recovery
+        ? { recovery: { ...recovery, memberIds: reviewed.memberIds }, requestNumber: number }
+        : {}),
+    },
+  };
+};
+
+const matchesOriginalRequest = (
+  report: KickReport,
+  workspaceId: WorkspaceId,
+  room: Room,
+  hour: number | undefined,
+) =>
+  report.workspaceId === workspaceId &&
+  report.conversationId === room.conversationId &&
+  matchesCleanup(report.reviewed, room, hour);
+
+const cleanupScope = <R>(
+  deps: Dependencies<R>,
+  request: ReviewRequest,
+  workspaceId: WorkspaceId,
+  room: Room,
+) =>
+  Effect.gen(function* () {
+    if (!request.retry) return { hour: request.hour, report: undefined, recovery: undefined };
+    if (!deps.recover) return;
+    const original = yield* deps.recover(request.retry, (report) =>
+      matchesOriginalRequest(report, workspaceId, room, request.hour),
+    );
+    if (!original) return;
+    const { report, invocationId } = original;
+    // A fresh receipt can make additional members safe, but the approval only
+    // covers the members shown on the original confirmation screen.
+    const outstanding = [...report.failedMemberIds, ...report.uncertainMemberIds];
+    if (request.previewIds?.some((id) => !outstanding.includes(id))) return;
+    return {
+      hour: request.hour ?? report.hour,
+      report,
+      recovery: {
+        invocationId,
+        memberIds: request.previewIds ?? outstanding,
       },
     };
   });
+
+const matchesRecovery = (
+  reviewed: KickReview,
+  report: KickReport | undefined,
+  recovery: KickRecovery | undefined,
+) => {
+  if (!report || !recovery) return !report && !recovery;
+  return (
+    reviewed.hour === report.reviewed.hour &&
+    Equal.equals(reviewed.scheduledMemberIds, report.reviewed.scheduledMemberIds) &&
+    reviewed.memberIds.every(
+      (id) =>
+        recovery.memberIds.includes(id) &&
+        !report.removedMemberIds.includes(id) &&
+        report.reviewed.memberIds.includes(id),
+    )
+  );
+};
+
+type Command = { optionValueOptional: (name: keyof Request) => Option.Option<unknown> };
+const parseRequest = (command: Command): Request | undefined => {
+  const hour = Option.getOrUndefined(command.optionValueOptional("hour"));
+  const number = Option.getOrUndefined(command.optionValueOptional("retry"));
+  if (hour !== undefined && !Predicate.isNumber(hour)) return;
+  if (number !== undefined && (!Predicate.isString(number) || !/^#?\d{1,20}$/.test(number))) return;
+  return {
+    retry: number?.replace(/^#/, ""),
+    server: Option.getOrUndefined(command.optionValueOptional("server")),
+    room: Option.getOrUndefined(command.optionValueOptional("room")),
+    hour,
+  };
+};
 export const makeKickHandler = <R>(deps: Dependencies<R>) =>
   Effect.gen(function* () {
     const resolve = resolveCleanup(deps);
@@ -91,18 +217,10 @@ export const makeKickHandler = <R>(deps: Dependencies<R>) =>
       resolve,
       send: deps.send,
     });
-    const submit = Effect.fn("kick.review")(function* (command: {
-      optionValueOptional: (name: keyof Request) => Option.Option<unknown>;
-    }) {
+    const submit = Effect.fn("kick.review")(function* (command: Command) {
       const { response, ix, user } = yield* beginRoomReview;
-      const hour = Option.getOrUndefined(command.optionValueOptional("hour"));
-
-      if (!user || (hour !== undefined && !Predicate.isNumber(hour))) return yield* reply(retry);
-      const request = {
-        server: Option.getOrUndefined(command.optionValueOptional("server")),
-        room: Option.getOrUndefined(command.optionValueOptional("room")),
-        hour,
-      };
+      const request = parseRequest(command);
+      if (!user || !request) return yield* reply(retry);
       const target = yield* resolve(request);
       if (!target) return yield* reply(retry);
       if (target.notice !== undefined) return yield* reply(target.notice);
@@ -118,7 +236,7 @@ export const makeKickHandler = <R>(deps: Dependencies<R>) =>
         content.length > 2000
           ? new File([ids.join("\n")], "lockdown-members.txt", { type: "text/plain" })
           : undefined;
-      yield* save(ix.id, user, request, target);
+      yield* save(ix.id, user, request.retry ? { ...request, previewIds: ids } : request, target);
       const payload: Parameters<typeof response.editReply>[0]["payload"] = {
         content: attachment
           ? `Remove lockdown role? ${target.label} · Review ${ids.length} members in lockdown-members.txt. Confirm within five minutes.`

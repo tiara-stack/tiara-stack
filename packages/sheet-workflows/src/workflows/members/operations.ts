@@ -8,7 +8,11 @@ import {
   workspaceRefFrom,
 } from "sheet-bot-api";
 import type { SheetConfigurationSource } from "sheet-domain";
-import { MembersKick, type MembersKickInput } from "sheet-workflow-contracts";
+import {
+  makeMemberKickRemovalDeliveryKey,
+  MembersKick,
+  type MembersKickInput,
+} from "sheet-workflow-contracts";
 import { TrustedSheetPersistence } from "sheet-zero-server/persistence";
 import { config } from "@/config";
 import { SheetBotCacheClient } from "@/services/sheetBotCacheClient";
@@ -40,6 +44,15 @@ const discoverOperation = "members.kick.discover-member-kick-targets";
 const removeOperation = "members.kick.remove-member-role";
 const responseOperation = "members.kick.deliver-member-kick-result";
 const maximumMemberPageCount = 10_000;
+const receiptBudgetMs = 5_000;
+const receiptConcurrency = 8;
+
+// Once a read stalls, reserve at most one worker for slower healthy reads.
+// The other workers share the remaining deadline across the entire queue.
+const receiptReadTimeout = (normal: number, remaining: number, count: number) => {
+  const batches = Math.ceil(count / (receiptConcurrency - 1));
+  return Math.min(normal, Math.max(1, Math.floor(remaining / (batches + 2))));
+};
 
 const sourceIdentity = (source: SheetConfigurationSource) => ({
   kind: source.kind,
@@ -72,6 +85,8 @@ export const validateMemberKickInput = (
     Match.when(
       "service",
       () =>
+        !input.recovery &&
+        !input.requestNumber &&
         !input.preview &&
         !input.reviewed &&
         !hasResponse &&
@@ -501,7 +516,78 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
             ) {
               return { memberIds: [] };
             }
-            return { memberIds: canonicalSort(targetIds) };
+            const { recovery, preview, reviewed } = yield* decodeMemberKickInput(execution.input);
+            if (!recovery) return { memberIds: canonicalSort(targetIds) };
+            const outstanding = new Set(recovery.memberIds);
+            const roleId = context.roleId;
+            // Reserve time for workflow completion and the private reply. Older
+            // previews and confirmed executions also have a bounded receipt pass.
+            const deadline = preview ? recovery.receiptDeadline : undefined;
+            const budget =
+              deadline === undefined
+                ? receiptBudgetMs
+                : Math.min(receiptBudgetMs, deadline - (yield* Clock.currentTimeMillis) - 1_000);
+            if (budget <= 0) return { memberIds: [] };
+            // Older submissions can contain a wider recovery list than the
+            // approved subset. Revalidate that subset without expanding it.
+            const approved = preview ? undefined : new Set(reviewed?.memberIds);
+            const candidates = targetIds.filter(
+              (id) => outstanding.has(id) && (!approved || approved.has(id)),
+            );
+            // A large roster alone does not imply stalled reads. Keep a useful
+            // timeout until a read stalls, then share the time left across batches.
+            const started = yield* Clock.currentTimeMillis;
+            const normalTimeout = Math.max(1, Math.min(1_000, Math.floor(budget / 3)));
+            let stalled = false;
+            let slowReadActive = false;
+            const safe: string[] = [];
+            yield* Effect.forEach(
+              candidates,
+              (userId, index) =>
+                Effect.gen(function* () {
+                  const remaining = started + budget - (yield* Clock.currentTimeMillis);
+                  if (remaining <= 0) return;
+                  const reserve = stalled && !slowReadActive;
+                  if (reserve) slowReadActive = true;
+                  const timeout =
+                    stalled && !reserve
+                      ? receiptReadTimeout(normalTimeout, remaining, candidates.length - index)
+                      : normalTimeout;
+                  yield* delivery
+                    .get()
+                    .delivery.findMemberRoleReceipt({
+                      payload: {
+                        workspace: workspaceRefFrom(client, context.workspaceId),
+                        roleId,
+                        userId,
+                        present: false,
+                        deliveryKey: makeMemberKickRemovalDeliveryKey(
+                          recovery.invocationId,
+                          userId,
+                        ),
+                      },
+                    })
+                    .pipe(
+                      Effect.timeoutOption(timeout),
+                      Effect.tap((receipt) =>
+                        Effect.sync(() => {
+                          if (Option.isNone(receipt)) stalled = true;
+                          // Only missing or explicitly retryable reservations are safe.
+                          else if (receipt.value === null) safe.push(userId);
+                        }),
+                      ),
+                      Effect.catch(() => Effect.void),
+                    );
+                  if (reserve) slowReadActive = false;
+                }),
+              { concurrency: receiptConcurrency, discard: true },
+            ).pipe(
+              Effect.timeoutOrElse({
+                duration: budget,
+                orElse: () => Effect.void,
+              }),
+            );
+            return { memberIds: canonicalSort(safe) };
           }
           if (seenCursors.has(page.nextCursor)) {
             return yield* Effect.fail(
@@ -605,10 +691,14 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
     const removeRole: typeof MemberKickWorkflowOperations.Service.removeRole = (
       execution,
       memberId,
-      deliveryKey,
+      attemptKey,
     ) =>
       Effect.gen(function* () {
         const { context } = execution;
+        const { recovery } = yield* decodeMemberKickInput(execution.input);
+        const deliveryKey = recovery
+          ? makeMemberKickRemovalDeliveryKey(recovery.invocationId, memberId)
+          : attemptKey;
         if (Predicate.isNull(context.roleId)) {
           return yield* Effect.fail(
             operationError(removeOperation, "Resolved member cleanup role is missing"),
@@ -653,9 +743,15 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
               Effect.mapError(mapError),
               Effect.catch((error) =>
                 Effect.gen(function* () {
-                  const recovered = manual ? yield* lookup() : null;
-                  if (!recovered) return yield* Effect.fail(error);
-                  return recovered;
+                  if (!manual) return yield* Effect.fail(error);
+                  // A failed read cannot turn a lost write into a definite rejection.
+                  const recovered = yield* lookup().pipe(Effect.catch(() => Effect.succeed(null)));
+                  if (recovered) return recovered;
+                  if (Predicate.isTagged("MemberKickWorkflowOperationsError")(error))
+                    return yield* Effect.fail(
+                      interactiveDeliveryRejected(removeOperation, "Removal outcome unknown", true),
+                    );
+                  return yield* Effect.fail(error);
                 }),
               ),
             );
@@ -672,7 +768,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
               interactiveDeliveryRejected(
                 removeOperation,
                 "The member role removal receipt conflicted with the request",
-                false,
+                true,
               ),
             );
       });

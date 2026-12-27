@@ -1,8 +1,10 @@
 import { expect, it } from "@effect/vitest";
+import { Unstorage } from "dfx-discord-utils/discord/cache";
+import { WorkspaceId } from "sheet-workflow-contracts";
 import { Ix } from "dfx";
 import { InteractionResponse, InteractionToken } from "dfx-discord-utils/utils";
 import { ComponentType, MessageFlags } from "discord-api-types/v10";
-import { ConfigProvider, Effect, Layer, Option, Schema } from "effect";
+import { Clock, ConfigProvider, Effect, Layer, Option, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { interaction } from "./commandFixture";
 import { roomValue } from "./context";
@@ -23,7 +25,11 @@ const room = {
 const fixture = Effect.gen(function* () {
   const state = {
     allowed: true,
+    retry: undefined as string | undefined,
+    requestedHour: undefined as number | undefined,
+    deadlines: Array<number | undefined>(),
     configured: true,
+    slowReceipt: true,
     members: ["800", "900"],
     room: { ...room },
     hour: 3,
@@ -36,16 +42,48 @@ const fixture = Effect.gen(function* () {
   const handler = yield* makeKickHandler({
     resolve: () => Effect.succeed(state.allowed ? server : undefined),
     rooms: () => Effect.succeed([state.room]),
-    review: (_, hour) =>
-      state.configured
+    recover: (number, matchesTarget) =>
+      Effect.succeed(
+        number === "123"
+          ? {
+              invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174000"),
+              report: {
+                workspaceId: Schema.decodeUnknownSync(WorkspaceId)(server.id),
+                conversationId: "200",
+                reviewed: {
+                  room: "Room A",
+                  roleId: "700",
+                  hour: 3,
+                  scheduledMemberIds: ["first"],
+                  memberIds: ["800", "900", "901"],
+                },
+                removedMemberIds: ["800"],
+                failedMemberIds: ["900"],
+                uncertainMemberIds: ["901"],
+              },
+            }
+          : undefined,
+      ).pipe(
+        Effect.map((original) =>
+          original && matchesTarget(original.report) ? original : undefined,
+        ),
+      ),
+    review: (_, hour, recovery) => {
+      if (recovery) state.deadlines.push(recovery.receiptDeadline);
+      return state.configured
         ? Effect.succeed({
             room: state.room.name,
             roleId: state.room.roleId,
             hour: hour ?? state.hour,
             scheduledMemberIds: [state.roster],
-            memberIds: state.members,
+            memberIds: recovery
+              ? state.members.filter(
+                  (id) => recovery.memberIds.includes(id) && (!state.slowReceipt || id !== "901"),
+                )
+              : state.members,
           })
-        : Effect.fail(new Error("unconfigured")),
+        : Effect.fail(new Error("unconfigured"));
+    },
     send: (input) =>
       Effect.flatMap(InteractionResponse, (response) =>
         enqueueKick(
@@ -102,9 +140,10 @@ const fixture = Effect.gen(function* () {
           optionValueOptional: (key) =>
             Option.fromNullishOr(
               {
+                retry: state.retry,
                 server: "north",
-                room: local ? undefined : roomValue(server, room),
-                hour: local ? 7 : undefined,
+                room: local ? undefined : roomValue(server, state.room),
+                hour: local ? 7 : state.requestedHour,
               }[key],
             ),
         })
@@ -123,6 +162,7 @@ const fixture = Effect.gen(function* () {
         ConfigProvider.layer(ConfigProvider.fromUnknown({ SHEET_BOT_CLIENT_ID: "discord-main" })),
       ),
       Effect.provide(response),
+      Effect.provide(Unstorage.memoryLayer),
     );
   const buttons = () =>
     Schema.decodeUnknownSync(
@@ -160,6 +200,7 @@ it.effect("privately reviews North from South, then submits once for the reviewe
     ]);
     expect(sends).toEqual([
       {
+        requestNumber: "123456789012345678",
         responseReference: "confirmation-response",
         workspaceId: server.id,
         conversationId: "200",
@@ -176,11 +217,15 @@ it.effect("privately reviews North from South, then submits once for the reviewe
       ephemeral,
       { content: expect.stringContaining("unavailable") },
     ]);
-    expect(events.slice(4)).toEqual([
-      ephemeral,
-      ephemeral,
-      { content: expect.stringContaining("unavailable") },
-    ]);
+    expect(events.slice(4)).toEqual(
+      expect.arrayContaining([
+        ephemeral,
+        { content: expect.stringContaining("unavailable") },
+        expect.objectContaining({
+          content: expect.stringContaining("Submitting lockdown request #123456789012345678"),
+        }),
+      ]),
+    );
   }),
 );
 type Fixture = Effect.Success<typeof fixture>;
@@ -265,6 +310,96 @@ it.effect("attaches every member ID privately when mentions would exceed the mes
     expect(events[1]).toMatchObject({ content: expect.stringContaining("150 members") });
     expect(events[2]).toBe(state.members.join("\n"));
     expect(buttons()).toHaveLength(2);
+    expect(sends).toEqual([]);
+  }),
+);
+
+it.effect("privately reconfirms only outstanding safe members on the original request", () =>
+  Effect.gen(function* () {
+    const { state, run, buttons, events, sends } = yield* fixture;
+    state.retry = "123";
+    state.members = ["800", "900", "901", "new"];
+    const started = yield* Clock.currentTimeMillis;
+    yield* run();
+    expect(events[0]).toEqual(ephemeral);
+    expect(events[1]).toMatchObject({ content: expect.stringMatching(/#123.*<@900>/) });
+    expect(JSON.stringify(events[1])).not.toMatch(/<@(800|901|new)>/);
+    expect(sends).toEqual([]);
+    expect(state.deadlines).toEqual([started + 30_000]);
+    state.slowReceipt = false;
+    yield* TestClock.adjust("4 seconds");
+    yield* run(buttons()[0]);
+    expect(state.deadlines).toEqual([started + 30_000, started + 34_000]);
+    expect(sends[0]).not.toHaveProperty("recovery.receiptDeadline");
+    expect(events[2]).toEqual(ephemeral);
+    expect(sends).toMatchObject([
+      {
+        requestNumber: "123",
+        conversationId: "200",
+        reviewed: { memberIds: ["900"] },
+        recovery: {
+          memberIds: ["900"],
+          invocationId: "123e4567-e89b-42d3-a456-426614174000",
+        },
+      },
+    ]);
+  }),
+);
+
+for (const reason of ["access", "role", "hour", "roster", "members"] as const) {
+  it.effect("rechecks " + reason + " before confirming a partial cleanup", () =>
+    Effect.gen(function* () {
+      const review = yield* fixture;
+      review.state.retry = "123";
+      yield* review.run();
+      const [confirm] = review.buttons();
+      yield* changes[reason]!(review);
+      yield* review.run(confirm);
+      expect(review.events.slice(-2)).toEqual([
+        ephemeral,
+        { content: expect.stringContaining("/kick manual") },
+      ]);
+      expect(review.sends).toEqual([]);
+      expect(review.references).toEqual([]);
+    }),
+  );
+}
+
+it.effect(
+  "honors a retry hour matching the original implicit review after the clock advances",
+  () =>
+    Effect.gen(function* () {
+      const { state, run, buttons, events, sends } = yield* fixture;
+      state.retry = "123";
+      state.hour = 4;
+      state.requestedHour = 3;
+      yield* run();
+      expect(events[1]).toMatchObject({ content: expect.stringContaining("hour 3") });
+      expect(sends).toEqual([]);
+      yield* run(buttons()[0]);
+      expect(sends).toMatchObject([{ hour: 3, reviewed: { hour: 3, memberIds: ["900"] } }]);
+    }),
+);
+it.effect("rejects a retry hour different from the original review before discovery", () =>
+  Effect.gen(function* () {
+    const { state, run, events, sends } = yield* fixture;
+    state.retry = "123";
+    state.requestedHour = 4;
+    yield* run();
+    expect(events).toEqual([ephemeral, { content: expect.stringContaining("/kick manual") }]);
+    expect(state.deadlines).toEqual([]);
+    expect(sends).toEqual([]);
+  }),
+);
+
+it.effect("rejects a different running room before recovering a retry", () =>
+  Effect.gen(function* () {
+    const { state, run, events, sends } = yield* fixture;
+    state.retry = "123";
+    state.room.conversationId = "201";
+    yield* run();
+    expect(events).toEqual([ephemeral, { content: expect.stringContaining("/kick manual") }]);
+    expect(state.deadlines).toEqual([]);
     expect(sends).toEqual([]);
   }),
 );

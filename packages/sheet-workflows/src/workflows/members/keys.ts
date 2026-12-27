@@ -35,14 +35,6 @@ export const makeMemberKickActionKey = (
   memberId?: string,
 ): string => stableActionIdentity(invocationId, actionIdentity, memberId);
 
-export const makeMemberKickRemovalDeliveryKey = (
-  invocationId: typeof InvocationId.Type,
-  memberId: string,
-): typeof DeliveryKey.Type =>
-  Schema.decodeUnknownSync(DeliveryKey)(
-    stableActionIdentity(invocationId, "remove-member-role", memberId),
-  );
-
 export const makeMemberKickResponseDeliveryKey = (
   invocationId: typeof InvocationId.Type,
 ): typeof DeliveryKey.Type =>

@@ -1,6 +1,7 @@
 import type { sheets_v4 } from "@googleapis/sheets";
 import { describe, expect, it } from "@effect/vitest";
-import { Cause, ConfigProvider, Effect, Exit, Option, Ref, Schema } from "effect";
+import { TestClock } from "effect/testing";
+import { Cause, Clock, ConfigProvider, Effect, Exit, Fiber, Option, Ref, Schema } from "effect";
 import {
   ResponseReference,
   type SheetBotHttpClient,
@@ -8,8 +9,9 @@ import {
   type SetMemberRoleReceipt,
   workspaceRefFrom,
 } from "sheet-bot-api";
+import { WorkflowInvocationUnauthorized } from "effect-zero-workflow/contract/transport";
 import { EffectivePrincipal } from "sheet-auth/identity";
-import { MembersKick } from "sheet-workflow-contracts";
+import { makeMemberKickRemovalDeliveryKey, MembersKick } from "sheet-workflow-contracts";
 import {
   TrustedSheetPersistence,
   type TrustedSheetPersistenceShape,
@@ -23,7 +25,6 @@ import { workflowTestInvocationId as invocationId } from "../shared/testHelpers"
 import { makeMembersKickSerializedWorkflowBody, makeMembersKickWorkflowBody } from "./definition";
 import {
   makeMemberKickAutonomousInvocationId,
-  makeMemberKickRemovalDeliveryKey,
   makeMemberKickResponseDeliveryKey,
   makeMemberKickSerializationKey,
   makeMemberKickUserInvocationId,
@@ -101,6 +102,11 @@ const responseReceipt: RespondReceipt = {
   target: { _tag: "Response", responseReference },
 };
 
+const expectFailure = <A, E>(exit: Exit.Exit<A, E>) => {
+  if (Exit.isSuccess(exit)) throw new Error("Expected member cleanup to fail");
+  return Option.getOrThrow(Cause.findErrorOption(exit.cause));
+};
+
 const makeResolutionOperations = (
   currentRoom = {
     roleId: "cleanup-role",
@@ -112,6 +118,7 @@ const makeResolutionOperations = (
   roleHolders = ["member-a"],
   schedule = { scheduleFound: true, scheduledMemberIds: Array<string>() },
   loseResponse = false,
+  authorized = () => true,
 ) => {
   const basePersistence = makeTrustedSheetPersistenceMock();
   const persistence: TrustedSheetPersistenceShape = {
@@ -159,7 +166,10 @@ const makeResolutionOperations = (
     },
   };
   const authorization: ReadOnlyWorkflowAuthorization["Service"] = {
-    authorize: () => Effect.void,
+    authorize: () =>
+      authorized()
+        ? Effect.void
+        : Effect.fail(new WorkflowInvocationUnauthorized({ message: "revoked" })),
     authorizeSlotOpen: () => Effect.die("unused"),
     authorizeCheckinRespond: () => Effect.die("unused"),
     authorizeRoomOrdersNavigate: () => Effect.die("unused"),
@@ -173,8 +183,18 @@ const makeResolutionOperations = (
   const receipts = new Map<string, SetMemberRoleReceipt>();
   Object.assign(bot, {
     delivery: {
-      findMemberRoleReceipt: ({ payload }: { payload: { deliveryKey: string } }) =>
-        Effect.sync(() => receipts.get(payload.deliveryKey) ?? null),
+      findMemberRoleReceipt: ({
+        payload,
+      }: {
+        payload: { deliveryKey: string; userId: string };
+      }) => {
+        if (payload.userId.startsWith("delayed-"))
+          return Effect.delay(Effect.succeed(null), "600 millis");
+        if (payload.userId === "slow") return Effect.delay(Effect.succeed(null), "800 millis");
+        if (payload.userId.startsWith("stalled-")) return Effect.never;
+        if (payload.userId === "blocked") return Effect.fail(new Error("unresolved"));
+        return Effect.sync(() => receipts.get(payload.deliveryKey) ?? null);
+      },
       setMemberRole: ({ payload }: { payload: { userId: string } }) =>
         Effect.suspend(() => {
           deliveries.push(payload);
@@ -189,10 +209,16 @@ const makeResolutionOperations = (
           userId: params.userId,
           roleIds: roleHolders.includes(params.userId) ? ["cleanup-role"] : [],
         }),
-      listMembers: () =>
-        Effect.succeed({
-          items: roleHolders.map((userId) => ({ userId, roleIds: ["cleanup-role"] })),
-        }),
+      listMembers: ({ query }: { query: { cursor?: string; limit: number } }) => {
+        const start = Number(query.cursor ?? 0);
+        const end = start + query.limit;
+        return Effect.succeed({
+          items: roleHolders
+            .slice(start, end)
+            .map((userId) => ({ userId, roleIds: ["cleanup-role"] })),
+          nextCursor: end < roleHolders.length ? String(end) : undefined,
+        });
+      },
     },
   });
   return MemberKickWorkflowOperations.pipe(
@@ -724,6 +750,54 @@ describe("member cleanup serialized body", () => {
       }),
   );
 
+  for (const afterWrite of [false, true]) {
+    it.effect(
+      "reports revocation " +
+        (afterWrite ? "after a lost write as uncertain" : "before a write as failed"),
+      () =>
+        Effect.gen(function* () {
+          const deliveries: unknown[] = [];
+          const operations = yield* makeResolutionOperations(
+            undefined,
+            deliveries,
+            ["member-a"],
+            undefined,
+            true,
+            () => afterWrite && deliveries.length === 0,
+          );
+          const request = approved(["member-a"]);
+          const run = makeMembersKickSerializedWorkflowBody({
+            completedRemoval: () => Effect.succeed(Option.none()),
+            loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
+            discoverTargets: () => Effect.succeed({ memberIds: ["member-a"] }),
+            removeRole: (action) =>
+              preserveInteractiveDeclaredFailure(
+                operations.removeRole(
+                  action,
+                  action.memberId,
+                  makeMemberKickRemovalDeliveryKey(invocationId, action.memberId),
+                ),
+              ),
+            respond: () => Effect.succeed(responseReceipt),
+            removalConcurrency: 1,
+          });
+          const error = expectFailure(
+            yield* Effect.exit(
+              run({ ...request, input: { ...request.input, requestNumber: "123" } }),
+            ),
+          );
+          expect(error).toMatchObject({
+            kickReport: {
+              removedMemberIds: [],
+              failedMemberIds: afterWrite ? [] : ["member-a"],
+              uncertainMemberIds: afterWrite ? ["member-a"] : [],
+            },
+          });
+          expect(deliveries).toHaveLength(afterWrite ? 1 : 0);
+        }),
+    );
+  }
+
   it.effect("delivers an unchanged manual removal with its original delivery key", () =>
     Effect.gen(function* () {
       const deliveries: unknown[] = [];
@@ -845,6 +919,11 @@ describe("member cleanup serialized body", () => {
           expect(Option.getOrThrow(Cause.findErrorOption(exit.cause))).toMatchObject({
             _tag: "DeliveryRejected",
             operation: "members.kick.remove-member-role",
+            kickReport: {
+              removedMemberIds: ["member-a"],
+              failedMemberIds: ["member-b"],
+              uncertainMemberIds: [],
+            },
             recoveryRequired: true,
           });
         }
@@ -929,6 +1008,11 @@ describe("member cleanup serialized body", () => {
           message: "response rejected",
           committedReference,
           recoveryRequired: true,
+          kickReport: expect.objectContaining({
+            removedMemberIds: ["member-a"],
+            failedMemberIds: [],
+            uncertainMemberIds: [],
+          }),
         });
       }
     }),
@@ -1040,3 +1124,306 @@ describe("member cleanup Sheets provider", () => {
     }),
   );
 });
+
+it.effect(
+  "checks original receipts and skips unresolved, completed and unrelated role holders",
+  () =>
+    Effect.gen(function* () {
+      const deliveries: unknown[] = [];
+      const operations = yield* makeResolutionOperations(undefined, deliveries, [
+        "done",
+        "blocked",
+        "safe",
+        "new",
+      ]);
+      const original = approved(["done", "blocked", "safe"]);
+      yield* operations.removeRole(
+        original,
+        "done",
+        makeMemberKickRemovalDeliveryKey(invocationId, "done"),
+      );
+      const retry = {
+        ...original,
+        input: {
+          ...original.input,
+          recovery: { invocationId, memberIds: ["done", "blocked", "safe"] },
+        },
+      };
+      expect(
+        yield* operations.discoverTargets(retry, { scheduleFound: true, scheduledMemberIds: [] }),
+      ).toEqual({ memberIds: ["safe"] });
+      const nextKey = makeMemberKickRemovalDeliveryKey(
+        makeMemberKickUserInvocationId(client.clientId, "retry"),
+        "safe",
+      );
+      yield* operations.removeRole(retry, "safe", nextKey);
+      yield* operations.removeRole(retry, "safe", nextKey);
+      expect(deliveries).toMatchObject([
+        { userId: "done" },
+        { userId: "safe", deliveryKey: makeMemberKickRemovalDeliveryKey(invocationId, "safe") },
+      ]);
+      expect(
+        yield* operations.discoverTargets(retry, { scheduleFound: true, scheduledMemberIds: [] }),
+      ).toEqual({ memberIds: [] });
+    }),
+);
+
+it.effect("keeps unknown deliveries distinct from rejected removals on the private request", () =>
+  Effect.gen(function* () {
+    const request = approved(["a", "b", "c"]);
+    const replies: unknown[] = [];
+    const run = makeMembersKickSerializedWorkflowBody({
+      completedRemoval: () => Effect.succeed(Option.none()),
+      loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
+      discoverTargets: () => Effect.succeed({ memberIds: ["a", "b", "c"] }),
+      removeRole: ({ memberId }) =>
+        memberId === "a"
+          ? Effect.succeed(removalReceipt(memberId))
+          : Effect.fail({
+              _tag: "DeliveryRejected" as const,
+              operation: "members.kick.remove-member-role",
+              message: "private provider detail",
+              recoveryRequired: memberId === "c",
+            }),
+      respond: ({ message }) =>
+        Effect.sync(() => {
+          replies.push(message);
+          return responseReceipt;
+        }),
+      removalConcurrency: 2,
+    });
+    const error = expectFailure(
+      yield* Effect.exit(run({ ...request, input: { ...request.input, requestNumber: "123" } })),
+    );
+    expect(error).toMatchObject({
+      kickReport: { removedMemberIds: ["a"], failedMemberIds: ["b"], uncertainMemberIds: ["c"] },
+    });
+    expect(replies).toEqual([
+      {
+        allowedMentions: "none",
+        content: expect.stringMatching(
+          /#123.*Succeeded .*<@a>.*Failed .*<@b>.*Uncertain .*<@c>.*retry:123/s,
+        ),
+      },
+    ]);
+  }),
+);
+
+it.effect(
+  "retains committed removals when a response disappears and keeps revoked access private",
+  () =>
+    Effect.gen(function* () {
+      for (const failure of [
+        { _tag: "ResourceNotFound", resource: "response" },
+        { _tag: "AuthorizationRevoked", policy: "monitor" },
+      ] as const) {
+        const error = expectFailure(
+          yield* Effect.exit(
+            makeMembersKickSerializedWorkflowBody({
+              completedRemoval: () => Effect.succeed(Option.none()),
+              loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
+              discoverTargets: () => Effect.succeed({ memberIds: ["a"] }),
+              removeRole: ({ memberId }) => Effect.succeed(removalReceipt(memberId)),
+              respond: () => Effect.fail(failure),
+              removalConcurrency: 1,
+            })(approved(["a"])),
+          ),
+        );
+        if (failure._tag === "AuthorizationRevoked") expect(error).toEqual(failure);
+        else
+          expect(error).toMatchObject({
+            _tag: "DeliveryRejected",
+            recoveryRequired: true,
+            kickReport: { removedMemberIds: ["a"], failedMemberIds: [], uncertainMemberIds: [] },
+          });
+      }
+    }),
+);
+
+it.effect(
+  "scopes a successful subset retry to this attempt and points to the original request",
+  () =>
+    Effect.gen(function* () {
+      const request = approved(["safe"]);
+      const replies: unknown[] = [];
+      yield* makeMembersKickSerializedWorkflowBody({
+        completedRemoval: () => Effect.succeed(Option.none()),
+        loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
+        discoverTargets: () => Effect.succeed({ memberIds: ["safe"] }),
+        removeRole: ({ memberId }) => Effect.succeed(removalReceipt(memberId)),
+        respond: ({ message }) =>
+          Effect.sync(() => {
+            replies.push(message);
+            return responseReceipt;
+          }),
+        removalConcurrency: 1,
+      })({
+        ...request,
+        input: {
+          ...request.input,
+          requestNumber: "123",
+          recovery: { invocationId, memberIds: ["safe", "unresolved"] },
+        },
+      });
+      expect(replies).toEqual([
+        {
+          allowedMentions: "none",
+          content: expect.stringMatching(/Retry.*#123.*<@safe>.*\/requests number:123/s),
+        },
+      ]);
+      expect(JSON.stringify(replies)).not.toContain("All removals confirmed");
+    }),
+);
+
+it.effect(
+  "returns only verified recovery targets before the original preview deadline across stalled batches",
+  () =>
+    Effect.gen(function* () {
+      const deliveries: unknown[] = [];
+      const stalled = Array.from({ length: 40 }, (_, i) => "stalled-" + i);
+      const memberIds = [
+        "z-safe",
+        "blocked",
+        "done",
+        ...stalled.slice(0, 17),
+        "a-safe",
+        ...stalled.slice(17),
+        "last-safe",
+      ];
+      const operations = yield* makeResolutionOperations(undefined, deliveries, [
+        ...memberIds,
+        "new",
+      ]);
+      yield* operations.removeRole(
+        approved(["done"]),
+        "done",
+        makeMemberKickRemovalDeliveryKey(invocationId, "done"),
+      );
+      const deadline = (yield* Clock.currentTimeMillis) + 30_000;
+      yield* TestClock.adjust("25 seconds");
+      const preview = {
+        ...execution,
+        input: {
+          workspaceId: input.workspaceId,
+          conversationId: "conversation-1",
+          preview: true,
+          recovery: { invocationId, memberIds, receiptDeadline: deadline },
+        },
+      };
+      const discover = () =>
+        operations.discoverTargets(preview, { scheduleFound: true, scheduledMemberIds: [] });
+      const fiber = yield* discover().pipe(Effect.timeoutOption("5 seconds"), Effect.forkChild);
+      yield* TestClock.adjust("5 seconds");
+      expect(yield* Fiber.join(fiber)).toEqual(
+        Option.some({ memberIds: ["a-safe", "last-safe", "z-safe"] }),
+      );
+      expect(yield* discover()).toEqual({ memberIds: [] });
+      // The confirmation workflow must be able to reproduce the previewed set.
+      const confirmed = approved(["a-safe", "last-safe", "z-safe"]);
+      const refresh = yield* operations
+        .discoverTargets(
+          { ...confirmed, input: { ...confirmed.input, recovery: { invocationId, memberIds } } },
+          { scheduleFound: true, scheduledMemberIds: [] },
+        )
+        .pipe(Effect.timeoutOption("5 seconds"), Effect.forkChild);
+      yield* TestClock.adjust("5 seconds");
+      expect(yield* Fiber.join(refresh)).toEqual(
+        Option.some({ memberIds: confirmed.input.reviewed.memberIds }),
+      );
+      expect(deliveries).toMatchObject([{ userId: "done" }]);
+    }),
+);
+
+it.effect("rechecks only approved recovery members when a slow receipt misses the preview", () =>
+  Effect.gen(function* () {
+    const deliveries: unknown[] = [];
+    const fast = Array.from({ length: 8 }, (_, i) => "fast-" + i);
+    const memberIds = [...fast, "slow"];
+    const operations = yield* makeResolutionOperations(undefined, deliveries, memberIds);
+    const schedule = { scheduleFound: true, scheduledMemberIds: [] };
+    const recovery = { invocationId, memberIds };
+    const receiptDeadline = (yield* Clock.currentTimeMillis) + 3000;
+    const preview = {
+      ...execution,
+      input: {
+        workspaceId: input.workspaceId,
+        conversationId: "conversation-1",
+        preview: true,
+        recovery: { ...recovery, receiptDeadline },
+      },
+    };
+    const first = yield* operations.discoverTargets(preview, schedule).pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    const reviewed = yield* Fiber.join(first);
+    expect(reviewed.memberIds).toEqual(fast);
+    const confirmed = approved([...reviewed.memberIds]);
+    const second = yield* operations
+      .discoverTargets({ ...confirmed, input: { ...confirmed.input, recovery } }, schedule)
+      .pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    expect(yield* Fiber.join(second)).toEqual(reviewed);
+    expect(deliveries).toEqual([]);
+  }),
+);
+
+for (const stalls of [0, 8])
+  it.effect(`keeps verified results from 80 delayed receipt reads after ${stalls} stalls`, () =>
+    Effect.gen(function* () {
+      const deliveries: unknown[] = [];
+      const delayed = Array.from({ length: 80 }, (_, i) => "delayed-" + String(i).padStart(2, "0"));
+      const memberIds = [...Array.from({ length: stalls }, (_, i) => "stalled-" + i), ...delayed];
+      const operations = yield* makeResolutionOperations(undefined, deliveries, memberIds);
+      const preview = {
+        ...execution,
+        input: {
+          workspaceId: input.workspaceId,
+          conversationId: "conversation-1",
+          preview: true,
+          recovery: {
+            invocationId,
+            memberIds,
+            receiptDeadline: (yield* Clock.currentTimeMillis) + 30_000,
+          },
+        },
+      };
+      const fiber = yield* operations
+        .discoverTargets(preview, { scheduleFound: true, scheduledMemberIds: [] })
+        .pipe(Effect.timeout("5100 millis"), Effect.forkChild);
+      yield* TestClock.adjust("5100 millis");
+      const result = yield* Fiber.join(fiber);
+      expect(result.memberIds.length).toBeGreaterThan(0);
+      expect(result.memberIds.every((id) => delayed.includes(id))).toBe(true);
+      expect(result.memberIds).toEqual([...result.memberIds].sort());
+      if (!stalls) expect(result.memberIds).toEqual(delayed.slice(0, 64));
+      expect(deliveries).toEqual([]);
+    }),
+  );
+
+it.effect(
+  "reaches a safe last candidate behind 399 stalled receipts within the shared budget",
+  () =>
+    Effect.gen(function* () {
+      const deliveries: unknown[] = [];
+      const memberIds = [...Array.from({ length: 399 }, (_, i) => "stalled-" + i), "last-safe"];
+      const operations = yield* makeResolutionOperations(undefined, deliveries, memberIds);
+      const preview = {
+        ...execution,
+        input: {
+          workspaceId: input.workspaceId,
+          conversationId: "conversation-1",
+          preview: true,
+          recovery: {
+            invocationId,
+            memberIds,
+            receiptDeadline: (yield* Clock.currentTimeMillis) + 30_000,
+          },
+        },
+      };
+      const fiber = yield* operations
+        .discoverTargets(preview, { scheduleFound: true, scheduledMemberIds: [] })
+        .pipe(Effect.timeout("5100 millis"), Effect.forkChild);
+      yield* TestClock.adjust("5100 millis");
+      expect(yield* Fiber.join(fiber)).toEqual({ memberIds: ["last-safe"] });
+      expect(deliveries).toEqual([]);
+    }),
+);

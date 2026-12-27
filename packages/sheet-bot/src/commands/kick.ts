@@ -1,3 +1,10 @@
+import type { KickReport } from "sheet-workflow-contracts";
+import {
+  makeKickProgress,
+  kickFailure,
+  observeWithKickAttempts,
+  recordKickAttempt,
+} from "../utils/kickAttempts";
 import { Interaction } from "dfx-discord-utils";
 import { Ix } from "dfx";
 import { InteractionsRegistry } from "dfx/gateway";
@@ -17,7 +24,10 @@ import {
   type CommandInteractionResponseContext,
 } from "dfx-discord-utils/utils";
 
-import { Effect, Layer } from "effect";
+import { Unstorage } from "dfx-discord-utils/discord/cache";
+import { decodeWorkflowInvocationId, makeWorkflowInvocationId } from "sheet-workflow-http-client";
+import { queuedReceipt, RequestRecord, requestKey } from "../utils/requestReceipt";
+import { Effect, Layer, Option, Predicate, Schema } from "effect";
 
 import {
   BotCapabilityStore,
@@ -43,19 +53,105 @@ export const enqueueKick = Effect.fn("kick.enqueueWorkflow")(function* (
   capabilityStore: Pick<typeof BotCapabilityStore.Service, "issueResponseReference">,
   input: Omit<MembersKickInput, "responseReference">,
 ) {
+  const invocationId = yield* makeWorkflowInvocationId();
+  const confirmation = (yield* Ix.Interaction).id;
+  const requestNumber = input.requestNumber ?? confirmation;
+  const storage = yield* Unstorage;
+  const owner = yield* Interaction.user();
+  const recovery = input.recovery;
+  if (!recovery) {
+    const receipt = yield* queuedReceipt({
+      workspaceId: input.workspaceId,
+      operation: "Lockdown cleanup",
+      reference: { invocationId, contractIdentity: "members.kick", wireVersion: "1" },
+    });
+    if (!receipt.components)
+      return yield* response.editReply({
+        payload: { content: "Could not save the cleanup request. No roles removed." },
+      });
+    yield* response.editReply({
+      payload: {
+        ...receipt,
+        content:
+          "Submitting lockdown request #" + requestNumber + ". Check /requests for progress.",
+      },
+    });
+  }
   yield* enqueueSheetWorkflow({
     response,
     operation: "member cleanup",
     workspaceId: input.workspaceId,
     capabilityStore,
-    makeInput: (responseReference) => ({ ...input, responseReference }),
-    enqueue: workflowClient.enqueueMembersKick,
+    makeInput: (responseReference) => ({ ...input, requestNumber, responseReference }),
+    enqueue: (request) => {
+      const send = () => workflowClient.enqueueMembersKick(request, { invocationId });
+      if (!recovery) return send();
+      return recordKickAttempt(storage, {
+        owner: owner.id,
+        number: requestNumber,
+        root: recovery.invocationId,
+        confirmation,
+        invocationId,
+        ids: input.reviewed?.memberIds ?? [],
+      }).pipe(
+        Effect.flatMap(({ reject }) =>
+          send().pipe(
+            Effect.tapError((error) =>
+              Predicate.isTagged("WorkflowInvocationUnauthorized")(error) ||
+              Predicate.isTagged("WorkflowInputRejected")(error)
+                ? reject
+                : Effect.void,
+            ),
+          ),
+        ),
+      );
+    },
     clientOwnsInvocationId: true,
     rejectedMessage: kickEnqueueRejectedMessage,
     unauthorizedMessage: kickEnqueueUnauthorizedMessage,
-    pendingMessage: kickEnqueuePendingMessage,
+    pendingMessage: kickEnqueuePendingMessage + " Request #" + requestNumber,
   });
 });
+
+export const loadKickRecovery =
+  (
+    storage: typeof Unstorage.Service,
+    observe: SheetWorkflowHttpClientShape["observeRequest"],
+    lookup: typeof BotCapabilityStore.Service.findMemberRoleReceipt,
+    progress: Effect.Success<typeof makeKickProgress>,
+    reservePreview?: SheetWorkflowHttpClientShape["enqueueMembersKick"],
+  ) =>
+  (number: string, matchesTarget: (report: KickReport) => boolean) =>
+    Effect.gen(function* () {
+      const owner = yield* Interaction.user();
+      const raw = yield* Effect.tryPromise(() => storage.getItem(requestKey(owner.id, number)));
+      const record = Option.getOrUndefined(Schema.decodeUnknownOption(RequestRecord)(raw));
+      if (record?.reference.contractIdentity !== "members.kick") return;
+      const result = Option.getOrUndefined(
+        yield* SheetWorkflowHttpRequestContext.asInteractionUser(() =>
+          observeWithKickAttempts(
+            storage,
+            owner.id,
+            number,
+            record,
+            observe,
+            lookup,
+            {
+              kind: "retry",
+              matchesTarget,
+              reservePreview,
+            },
+            progress,
+          ),
+        )(),
+      );
+      const failure = kickFailure(result, record.workspaceId);
+      if (!failure) return;
+      return {
+        report: failure.report,
+        invocationId: yield* decodeWorkflowInvocationId(record.reference.invocationId),
+      };
+    });
 
 const makeManualSubCommand = Effect.gen(function* () {
   const workflowClient = yield* SheetWorkflowHttpClient;
@@ -63,14 +159,23 @@ const makeManualSubCommand = Effect.gen(function* () {
 
   const zero = yield* SheetZeroClient;
   const registry = yield* InteractionsRegistry;
+  const storage = yield* Unstorage;
   const handler = yield* makeKickHandler({
     ...(yield* checkinServices),
-    review: (target, hour) =>
+    recover: loadKickRecovery(
+      storage,
+      workflowClient.observeRequest,
+      capabilityStore.findMemberRoleReceipt,
+      yield* makeKickProgress,
+      workflowClient.enqueueMembersKick,
+    ),
+    review: (target, hour, recovery) =>
       SheetWorkflowHttpRequestContext.asInteractionUser(() =>
         Effect.gen(function* () {
           const ref = yield* workflowClient.enqueueMembersKick({
             ...target,
             preview: true,
+            ...(recovery ? { recovery } : {}),
             ...(hour === undefined ? {} : { hour }),
           });
           const user = yield* Interaction.user();
@@ -90,7 +195,9 @@ const makeManualSubCommand = Effect.gen(function* () {
       )(),
     send: (input) =>
       Effect.flatMap(InteractionResponse, (response) =>
-        enqueueKick(response, workflowClient, capabilityStore, input),
+        enqueueKick(response, workflowClient, capabilityStore, input).pipe(
+          Effect.provideService(Unstorage, storage),
+        ),
       ),
   });
   yield* registry.register(
@@ -103,6 +210,9 @@ const makeManualSubCommand = Effect.gen(function* () {
         .setDescription("Review and remove lockdown roles")
         .addStringOption(roomServerOption)
         .addStringOption(runningRoomOption)
+        .addStringOption((o) =>
+          o.setName("retry").setDescription("Original lockdown request number to recheck"),
+        )
         .addNumberOption((o) => o.setName("hour").setDescription("Schedule hour to review")),
     (command) => handler.submit(command),
   );
@@ -124,6 +234,7 @@ export const kickCommandLayer = Layer.mergeAll(
   Layer.provide(
     Layer.mergeAll(
       targetingLayer,
+      prefixedUnstorageLayer,
       BotCapabilityStore.layer.pipe(Layer.provide(prefixedUnstorageLayer)),
     ),
   ),

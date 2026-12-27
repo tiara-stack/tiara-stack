@@ -1,3 +1,4 @@
+import { makeKickProgress, observeWithKickAttempts } from "../utils/kickAttempts";
 import { Ix } from "dfx";
 import { Interaction } from "dfx-discord-utils";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
@@ -14,10 +15,11 @@ import {
   InteractionContextType,
   MessageFlags,
 } from "discord-api-types/v10";
-import { Cache, Effect, Layer, Match, Option, Predicate, Schema } from "effect";
-import type { WorkspaceCapabilities } from "sheet-workflow-contracts";
+import { Cache, Clock, Effect, Layer, Match, Option, Predicate, Schema } from "effect";
+import { formatKickReport, type WorkspaceCapabilities } from "sheet-workflow-contracts";
 import { prefixedUnstorageLayer } from "../discord/cache";
 import {
+  BotCapabilityStore,
   SheetWorkflowHttpClient,
   SheetWorkflowHttpRequestContext,
   SheetZeroClient,
@@ -44,6 +46,8 @@ const isIndexedNumber = Schema.is(Schema.String.check(Schema.isPattern(/^\d{20}$
 const decodeRequestNumber = Schema.decodeUnknownEffect(
   Schema.String.check(Schema.isPattern(/^#?\d{1,20}$/)),
 );
+const replyTimeoutMs = 15_000;
+const observationTimeoutMs = 10_000;
 const denial = { content: "This request is unavailable." };
 const revisionDetails = (value: {
   revision?: { revisionId: string };
@@ -110,14 +114,28 @@ const outcomeReply = (number: string, record: typeof RequestRecord.Type, result:
       Failure: ({ failure }) =>
         Match.value(failure).pipe(
           Match.when({ _tag: "Declared", error: { _tag: "AuthorizationRevoked" } }, () => denial),
-          Match.when({ _tag: "Declared", error: { _tag: "DeliveryRejected" } }, () => ({
-            content: `${title} · Delivery failed. Check the server before repeating any changes.`,
-          })),
+          Match.when({ _tag: "Declared", error: { _tag: "DeliveryRejected" } }, ({ error }) => {
+            if (
+              record.reference.contractIdentity === "members.kick" &&
+              error.kickReport?.workspaceId === record.workspaceId
+            )
+              return {
+                content: formatKickReport(error.kickReport, number),
+                allowed_mentions: { parse: [] },
+              };
+            return {
+              content: `${title} · Delivery failed. Check the server before repeating any changes.`,
+            };
+          }),
           Match.orElse(() => ({ content: `${title} · Failed.` })),
         ),
       Success: ({ value }) => {
         if ("checkinMessageId" in value) return denial;
         if (value.workspaceId !== record.workspaceId) return denial;
+        if (Predicate.hasProperty(value, "removedMemberIds"))
+          return {
+            content: title + " · " + value.removedMemberIds.length + " lockdown roles removed.",
+          };
         if (Predicate.hasProperty(value, "flagName")) {
           const destination =
             value.announcementConversationId && value.announcementMessageId
@@ -136,11 +154,13 @@ const outcomeReply = (number: string, record: typeof RequestRecord.Type, result:
 };
 
 export const requestHandlers = (deps: {
+  findMemberRoleReceipt?: typeof BotCapabilityStore.Service.findMemberRoleReceipt;
   access: (server: string) => Effect.Effect<WorkspaceCapabilities, unknown, Ix.Interaction>;
   observe: (reference: Reference) => Effect.Effect<Option.Option<Outcome>, unknown>;
 }) =>
   Effect.gen(function* () {
     const storage = yield* Unstorage;
+    const progress = yield* makeKickProgress;
     const accessibleRecord = (owner: string, number: string, accessFor = deps.access) =>
       Effect.gen(function* () {
         const raw = yield* Effect.tryPromise(() => storage.getItem(requestKey(owner, number)));
@@ -150,6 +170,7 @@ export const requestHandlers = (deps: {
         const access = yield* accessFor(record.workspaceId);
         const capability = Match.value(record.reference.contractIdentity).pipe(
           Match.when("checkins.open", () => "monitor" as const),
+          Match.when("members.kick", () => "monitor" as const),
           Match.when("workspaces.featureFlags.setAndDeliver", () => "app_owner" as const),
           Match.orElse(() => "manage" as const),
         );
@@ -234,6 +255,7 @@ export const requestHandlers = (deps: {
         yield* response.deferReply({ flags: MessageFlags.Ephemeral });
         const payload = yield* Effect.gen(function* () {
           if (Option.isNone(input)) return yield* recent;
+          const replyDeadline = (yield* Clock.currentTimeMillis) + replyTimeoutMs;
           const number = (yield* decodeRequestNumber(input.value)).replace(/^#/, "");
           const owner = yield* Interaction.user();
           const entry = yield* accessibleRecord(owner.id, number);
@@ -243,17 +265,27 @@ export const requestHandlers = (deps: {
             const redirect = yield* retryStatus(owner.id, number, record);
             if (redirect) return redirect;
           }
+          const observationDeadline = (yield* Clock.currentTimeMillis) + observationTimeoutMs;
           const result = yield* SheetWorkflowHttpRequestContext.asInteractionUser(() =>
-            deps.observe(record.reference),
+            observeWithKickAttempts(
+              storage,
+              owner.id,
+              number,
+              record,
+              deps.observe,
+              deps.findMemberRoleReceipt,
+              { kind: "status", deadline: Math.min(replyDeadline, observationDeadline) },
+              progress,
+            ),
           )().pipe(
-            Effect.timeout("10 seconds"),
+            Effect.timeout(observationTimeoutMs),
             Effect.catch(() => Effect.succeed(Option.none<Outcome>())),
           );
           if (Option.isNone(result) && record.reference.contractIdentity === "checkins.open")
             return outcomeReply(number, record, { _tag: "Pending", phase: "Unknown" });
           return Option.isNone(result) ? denial : outcomeReply(number, record, result.value);
         }).pipe(
-          Effect.timeout("15 seconds"),
+          Effect.timeout(replyTimeoutMs),
           Effect.catch(() => Effect.succeed(denial)),
         );
         yield* response.editReply({ payload });
@@ -276,6 +308,7 @@ const makeHandlers = Effect.gen(function* () {
         server,
       ),
     observe: workflow.observeRequest,
+    findMemberRoleReceipt: (yield* BotCapabilityStore).findMemberRoleReceipt,
   });
 });
 
@@ -316,5 +349,10 @@ export const requestsCommandLayer = Layer.mergeAll(
   registerGlobalCommandLayer(makeRequests),
   registerGlobalAutocompleteLayer(makeCheckStatus),
 ).pipe(
-  Layer.provide([SheetWorkflowHttpClient.layer, SheetZeroClient.layer, prefixedUnstorageLayer]),
+  Layer.provide([
+    SheetWorkflowHttpClient.layer,
+    SheetZeroClient.layer,
+    prefixedUnstorageLayer,
+    BotCapabilityStore.layer.pipe(Layer.provide(prefixedUnstorageLayer)),
+  ]),
 );
