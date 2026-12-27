@@ -209,10 +209,16 @@ const makeResolutionOperations = (
           userId: params.userId,
           roleIds: roleHolders.includes(params.userId) ? ["cleanup-role"] : [],
         }),
-      listMembers: () =>
-        Effect.succeed({
-          items: roleHolders.map((userId) => ({ userId, roleIds: ["cleanup-role"] })),
-        }),
+      listMembers: ({ query }: { query: { cursor?: string; limit: number } }) => {
+        const start = Number(query.cursor ?? 0);
+        const end = start + query.limit;
+        return Effect.succeed({
+          items: roleHolders
+            .slice(start, end)
+            .map((userId) => ({ userId, roleIds: ["cleanup-role"] })),
+          nextCursor: end < roleHolders.length ? String(end) : undefined,
+        });
+      },
     },
   });
   return MemberKickWorkflowOperations.pipe(
@@ -1392,3 +1398,32 @@ for (const stalls of [0, 8])
       expect(deliveries).toEqual([]);
     }),
   );
+
+it.effect(
+  "reaches a safe last candidate behind 399 stalled receipts within the shared budget",
+  () =>
+    Effect.gen(function* () {
+      const deliveries: unknown[] = [];
+      const memberIds = [...Array.from({ length: 399 }, (_, i) => "stalled-" + i), "last-safe"];
+      const operations = yield* makeResolutionOperations(undefined, deliveries, memberIds);
+      const preview = {
+        ...execution,
+        input: {
+          workspaceId: input.workspaceId,
+          conversationId: "conversation-1",
+          preview: true,
+          recovery: {
+            invocationId,
+            memberIds,
+            receiptDeadline: (yield* Clock.currentTimeMillis) + 30_000,
+          },
+        },
+      };
+      const fiber = yield* operations
+        .discoverTargets(preview, { scheduleFound: true, scheduledMemberIds: [] })
+        .pipe(Effect.timeout("5100 millis"), Effect.forkChild);
+      yield* TestClock.adjust("5100 millis");
+      expect(yield* Fiber.join(fiber)).toEqual({ memberIds: ["last-safe"] });
+      expect(deliveries).toEqual([]);
+    }),
+);

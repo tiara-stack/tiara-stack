@@ -1,6 +1,6 @@
 import type { Unstorage } from "dfx-discord-utils/discord/cache";
 import { Cache, Clock, Effect, Match, Option, Predicate, Schema } from "effect";
-import { workspaceRefFrom } from "sheet-bot-api";
+import { BotDependencyUnavailable, workspaceRefFrom } from "sheet-bot-api";
 import { decodeWorkflowInvocationId } from "sheet-workflow-http-client";
 import { config } from "../config";
 import type { BotCapabilityStoreShape } from "../services/botCapabilityStore";
@@ -13,6 +13,21 @@ type Reference = typeof RequestRecord.Type.reference;
 type Observe = (reference: Reference) => Effect.Effect<Option.Option<Outcome>, unknown>;
 const attemptKey = (owner: string, number: string, root: string) =>
   `lockdown-attempts:{${owner}:${number}}:${root}`;
+
+const attemptTtl = 30 * 24 * 60 * 60;
+const dispatchKey = (key: string, id: string) => key + ":dispatch:" + id;
+
+// Recovery and the original sender compete for the same prepared state.
+// Missing state (including legacy entries) never proves non-dispatch.
+const cancelledBeforeDispatch = (storage: Storage, key: string, retry: boolean) =>
+  Effect.gen(function* () {
+    const state = yield* Effect.tryPromise(() => storage.getItem(key));
+    if (state === "cancelled") return true;
+    if (!retry || state !== "prepared") return false;
+    return yield* Effect.tryPromise(() =>
+      storage.compareAndSetItem(key, "prepared", "cancelled", { ttl: attemptTtl }),
+    );
+  });
 
 // One ordered entry per confirmation. Concurrent attempts cannot overwrite each other.
 const Attempt = Schema.fromJsonString(
@@ -41,12 +56,17 @@ export const recordKickAttempt = (
   },
 ) =>
   Effect.gen(function* () {
+    const key = attemptKey(owner, number, root);
+    const dispatch = dispatchKey(key, invocationId);
+    const prepared = yield* Effect.tryPromise(() =>
+      storage.setItemIfAbsent(dispatch, "prepared", { ttl: attemptTtl }),
+    );
+    if (!prepared)
+      return yield* new BotDependencyUnavailable({ message: "Retry already recorded" });
     const append = (value: readonly string[] | "rejected") =>
       Schema.encodeEffect(Attempt)([confirmation.padStart(20, "0"), invocationId, value]).pipe(
         Effect.flatMap((entry) =>
-          Effect.tryPromise(() =>
-            storage.addOrderedMember(attemptKey(owner, number, root), entry, 30 * 24 * 60 * 60),
-          ),
+          Effect.tryPromise(() => storage.addOrderedMember(key, entry, attemptTtl)),
         ),
       );
     // A lost save acknowledgement can leave an entry even though dispatch
@@ -56,6 +76,13 @@ export const recordKickAttempt = (
       Effect.ignore({ log: true }),
     );
     yield* append(ids).pipe(Effect.onError(() => reject));
+    const claimed = yield* Effect.tryPromise(() =>
+      storage.compareAndSetItem(dispatch, "prepared", "dispatching", { ttl: attemptTtl }),
+    ).pipe(Effect.onError(() => reject));
+    if (!claimed)
+      return yield* new BotDependencyUnavailable({
+        message: "Retry preparation expired or cancelled",
+      });
     return { reject };
   });
 
@@ -252,6 +279,7 @@ const observeAttempts = (
   observe: Observe,
   deadline: number,
   state: RequestProgress,
+  retry: boolean,
 ) =>
   Effect.gen(function* () {
     // Fill slots in confirmation order. A timed-out or unstarted observation
@@ -270,16 +298,18 @@ const observeAttempts = (
         ordered,
         ({ value: attempt, index }) => {
           state.next = (index + 1) % attempts.length;
-          return observe({ ...reference, invocationId: attempt.invocationId }).pipe(
-            Effect.tap((value) =>
-              Effect.sync(() => {
-                attempt.result = Option.getOrUndefined(value);
-                if (isTerminal(attempt.result))
-                  state.terminal.set(attempt.invocationId, attempt.result);
-              }),
-            ),
-            Effect.catch(() => Effect.void),
-          );
+          return Effect.gen(function* () {
+            if (
+              yield* cancelledBeforeDispatch(storage, dispatchKey(key, attempt.invocationId), retry)
+            ) {
+              attempt.ids = [];
+              return;
+            }
+            const value = yield* observe({ ...reference, invocationId: attempt.invocationId });
+            attempt.result = Option.getOrUndefined(value);
+            if (isTerminal(attempt.result))
+              state.terminal.set(attempt.invocationId, attempt.result);
+          }).pipe(Effect.catch(() => Effect.void));
         },
         { concurrency: 4, discard: true },
       );
@@ -327,6 +357,7 @@ export const observeWithKickAttempts = (
       observe,
       deadline,
       state,
+      retry,
     );
     const latest = reconcile(report, outcomes, retry, state.confirmed);
     const remaining = deadline - (yield* Clock.currentTimeMillis);

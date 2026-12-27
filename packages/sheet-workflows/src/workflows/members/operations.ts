@@ -47,19 +47,11 @@ const maximumMemberPageCount = 10_000;
 const receiptBudgetMs = 5_000;
 const receiptConcurrency = 8;
 
-// After a stall, share time across remaining batches while still giving one
-// read in each group the normal timeout. Otherwise a large list can time out
-// every healthy but slower read, even with seconds left on the clock.
-const receiptReadTimeout = (
-  normal: number,
-  remaining: number,
-  count: number,
-  index: number,
-  stalled: boolean,
-) => {
-  if (!stalled || index % receiptConcurrency === 0) return normal;
-  const batches = Math.ceil((count - index) / receiptConcurrency);
-  return Math.min(normal, Math.max(1, Math.floor(remaining / (batches + 1))));
+// Once a read stalls, reserve at most one worker for slower healthy reads.
+// The other workers share the remaining deadline across the entire queue.
+const receiptReadTimeout = (normal: number, remaining: number, count: number) => {
+  const batches = Math.ceil(count / (receiptConcurrency - 1));
+  return Math.min(normal, Math.max(1, Math.floor(remaining / (batches + 2))));
 };
 
 const sourceIdentity = (source: SheetConfigurationSource) => ({
@@ -547,6 +539,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
             const started = yield* Clock.currentTimeMillis;
             const normalTimeout = Math.max(1, Math.min(1_000, Math.floor(budget / 3)));
             let stalled = false;
+            let slowReadActive = false;
             const safe: string[] = [];
             yield* Effect.forEach(
               candidates,
@@ -554,13 +547,12 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
                 Effect.gen(function* () {
                   const remaining = started + budget - (yield* Clock.currentTimeMillis);
                   if (remaining <= 0) return;
-                  const timeout = receiptReadTimeout(
-                    normalTimeout,
-                    remaining,
-                    candidates.length,
-                    index,
-                    stalled,
-                  );
+                  const reserve = stalled && !slowReadActive;
+                  if (reserve) slowReadActive = true;
+                  const timeout =
+                    stalled && !reserve
+                      ? receiptReadTimeout(normalTimeout, remaining, candidates.length - index)
+                      : normalTimeout;
                   yield* delivery
                     .get()
                     .delivery.findMemberRoleReceipt({
@@ -586,6 +578,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
                       ),
                       Effect.catch(() => Effect.void),
                     );
+                  if (reserve) slowReadActive = false;
                 }),
               { concurrency: receiptConcurrency, discard: true },
             ).pipe(

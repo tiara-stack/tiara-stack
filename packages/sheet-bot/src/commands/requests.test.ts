@@ -10,6 +10,7 @@ import {
   Context,
   Deferred,
   Effect,
+  Exit,
   Fiber,
   Layer,
   Option,
@@ -1650,10 +1651,13 @@ it.effect(
     Effect.gen(function* () {
       const { storage, workspaceId, original, reference, reviewed, failed } = yield* retryFixture;
       const append = storage.addOrderedMember.bind(storage);
-      const spy = vi.spyOn(storage, "addOrderedMember").mockImplementationOnce(async (...args) => {
-        await append(...args);
-        throw new Error("save acknowledgement lost");
-      });
+      const spy = vi
+        .spyOn(storage, "addOrderedMember")
+        .mockImplementationOnce(async (...args) => {
+          await append(...args);
+          throw new Error("save acknowledgement lost");
+        })
+        .mockRejectedValue(new Error("storage unavailable for rejection markers"));
       const replies: unknown[] = [];
       yield* enqueueKick(
         {
@@ -1681,17 +1685,21 @@ it.effect(
         provideInteractionToken,
         Effect.provideService(Ix.Interaction, { ...original, id: "224" }),
       );
+      expect(spy).toHaveBeenCalledTimes(4);
       spy.mockRestore();
       expect(replies).toMatchObject([{ content: expect.stringContaining("couldn't start") }]);
-      const load = loadKickRecovery(
-        storage,
-        (ref) =>
-          Effect.succeed(ref.invocationId === reference.invocationId ? failed : Option.none()),
-        () => Effect.succeed(null),
-        yield* makeKickProgress,
-      );
-      const read = load(original.id).pipe(Effect.provideService(Ix.Interaction, original));
-      expect(yield* read).toMatchObject({ report: { failedMemberIds: ["900"] } });
+      const restart = Effect.gen(function* () {
+        const load = loadKickRecovery(
+          storage,
+          (ref) =>
+            Effect.succeed(ref.invocationId === reference.invocationId ? failed : Option.none()),
+          () => Effect.succeed(null),
+          yield* makeKickProgress,
+        );
+        return yield* load(original.id).pipe(Effect.provideService(Ix.Interaction, original));
+      });
+      expect(yield* restart).toMatchObject({ report: { failedMemberIds: ["900"] } });
+      expect(yield* restart).toMatchObject({ report: { failedMemberIds: ["900"] } });
       yield* recordKickAttempt(storage, {
         owner: "400",
         number: original.id,
@@ -1700,8 +1708,68 @@ it.effect(
         invocationId: "323e4567-e89b-42d3-a456-426614174000",
         ids: ["900"],
       });
-      expect(yield* read).toMatchObject({
+      expect(yield* restart).toMatchObject({
+        report: { failedMemberIds: [], uncertainMemberIds: [] },
+      });
+      // An older attempt has no dispatch record. Absence is not proof it never ran.
+      const dispatch =
+        "lockdown-attempts:{400:" +
+        original.id +
+        "}:" +
+        reference.invocationId +
+        ":dispatch:323e4567-e89b-42d3-a456-426614174000";
+      expect(yield* Effect.promise(() => storage.getItem(dispatch))).toBe("dispatching");
+      yield* Effect.promise(() => storage.removeItem(dispatch));
+      expect(yield* restart).toMatchObject({
         report: { failedMemberIds: [], uncertainMemberIds: [] },
       });
     }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("a concurrent retry must fence an unfinished save before releasing its members", () =>
+  Effect.gen(function* () {
+    const { storage, original, reference, failed } = yield* retryFixture;
+    const claim = storage.compareAndSetItem.bind(storage);
+    const waiting = yield* Deferred.make<() => void>();
+    const spy = vi.spyOn(storage, "compareAndSetItem").mockImplementationOnce(async (...args) => {
+      await new Promise<void>((resolve) => {
+        Deferred.doneUnsafe(waiting, Effect.succeed(resolve));
+      });
+      return claim(...args);
+    });
+    const pending = yield* recordKickAttempt(storage, {
+      owner: "400",
+      number: original.id,
+      root: reference.invocationId,
+      confirmation: "224",
+      invocationId: "323e4567-e89b-42d3-a456-426614174000",
+      ids: ["900"],
+    }).pipe(Effect.exit, Effect.forkChild);
+    const resume = yield* Deferred.await(waiting);
+    const observe = (ref: { invocationId: string }) =>
+      Effect.succeed(ref.invocationId === reference.invocationId ? failed : Option.none<Outcome>());
+    const handlers = yield* requestHandlers({
+      access: () =>
+        Effect.succeed({ workspaceId: activation.workspaceId, capabilities: ["monitor"] }),
+      observe,
+    });
+    expect((yield* lookup(handlers, original.id))[1]).toMatchObject({
+      content: expect.stringContaining("Uncertain (1) <@900>"),
+    });
+    expect(spy).toHaveBeenCalledTimes(1);
+    const load = loadKickRecovery(
+      storage,
+      observe,
+      () => Effect.succeed(null),
+      yield* makeKickProgress,
+    );
+    const recovered = yield* load(original.id).pipe(
+      Effect.provideService(Ix.Interaction, original),
+    );
+    resume();
+    const exit = yield* Fiber.join(pending);
+    spy.mockRestore();
+    expect(Exit.isFailure(exit)).toBe(true);
+    expect(recovered).toMatchObject({ report: { failedMemberIds: ["900"] } });
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
