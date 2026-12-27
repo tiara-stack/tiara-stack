@@ -7,7 +7,13 @@ import { SqlClient } from "effect/unstable/sql";
 import { EffectivePrincipal } from "sheet-auth/identity";
 import { SheetsVerifyMetadataInput } from "sheet-workflow-contracts";
 import { consentStore } from "../services/sheetConsent";
-import { consentCandidate, completePreview, claimConsent, verifyGoogleFile } from "./sheetConsent";
+import {
+  cancelConsent,
+  consentCandidate,
+  completePreview,
+  claimConsent,
+  verifyGoogleFile,
+} from "./sheetConsent";
 
 it.effect("accepts exact Viewer metadata and never returns cell data", () =>
   Effect.gen(function* () {
@@ -224,4 +230,20 @@ it.effect("only one competing ticket can advance a pending setup version", () =>
       yield* sql`SELECT stage_id FROM sheet_connect_consent WHERE stage_id IS NOT NULL`,
     ).toHaveLength(1);
   }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect(
+  "cancels only the owner's pending ticket and reports a completed stage without undoing it",
+  () =>
+    Effect.gen(function* () {
+      const { sql, stage, store } = yield* stagingFixture(false);
+      const owner = "123456789012345678";
+      expect(yield* Effect.isFailure(cancelConsent(sql, stage.ticket, "other"))).toBe(true);
+      yield* stageSheetConsent(sql, stage);
+      expect(yield* cancelConsent(sql, stage.ticket, owner)).toEqual({ cancelled: false });
+      expect(yield* store.trusted(stage)).toBe(true);
+      yield* sql`INSERT INTO sheet_connect_consent(ticket,discord_id) VALUES ('pending',${owner})`;
+      expect(yield* cancelConsent(sql, "pending", owner)).toEqual({ cancelled: true });
+      expect(yield* Effect.isFailure(cancelConsent(sql, "pending", owner))).toBe(true);
+    }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );

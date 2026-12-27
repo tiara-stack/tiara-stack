@@ -6,7 +6,7 @@ import {
   HttpClientRequest,
   HttpClientResponse,
 } from "effect/unstable/http";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore, useRef } from "react";
 import { sheetWorkflowsBaseUrlAtom } from "#/lib/configAtoms";
 import { ensureSheetWebOAuthAccessToken } from "#/lib/oauth";
 
@@ -87,21 +87,36 @@ const requestAccess = (
   }
 };
 
+const currentTicket = () => window.location.hash.slice(1);
+const subscribeTicket = (notify: () => void) => {
+  window.addEventListener("hashchange", notify);
+  window.addEventListener("popstate", notify);
+  return () => {
+    window.removeEventListener("hashchange", notify);
+    window.removeEventListener("popstate", notify);
+  };
+};
 export function SheetConnect() {
+  const ticket = useSyncExternalStore(subscribeTicket, currentTicket, () => "");
+  return <TicketConsent key={ticket} ticket={ticket} />;
+}
+
+function TicketConsent({ ticket }: { readonly ticket: string }) {
   const base = useAtomSuspense(sheetWorkflowsBaseUrlAtom).value;
-  const [ticket, setTicket] = useState("");
+  const mounted = useRef(false);
+  const isCurrent = () => mounted.current && currentTicket() === ticket;
   const [start, setStart] = useState<typeof Start.Type>();
   const [preview, setPreview] = useState<typeof Preview.Type>();
   const [message, setMessage] = useState("Preparing a private connection…");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    const key = window.location.hash.slice(1);
+    const key = ticket;
     if (!Schema.is(Schema.String.check(Schema.isUUID()))(key)) {
       setMessage("Open a fresh link from /sheet connect after signing in.");
       return;
     }
     let active = true;
-    setTicket(key);
+    mounted.current = true;
     const script = document.createElement("script");
     script.src = "https://accounts.google.com/gsi/client";
     script.referrerPolicy = "no-referrer";
@@ -121,10 +136,11 @@ export function SheetConnect() {
     script.onerror = () => setMessage(failed);
     document.head.append(script);
     return () => {
+      mounted.current = false;
       active = false;
       script.remove();
     };
-  }, [base]);
+  }, [base, ticket]);
   const fail = () => {
     setPreview(undefined);
     setStart(undefined);
@@ -137,6 +153,7 @@ export function SheetConnect() {
     setBusy(true);
     const action = preview ? "stage" : "preview";
     const callback = async (code: string) => {
+      if (!isCurrent()) return;
       const payload = { ticket, action, state: start.state, code };
       if (action === "stage") {
         await post(base, payload, Done);
@@ -147,6 +164,7 @@ export function SheetConnect() {
         );
       } else {
         const info = await post(base, payload, Preview);
+        if (!isCurrent()) return;
         setStart(await post(base, { ticket, action: "begin" }, Start));
         setPreview(info);
       }
@@ -157,10 +175,16 @@ export function SheetConnect() {
   const cancel = () => {
     setStart(undefined);
     setPreview(undefined);
-    setMessage("Cancelled. Nothing was staged.");
-    void post(base, { ticket, action: "cancel" }, Schema.Unknown).catch(() =>
-      setMessage("Close this page. The unused link expires after five minutes."),
-    );
+    setMessage("Confirming cancellation…");
+    void post(base, { ticket, action: "cancel" }, Schema.Struct({ cancelled: Schema.Boolean }))
+      .then(({ cancelled }) => {
+        setMessage(
+          cancelled
+            ? "Cancelled. Nothing was staged."
+            : "This setup was already staged. Review it with /sheet status.",
+        );
+      })
+      .catch(() => setMessage("Cancellation could not be confirmed. Check /sheet status."));
   };
   return (
     <section className="mx-auto max-w-xl space-y-5 rounded-2xl border border-white/20 bg-slate-900 p-7">

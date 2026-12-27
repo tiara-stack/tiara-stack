@@ -1,3 +1,5 @@
+import { SqliteClient } from "@effect/sql-sqlite-node";
+import { SqlClient } from "effect/unstable/sql";
 import { SchedulesLoadRooms } from "sheet-workflow-contracts";
 import { fillerRooms } from "./scheduleRooms";
 import { legacyScreenshotRooms } from "../screenshots/sourceProvider";
@@ -641,6 +643,18 @@ describe("read-only Sheet Workflow Definition slice", () => {
         });
       }
       expect(calls).toEqual([]);
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE sheet_connect_consent(probe_id text,discord_id text,workspace_id text,spreadsheet_id text,expires_at text)`;
+      yield* sql`INSERT INTO sheet_connect_consent VALUES (${invocationId},${accountId},'workspace-1','bound-sheet',datetime('now','+5 minutes'))`;
+      const bound = Schema.decodeUnknownSync(SheetsVerifyMetadataInput)({
+        workspaceId: "workspace-1",
+        spreadsheetId: "bound-sheet",
+        probe: true,
+      });
+      expect(yield* dataSource.verifyMetadata(bound, principal, invocationId)).toMatchObject({
+        ticket: null,
+      });
+      expect(calls).toEqual(["verify:bound-sheet"]);
       const input = Schema.decodeUnknownSync(SheetsVerifyMetadataInput)({
         workspaceId: "workspace-1",
         spreadsheetId: "unrelated-sheet",
@@ -650,9 +664,11 @@ describe("read-only Sheet Workflow Definition slice", () => {
           dataSource.verifyMetadata({ ...input, probe: true }, principal, invocationId),
         ),
       ).toBe(true);
-      expect(calls).toEqual([]);
+      expect(calls).toEqual(["verify:bound-sheet"]);
     }).pipe(
       Effect.provide(readOnlyWorkflowDataSourceLayer),
+      Effect.provide(SqliteClient.layer({ filename: ":memory:" })),
+
       Effect.provide(SheetSnapshotProvider.testLayer(makeSnapshotProvider(calls))),
       Effect.provide(
         SheetBotCacheClient.testLayer({

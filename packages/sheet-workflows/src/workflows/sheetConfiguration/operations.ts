@@ -1814,7 +1814,9 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           return yield* Effect.fail(interactiveConfigurationMissing("Sheet Configuration draft"));
         }
 
-        yield* requireBinding(input.workspaceId, configuration.spreadsheetId, source);
+        // Replacing an ID reads no old sheet. saveDraft validates the replacement before provider access.
+        if (input.edit.kind !== "setSpreadsheetId")
+          yield* requireBinding(input.workspaceId, configuration.spreadsheetId, source);
         const edited = yield* applyDraftEdit({
           configuration,
           edit: input.edit,

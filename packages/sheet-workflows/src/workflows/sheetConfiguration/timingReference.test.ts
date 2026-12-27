@@ -577,6 +577,80 @@ describe("Sheet Configuration timing reference lifecycle", () => {
     },
   );
 
+  it.effect(
+    "restores an active ID without reading the unverified draft or accepting a foreign replacement",
+    () => {
+      const source = { kind: "owned" as const, revisionId: "revision-1" };
+      const configuration = makeOwnedConfiguration();
+      const draft = {
+        ...configuration,
+        spreadsheetId: "unverified",
+        event: { ...configuration.event, startTimeEpochMs: 123 },
+      };
+      const persistence = makePersistence({
+        row: { ...makeSheetRow(source), draft },
+        revision: {
+          workspaceId,
+          revisionId: source.revisionId,
+          spreadsheetId,
+          configuration,
+          createdBy: "user-1",
+          createdAt: 0,
+          updatedAt: 0,
+          deletedAt: null,
+        },
+      });
+      const snapshot = makeSnapshotProvider();
+      const reads: string[] = [];
+      return runWith(
+        Effect.gen(function* () {
+          const operations = yield* SheetConfigurationWorkflowOperations;
+          const input = { workspaceId, expectedDraftVersion: 4 };
+          const replace = (id: string) =>
+            operations.editDraft(
+              {
+                ...input,
+                edit: {
+                  kind: "setSpreadsheetId",
+                  value: Schema.decodeUnknownSync(SpreadsheetId)(id),
+                },
+              },
+              attribution,
+            );
+          expect(yield* Effect.isFailure(replace("foreign"))).toBe(true);
+          expect(
+            yield* Effect.isFailure(
+              operations.editDraft(
+                {
+                  ...input,
+                  edit: {
+                    kind: "setRange",
+                    path: "users.userIds",
+                    entryId: null,
+                    a1: "Roster!A1:A2",
+                  },
+                },
+                attribution,
+              ),
+            ),
+          ).toBe(true);
+          expect(reads).toEqual([]);
+          const restored = yield* replace(spreadsheetId);
+          expect(restored.configuration.spreadsheetId).toBe(spreadsheetId);
+          expect(restored.configuration.event.startTimeEpochMs).toBe(123);
+          expect(reads).toEqual([spreadsheetId]);
+        }),
+        persistence,
+        {
+          ...snapshot,
+          describe: (id, policy) => {
+            reads.push(id);
+            return snapshot.describe(id, policy);
+          },
+        },
+      );
+    },
+  );
   it.effect("does not inspect legacy sheets for an active owned revision", () => {
     const ownedSource = { kind: "owned" as const, revisionId: "revision-1" };
     const configuration = makeOwnedConfiguration();

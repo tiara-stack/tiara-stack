@@ -143,6 +143,16 @@ const beginConsent = (sql: SqlClient.SqlClient, ticket: string, owner: string, c
     if (!rows.length) return yield* consentDenied();
     return yield* json({ state: nonce, clientId });
   });
+export const cancelConsent = (sql: SqlClient.SqlClient, ticket: string, owner: string) =>
+  Effect.gen(function* () {
+    const removed =
+      yield* sql`DELETE FROM sheet_connect_consent WHERE ticket=${ticket} AND discord_id=${owner} AND stage_id IS NULL RETURNING ticket`;
+    if (removed.length) return { cancelled: true };
+    const completed =
+      yield* sql`SELECT 1 FROM sheet_connect_consent WHERE ticket=${ticket} AND discord_id=${owner} AND stage_id IS NOT NULL`;
+    if (completed.length) return { cancelled: false };
+    return yield* consentDenied();
+  });
 export const consentRoute = <R>(
   authenticate: (
     req: HttpServerRequest.HttpServerRequest,
@@ -161,10 +171,7 @@ export const consentRoute = <R>(
       if (!owner) return yield* consentDenied();
       const { action, ticket, state, code } = yield* HttpServerRequest.schemaBodyJson(body);
       const sql = yield* SqlClient.SqlClient;
-      if (action === "cancel") {
-        yield* sql`DELETE FROM sheet_connect_consent WHERE ticket=${ticket} AND discord_id=${owner} AND stage_id IS NULL`;
-        return yield* json({ cancelled: true });
-      }
+      if (action === "cancel") return yield* json(yield* cancelConsent(sql, ticket, owner));
       const { clientId, secret } = yield* credentials;
       const input = yield* consentCandidate(sql, ticket, owner);
       const auth = yield* ReadOnlyWorkflowAuthorization;
