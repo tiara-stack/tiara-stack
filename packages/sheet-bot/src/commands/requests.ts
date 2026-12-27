@@ -273,7 +273,7 @@ export const requestHandlers = (deps: {
               record,
               deps.observe,
               deps.findMemberRoleReceipt,
-              Math.min(replyDeadline, observationDeadline),
+              { kind: "status", deadline: Math.min(replyDeadline, observationDeadline) },
             ),
           )().pipe(
             Effect.timeout(observationTimeoutMs),

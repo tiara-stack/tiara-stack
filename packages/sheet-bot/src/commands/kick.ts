@@ -110,7 +110,9 @@ export const loadKickRecovery =
       if (record?.reference.contractIdentity !== "members.kick") return;
       const result = Option.getOrUndefined(
         yield* SheetWorkflowHttpRequestContext.asInteractionUser(() =>
-          observeWithKickAttempts(storage, owner.id, number, record, observe, lookup),
+          observeWithKickAttempts(storage, owner.id, number, record, observe, lookup, {
+            kind: "retry",
+          }),
         )(),
       );
       const failure = kickFailure(result, record.workspaceId);

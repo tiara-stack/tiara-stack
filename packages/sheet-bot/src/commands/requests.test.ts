@@ -35,6 +35,7 @@ import {
 import { queuedReceipt, requestIndexKey, requestKey, retryClaimKey } from "../utils/requestReceipt";
 import { interaction } from "./commandFixture";
 import { ResponseReference, DeliveryKey } from "sheet-bot-api";
+import { recordKickAttempt } from "../utils/kickAttempts";
 import type { Outcome } from "../utils/requestObservation";
 import { enqueueKick, loadKickRecovery } from "./kick";
 import { makeSheetCommand } from "./sheet";
@@ -1295,3 +1296,105 @@ for (const scenario of ["stalled", "wrong platform", "wrong client"] as const) {
     }).pipe(Effect.provide(Unstorage.memoryLayer)),
   );
 }
+
+it.effect("keeps original and completed removals private when a retry observation stalls", () =>
+  Effect.gen(function* () {
+    const storage = yield* Unstorage;
+    const { workspaceId } = activation;
+    const original = interaction("200", "400", "kick");
+    const reference = { ...activation.reference, contractIdentity: "members.kick" as const };
+    yield* queuedReceipt({ workspaceId, reference, operation: "Lockdown cleanup" }).pipe(
+      Effect.provideService(Ix.Interaction, original),
+    );
+    const stalled = "323e4567-e89b-42d3-a456-426614174000";
+    const pending = "523e4567-e89b-42d3-a456-426614174000";
+    const completed = "423e4567-e89b-42d3-a456-426614174000";
+    for (const [confirmation, invocationId, ids] of [
+      ["223", stalled, ["901"]],
+      ["224", completed, ["900"]],
+      ["225", pending, ["900", "903"]],
+    ] as const) {
+      yield* recordKickAttempt(storage, {
+        owner: "400",
+        number: original.id,
+        root: reference.invocationId,
+        confirmation,
+        invocationId,
+        ids,
+      });
+    }
+    const kickReport = {
+      workspaceId,
+      conversationId: "200",
+      reviewed: {
+        roleId: "700",
+        room: "North",
+        hour: 3,
+        scheduledMemberIds: [],
+        memberIds: ["800", "900", "901", "902", "903"],
+      },
+      removedMemberIds: ["800"],
+      failedMemberIds: ["900", "901", "902", "903"],
+      uncertainMemberIds: [],
+    };
+    const started = yield* Deferred.make<void>();
+    const observe = ({ invocationId }: { invocationId: string }) => {
+      if (invocationId === stalled)
+        return Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never));
+      if (invocationId === pending)
+        return Effect.succeed(Option.some<Outcome>({ _tag: "Pending", phase: "running" }));
+      if (invocationId === completed)
+        return Effect.succeed(
+          Option.some<Outcome>({
+            _tag: "Success",
+            value: {
+              workspaceId,
+              runningConversationId: "200",
+              hour: 3,
+              roleId: "700",
+              status: "removed",
+              removedMemberIds: ["900"],
+              deliveryReceipts: [],
+            },
+          }),
+        );
+      return Effect.succeed(
+        Option.some<Outcome>({
+          _tag: "Failure",
+          failure: { _tag: "Declared", error: { _tag: "DeliveryRejected", kickReport } },
+        }),
+      );
+    };
+    const handlers = yield* requestHandlers({
+      access: () => Effect.succeed({ workspaceId, capabilities: ["monitor"] }),
+      observe,
+    });
+    const save = vi.spyOn(storage, "setItem");
+    const append = vi.spyOn(storage, "addOrderedMember");
+    const status = yield* lookup(handlers, original.id).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    yield* TestClock.adjust("11 seconds");
+    expect(yield* Fiber.join(status)).toEqual([
+      { flags: MessageFlags.Ephemeral },
+      {
+        content: expect.stringMatching(
+          /Succeeded \(2\) <@800> <@900>.*Failed \(1\) <@902>.*Uncertain \(2\) <@901> <@903>/s,
+        ),
+        allowed_mentions: { parse: [] },
+      },
+    ]);
+    expect(save).not.toHaveBeenCalled();
+    expect(append).not.toHaveBeenCalled();
+    const recovery = yield* loadKickRecovery(storage, observe, () => Effect.succeed(null))(
+      original.id,
+    ).pipe(Effect.provideService(Ix.Interaction, original), Effect.forkChild);
+    yield* TestClock.adjust("11 seconds");
+    expect(yield* Fiber.join(recovery)).toMatchObject({
+      report: {
+        removedMemberIds: ["800", "900"],
+        failedMemberIds: ["902"],
+        uncertainMemberIds: [],
+      },
+    });
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);

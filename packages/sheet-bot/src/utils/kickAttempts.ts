@@ -108,13 +108,25 @@ const dispositions = (result: Outcome | undefined, original: KickReport) => {
     return outcome;
 };
 
+type AttemptOutcome = { invocationId: string; ids: readonly string[]; result: Outcome | undefined };
+
+const unresolvedMembers = (report: KickReport, attempts: readonly AttemptOutcome[] | undefined) => {
+  // An unreadable index cannot prove that any outstanding member is safe.
+  if (!attempts) return new Set([...report.failedMemberIds, ...report.uncertainMemberIds]);
+  return new Set(
+    attempts.flatMap(({ result, ids }) => (!result || result._tag === "Pending" ? ids : [])),
+  );
+};
+
 const reconcile = (
   report: KickReport,
-  attempts: readonly { ids: readonly string[]; result: Outcome | undefined }[],
+  attempts: readonly AttemptOutcome[] | undefined,
+  retry: boolean,
 ): KickReport => {
   const done = new Set(report.removedMemberIds);
   const failed = new Set(report.failedMemberIds);
-  for (const { ids, result } of attempts) {
+  const unresolved = unresolvedMembers(report, attempts);
+  for (const { ids, result } of attempts ?? []) {
     const outcome = dispositions(result, report);
     if (outcome === "skipped") continue;
     for (const id of ids) {
@@ -124,7 +136,10 @@ const reconcile = (
     }
   }
   // An earlier success remains final even if a concurrent retry has no response.
-  const outstanding = report.reviewed.memberIds.filter((id) => !done.has(id));
+  for (const id of unresolved) failed.delete(id);
+  const outstanding = report.reviewed.memberIds.filter(
+    (id) => !done.has(id) && !(retry && unresolved.has(id)),
+  );
   return {
     ...report,
     removedMemberIds: report.reviewed.memberIds.filter((id) => done.has(id)),
@@ -174,14 +189,55 @@ const confirmedRemovals = (report: KickReport, root: string, lookup: Lookup, dur
     return outstanding.filter((id) => confirmed.has(id));
   });
 
+const observeAttempts = (
+  storage: Storage,
+  key: string,
+  reference: Reference,
+  observe: Observe,
+  deadline: number,
+) =>
+  Effect.gen(function* () {
+    // Fill slots in confirmation order. A timed-out or unstarted observation
+    // retains its member IDs and cannot erase a success in another slot.
+    let outcomes: AttemptOutcome[] | undefined;
+    const collect = Effect.gen(function* () {
+      const attempts = yield* readAttempts(storage, key);
+      outcomes = attempts.map(([, invocationId, ids]) => ({
+        invocationId,
+        ids,
+        result: undefined,
+      }));
+      yield* Effect.forEach(
+        outcomes,
+        (attempt) =>
+          observe({ ...reference, invocationId: attempt.invocationId }).pipe(
+            Effect.tap((value) =>
+              Effect.sync(() => {
+                attempt.result = Option.getOrUndefined(value);
+              }),
+            ),
+            Effect.catch(() => Effect.void),
+          ),
+        { concurrency: 4, discard: true },
+      );
+    });
+    const remaining = deadline - (yield* Clock.currentTimeMillis);
+    if (remaining > 0)
+      yield* collect.pipe(
+        Effect.timeoutOrElse({ duration: Math.min(remaining, 5_000), orElse: () => Effect.void }),
+        Effect.catch(() => Effect.void),
+      );
+    return outcomes;
+  });
+
 export const observeWithKickAttempts = (
   storage: Storage,
   owner: string,
   number: string,
   record: typeof RequestRecord.Type,
   observe: Observe,
-  lookup?: Lookup,
-  deadline = Number.POSITIVE_INFINITY,
+  lookup: Lookup | undefined,
+  mode: { kind: "status"; deadline: number } | { kind: "retry" },
 ) =>
   Effect.gen(function* () {
     const original = yield* observe(record.reference);
@@ -190,23 +246,18 @@ export const observeWithKickAttempts = (
     const failure = kickFailure(original.value, record.workspaceId);
     if (!failure) return original;
     const { error, report } = failure;
-    const attempts = yield* readAttempts(
+    // Both optional phases must finish before the outer response timeout.
+    const deadline =
+      mode.kind === "status" ? mode.deadline - 500 : (yield* Clock.currentTimeMillis) + 7_000;
+    const outcomes = yield* observeAttempts(
       storage,
       attemptKey(owner, number, record.reference.invocationId),
+      record.reference,
+      observe,
+      deadline,
     );
-
-    const outcomes = yield* Effect.forEach(
-      attempts,
-      ([, invocationId, ids]) =>
-        observe({ ...record.reference, invocationId }).pipe(
-          Effect.catch(() => Effect.succeed(Option.none<Outcome>())),
-          Effect.map((value) => ({ ids, result: Option.getOrUndefined(value) })),
-        ),
-      { concurrency: 4 },
-    );
-    const latest = reconcile(report, outcomes);
-    // Leave time for the private reply even when earlier observations consumed most of the budget.
-    const remaining = deadline - (yield* Clock.currentTimeMillis) - 500;
+    const latest = reconcile(report, outcomes, mode.kind === "retry");
+    const remaining = deadline - (yield* Clock.currentTimeMillis);
     const confirmed =
       lookup && remaining > 0
         ? yield* confirmedRemovals(
