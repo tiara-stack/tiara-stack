@@ -47,10 +47,11 @@ export const parseRunnerHoursInput = (value: string): RunnerHoursInputResult => 
 export const formatRunnerHours = (hours: ReadonlyArray<RunnerHourInterval>): string =>
   hours.map(({ start, end }) => `${start}-${end}`).join(", ");
 
-/** An indexed handoff is valid only while the same entry owns the requested range. */
+/** Validate explicit grid links against the loaded fields and, for lists, the original entry. */
 export const matchesGridEntry = (
   search: {
     readonly sheetSection?: string | undefined;
+    readonly sheetHandoff?: string | undefined;
     readonly sheetEntry?: string | undefined;
     readonly sheetField?: string | undefined;
   },
@@ -58,15 +59,17 @@ export const matchesGridEntry = (
   targets: ReadonlyArray<{ readonly path: string }>,
 ): boolean => {
   const { sheetSection, sheetEntry, sheetField } = search;
+  if (sheetField === undefined || !targets.some(({ path }) => path === sheetField)) return false;
+  if (sheetSection === "users") {
+    return (
+      search.sheetHandoff === "grid" && sheetEntry === undefined && sheetField.startsWith("users.")
+    );
+  }
   if (sheetSection !== "teams" && sheetSection !== "schedules") return false;
   const index = configuration[sheetSection].findIndex(
     ({ entryId }) => `entry:${entryId}` === sheetEntry,
   );
-  return (
-    index >= 0 &&
-    sheetField?.startsWith(`${sheetSection}[${index}].`) === true &&
-    targets.some(({ path }) => path === sheetField)
-  );
+  return index >= 0 && sheetField.startsWith(`${sheetSection}[${index}].`);
 };
 
 /** An unavailable configuration cannot establish whether the linked field still exists. */

@@ -584,6 +584,7 @@ const editorUrl = (workspaceId: string, section = "overview", field?: string, en
     if (field !== undefined) url.searchParams.set("sheetField", field);
     // Prefix numeric IDs so the router keeps them as strings.
     if (entryId !== undefined) url.searchParams.set("sheetEntry", `entry:${entryId}`);
+    if (section === "users" && field !== undefined) url.searchParams.set("sheetHandoff", "grid");
     return url.href;
   });
 
@@ -974,6 +975,47 @@ const makeExportSubCommand = Effect.gen(function* () {
   );
 });
 
+export const runSheetImport = (
+  server: Option.Option<string>,
+  client: SheetConfigurationZeroClient,
+  workflowClient: SheetConfigurationAuthorizationClient &
+    Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationSaveDraft">,
+  httpClient: HttpClient.HttpClient,
+  file: unknown,
+  confirmation: unknown,
+) =>
+  runOwnedServerCommand(
+    server,
+    client,
+    workflowClient,
+    Effect.fn("sheet.import")(function* ({ workspaceId, state }, response) {
+      const attachment = yield* decodeCommandValue(ConfigurationAttachment, file, "file");
+      const inspection = yield* readConfigurationAttachment(httpClient, attachment);
+      if (!isSheetConfigurationFileInspectionValid(inspection)) {
+        return yield* response.editReply({
+          payload: {
+            content: [
+              "Sheet Configuration import rejected.",
+              configurationDiagnosticMessage(inspection.diagnostics),
+              "Nothing was written to this server.",
+            ].join("\n"),
+          },
+        });
+      }
+      const configuration = inspection.configuration;
+      const confirm = yield* requireBoolean(confirmation, "confirm");
+      return yield* respondToConfigurationImport({
+        response,
+        workflowClient,
+        workspaceId,
+        state,
+        configuration,
+        diagnostics: inspection.diagnostics,
+        confirm,
+      });
+    }),
+  );
+
 const makeImportSubCommand = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
@@ -997,46 +1039,15 @@ const makeImportSubCommand = Effect.gen(function* () {
             .setRequired(true),
         )
         .addStringOption(serverIdOption("The server to import into")),
-    // fallow-ignore-next-line code-duplication
-    Effect.fn("sheet.import")(function* (command) {
-      yield* runDeferredCommand(command, (command, response) =>
-        Effect.gen(function* () {
-          const { workspaceId, state } = yield* loadOwnedCommandState(
-            zeroClient,
-            workflowClient,
-            command.optionValueOptional("server_id"),
-          );
-          const attachment = yield* decodeCommandValue(
-            ConfigurationAttachment,
-            command.optionValue("file"),
-            "file",
-          );
-          const inspection = yield* readConfigurationAttachment(httpClient, attachment);
-          if (!isSheetConfigurationFileInspectionValid(inspection)) {
-            return yield* response.editReply({
-              payload: {
-                content: [
-                  "Sheet Configuration import rejected.",
-                  configurationDiagnosticMessage(inspection.diagnostics),
-                  "Nothing was written to this server.",
-                ].join("\n"),
-              },
-            });
-          }
-          const configuration = inspection.configuration;
-          const confirm = yield* requireBoolean(command.optionValue("confirm"), "confirm");
-          return yield* respondToConfigurationImport({
-            response,
-            workflowClient,
-            workspaceId,
-            state,
-            configuration,
-            diagnostics: inspection.diagnostics,
-            confirm,
-          });
-        }),
-      );
-    }),
+    (command) =>
+      runSheetImport(
+        command.optionValueOptional("server_id"),
+        zeroClient,
+        workflowClient,
+        httpClient,
+        command.optionValue("file"),
+        command.optionValue("confirm"),
+      ),
   );
 });
 

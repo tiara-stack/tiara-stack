@@ -16,7 +16,8 @@ import { ConfigProvider, Context, Deferred, Effect, Layer, Option, Schema, Strea
 import { AuthorizationLoadWorkspaceCapabilities as Access } from "sheet-workflow-contracts";
 import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
-import { runSheetActivation, runSheetRange, runSheetStatus } from "./sheet";
+import { HttpClient, HttpClientResponse } from "effect/unstable/http";
+import { runSheetImport, runSheetActivation, runSheetRange, runSheetStatus } from "./sheet";
 
 const north = "123456789012345680";
 const south = "123456789012345682";
@@ -135,10 +136,11 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
     contractIdentity: Access.identity,
     wireVersion: Access.wireVersion,
   } as const;
-  const value = Schema.decodeUnknownSync(Access.success)({
-    workspaceId: capabilityWorkspace,
-    capabilities: manage ? ["manage"] : [],
-  });
+  const capabilities = () =>
+    Schema.decodeUnknownSync(Access.success)({
+      workspaceId: capabilityWorkspace,
+      capabilities: manage ? ["manage"] : [],
+    });
   const reads: string[] = [];
   const now = new Date();
   const client: Parameters<typeof runSheetStatus>[1] = {
@@ -146,7 +148,7 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
       Stream.make(
         Option.some({
           reference,
-          result: { _tag: "Success" as const, value, completedAt: now },
+          result: { _tag: "Success" as const, value: capabilities(), completedAt: now },
           submittedAt: now,
           updatedAt: now,
         }),
@@ -244,17 +246,36 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
       list: () => Stream.never,
     },
   };
-  return { client, workflow, response, interaction, reads, replies };
+  return {
+    client,
+    workflow,
+    response,
+    interaction,
+    reads,
+    replies,
+    revoke: () => {
+      manage = false;
+    },
+  };
 };
 const Harness = Context.Service<ReturnType<typeof makeHarness>>("SheetStatusHarness");
 const inspect = (
   mode: Mode,
-  manage = true,
-  capabilityWorkspace = north,
-  grid = false,
-  field = "users.userIds",
-  entry = Option.none<string>(),
-  a1 = Option.none<string>(),
+  {
+    manage = true,
+    capabilityWorkspace = north,
+    grid = false,
+    field = "users.userIds",
+    entry = Option.none<string>(),
+    a1 = Option.none<string>(),
+  }: {
+    manage?: boolean;
+    capabilityWorkspace?: string;
+    grid?: boolean;
+    field?: string;
+    entry?: Option.Option<string>;
+    a1?: Option.Option<string>;
+  } = {},
 ) =>
   Effect.gen(function* () {
     const { client, workflow, response, interaction, reads, replies } = yield* Harness;
@@ -331,7 +352,7 @@ it.effect(
         north,
       ])
         expect(pending).toContain(part);
-      const denied = yield* inspect("pending", false);
+      const denied = yield* inspect("pending", { manage: false });
       expect(denied).toContain("allowed");
       expect(denied).not.toContain("sheet");
       expect(denied).not.toContain(north);
@@ -383,23 +404,23 @@ it.effect("directs a manager to restore a changed legacy tab before importing", 
 );
 it.effect("denies a manage result for a different server without reading North", () =>
   Effect.gen(function* () {
-    const reply = yield* inspect("pending", true, south);
+    const reply = yield* inspect("pending", { capabilityWorkspace: south });
     expect(reply).toContain("allowed");
     expect(reply).not.toContain(north);
   }),
 );
 it.effect("opens the selected grid privately without saving and checks access again", () =>
   Effect.gen(function* () {
-    const grid = yield* inspect("pending", true, north, true);
+    const grid = yield* inspect("pending", { grid: true });
     expect(grid).toContain(
-      `/dashboard/guilds/${north}/settings/sheet?sheetSection=users&sheetField=users.userIds`,
+      `/dashboard/guilds/${north}/settings/sheet?sheetSection=users&sheetField=users.userIds&sheetHandoff=grid`,
     );
     expect(grid).toContain("Nothing was saved");
     expect(grid).not.toContain("next-sheet");
-    const denied = yield* inspect("pending", false, north, true);
+    const denied = yield* inspect("pending", { manage: false, grid: true });
     expect(denied).toContain("allowed");
     expect(denied).not.toContain(north);
-    const legacy = yield* inspect("legacy", true, north, true);
+    const legacy = yield* inspect("legacy", { grid: true });
     expect(legacy).toContain("sheetSection=overview");
     expect(legacy).toContain("JSON");
     expect(legacy).not.toContain("sheetField");
@@ -468,7 +489,7 @@ it.effect("only queues a matching legacy revision with the current version and b
 );
 it.effect("does not open User IDs when the requested notes range is absent", () =>
   Effect.gen(function* () {
-    const reply = yield* inspect("pending", true, north, true, "users.userNotes");
+    const reply = yield* inspect("pending", { grid: true, field: "users.userNotes" });
     expect(reply).not.toContain("sheetField");
     expect(reply).toContain("A1");
     expect(reply).toContain("Nothing was saved");
@@ -483,7 +504,7 @@ it.effect("matches indexed grid targets and refuses automatic, absent or incompa
       ["teams.tags", "second", "teams[1].tags"],
       ["schedules.hourRange", "schedule", "schedules[0].hourRange"],
     ] as const) {
-      expect(yield* inspect("pending", true, north, true, field, Option.some(id))).toContain(
+      expect(yield* inspect("pending", { grid: true, field, entry: Option.some(id) })).toContain(
         `sheetField=${encodeURIComponent(target)}&sheetEntry=entry%3A${id}`,
       );
     }
@@ -495,7 +516,7 @@ it.effect("matches indexed grid targets and refuses automatic, absent or incompa
       ["schedules.breakRange", "schedule"],
       ["schedules.noteRange", "schedule"],
     ] as const) {
-      const reply = yield* inspect("pending", true, north, true, field, Option.some(id));
+      const reply = yield* inspect("pending", { grid: true, field, entry: Option.some(id) });
       expect(reply).toContain("no selectable grid range");
       expect(reply).not.toContain("https://");
     }
@@ -503,16 +524,88 @@ it.effect("matches indexed grid targets and refuses automatic, absent or incompa
 );
 it.effect("keeps known A1 edits available for an unset optional range", () =>
   Effect.gen(function* () {
-    const reply = yield* inspect(
-      "pending",
-      true,
-      north,
-      true,
-      "users.userNotes",
-      Option.none(),
-      Option.some("Users!D3:D5"),
-    );
+    const reply = yield* inspect("pending", {
+      grid: true,
+      field: "users.userNotes",
+      a1: Option.some("Users!D3:D5"),
+    });
     expect(reply).toContain("range edit");
     expect(reply).not.toContain("sheetField");
   }),
+);
+
+it.effect(
+  "keeps the preview private through a grid handoff and denies confirmation after access loss",
+  () =>
+    Effect.gen(function* () {
+      const { client, workflow, response, interaction, reads, replies, revoke } = makeHarness(
+        "pending",
+        true,
+        north,
+      );
+      const proposal = JSON.stringify({
+        format: "tiarastack.sheet-configuration",
+        version: 1,
+        configuration: { ...live, spreadsheetId: "private-proposal", teams: [], schedules: [] },
+      });
+      const file = {
+        filename: "proposal.json",
+        size: proposal.length,
+        url: "https://cdn.discordapp.com/attachments/1/proposal.json",
+      };
+      let downloads = 0;
+      const http = HttpClient.make((request) => {
+        downloads++;
+        return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(proposal)));
+      });
+      const writes: string[] = [];
+      const commands = {
+        ...workflow,
+        enqueueSheetConfigurationSaveDraft: () => {
+          writes.push("save");
+          return Effect.die("unexpected save");
+        },
+        enqueueSheetConfigurationEditDraft: () => {
+          writes.push("edit");
+          return Effect.die("unexpected edit");
+        },
+      };
+      const server = Option.some(north);
+      const submit = (confirm: boolean) =>
+        runSheetImport(server, client, commands, http, file, confirm);
+      const invoke = (action: ReturnType<typeof submit>, id: string) =>
+        action.pipe(
+          Effect.provideService(Ix.Interaction, { ...interaction, id }),
+          Effect.provideService(InteractionResponse, response),
+        );
+      yield* invoke(submit(false), "123456789012345670");
+      expect(JSON.stringify(replies[1])).toContain("confirm:true");
+      const preview = JSON.stringify(replies[1]);
+      yield* invoke(
+        runSheetRange(server, client, commands, "users.userIds", Option.none(), Option.none()),
+        "123456789012345671",
+      );
+      const link = JSON.stringify(replies[3]);
+      expect(link).toContain("sheetHandoff=grid");
+      expect(link).not.toContain("private-proposal");
+      revoke();
+      yield* invoke(submit(true), "123456789012345672");
+      expect(replies).toHaveLength(6);
+      for (const index of [0, 2, 4])
+        expect(replies[index]).toEqual({ flags: MessageFlags.Ephemeral });
+      expect(JSON.stringify(replies[1])).toBe(preview);
+      expect(replies[5]).toEqual({
+        content: "You aren't allowed to manage Sheet Configuration in that server.",
+      });
+      expect(reads).toEqual([north, north]);
+      expect(downloads).toBe(1);
+      expect(writes).toEqual([]);
+    }).pipe(
+      Effect.provide(Unstorage.memoryLayer),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+        ),
+      ),
+    ),
 );

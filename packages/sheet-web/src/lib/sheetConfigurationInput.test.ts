@@ -111,3 +111,15 @@ it("retries failed history before deciding whether an indexed link is stale", ()
   const history = AsyncResult.success([]);
   expect(gridEntryNotice(undefined, history, refresh)?.label).toContain("out of date");
 });
+
+it("rejects a removed user handoff field even when User IDs are still selectable", () => {
+  const search = { sheetHandoff: "grid", sheetSection: "users", sheetField: "users.userNotes" };
+  const configuration = { teams: [], schedules: [] };
+  const ids = { path: "users.userIds" };
+  expect(matchesGridEntry(search, configuration, [ids, { path: "users.userNotes" }])).toBe(true);
+  const missing = matchesGridEntry(search, configuration, [ids]);
+  expect(missing).toBe(false);
+  expect(gridEntryNotice(missing, AsyncResult.success([]), vi.fn())?.label).toContain(
+    "out of date",
+  );
+});

@@ -109,6 +109,7 @@ const SheetConfigurationSearch = Schema.Struct({
   ),
   sheetField: Schema.optional(Schema.String),
   sheetEntry: Schema.optional(Schema.String),
+  sheetHandoff: Schema.optional(Schema.Literal("grid")),
 });
 
 export const Route = createFileRoute("/_authenticated/dashboard/guilds/$guildId/settings/sheet")({
@@ -1097,7 +1098,7 @@ function ConfigurationStudio({ workspaceId }: { readonly workspaceId: typeof Wor
           ?.configuration;
 
   // Check the link before the studio can fall back to another entry's first field.
-  if (search.sheetEntry !== undefined) {
+  if (search.sheetEntry !== undefined || search.sheetHandoff === "grid") {
     const configuration = configurationState.configuration ?? activeConfiguration;
     const matches =
       configuration === undefined
