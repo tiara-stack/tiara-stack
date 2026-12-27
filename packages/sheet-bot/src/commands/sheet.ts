@@ -34,6 +34,8 @@ import {
   HttpClientResponse,
 } from "effect/unstable/http";
 import {
+  scheduleTimeReferenceMetadataForEventFromSource,
+  scheduleTimeReferenceMetadataForSource,
   inspectSheetConfigurationFileText,
   isSheetConfigurationFileInspectionValid,
   maximumSheetConfigurationFileBytes,
@@ -571,15 +573,33 @@ export const requireSheetConfigurationManageAccess = (
     }
   });
 
-const loadOwnedConfigurationState = (
-  client: SheetConfigurationZeroClient,
-  workspaceId: string,
-  legacyMessage = "The legacy source is read-only. Import it from the web editor first.",
-) =>
+const editorUrl = (workspaceId: string, section = "overview", field?: string) =>
+  Effect.gen(function* () {
+    const url = new URL(
+      `/dashboard/guilds/${workspaceId}/settings/sheet`,
+      yield* config.sheetWebBaseUrl,
+    );
+    url.searchParams.set("sheetSection", section);
+    if (field !== undefined) url.searchParams.set("sheetField", field);
+    return url.href;
+  });
+
+const legacyHandoff = (workspaceId: string, state: SheetConfigurationState) =>
+  Effect.gen(function* () {
+    const action =
+      state.baselineDigest === null ? "Import legacy settings" : "Review the legacy import";
+    return yield* Effect.fail(
+      new SheetCommandError({
+        message: `Legacy settings are read-only here. [${action} in SheetWeb](${yield* editorUrl(workspaceId)}). JSON transfer cannot migrate the Settings tab. Nothing was saved.`,
+      }),
+    );
+  });
+
+const loadOwnedConfigurationState = (client: SheetConfigurationZeroClient, workspaceId: string) =>
   Effect.gen(function* () {
     const state = yield* loadConfigurationState(client, workspaceId);
     if (state.source.kind === "legacy") {
-      return yield* Effect.fail(new SheetCommandError({ message: legacyMessage }));
+      return yield* legacyHandoff(workspaceId, state);
     }
     return { ...state, source: state.source } satisfies OwnedSheetConfigurationState;
   });
@@ -588,7 +608,6 @@ const loadOwnedCommandState = (
   client: SheetConfigurationZeroClient,
   workflowClient: SheetConfigurationAuthorizationClient,
   serverId: Option.Option<string>,
-  legacyMessage?: string,
 ) =>
   Effect.gen(function* () {
     const workspaceId = yield* resolveWorkspace(serverId);
@@ -597,7 +616,7 @@ const loadOwnedCommandState = (
       client.observeAuthorizationLoadWorkspaceCapabilities,
       workspaceId,
     );
-    const state = yield* loadOwnedConfigurationState(client, workspaceId, legacyMessage);
+    const state = yield* loadOwnedConfigurationState(client, workspaceId);
     return { workspaceId, state };
   });
 
@@ -843,14 +862,16 @@ export const runSheetStatus = (
         workspaceId,
         state,
       );
-      const baseUrl = yield* config.sheetWebBaseUrl;
-      const editor = new URL(`/dashboard/guilds/${workspaceId}/settings/sheet`, baseUrl).href;
+      const editor = yield* editorUrl(workspaceId);
       const content = [
         `Sheet Configuration · Server ${workspaceId}`,
         `Live source: ${label}`,
         `Live spreadsheet: ${spreadsheet ? statusId(spreadsheet) : "none"}`,
         `Live revision: ${revision ? statusId(revision) : "none"}`,
         ...pendingStatus({ state, live, editor }),
+        ...(state.source.kind === "legacy"
+          ? ["JSON transfer cannot migrate the Settings tab."]
+          : []),
       ].join("\n");
       yield* response.editReply({ payload: { content } });
     }),
@@ -884,23 +905,19 @@ const makeListSubCommand = Effect.gen(function* () {
         // Listing combines the compatibility source state with immutable revision metadata.
         // fallow-ignore-next-line complexity
         Effect.gen(function* () {
-          const { workspaceId, state } = yield* loadCommandState(
+          const { workspaceId, state } = yield* loadOwnedCommandState(
             zeroClient,
             workflowClient,
             command.optionValueOptional("server_id"),
           );
           const revisions = yield* zeroClient.getSheetConfigurationRevisions(workspaceId);
           const draft = state.configuration === null ? "no draft" : `draft v${state.draftVersion}`;
-          const legacyHint =
-            state.source.kind === "legacy"
-              ? " Use the web editor to import the legacy settings before editing."
-              : "";
           return yield* response.editReply({
             payload: {
               content: [
                 `Sheet Configuration: ${sourceLabel(state.source)}`,
                 `State: ${draft}; ${revisions.length} immutable revision${revisions.length === 1 ? "" : "s"}.`,
-                `Active revision: ${state.activeRevisionId ?? "none"}.${legacyHint}`,
+                `Active revision: ${state.activeRevisionId ?? "none"}.`,
               ].join("\n"),
             },
           });
@@ -1256,6 +1273,38 @@ const makeScalarEditSubCommand = Effect.gen(function* () {
   );
 });
 
+export const runSheetGrid = (
+  server: Option.Option<string>,
+  client: SheetConfigurationZeroClient,
+  workflow: SheetConfigurationAuthorizationClient,
+  field: string,
+  entry: Option.Option<string>,
+) =>
+  runDeferredCommand(server, (target, response) =>
+    Effect.gen(function* () {
+      const { workspaceId, state } = yield* loadOwnedCommandState(client, workflow, target);
+      const path = yield* decodeCommandValue(rangeEditPath, field, "field");
+      const [section] = path.split(".");
+      let selected: string = path;
+      if (section === "teams" || section === "schedules") {
+        const draft = yield* requireConfigurationDraft(state.configuration);
+        const id = yield* commandStringOption(entry, "entry_id");
+        const index = draft[section].findIndex((candidate) => candidate.entryId === id);
+        if (index < 0)
+          return yield* Effect.fail(
+            new SheetCommandError({ message: "Choose an existing entry ID." }),
+          );
+        selected = path.replace(section, `${section}[${index}]`);
+      }
+      const url = yield* editorUrl(workspaceId, section, selected);
+      yield* response.editReply({
+        payload: {
+          content: `[Select cells in SheetWeb](${url}). Nothing was saved. To enter a known A1 range here, use /sheet edit_range with range.`,
+        },
+      });
+    }),
+  );
+
 const makeRangeEditSubCommand = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
@@ -1264,7 +1313,7 @@ const makeRangeEditSubCommand = Effect.gen(function* () {
     (builder) =>
       builder
         .setName("edit_range")
-        .setDescription("Set one contiguous tab-qualified A1 range")
+        .setDescription("Enter a known A1 range or omit range to select cells in SheetWeb")
         .addStringOption((option) =>
           option
             .setName("field")
@@ -1273,10 +1322,7 @@ const makeRangeEditSubCommand = Effect.gen(function* () {
             .addChoices(...rangeEditPath.literals.map((value) => ({ name: value, value }))),
         )
         .addStringOption((option) =>
-          option
-            .setName("range")
-            .setDescription("For example: 'Schedule Tab'!$D$3:$F$5")
-            .setRequired(true),
+          option.setName("range").setDescription("For example: 'Schedule Tab'!$D$3:$F$5"),
         )
         .addStringOption((option) =>
           option.setName("entry_id").setDescription("Stable team or schedule entry ID"),
@@ -1284,6 +1330,15 @@ const makeRangeEditSubCommand = Effect.gen(function* () {
         .addStringOption(serverIdOption("The server to configure")),
     // fallow-ignore-next-line code-duplication
     Effect.fn("sheet.editRange")(function* (command) {
+      if (Option.isNone(command.optionValueOptional("range"))) {
+        return yield* runSheetGrid(
+          command.optionValueOptional("server_id"),
+          zeroClient,
+          workflowClient,
+          command.optionValue("field"),
+          command.optionValueOptional("entry_id"),
+        );
+      }
       yield* runDeferredCommand(command, (command, response) =>
         Effect.gen(function* () {
           const { workspaceId, state } = yield* loadOwnedCommandState(
@@ -1507,7 +1562,6 @@ const makeSaveSubCommand = Effect.gen(function* () {
             zeroClient,
             workflowClient,
             command.optionValueOptional("server_id"),
-            "Legacy drafts cannot be saved from Discord. Review them in the web editor.",
           );
           if (state.configuration === null) {
             return yield* Effect.fail(
@@ -1543,6 +1597,60 @@ const makeSaveSubCommand = Effect.gen(function* () {
   );
 });
 
+export const runSheetActivation = (
+  server: Option.Option<string>,
+  zeroClient: StatusClient,
+  workflowClient: SheetConfigurationAuthorizationClient &
+    Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationActivate">,
+  revision: string,
+) =>
+  runDeferredCommand(server, (target, response) =>
+    Effect.gen(function* () {
+      const { workspaceId, state } = yield* loadCommandState(zeroClient, workflowClient, target);
+      const revisionId = yield* requireString(revision, "revision_id");
+      if (state.source.kind === "legacy") {
+        if (
+          !state.baselineDigest ||
+          !state.configuration ||
+          hasConfigurationErrors(state.diagnostics)
+        ) {
+          return yield* legacyHandoff(workspaceId, state);
+        }
+        const candidate = yield* loadActiveConfiguration(zeroClient, workspaceId, revisionId);
+        const draft = state.configuration;
+        const scheduleTimeReference = scheduleTimeReferenceMetadataForEventFromSource(
+          draft.event,
+          scheduleTimeReferenceMetadataForSource(state.source),
+        );
+        if (
+          !scheduleTimeReference ||
+          !Equal.equals(candidate, {
+            ...draft,
+            schemaVersion: 2,
+            event: { ...draft.event, scheduleTimeReference },
+          })
+        )
+          return yield* legacyHandoff(workspaceId, state);
+      }
+      return yield* enqueueAndReport(
+        response,
+        workspaceId,
+        "Sheet Configuration activation",
+        "sheetConfiguration.activate",
+        (options) =>
+          workflowClient.enqueueSheetConfigurationActivate(
+            {
+              workspaceId,
+              expectedDraftVersion: state.draftVersion,
+              revisionId,
+              expectedBaselineDigest: state.baselineDigest,
+            },
+            options,
+          ),
+      );
+    }),
+  );
+
 const makeActivateSubCommand = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
@@ -1556,37 +1664,13 @@ const makeActivateSubCommand = Effect.gen(function* () {
           option.setName("revision_id").setDescription("The revision ID").setRequired(true),
         )
         .addStringOption(serverIdOption("The server to configure")),
-    Effect.fn("sheet.activate")(function* (command) {
-      yield* runDeferredCommand(command, (command, response) =>
-        Effect.gen(function* () {
-          const { workspaceId, state } = yield* loadCommandState(
-            zeroClient,
-            workflowClient,
-            command.optionValueOptional("server_id"),
-          );
-          const revisionId = yield* requireString(
-            command.optionValue("revision_id"),
-            "revision_id",
-          );
-          return yield* enqueueAndReport(
-            response,
-            workspaceId,
-            "Sheet Configuration activation",
-            "sheetConfiguration.activate",
-            (options) =>
-              workflowClient.enqueueSheetConfigurationActivate(
-                {
-                  workspaceId,
-                  expectedDraftVersion: state.draftVersion,
-                  revisionId,
-                  expectedBaselineDigest: state.baselineDigest,
-                },
-                options,
-              ),
-          );
-        }),
-      );
-    }),
+    (command) =>
+      runSheetActivation(
+        command.optionValueOptional("server_id"),
+        zeroClient,
+        workflowClient,
+        command.optionValue("revision_id"),
+      ),
   );
 });
 
@@ -1613,7 +1697,6 @@ const makeRollbackSubCommand = Effect.gen(function* () {
             zeroClient,
             workflowClient,
             command.optionValueOptional("server_id"),
-            "Activate an owned revision before rolling back.",
           );
           const revisionText = yield* requireString(
             command.optionValue("revision_id"),
@@ -1658,7 +1741,6 @@ const makeDiscardSubCommand = Effect.gen(function* () {
             zeroClient,
             workflowClient,
             command.optionValueOptional("server_id"),
-            "The legacy source is read-only. Discard its imported draft from the web editor.",
           );
           if (state.configuration === null && state.baselineDigest === null) {
             return yield* Effect.fail(

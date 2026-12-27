@@ -15,7 +15,8 @@ import {
 import { ConfigProvider, Context, Deferred, Effect, Layer, Option, Schema, Stream } from "effect";
 import { AuthorizationLoadWorkspaceCapabilities as Access } from "sheet-workflow-contracts";
 import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
-import { runSheetStatus } from "./sheet";
+import { Unstorage } from "dfx-discord-utils/discord/cache";
+import { runSheetActivation, runSheetGrid, runSheetStatus } from "./sheet";
 
 const north = "123456789012345680";
 const south = "123456789012345682";
@@ -30,7 +31,23 @@ const live = {
   runners: [],
   event: { startTimeEpochMs: 0 },
 };
-type Mode = "pending" | "invalid" | "active" | "needs-review" | "changed" | "legacy" | "empty";
+const candidate = {
+  ...live,
+  schemaVersion: 2,
+  event: {
+    startTimeEpochMs: 0,
+    scheduleTimeReference: { kind: "event-start", instantEpochMs: 0, hour: 1 },
+  },
+};
+type Mode =
+  | "candidate"
+  | "pending"
+  | "invalid"
+  | "active"
+  | "needs-review"
+  | "changed"
+  | "legacy"
+  | "empty";
 const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) => {
   const done = Deferred.makeUnsafe<void>();
   const replies: unknown[] = [];
@@ -106,7 +123,7 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
       ),
     getSheetConfiguration: (id) => {
       reads.push(id);
-      if (mode === "needs-review" || mode === "changed") {
+      if (mode === "candidate" || mode === "needs-review" || mode === "changed") {
         return Effect.succeed(
           Option.some({
             ...row,
@@ -131,7 +148,7 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
                     },
                   ]
                 : [],
-            draft: null,
+            draft: mode === "candidate" ? candidate : null,
           }),
         );
       }
@@ -181,7 +198,7 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
           ...row,
           revisionId: "r1",
           spreadsheetId: live.spreadsheetId,
-          configuration: live,
+          configuration: mode === "candidate" ? candidate : live,
           createdBy: "user",
         },
       ]);
@@ -200,10 +217,14 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
   return { client, workflow, response, interaction, reads, replies };
 };
 const Harness = Context.Service<ReturnType<typeof makeHarness>>("SheetStatusHarness");
-const inspect = (mode: Mode, manage = true, capabilityWorkspace = north) =>
+const inspect = (mode: Mode, manage = true, capabilityWorkspace = north, grid = false) =>
   Effect.gen(function* () {
     const { client, workflow, response, interaction, reads, replies } = yield* Harness;
-    yield* runSheetStatus(Option.some(north), client, workflow).pipe(
+    yield* (
+      grid
+        ? runSheetGrid(Option.some(north), client, workflow, "users.userIds", Option.none())
+        : runSheetStatus(Option.some(north), client, workflow)
+    ).pipe(
       Effect.provide(
         ConfigProvider.layer(
           ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
@@ -214,7 +235,11 @@ const inspect = (mode: Mode, manage = true, capabilityWorkspace = north) =>
     );
     expect(replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
     expect(replies).toHaveLength(2);
-    expect(reads).toEqual(manage && capabilityWorkspace === north ? [north, north] : []);
+    expect(reads).toEqual(
+      manage && capabilityWorkspace === north
+        ? Array.from({ length: grid && mode !== "legacy" ? 1 : 2 }, () => north)
+        : [],
+    );
     return JSON.stringify(replies[1]);
   }).pipe(
     Effect.provide(Layer.sync(Harness, () => makeHarness(mode, manage, capabilityWorkspace))),
@@ -291,5 +316,83 @@ it.effect("denies a manage result for a different server without reading North",
     const reply = yield* inspect("pending", true, south);
     expect(reply).toContain("allowed");
     expect(reply).not.toContain(north);
+  }),
+);
+it.effect("opens the selected grid privately without saving and checks access again", () =>
+  Effect.gen(function* () {
+    const grid = yield* inspect("pending", true, north, true);
+    expect(grid).toContain(
+      `/dashboard/guilds/${north}/settings/sheet?sheetSection=users&sheetField=users.userIds`,
+    );
+    expect(grid).toContain("Nothing was saved");
+    expect(grid).not.toContain("next-sheet");
+    const denied = yield* inspect("pending", false, north, true);
+    expect(denied).toContain("allowed");
+    expect(denied).not.toContain(north);
+    const legacy = yield* inspect("legacy", true, north, true);
+    expect(legacy).toContain("sheetSection=overview");
+    expect(legacy).toContain("JSON");
+    expect(legacy).not.toContain("sheetField");
+  }),
+);
+
+it.effect("only queues a matching legacy revision with the current version and baseline", () =>
+  Effect.gen(function* () {
+    for (const [mode, revision, manage] of [
+      ["needs-review", "r1", true],
+      ["candidate", "missing", true],
+      ["candidate", "r1", false],
+      ["candidate", "r1", true],
+    ] as const) {
+      const { client, workflow, response, interaction, replies, reads } = makeHarness(
+        mode,
+        manage,
+        north,
+      );
+      const queued: unknown[] = [];
+      yield* runSheetActivation(
+        Option.some(north),
+        client,
+        {
+          ...workflow,
+          enqueueSheetConfigurationActivate: (input) => {
+            queued.push(input);
+            return Effect.succeed({
+              invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174000"),
+              contractIdentity: "sheetConfiguration.activate" as const,
+              wireVersion: "1" as const,
+            });
+          },
+        },
+        revision,
+      ).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+          ),
+        ),
+        Effect.provideService(Ix.Interaction, interaction),
+        Effect.provideService(InteractionResponse, response),
+        Effect.provide(Unstorage.memoryLayer),
+      );
+      expect(replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
+      const reply = JSON.stringify(replies[1]);
+      expect(reply).not.toContain("private-baseline");
+      if (mode === "candidate" && revision === "r1" && manage) {
+        expect(queued).toEqual([
+          {
+            workspaceId: north,
+            expectedDraftVersion: 5,
+            revisionId: "r1",
+            expectedBaselineDigest: "private-baseline",
+          },
+        ]);
+        expect(reply).toContain("activation");
+      } else {
+        expect(queued).toEqual([]);
+        expect(reply).toContain(manage ? "sheetSection=overview" : "allowed");
+        if (!manage) expect(reads).toEqual([]);
+      }
+    }
   }),
 );
