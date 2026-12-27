@@ -44,6 +44,8 @@ const discoverOperation = "members.kick.discover-member-kick-targets";
 const removeOperation = "members.kick.remove-member-role";
 const responseOperation = "members.kick.deliver-member-kick-result";
 const maximumMemberPageCount = 10_000;
+const receiptBudgetMs = 5_000;
+const receiptConcurrency = 8;
 
 const sourceIdentity = (source: SheetConfigurationSource) => ({
   kind: source.kind,
@@ -514,12 +516,19 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
             // Reserve time for workflow completion and the private reply. Older
             // previews and confirmed executions also have a bounded receipt pass.
             const deadline = preview ? recovery.receiptDeadline : undefined;
-            const remaining =
-              deadline === undefined ? 5000 : deadline - (yield* Clock.currentTimeMillis) - 1000;
-            if (remaining <= 0) return { memberIds: [] };
+            const budget =
+              deadline === undefined
+                ? receiptBudgetMs
+                : Math.min(receiptBudgetMs, deadline - (yield* Clock.currentTimeMillis) - 1_000);
+            if (budget <= 0) return { memberIds: [] };
+            const candidates = targetIds.filter((id) => outstanding.has(id));
+            // Give the last batch time even when every earlier read stalls.
+            // Reserve one extra slice for scheduling and cancellation overhead.
+            const batches = Math.ceil(candidates.length / receiptConcurrency);
+            const readTimeoutMs = Math.max(1, Math.min(1_000, Math.floor(budget / (batches + 1))));
             const safe: string[] = [];
             yield* Effect.forEach(
-              targetIds.filter((id) => outstanding.has(id)),
+              candidates,
               (userId) =>
                 delivery
                   .get()
@@ -533,7 +542,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
                     },
                   })
                   .pipe(
-                    Effect.timeout("1 second"),
+                    Effect.timeout(readTimeoutMs),
                     Effect.tap((receipt) =>
                       Effect.sync(() => {
                         // Only missing or explicitly retryable reservations are safe.
@@ -542,10 +551,10 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
                     ),
                     Effect.catch(() => Effect.void),
                   ),
-              { concurrency: 8, discard: true },
+              { concurrency: receiptConcurrency, discard: true },
             ).pipe(
               Effect.timeoutOrElse({
-                duration: Math.min(remaining, 5000),
+                duration: budget,
                 orElse: () => Effect.void,
               }),
             );

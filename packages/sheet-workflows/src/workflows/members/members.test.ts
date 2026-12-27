@@ -1279,6 +1279,7 @@ it.effect(
         ...stalled.slice(0, 17),
         "a-safe",
         ...stalled.slice(17),
+        "last-safe",
       ];
       const operations = yield* makeResolutionOperations(undefined, deliveries, [
         ...memberIds,
@@ -1304,8 +1305,22 @@ it.effect(
         operations.discoverTargets(preview, { scheduleFound: true, scheduledMemberIds: [] });
       const fiber = yield* discover().pipe(Effect.timeoutOption("5 seconds"), Effect.forkChild);
       yield* TestClock.adjust("5 seconds");
-      expect(yield* Fiber.join(fiber)).toEqual(Option.some({ memberIds: ["a-safe", "z-safe"] }));
+      expect(yield* Fiber.join(fiber)).toEqual(
+        Option.some({ memberIds: ["a-safe", "last-safe", "z-safe"] }),
+      );
       expect(yield* discover()).toEqual({ memberIds: [] });
+      // The confirmation workflow must be able to reproduce the previewed set.
+      const confirmed = approved(["a-safe", "last-safe", "z-safe"]);
+      const refresh = yield* operations
+        .discoverTargets(
+          { ...confirmed, input: { ...confirmed.input, recovery: { invocationId, memberIds } } },
+          { scheduleFound: true, scheduledMemberIds: [] },
+        )
+        .pipe(Effect.timeoutOption("5 seconds"), Effect.forkChild);
+      yield* TestClock.adjust("5 seconds");
+      expect(yield* Fiber.join(refresh)).toEqual(
+        Option.some({ memberIds: confirmed.input.reviewed.memberIds }),
+      );
       expect(deliveries).toMatchObject([{ userId: "done" }]);
     }),
 );
