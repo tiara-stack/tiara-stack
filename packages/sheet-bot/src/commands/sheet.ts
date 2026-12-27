@@ -1,4 +1,3 @@
-import { readSheetMetadata } from "./sheetMetadata";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { prefixedUnstorageLayer } from "../discord/cache";
 import { enqueueWithReceipt, type RequestRecord } from "../utils/requestReceipt";
@@ -15,7 +14,6 @@ import {
 } from "dfx-discord-utils/utils";
 import {
   Cause,
-  Clock,
   Data,
   Duration,
   Effect,
@@ -51,6 +49,7 @@ import {
   sourceForLegacySettings,
 } from "sheet-domain";
 import {
+  SheetsVerifyMetadataSuccess,
   SheetConfigurationEditDraftInput,
   SheetConfigurationSaveDraftInput,
   SheetConfigurationScalarEdit,
@@ -1066,11 +1065,10 @@ const makeImportSubCommand = Effect.gen(function* () {
 const connectActions = Schema.Literals(["preview", "full", "stage", "cancel"]);
 const displayName = (name: string) => name.replace(/[`\r\n]/gu, " ").slice(0, 150);
 const connectPreview = (
-  info: Effect.Success<ReturnType<typeof readSheetMetadata>>,
+  info: SheetsVerifyMetadataSuccess,
   action: string,
   existing: boolean,
   same: boolean,
-  verifiedAt: number,
 ) => {
   const id = info.spreadsheetId;
   const instructions = existing
@@ -1080,21 +1078,34 @@ const connectPreview = (
     ? "This spreadsheet is already connected or pending. Nothing changed. Resume with /sheet status."
     : instructions;
 
-  const tabs = info.sheets.map(({ properties }) => displayName(properties.title)).join(", ");
+  const tabs = info.tabNames.map(displayName).join(", ");
   return [
-    "Spreadsheet: `" + displayName(info.properties.title) + "`",
+    "Spreadsheet: `" + displayName(info.title) + "`",
     "ID: `" + (action === "full" ? id : "…" + id.slice(-6)) + "`",
     "Tabs: `" + (tabs.length > 1200 ? tabs.slice(0, 1199) + "…" : tabs) + "`",
-    "Verified " + new Date(verifiedAt).toISOString(),
+    "Verified " + new Date(info.metadataFetchedAtEpochMs).toISOString(),
     next,
   ].join("\n");
 };
 
-type MetadataReader = (
-  id: string,
-) => Effect.Effect<Effect.Success<ReturnType<typeof readSheetMetadata>>, unknown>;
+type MetadataReader = SheetWorkflowHttpClientShape["sheetsVerifyMetadata"];
+const loadMetadata = SheetWorkflowHttpRequestContext.asInteractionUser(
+  (
+    reader: MetadataReader,
+    workspaceId: typeof WorkspaceId.Type,
+    spreadsheetId: typeof SpreadsheetId.Type,
+  ) =>
+    Effect.gen(function* () {
+      const reference = yield* reader.enqueue({ workspaceId, spreadsheetId });
+      const run = yield* terminalRunFromSubscription(() => reader.get(reference));
+      if (run.reference.invocationId !== reference.invocationId || run.result._tag !== "Success")
+        return yield* Effect.fail("Verification unavailable");
+      return run.result.value;
+    }),
+);
 const verifySpreadsheet = Effect.fn("sheet.verifySpreadsheet")(function* (
   input: string,
+  workspaceId: typeof WorkspaceId.Type,
   read: MetadataReader,
 ) {
   const raw = input.trim();
@@ -1109,8 +1120,15 @@ const verifySpreadsheet = Effect.fn("sheet.verifySpreadsheet")(function* (
   const id = yield* decodeCommandValue(SpreadsheetId, key, "spreadsheet ID");
   const failure =
     "Could not verify this spreadsheet. Check the link, share it with the Sheets service account as Viewer and retry.";
-  const result = yield* read(id).pipe(Effect.timeout("20 seconds"), Effect.option);
-  if (Option.isNone(result) || result.value.spreadsheetId !== id)
+  const result = yield* loadMetadata(read, workspaceId, id).pipe(
+    Effect.timeout("20 seconds"),
+    Effect.option,
+  );
+  if (
+    Option.isNone(result) ||
+    result.value.workspaceId !== workspaceId ||
+    result.value.spreadsheetId !== id
+  )
     return yield* Effect.fail(new SheetCommandError({ message: failure }));
   return { id, info: result.value };
 });
@@ -1121,8 +1139,10 @@ export const runSheetConnect = (
   action: string,
   client: StatusClient,
   workflow: SheetConfigurationAuthorizationClient &
-    Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationSaveDraft">,
-  read: MetadataReader = readSheetMetadata,
+    Pick<
+      SheetWorkflowHttpClientShape,
+      "enqueueSheetConfigurationSaveDraft" | "sheetsVerifyMetadata"
+    >,
 ) =>
   runDeferredCommand(server, (target, response) =>
     Effect.gen(function* () {
@@ -1130,7 +1150,11 @@ export const runSheetConnect = (
         response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
       if (action === "cancel") return yield* reply("Cancelled. Nothing was saved.");
       const { workspaceId, state } = yield* loadOwnedCommandState(client, workflow, target);
-      const { id, info } = yield* verifySpreadsheet(input, read);
+      const { id, info } = yield* verifySpreadsheet(
+        input,
+        workspaceId,
+        workflow.sheetsVerifyMetadata,
+      );
       // A provider read can outlast the manager's access.
       yield* requireSheetConfigurationManageAccess(
         workflow,
@@ -1143,9 +1167,7 @@ export const runSheetConnect = (
       const same = [live?.spreadsheetId, state.configuration?.spreadsheetId].includes(id);
       const existing = revision !== null || state.configuration !== null;
       if (action !== "stage" || existing)
-        return yield* reply(
-          connectPreview(info, action, existing, same, yield* Clock.currentTimeMillis),
-        );
+        return yield* reply(connectPreview(info, action, existing, same));
       // Zero-width ranges keep the unconfigured columns invalid when the workflow revalidates.
       const configuration = {
         ...starterConfiguration(id),

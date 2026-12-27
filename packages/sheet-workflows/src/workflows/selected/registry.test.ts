@@ -51,10 +51,10 @@ describe("selected Sheet Workflow registry", () => {
       ...ScreenshotSheetWorkflowContracts,
       ...CalculationSheetWorkflowContracts,
     ]);
-    expect(SelectedSheetWorkflowContracts).toHaveLength(52);
+    expect(SelectedSheetWorkflowContracts).toHaveLength(53);
     const groups = makeSelectedSheetWorkflowZeroGroups(() => Promise.resolve());
     expect(groups).toHaveLength(SelectedSheetWorkflowContracts.length);
-    expect(groups.flatMap(({ endpoints }) => Object.keys(endpoints))).toHaveLength(156);
+    expect(groups.flatMap(({ endpoints }) => Object.keys(endpoints))).toHaveLength(159);
     for (const { endpoints } of groups) {
       expect(Object.keys(endpoints).sort()).toEqual(["enqueue", "get", "list"]);
     }

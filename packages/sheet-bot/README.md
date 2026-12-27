@@ -8,11 +8,12 @@ The in-process adapter serializes updates only within one process. Use Redis acr
 
 ## Private spreadsheet verification
 
-For `/sheet connect`, configure Google Application Default Credentials for the bot
-with Viewer access to the same spreadsheets as the workflow reader. The bot
-requests the read-only Sheets scope and fetches only the spreadsheet ID, title
-and tab names. Without credentials verification fails closed. The workflow
-independently checks the spreadsheet before saving the pending draft.
+The bot submits `sheets.verifyMetadata` as the invoking user and observes that
+invocation with the same identity. Deploy the workflow runner and API before the
+bot. The runner uses its existing Google credentials and needs Viewer access to
+the spreadsheet. Each verification fetches only the ID, title and tab names.
+The bot requires no Google credentials. Verification leaves the draft and live
+configuration unchanged. Snapshot reads still require a bound spreadsheet.
 
 Preview a link or ID, then repeat the command with the same server and spreadsheet
 and choose `full`, `stage` or `cancel`. Staging leaves both user ranges incomplete.

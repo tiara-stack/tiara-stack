@@ -13,7 +13,10 @@ import {
   MessageFlags,
 } from "discord-api-types/v10";
 import { ConfigProvider, Context, Deferred, Effect, Layer, Option, Schema, Stream } from "effect";
-import { AuthorizationLoadWorkspaceCapabilities as Access } from "sheet-workflow-contracts";
+import {
+  SheetsVerifyMetadata,
+  AuthorizationLoadWorkspaceCapabilities as Access,
+} from "sheet-workflow-contracts";
 import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
@@ -637,6 +640,11 @@ const connect = (
     const writes: unknown[] = [];
     const reads: string[] = [];
     let revoked = false;
+    const reference = {
+      invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174001"),
+      contractIdentity: SheetsVerifyMetadata.identity,
+      wireVersion: SheetsVerifyMetadata.wireVersion,
+    } as const;
     yield* runSheetConnect(
       Option.some(north),
       action === "preview" ? "https://docs.google.com/spreadsheets/d/" + id + "/edit#gid=0" : id,
@@ -651,6 +659,35 @@ const connect = (
       },
       {
         ...workflow,
+        sheetsVerifyMetadata: {
+          enqueue: (input) => {
+            expect(input).toEqual({ workspaceId: north, spreadsheetId: id });
+            reads.push(input.spreadsheetId);
+            return Effect.succeed(reference);
+          },
+          get: (ref) => {
+            expect(ref).toEqual(reference);
+            revoked = provider === "revoked";
+            if (provider === "failed") return Stream.empty;
+            const now = new Date();
+            const value = Schema.decodeUnknownSync(SheetsVerifyMetadata.success)({
+              workspaceId: provider === "wrong-server" ? south : north,
+              spreadsheetId: provider === "mismatch" ? "different" : id,
+              title: "Tournament",
+              tabNames: ["Players"],
+              metadataFetchedAtEpochMs: 123,
+            });
+            return Stream.make(
+              Option.some({
+                reference,
+                result: { _tag: "Success" as const, value, completedAt: now },
+                submittedAt: now,
+                updatedAt: now,
+              }),
+            );
+          },
+          list: () => Stream.die("must observe only the user's invocation"),
+        },
         enqueueSheetConfigurationSaveDraft: (input) => {
           writes.push(input);
           return Effect.succeed({
@@ -659,17 +696,6 @@ const connect = (
             wireVersion: "1" as const,
           });
         },
-      },
-      (key) => {
-        reads.push(key);
-        revoked = provider === "revoked";
-        return provider === "failed"
-          ? Effect.fail("private details")
-          : Effect.succeed({
-              spreadsheetId: provider === "mismatch" ? "different" : key,
-              properties: { title: "Tournament" },
-              sheets: [{ properties: { title: "Players" } }],
-            });
       },
     ).pipe(
       Effect.provide(
@@ -689,7 +715,7 @@ it.effect("checks identity privately before staging an incomplete initial draft"
   Effect.gen(function* () {
     const preview = yield* connect("preview");
     expect(preview.reads).toEqual(["secret-123456"]);
-    for (const text of ["Tournament", "Players", "123456", "Verified", "stage"])
+    for (const text of ["Tournament", "Players", "123456", "1970-01-01T00:00:00.123Z", "stage"])
       expect(preview.reply).toContain(text);
     expect(preview.reply).not.toContain("secret");
     expect(preview.writes).toEqual([]);
@@ -720,7 +746,7 @@ it.effect("stops on cancellation, denied access, legacy sources and provider fai
       expect(result.writes).toEqual([]);
       expect(result.reply).not.toContain("secret");
     }
-    for (const provider of ["failed", "mismatch"]) {
+    for (const provider of ["failed", "mismatch", "wrong-server"]) {
       const result = yield* connect("stage", "empty", true, provider);
       expect(result.reply).toContain("retry");
       expect(result.reply).not.toContain("private details");

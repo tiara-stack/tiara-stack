@@ -6,6 +6,7 @@ import {
   NotificationsLoadSupportedClients,
   SchedulesLoadRooms,
   SchedulesLoadWorkspace,
+  SheetsVerifyMetadata,
   SheetsDescribe,
   SheetsReadSnapshot,
 } from "sheet-workflow-contracts";
@@ -15,6 +16,7 @@ export const ReadOnlySheetWorkflowContracts = Object.freeze([
   DiscordLoadWorkspaceChannels,
   DiscordLoadWorkspaceRoles,
   AuthorizationLoadWorkspaceCapabilities,
+  SheetsVerifyMetadata,
   SheetsDescribe,
   SheetsReadSnapshot,
   SchedulesLoadRooms,

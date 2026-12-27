@@ -588,6 +588,7 @@ const protectManualEnqueue =
 export interface SheetWorkflowHttpClientShape {
   readonly observeRequest: ReturnType<typeof makeRequestObserver>;
   readonly enqueueSchedulesLoadRooms: SheetWorkflowHttpClients["schedules"]["loadRooms"]["enqueue"];
+  readonly sheetsVerifyMetadata: SheetWorkflowHttpClients["sheets"]["verifyMetadata"];
   readonly authorizationLoadWorkspaceCapabilities: AuthorizationLoadWorkspaceCapabilitiesWorkflow;
   readonly enqueueServicesDeliverStatus: ProtectedWorkflowEnqueue<ServicesDeliverStatusEnqueue>;
   readonly enqueueSchedulesDeliverUserSchedule: ProtectedWorkflowEnqueue<SchedulesDeliverUserScheduleEnqueue>;
@@ -636,6 +637,7 @@ export const makeSheetWorkflowHttpClientShape = (
 ): SheetWorkflowHttpClientShape => ({
   observeRequest: makeRequestObserver(clients),
   enqueueSchedulesLoadRooms: clients.schedules.loadRooms.enqueue,
+  sheetsVerifyMetadata: clients.sheets.verifyMetadata,
   authorizationLoadWorkspaceCapabilities: clients.authorization.loadWorkspaceCapabilities,
   enqueueServicesDeliverStatus: makeProtectedEnqueue(clients.services.deliverStatus.enqueue),
   enqueueSchedulesDeliverUserSchedule: makeProtectedEnqueue(

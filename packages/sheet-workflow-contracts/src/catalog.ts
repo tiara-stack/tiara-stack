@@ -119,6 +119,13 @@ export const AuthorizationLoadWorkspaceCapabilities = dataAcquisition(
   }),
 );
 
+export const SheetsVerifyMetadata = sheetSnapshot(
+  "sheets.verifyMetadata",
+  Values.SheetsVerifyMetadataInput,
+  Values.SheetsVerifyMetadataSuccess,
+  policy(["user"], ["workspace.manage"], "workspace", { resourceField: "workspaceId" }),
+);
+
 export const SheetsDescribe = sheetSnapshot(
   "sheets.describe",
   Values.SheetsDescribeInput,
@@ -540,6 +547,7 @@ export const SheetWorkflowContracts = Object.freeze({
     loadWorkspaceCapabilities: AuthorizationLoadWorkspaceCapabilities,
   }),
   sheets: Object.freeze({
+    verifyMetadata: SheetsVerifyMetadata,
     describe: SheetsDescribe,
     readSnapshot: SheetsReadSnapshot,
   }),
@@ -618,6 +626,7 @@ export const SheetWorkflowContractCatalog = defineWorkflowContractCatalog(
   DiscordLoadWorkspaceChannels,
   DiscordLoadWorkspaceRoles,
   AuthorizationLoadWorkspaceCapabilities,
+  SheetsVerifyMetadata,
   SheetsDescribe,
   SheetsReadSnapshot,
   SheetConfigurationImportLegacy,

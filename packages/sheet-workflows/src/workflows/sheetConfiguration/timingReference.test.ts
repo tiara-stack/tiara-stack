@@ -99,6 +99,7 @@ const makeSnapshotProvider = (
 ): SheetSnapshotProviderService["Service"] => {
   const currentHours = typeof hours === "function" ? hours : () => hours;
   return {
+    verifyMetadata: () => Effect.die("unexpected verification"),
     describe: (requestedSpreadsheetId) =>
       Effect.succeed({
         spreadsheetId: Schema.decodeUnknownSync(SpreadsheetId)(requestedSpreadsheetId),
@@ -591,6 +592,7 @@ describe("Sheet Configuration timing reference lifecycle", () => {
     };
     const persistenceLayer = makePersistence({ row: makeSheetRow(ownedSource), revision });
     const snapshotProvider: SheetSnapshotProviderService["Service"] = {
+      verifyMetadata: () => Effect.die("unexpected verification"),
       describe: () => Effect.die("inactive legacy source must not be read"),
       readSnapshot: () => Effect.die("inactive legacy source must not be read"),
     };

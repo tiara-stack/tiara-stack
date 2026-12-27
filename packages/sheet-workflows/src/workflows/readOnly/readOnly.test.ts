@@ -48,6 +48,8 @@ import {
   SchedulesDeliverUserSchedule,
   ServicesDeliverStatus,
   SheetSnapshotDeclaredFailure,
+  SheetsVerifyMetadata,
+  SheetsVerifyMetadataInput,
   SheetsDescribeInput,
   SheetsReadSnapshotInput,
   SheetSnapshotTab,
@@ -163,6 +165,11 @@ const makeSnapshotProvider = (
   calls: Array<string>,
   policies: Array<string> = [],
 ): SheetSnapshotProvider["Service"] => ({
+  verifyMetadata: (spreadsheetId) =>
+    Effect.sync(() => {
+      calls.push("verify:" + spreadsheetId);
+      return { spreadsheetId, title: "Event", tabNames: ["Roster"], metadataFetchedAtEpochMs: 123 };
+    }),
   describe: (spreadsheetId, readPolicy) =>
     Effect.sync(() => {
       calls.push(`describe:${spreadsheetId}`);
@@ -367,8 +374,8 @@ it.effect("distinguishes missing room configuration from an active empty schedul
   }),
 );
 describe("read-only Sheet Workflow Definition slice", () => {
-  it("registers exactly the nine pinned published definitions", () => {
-    expect(ReadOnlySheetWorkflowContracts).toHaveLength(9);
+  it("registers exactly the ten pinned published definitions", () => {
+    expect(ReadOnlySheetWorkflowContracts).toHaveLength(10);
     expect(
       ReadOnlySheetWorkflowDefinitions.map(({ contract, workflow }) => ({
         contract: workflowContractKey(contract),
@@ -380,7 +387,7 @@ describe("read-only Sheet Workflow Definition slice", () => {
         workflow: workflowContractKey(contract),
       })),
     );
-    expect(ReadOnlySheetWorkflows).toHaveLength(9);
+    expect(ReadOnlySheetWorkflows).toHaveLength(10);
     expect(
       ReadOnlySheetWorkflowRegistrations.every(
         ({ definitionVersion }) => definitionVersion === "1",
@@ -406,8 +413,8 @@ describe("read-only Sheet Workflow Definition slice", () => {
 
   it("mounts only selected generated enqueue/get/list procedures", () => {
     const groups = makeReadOnlySheetWorkflowZeroGroups(() => Promise.resolve());
-    expect(groups).toHaveLength(9);
-    expect(groups.flatMap(({ endpoints }) => Object.keys(endpoints))).toHaveLength(27);
+    expect(groups).toHaveLength(10);
+    expect(groups.flatMap(({ endpoints }) => Object.keys(endpoints))).toHaveLength(30);
     expect(groups.map(({ identifier }) => identifier)).toEqual(
       ReadOnlySheetWorkflowContracts.map(workflowContractZeroGroupIdentifier),
     );
@@ -421,50 +428,61 @@ describe("read-only Sheet Workflow Definition slice", () => {
     }).pipe(Effect.provide(allowAuthorizationLayer)),
   );
 
-  it.effect("preserves invocation replay identity and owner isolation", () =>
-    Effect.gen(function* () {
-      let stored: AcceptedWorkflowInvocation | undefined;
-      let enqueueCalls = 0;
-      const store: WorkflowInvocationStore = {
-        enqueue: (invocation) => {
-          enqueueCalls += 1;
-          stored ??= invocation;
-          return Effect.succeed(stored.fingerprint);
-        },
-        get: (ownerKey, workflowName, requestedId) =>
-          Effect.succeed(
-            stored &&
-              stored.ownerKey === ownerKey &&
-              stored.workflowName === workflowName &&
-              stored.fingerprint.invocationId === requestedId
-              ? {
-                  runId: requestedId,
-                  status: "pending" as const,
-                  result: null,
-                  error: null,
-                  completedAt: null,
-                  createdAt: 0,
-                  updatedAt: 0,
-                }
-              : undefined,
+  for (const contract of [DiscordLoadProfile, SheetsVerifyMetadata] as const) {
+    it.effect(contract.identity + " preserves invocation replay identity and owner isolation", () =>
+      Effect.gen(function* () {
+        let stored: AcceptedWorkflowInvocation | undefined;
+        let enqueueCalls = 0;
+        const store: WorkflowInvocationStore = {
+          enqueue: (invocation) => {
+            enqueueCalls += 1;
+            stored ??= invocation;
+            return Effect.succeed(stored.fingerprint);
+          },
+          get: (ownerKey, workflowName, requestedId) =>
+            Effect.succeed(
+              stored &&
+                stored.ownerKey === ownerKey &&
+                stored.workflowName === workflowName &&
+                stored.fingerprint.invocationId === requestedId
+                ? {
+                    runId: requestedId,
+                    status: "pending" as const,
+                    result: null,
+                    error: null,
+                    completedAt: null,
+                    createdAt: 0,
+                    updatedAt: 0,
+                  }
+                : undefined,
+            ),
+          list: () => Effect.succeed([]),
+        };
+        const handler = yield* makeReadOnlyWorkflowTransportHandler(store);
+        const request = {
+          invocationId,
+          input: Schema.decodeUnknownSync(contract.input)(
+            contract === DiscordLoadProfile
+              ? {}
+              : {
+                  workspaceId: "workspace-1",
+                  spreadsheetId: "candidate-sheet",
+                },
           ),
-        list: () => Effect.succeed([]),
-      };
-      const handler = yield* makeReadOnlyWorkflowTransportHandler(store);
-      const request = { invocationId, input: {} };
-      const first = yield* handler.enqueue(DiscordLoadProfile, context, request);
-      const replay = yield* handler.enqueue(DiscordLoadProfile, context, request);
-      expect(first).toEqual(replay);
-      expect(enqueueCalls).toBe(2);
-      expect(stored?.principal).toEqual(principal);
-      expect(yield* handler.get(DiscordLoadProfile, context, invocationId)).toBeDefined();
-      const foreign = yield* Effect.exit(
-        handler.get(DiscordLoadProfile, { ...context, ownerKey: "user:other" }, invocationId),
-      );
-      expect(Exit.isFailure(foreign)).toBe(true);
-    }).pipe(Effect.provide(allowAuthorizationLayer)),
-  );
-
+        };
+        const first = yield* handler.enqueue(contract, context, request);
+        const replay = yield* handler.enqueue(contract, context, request);
+        expect(first).toEqual(replay);
+        expect(enqueueCalls).toBe(2);
+        expect(stored?.principal).toEqual(principal);
+        expect(yield* handler.get(contract, context, invocationId)).toBeDefined();
+        const foreign = yield* Effect.exit(
+          handler.get(contract, { ...context, ownerKey: "user:other" }, invocationId),
+        );
+        expect(Exit.isFailure(foreign)).toBe(true);
+      }).pipe(Effect.provide(allowAuthorizationLayer)),
+    );
+  }
   it.effect("composes published policy authorization with the Effective Principal", () =>
     Effect.gen(function* () {
       const calls: Array<unknown> = [];
@@ -624,6 +642,17 @@ describe("read-only Sheet Workflow Definition slice", () => {
         });
       }
       expect(calls).toEqual([]);
+      const input = Schema.decodeUnknownSync(SheetsVerifyMetadataInput)({
+        workspaceId: "workspace-1",
+        spreadsheetId: "unrelated-sheet",
+      });
+      expect(yield* dataSource.verifyMetadata(input)).toEqual({
+        ...input,
+        title: "Event",
+        tabNames: ["Roster"],
+        metadataFetchedAtEpochMs: 123,
+      });
+      expect(calls).toEqual(["verify:unrelated-sheet"]);
     }).pipe(
       Effect.provide(readOnlyWorkflowDataSourceLayer),
       Effect.provide(SheetSnapshotProvider.testLayer(makeSnapshotProvider(calls))),
@@ -723,6 +752,26 @@ describe("read-only Sheet Workflow Definition slice", () => {
         expect(
           yield* invalidPermissionsAuthorization.workspaceCapabilities(principal, "workspace-1"),
         ).toMatchObject({ member: true, manage: false, participant: false });
+      }
+    }),
+  );
+
+  it.effect("requires current workspace management for metadata verification", () =>
+    Effect.gen(function* () {
+      const input = Schema.decodeUnknownSync(SheetsVerifyMetadataInput)({
+        workspaceId: "workspace-1",
+        spreadsheetId: "candidate-sheet",
+      });
+      for (const roles of [["member-role"], []]) {
+        const auth = yield* authorizationWithBot(
+          makeAuthorizationBotClient(
+            () => Effect.succeed({ userId: accountId, roleIds: roles }),
+            "32",
+          ),
+        );
+        const access = auth.authorize(SheetsVerifyMetadata, principal, input);
+        if (roles.length) yield* access;
+        else expectUnauthorized(yield* Effect.exit(access));
       }
     }),
   );

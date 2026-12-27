@@ -119,6 +119,21 @@ export const SheetSnapshotMerge = Schema.Struct({
 );
 export type SheetSnapshotMerge = Schema.Schema.Type<typeof SheetSnapshotMerge>;
 
+// A candidate has no workspace binding yet. This operation cannot request cell data.
+export const SheetsVerifyMetadataInput = Schema.Struct({
+  ...WorkspaceFields,
+  spreadsheetId: SpreadsheetId.check(Schema.isPattern(/^[a-zA-Z0-9_-]{1,160}$/)),
+});
+export type SheetsVerifyMetadataInput = typeof SheetsVerifyMetadataInput.Type;
+export const SheetsVerifyMetadataSuccess = Schema.Struct({
+  ...WorkspaceFields,
+  spreadsheetId: SpreadsheetId,
+  title: Schema.NonEmptyString,
+  tabNames: Schema.Array(Schema.NonEmptyString),
+  metadataFetchedAtEpochMs: Schema.Int,
+});
+export type SheetsVerifyMetadataSuccess = typeof SheetsVerifyMetadataSuccess.Type;
+
 export const SheetsDescribeInput = Schema.Struct({
   ...WorkspaceFields,
   // A local native draft may not be persisted yet. The web editor supplies this candidate

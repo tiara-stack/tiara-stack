@@ -128,6 +128,7 @@ it.effect("registers direct user lookups and an optional private or public slot 
       Layer.mergeAll(
         Layer.mock(BotCapabilityStore, {}),
         Layer.mock(SheetWorkflowHttpClient, {
+          sheetsVerifyMetadata: unusedWorkflow,
           checkinMessagesLoad: unusedWorkflow,
           checkinMessagesSave: unusedWorkflow,
           authorizationLoadWorkspaceCapabilities: unusedWorkflow,
@@ -209,6 +210,7 @@ const run = (
         },
       }),
       Layer.mock(SheetWorkflowHttpClient, {
+        sheetsVerifyMetadata: unusedWorkflow,
         checkinMessagesLoad: unusedWorkflow,
         checkinMessagesSave: unusedWorkflow,
         enqueueSchedulesDeliverUserSchedule: (input) =>

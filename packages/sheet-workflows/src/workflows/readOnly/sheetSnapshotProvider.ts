@@ -21,6 +21,7 @@ import {
   type SheetSnapshotTab,
   type SheetSnapshotWindow,
   SpreadsheetId,
+  type SheetsVerifyMetadataSuccess,
   type SheetsDescribeSuccess,
   type SheetsReadSnapshotSuccess,
 } from "sheet-workflow-contracts";
@@ -145,6 +146,9 @@ export class SheetSnapshotProviderError extends Data.TaggedError("SheetSnapshotP
 }> {}
 
 interface SheetSnapshotProviderShape {
+  readonly verifyMetadata: (
+    id: typeof SpreadsheetId.Type,
+  ) => Effect.Effect<Omit<SheetsVerifyMetadataSuccess, "workspaceId">, SheetSnapshotProviderError>;
   readonly describe: (
     spreadsheetId: string,
     readPolicy: SheetSnapshotReadPolicy,
@@ -736,7 +740,38 @@ const makeSnapshotProvider = (
             );
       });
 
-    return { describe, readSnapshot };
+    // Unbound candidates must never enter the snapshot caches or read grid data.
+    const verifyMetadata: SheetSnapshotProviderShape["verifyMetadata"] = (spreadsheetId) =>
+      request("describe", async () => {
+        const response = await client.spreadsheets.get(
+          {
+            spreadsheetId,
+            includeGridData: false,
+            fields: "spreadsheetId,properties(title),sheets(properties(title))",
+          },
+          { timeout: providerRequestTimeoutMillis },
+        );
+        const data = decodeProviderResponse(
+          "describe",
+          Schema.Struct({
+            spreadsheetId: SpreadsheetId,
+            properties: Schema.Struct({ title: Schema.NonEmptyString }),
+            sheets: Schema.NonEmptyArray(
+              Schema.Struct({ properties: Schema.Struct({ title: Schema.NonEmptyString }) }),
+            ),
+          }),
+          response.data,
+        );
+        if (data.spreadsheetId !== spreadsheetId)
+          throw providerError("describe", "InvalidProviderResponse");
+        return {
+          spreadsheetId,
+          title: data.properties.title,
+          tabNames: data.sheets.map(({ properties }) => properties.title),
+          metadataFetchedAtEpochMs: Date.now(),
+        };
+      });
+    return { verifyMetadata, describe, readSnapshot };
   });
 
 export const sheetSnapshotProviderLayer = Layer.effect(

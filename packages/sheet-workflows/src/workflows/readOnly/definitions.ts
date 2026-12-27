@@ -22,6 +22,7 @@ import {
   NotificationsLoadSupportedClients,
   SchedulesLoadRooms,
   SchedulesLoadWorkspace,
+  SheetsVerifyMetadata,
   SheetsDescribe,
   SheetsReadSnapshot,
 } from "sheet-workflow-contracts";
@@ -145,6 +146,11 @@ const NotificationsLoadSupportedClientsDefinition = makeDefinition(
   (dataSource, { input }) => dataSource.loadSupportedClients(input.platform),
 );
 
+const SheetsVerifyMetadataDefinition = makeDefinition(
+  SheetsVerifyMetadata,
+  (dataSource, { input }) => dataSource.verifyMetadata(input),
+);
+
 const SheetsDescribeDefinition = makeDefinition(SheetsDescribe, (dataSource, { input }) =>
   dataSource.describeSheets(input),
 );
@@ -158,6 +164,7 @@ export const ReadOnlySheetWorkflowDefinitions = Object.freeze([
   DiscordLoadWorkspaceChannelsDefinition,
   DiscordLoadWorkspaceRolesDefinition,
   AuthorizationLoadWorkspaceCapabilitiesDefinition,
+  SheetsVerifyMetadataDefinition,
   SheetsDescribeDefinition,
   SheetsReadSnapshotDefinition,
   SchedulesLoadRoomsDefinition,
@@ -183,6 +190,8 @@ export const readOnlySheetWorkflowLayers = Layer.mergeAll(
   DiscordLoadWorkspaceRolesDefinition.workflowLayer,
   AuthorizationLoadWorkspaceCapabilitiesDefinition.action.toLayer(),
   AuthorizationLoadWorkspaceCapabilitiesDefinition.workflowLayer,
+  SheetsVerifyMetadataDefinition.action.toLayer(),
+  SheetsVerifyMetadataDefinition.workflowLayer,
   SheetsDescribeDefinition.action.toLayer(),
   SheetsDescribeDefinition.workflowLayer,
   SheetsReadSnapshotDefinition.action.toLayer(),

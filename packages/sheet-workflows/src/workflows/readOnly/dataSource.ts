@@ -11,6 +11,8 @@ import {
   type DiscordLoadWorkspaceRolesSuccess,
   type NotificationsLoadSupportedClientsSuccess,
   type SchedulesLoadWorkspaceSuccess,
+  type SheetsVerifyMetadataInput,
+  type SheetsVerifyMetadataSuccess,
   type SheetsDescribeSuccess,
   type SheetsReadSnapshotInput,
   type SheetsReadSnapshotSuccess,
@@ -75,6 +77,9 @@ interface ReadOnlyWorkflowDataSourceShape {
   readonly loadSupportedClients: (
     platform: string,
   ) => ReadResult<NotificationsLoadSupportedClientsSuccess>;
+  readonly verifyMetadata: (
+    input: SheetsVerifyMetadataInput,
+  ) => SnapshotReadResult<SheetsVerifyMetadataSuccess>;
   readonly describeSheets: (
     input: SheetsDescribeInput,
   ) => SnapshotReadResult<SheetsDescribeSuccess>;
@@ -399,6 +404,11 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
           ),
         ),
       loadWorkspaceSchedules,
+      verifyMetadata: (input) =>
+        snapshotProvider.verifyMetadata(input.spreadsheetId).pipe(
+          Effect.map((metadata) => ({ ...metadata, workspaceId: input.workspaceId })),
+          Effect.mapError(mapSnapshotFailure),
+        ),
       describeSheets,
       readSheetSnapshot,
     };
