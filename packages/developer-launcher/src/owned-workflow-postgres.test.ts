@@ -911,6 +911,20 @@ it.effect("requires workflow identities and nonreplicating logins without logica
     const roles = f.commands.filter((c) => c.query.startsWith("CREATE ROLE"));
     expect(roles).toHaveLength(3);
     expect(roles.every((c) => c.query.includes(" NOREPLICATION "))).toBe(true);
+    const commits = f.commands.flatMap(({ query }, index) => (query === "COMMIT" ? [index] : []));
+    expect(commits).toHaveLength(3);
+    for (const [index, role] of [
+      plane.migrationOwner,
+      plane.role,
+      plane.replicationRole,
+    ].entries()) {
+      const commit = commits[index]!;
+      expect(f.commands[commit - 2]?.query.startsWith('COMMENT ON ROLE "' + role + '"')).toBe(true);
+      const read = f.commands[commit - 1];
+      expect(read?.query).toContain("FROM pg_auth_members");
+      expect(read?.parameters).toEqual([role, workflowAllocator]);
+      expect(f.controlCommands).not.toContainEqual(read);
+    }
   }),
 );
 

@@ -1,3 +1,13 @@
+import {
+  identifier,
+  literal,
+  ownerMarker,
+  checkPlane,
+  databaseOwners,
+  requireDatabaseOwner,
+  provisionScopedRole,
+  scopedRoleStatement,
+} from "./owned-postgres-shared";
 import { Cause, Effect, Predicate, Redacted, Scope } from "effect";
 import * as Exit from "effect/Exit";
 import type { SqlClient } from "effect/unstable/sql/SqlClient";
@@ -18,9 +28,6 @@ export type OwnedPostgresPlane = Pick<
 >;
 
 const fail = (reason: string) => Effect.fail(new OwnedApplicationError({ reason }));
-const identifier = (name: string) => `"${name.replaceAll('"', '""')}"`;
-const literal = (value: string) => `E'${value.replaceAll("\\", "\\\\").replaceAll("'", "''")}'`;
-
 type OwnedPostgresAllocatorIdentity = {
   readonly allocator: string;
   readonly allocatorOid: string;
@@ -66,13 +73,6 @@ const verifyOwnedWorkflowPostgresAllocatorGrants = (control: SqlClient) =>
   });
 
 const workflowSchema = "workflow_state";
-const ownedPostgresOwnerMarker = (plane: OwnedPostgresPlane) =>
-  JSON.stringify({
-    session: plane.sessionId,
-    owner: plane.ownerToken,
-    app: plane.app,
-    server: plane.server,
-  });
 /** Operator-provided, TLS-verified connections only. Never constructed from ambient env. */
 export type OwnedWorkflowPostgresRoleVerifiers = {
   readonly api: Redacted.Redacted<string>;
@@ -93,14 +93,6 @@ export interface OwnedPostgresConnections {
 // transaction or role restoration cannot be proved. No ambient connection.
 export const makeOwnedWorkflowPostgresPrimitives = (connections: OwnedPostgresConnections) => {
   const control = connections.control;
-  const scopedRoleStatement = (connection: Connection, statement: string) =>
-    connection
-      .executeUnprepared(statement, [], undefined)
-      .pipe(
-        Effect.mapError(
-          () => new OwnedApplicationError({ reason: "scoped-role-provisioning-failed" }),
-        ),
-      );
   const allocatorIdentityRowIsWellFormed = (
     row: Record<string, unknown> | undefined,
   ): row is OwnedPostgresAllocatorIdentityReadback =>
@@ -249,9 +241,7 @@ WHERE role.rolname=$1 AND member.rolname=$2`;
               reason: "postgres-temporary-role-membership-readback-unproved",
             }),
         ),
-        Effect.map(
-          (rows) => rows.length === 1 && rows[0]?.marker === ownedPostgresOwnerMarker(plane),
-        ),
+        Effect.map((rows) => rows.length === 1 && rows[0]?.marker === ownerMarker(plane)),
       );
   const membershipRowBelongsToRole = (
     row: OwnedPostgresMembershipReadback,
@@ -262,7 +252,7 @@ WHERE role.rolname=$1 AND member.rolname=$2`;
     [
       row.role_name === role,
       row.member_name === allocator,
-      row.role_marker === ownedPostgresOwnerMarker(plane),
+      row.role_marker === ownerMarker(plane),
       isNonEmptyString(row.grantor_name),
       isCatalogOid(row.grantor_oid),
       Predicate.isBoolean(row.admin_option),
@@ -337,7 +327,7 @@ WHERE role.rolname=$1 AND member.rolname=$2`;
       row.grantor_oid === bootstrapIdentity.roleOid,
       row.grantor_name === bootstrapIdentity.roleName,
       row.grantor_superuser === true,
-      row.role_marker === ownedPostgresOwnerMarker(plane),
+      row.role_marker === ownerMarker(plane),
       row.admin_option === true,
       bootstrapMembershipOptionsMatch(row, identity),
     ].every(Boolean);
@@ -391,7 +381,7 @@ WHERE role.rolname=$1 AND member.rolname=$2`;
       row.grantor_oid === identity.allocatorOid,
       row.grantor_name === identity.allocator,
       row.grantor_superuser === false,
-      row.role_marker === ownedPostgresOwnerMarker(plane),
+      row.role_marker === ownerMarker(plane),
       row.admin_option === false,
       attemptTemporaryMembershipOptionsMatch(row, identity),
     ].every(Boolean);
@@ -468,88 +458,12 @@ WHERE role.rolname=$1 AND member.rolname=$2`;
         bootstrapMemberships,
       );
     });
-  const provisionScopedRole = (
-    connection: Connection,
-    plane: OwnedPostgresPlane,
-    role: string,
-    verifier: Redacted.Redacted<string>,
-    identity: OwnedPostgresAllocatorIdentity,
-    bootstrapIdentity: OwnedPostgresBootstrapIdentity,
-  ) =>
-    Effect.gen(function* () {
-      const value = Redacted.value(verifier);
-      if (!/^SCRAM-SHA-256\$[0-9]+:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/.test(value))
-        return yield* fail("scram-verifier-required");
-      const quotedRole = identifier(role);
-      const createAndMarkRole = Effect.gen(function* () {
-        yield* scopedRoleStatement(
-          connection,
-          `CREATE ROLE ${quotedRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD ${literal(value)}`,
-        );
-        yield* scopedRoleStatement(
-          connection,
-          `COMMENT ON ROLE ${quotedRole} IS ${literal(ownedPostgresOwnerMarker(plane))}`,
-        );
-
-        const membershipRows = yield* readMembershipOnConnection(
-          connection,
-          role,
-          identity.allocator,
-        );
-        return yield* bootstrapMembershipBaseline(
-          membershipRows,
-          plane,
-          role,
-          identity,
-          bootstrapIdentity,
-        );
-      });
-      // Install rollback protection before BEGIN. Resolve the transaction before
-      // returning this reserved connection, even if cancellation arrives mid-query.
-      return yield* Effect.uninterruptibleMask((restore) =>
-        Effect.gen(function* () {
-          yield* scopedRoleStatement(connection, "BEGIN");
-          const bootstrapMemberships = yield* restore(createAndMarkRole);
-          yield* scopedRoleStatement(connection, "COMMIT");
-          return bootstrapMemberships;
-        }).pipe(
-          Effect.onExit((exit) =>
-            exit._tag === "Failure"
-              ? connection.executeUnprepared("ROLLBACK", [], undefined).pipe(
-                  Effect.mapError(
-                    () => new OwnedApplicationError({ reason: "scoped-role-rollback-unproved" }),
-                  ),
-                  Effect.asVoid,
-                )
-              : Effect.void,
-          ),
-        ),
-      );
-    });
   const checked = (plane: OwnedPostgresPlane) =>
-    Effect.gen(function* () {
-      if (
-        connections.server !== plane.server ||
-        !/^p[a-f0-9]{32}$/.test(plane.app) ||
-        plane.database !== `${plane.app}_db` ||
-        plane.role !== `${plane.app}_api` ||
-        plane.replicationRole !== `${plane.app}_runner` ||
-        plane.migrationOwner !== `${plane.app}_migrate`
-      )
-        return yield* fail("postgres-identity-mismatch");
-    });
-  const databaseOwners = (plane: OwnedPostgresPlane) =>
-    control`SELECT pg_get_userbyid(datdba) AS owner, shobj_description(oid, 'pg_database') AS marker FROM pg_database WHERE datname=${plane.database}`;
+    checkPlane(connections.server, plane, plane.app + "_api", plane.app + "_runner");
   const databaseClient = (plane: OwnedPostgresPlane) =>
     Effect.gen(function* () {
       yield* checked(plane);
-      const owners = yield* databaseOwners(plane);
-      if (
-        owners.length !== 1 ||
-        owners[0]?.owner !== plane.migrationOwner ||
-        owners[0]?.marker !== ownedPostgresOwnerMarker(plane)
-      )
-        return yield* fail("postgres-database-ownership-unproved");
+      yield* requireDatabaseOwner(plane, yield* databaseOwners(control, plane));
       const sql = yield* connections.database(plane);
       const rows = yield* sql`SELECT current_database() AS database`;
       if (rows.length !== 1 || rows[0]?.database !== plane.database)
@@ -604,7 +518,7 @@ WHERE role.rolname=$1 AND member.rolname=$2`;
               row.member_name === allocator &&
               row.grantor_oid === identity.allocatorOid &&
               row.grantor_name === allocator &&
-              row.role_marker === ownedPostgresOwnerMarker(plane),
+              row.role_marker === ownerMarker(plane),
           )
         )
           return yield* fail("postgres-temporary-role-membership-preexisting");
@@ -676,7 +590,7 @@ WHERE role.rolname=$1 AND member.rolname=$2`;
         yield* scopedRoleStatement(connection, `SET ROLE ${identifier(plane.migrationOwner)}`);
         yield* scopedRoleStatement(
           connection,
-          `COMMENT ON DATABASE ${identifier(plane.database)} IS ${literal(ownedPostgresOwnerMarker(plane))}`,
+          `COMMENT ON DATABASE ${identifier(plane.database)} IS ${literal(ownerMarker(plane))}`,
         );
         yield* scopedRoleStatement(
           connection,
@@ -710,7 +624,7 @@ WHERE role.rolname=$1 AND member.rolname=$2`;
         yield* checked(plane);
         yield* verifyAllocatorGrants;
         // An existing database, even if marked, is not a fresh attempt.
-        const existing = yield* databaseOwners(plane);
+        const existing = yield* databaseOwners(control, plane);
         if (existing.length !== 0)
           return yield* fail("postgres-database-provisioning-already-present");
         const credentials = yield* connections.passwordVerifiers(plane);
@@ -733,8 +647,14 @@ WHERE role.rolname=$1 AND member.rolname=$2`;
                 plane,
                 role,
                 verifier,
-                identity,
-                bootstrapIdentity,
+                false,
+                Effect.suspend(() =>
+                  readMembershipOnConnection(connection, role, identity.allocator),
+                ).pipe(
+                  Effect.flatMap((rows) =>
+                    bootstrapMembershipBaseline(rows, plane, role, identity, bootstrapIdentity),
+                  ),
+                ),
               );
               if (role === plane.migrationOwner) migrationOwnerMemberships = memberships;
             }
@@ -758,12 +678,12 @@ WHERE role.rolname=$1 AND member.rolname=$2`;
             `CREATE SCHEMA ${identifier(workflowSchema)} AUTHORIZATION ${identifier(plane.migrationOwner)}`,
           );
           yield* sql.unsafe(
-            `COMMENT ON SCHEMA ${identifier(workflowSchema)} IS ${literal(ownedPostgresOwnerMarker(plane))}`,
+            `COMMENT ON SCHEMA ${identifier(workflowSchema)} IS ${literal(ownerMarker(plane))}`,
           );
         } else if (
           schemas.length !== 1 ||
           schemas[0]!.owner !== plane.migrationOwner ||
-          schemas[0]!.marker !== ownedPostgresOwnerMarker(plane)
+          schemas[0]!.marker !== ownerMarker(plane)
         ) {
           return yield* fail("postgres-schema-ownership-unproved");
         }
