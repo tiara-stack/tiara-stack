@@ -118,6 +118,7 @@ export const loadKickRecovery =
     observe: SheetWorkflowHttpClientShape["observeRequest"],
     lookup: typeof BotCapabilityStore.Service.findMemberRoleReceipt,
     progress: Effect.Success<typeof makeKickProgress>,
+    reservePreview?: SheetWorkflowHttpClientShape["enqueueMembersKick"],
   ) =>
   (number: string) =>
     Effect.gen(function* () {
@@ -136,6 +137,7 @@ export const loadKickRecovery =
             lookup,
             {
               kind: "retry",
+              reservePreview,
             },
             progress,
           ),
@@ -163,6 +165,7 @@ const makeManualSubCommand = Effect.gen(function* () {
       workflowClient.observeRequest,
       capabilityStore.findMemberRoleReceipt,
       yield* makeKickProgress,
+      workflowClient.enqueueMembersKick,
     ),
     review: (target, hour, recovery) =>
       SheetWorkflowHttpRequestContext.asInteractionUser(() =>

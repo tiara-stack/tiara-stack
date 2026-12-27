@@ -1773,3 +1773,79 @@ it.effect("a concurrent retry must fence an unfinished save before releasing its
     expect(recovered).toMatchObject({ report: { failedMemberIds: ["900"] } });
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
+
+for (const accepted of [false, true]) {
+  it.effect(
+    accepted
+      ? "keeps a claimed retry blocked when the workflow already owns its ID"
+      : "recovers a lost dispatch claim only after reserving its ID for a read-only preview",
+    () =>
+      Effect.gen(function* () {
+        const { storage, original, reference, failed, workspaceId } = yield* retryFixture;
+        const invocationId = workflowInvocationIdFromString("323e4567-e89b-42d3-a456-426614174000");
+        const claim = storage.compareAndSetItem.bind(storage);
+        const append = storage.addOrderedMember.bind(storage);
+        const save = vi
+          .spyOn(storage, "addOrderedMember")
+          .mockImplementationOnce(append)
+          .mockRejectedValue(new Error("marker unavailable"));
+        const transition = vi
+          .spyOn(storage, "compareAndSetItem")
+          .mockImplementationOnce(async (...args) => {
+            await claim(...args);
+            throw new Error("claim acknowledgement lost");
+          });
+        const exit = yield* Effect.exit(
+          recordKickAttempt(storage, {
+            owner: "400",
+            number: original.id,
+            root: reference.invocationId,
+            confirmation: "224",
+            invocationId,
+            ids: ["900"],
+          }),
+        );
+        expect(Exit.isFailure(exit)).toBe(true);
+        expect(save).toHaveBeenCalledTimes(4);
+        save.mockRestore();
+        transition.mockRestore();
+        const observe = (ref: { invocationId: string }) =>
+          Effect.succeed(
+            ref.invocationId === reference.invocationId ? failed : Option.none<Outcome>(),
+          );
+        const reserve = vi.fn((input: unknown, options?: { invocationId?: string }) => {
+          expect(input).toEqual({ workspaceId, conversationId: "200", hour: 3, preview: true });
+          expect(options?.invocationId).toBe(invocationId);
+          if (accepted)
+            return Effect.fail(
+              new WorkflowTransportUnavailable({
+                operation: "Enqueue",
+                retryable: false,
+                message: "invocation already in use",
+              }),
+            );
+          return Effect.succeed({
+            ...reference,
+            invocationId,
+            contractIdentity: "members.kick" as const,
+          });
+        });
+        const restart = Effect.gen(function* () {
+          const load = loadKickRecovery(
+            storage,
+            observe,
+            () => Effect.succeed(null),
+            yield* makeKickProgress,
+            reserve,
+          );
+          return yield* load(original.id).pipe(Effect.provideService(Ix.Interaction, original));
+        });
+        const expected = {
+          report: { failedMemberIds: accepted ? [] : ["900"], uncertainMemberIds: [] },
+        };
+        expect(yield* restart).toMatchObject(expected);
+        expect(yield* restart).toMatchObject(expected);
+        expect(reserve).toHaveBeenCalledTimes(accepted ? 2 : 1);
+      }).pipe(Effect.provide(Unstorage.memoryLayer)),
+  );
+}

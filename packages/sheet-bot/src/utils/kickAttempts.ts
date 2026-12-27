@@ -1,3 +1,4 @@
+import type { SheetWorkflowHttpClientShape } from "../services/sheetWorkflowHttp";
 import type { Unstorage } from "dfx-discord-utils/discord/cache";
 import { Cache, Clock, Effect, Match, Option, Predicate, Schema } from "effect";
 import { BotDependencyUnavailable, workspaceRefFrom } from "sheet-bot-api";
@@ -17,16 +18,63 @@ const attemptKey = (owner: string, number: string, root: string) =>
 const attemptTtl = 30 * 24 * 60 * 60;
 const dispatchKey = (key: string, id: string) => key + ":dispatch:" + id;
 
-// Recovery and the original sender compete for the same prepared state.
-// Missing state (including legacy entries) never proves non-dispatch.
-const cancelledBeforeDispatch = (storage: Storage, key: string, retry: boolean) =>
+type ObservationMode =
+  | { kind: "status"; deadline: number }
+  | {
+      kind: "retry";
+      reservePreview?: SheetWorkflowHttpClientShape["enqueueMembersKick"] | undefined;
+    };
+
+// A dispatch claim can commit just before a crash. Only an accepted preview
+// with the SAME invocation ID proves a removal cannot have won that race:
+// the workflow store rejects reuse with a different payload. An absent run,
+// conflict, denied reservation or lost acknowledgement alone proves nothing.
+const reserveUnusedInvocation = (mode: ObservationMode, report: KickReport, id: string) =>
   Effect.gen(function* () {
-    const state = yield* Effect.tryPromise(() => storage.getItem(key));
-    if (state === "cancelled") return true;
-    if (!retry || state !== "prepared") return false;
-    return yield* Effect.tryPromise(() =>
-      storage.compareAndSetItem(key, "prepared", "cancelled", { ttl: attemptTtl }),
+    if (mode.kind !== "retry" || !mode.reservePreview) return false;
+    const invocationId = yield* decodeWorkflowInvocationId(id);
+    const ref = yield* mode.reservePreview(
+      {
+        workspaceId: report.workspaceId,
+        conversationId: report.conversationId,
+        hour: report.reviewed.hour,
+        preview: true,
+      },
+      { invocationId },
     );
+    return ref.invocationId === invocationId && ref.contractIdentity === "members.kick";
+  });
+
+const observeAttempt = (
+  storage: Storage,
+  key: string,
+  reference: Reference,
+  observe: Observe,
+  mode: ObservationMode,
+  report: KickReport,
+  attempt: AttemptOutcome,
+) =>
+  Effect.gen(function* () {
+    const dispatch = dispatchKey(key, attempt.invocationId);
+    const state = yield* Effect.tryPromise(() => storage.getItem(dispatch));
+    if (state === "cancelled") return "cancelled";
+    if (mode.kind === "retry" && state === "prepared") {
+      const cancelled = yield* Effect.tryPromise(() =>
+        storage.compareAndSetItem(dispatch, "prepared", "cancelled", { ttl: attemptTtl }),
+      );
+      if (cancelled) return "cancelled";
+    }
+    const value = yield* observe({ ...reference, invocationId: attempt.invocationId });
+    if (Option.isSome(value)) return value.value;
+    if (
+      state === "dispatching" &&
+      (yield* reserveUnusedInvocation(mode, report, attempt.invocationId))
+    ) {
+      yield* Effect.tryPromise(() =>
+        storage.compareAndSetItem(dispatch, "dispatching", "cancelled", { ttl: attemptTtl }),
+      );
+      return "cancelled";
+    }
   });
 
 // One ordered entry per confirmation. Concurrent attempts cannot overwrite each other.
@@ -279,7 +327,8 @@ const observeAttempts = (
   observe: Observe,
   deadline: number,
   state: RequestProgress,
-  retry: boolean,
+  mode: ObservationMode,
+  report: KickReport,
 ) =>
   Effect.gen(function* () {
     // Fill slots in confirmation order. A timed-out or unstarted observation
@@ -299,14 +348,20 @@ const observeAttempts = (
         ({ value: attempt, index }) => {
           state.next = (index + 1) % attempts.length;
           return Effect.gen(function* () {
-            if (
-              yield* cancelledBeforeDispatch(storage, dispatchKey(key, attempt.invocationId), retry)
-            ) {
+            const result = yield* observeAttempt(
+              storage,
+              key,
+              reference,
+              observe,
+              mode,
+              report,
+              attempt,
+            );
+            if (result === "cancelled") {
               attempt.ids = [];
               return;
             }
-            const value = yield* observe({ ...reference, invocationId: attempt.invocationId });
-            attempt.result = Option.getOrUndefined(value);
+            attempt.result = result;
             if (isTerminal(attempt.result))
               state.terminal.set(attempt.invocationId, attempt.result);
           }).pipe(Effect.catch(() => Effect.void));
@@ -330,7 +385,7 @@ export const observeWithKickAttempts = (
   record: typeof RequestRecord.Type,
   observe: Observe,
   lookup: Lookup | undefined,
-  mode: { kind: "status"; deadline: number } | { kind: "retry" },
+  mode: ObservationMode,
   progress: Progress,
 ) =>
   Effect.gen(function* () {
@@ -357,7 +412,8 @@ export const observeWithKickAttempts = (
       observe,
       deadline,
       state,
-      retry,
+      mode,
+      report,
     );
     const latest = reconcile(report, outcomes, retry, state.confirmed);
     const remaining = deadline - (yield* Clock.currentTimeMillis);
