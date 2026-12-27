@@ -1441,8 +1441,25 @@ const roleValue = (role: string) => ({
       .replace("://", "://" + role + ":fixture-only@")
       .replace("/workflow_control", "/" + database + "?sslmode=verify-full"),
   ),
-  passwordVerifier: Redacted.make("SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy"),
+  passwordVerifier: Redacted.make(
+    "SCRAM-SHA-256$4096:" + Buffer.from(role).toString("base64") + "$c3RvcmVk:c2VydmVy",
+  ),
 });
+const preparedRoles = () => ({
+  api: roleValue(expectedIdentity.apiRole),
+  runner: roleValue(expectedIdentity.runnerRole),
+  migration: roleValue(expectedIdentity.migrationRole),
+});
+const expectRecoveredRoles = (actual: ReturnType<typeof preparedRoles>) => {
+  // Rebuild independently so mutations to the supplied grant cannot affect expectations.
+  const expected = preparedRoles();
+  for (const role of ["api", "runner", "migration"] as const) {
+    for (const field of ["connectionUrl", "passwordVerifier"] as const) {
+      const matches = Redacted.value(actual[role][field]) === Redacted.value(expected[role][field]);
+      expect(matches, role + "." + field).toBe(true);
+    }
+  }
+};
 const recoveryFixture = () => {
   const stored = Schema.decodeUnknownSync(RepositoryOwnedWorkflowProviderPlanSchema)(plan);
   const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -1477,11 +1494,7 @@ const recoveryFixture = () => {
     preparation,
     oidBinding: null,
   };
-  const credentials = {
-    api: roleValue(expectedIdentity.apiRole),
-    runner: roleValue(expectedIdentity.runnerRole),
-    migration: roleValue(expectedIdentity.migrationRole),
-  };
+  const credentials = preparedRoles();
   const grant = { binding, credentials };
   const state = { now: 12000, reads: 0, calls: 0 };
   const source = {
@@ -1518,6 +1531,7 @@ it.effect("recovers the exact prepared set after reconstruction", () =>
     ]);
     const result = yield* f.recover();
     expect(result.requiresOidBinding).toBe(true);
+    expectRecoveredRoles(result.credentials);
     expect(f.state).toMatchObject({ reads: 2, calls: 1 });
   }),
 );
@@ -1675,6 +1689,7 @@ it.effect("preserves interruption and sanitizes failed reads without replacement
       f.deps,
     );
     expect(reconstructed.requiresOidBinding).toBe(true);
+    expectRecoveredRoles(reconstructed.credentials);
     expect(f.state.calls).toBe(1);
   }),
 );
@@ -1683,7 +1698,9 @@ it.effect("accepts the skew boundary, rejects a late readback and never retries 
   Effect.gen(function* () {
     const f = recoveryFixture();
     f.state.now = 9000;
-    yield* f.recover();
+    const recovered = yield* f.recover();
+    expect(recovered.requiresOidBinding).toBe(true);
+    expectRecoveredRoles(recovered.credentials);
     f.state.now = 8999;
     expect(yield* Effect.flip(f.recover())).toMatchObject({ reason: "preparation-stale" });
     expect(f.state.calls).toBe(1);
