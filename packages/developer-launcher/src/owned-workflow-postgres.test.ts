@@ -539,6 +539,9 @@ const workflowMembershipFixture = (
       },
       releases,
       grantStarted,
+      loseReservedConnection: () => {
+        reservedConnectionLost = true;
+      },
       grantResponse,
       get reservedConnectionLost() {
         return reservedConnectionLost;
@@ -1134,3 +1137,76 @@ it.effect("cancels a queued fallback when the discarded permit is unavailable", 
     expect(f.controlCommands.some((c) => c.query.startsWith("REVOKE "))).toBe(false);
   }),
 );
+
+for (const mode of ["legacy", "PG16", "masked", "exhausted"] as const)
+  it.effect("recovers an interrupted grant after reserved loss: " + mode, () =>
+    Effect.gen(function* () {
+      const pool = yield* makePool;
+      if (mode === "masked") pool.stall();
+      if (mode === "exhausted") pool.exhaust();
+      const f = yield* workflowMembershipFixture(
+        "interrupted",
+        false,
+        mode !== "legacy",
+        "none",
+        undefined,
+        pool,
+      );
+      const fiber = yield* Effect.forkChild(Effect.scoped(f.pg.provision(plane)));
+      yield* Deferred.await(f.grantStarted);
+      const granted = [...f.membershipRows];
+      const temporary = granted.filter(
+        (row) => row.role === plane.migrationOwner && row.grantor === workflowAllocator,
+      );
+      expect(temporary).toHaveLength(1);
+      f.loseReservedConnection();
+      const interruption = yield* Effect.forkChild(Fiber.interrupt(fiber));
+      yield* TestClock.adjust(Duration.millis(4999));
+      const before = fiber.pollUnsafe();
+      yield* TestClock.adjust(Duration.millis(1));
+      const exit = fiber.pollUnsafe();
+      const count = f.commands.length;
+      yield* Deferred.succeed(pool.gate, undefined);
+      if (mode === "exhausted") yield* pool.unblock;
+      yield* Deferred.succeed(f.grantResponse, undefined);
+      yield* TestClock.adjust(Duration.zero);
+      yield* Fiber.join(interruption);
+      if (!exit || exit._tag !== "Failure")
+        return yield* Effect.die("expected bounded interruption");
+      expect(Cause.hasInterrupts(exit.cause)).toBe(true);
+      expect(pool.events).toContain("discard:reserved");
+      expect(pool.leases).toBe(0);
+      expect(f.commands).toHaveLength(count);
+      expect(f.commands.filter((c) => c.query.startsWith("GRANT "))).toHaveLength(1);
+      expect(f.commands.some((c) => c.query.startsWith("CREATE DATABASE"))).toBe(false);
+      const revokes = f.controlCommands
+        .filter((c) => c.query.startsWith("REVOKE "))
+        .map((c) => c.query);
+      if (mode === "masked" || mode === "exhausted") {
+        expect(before).toBeUndefined();
+        expect(
+          Cause.pretty(
+            Cause.map(
+              exit.cause,
+              (e) => new Error(e instanceof OwnedApplicationError ? e.reason : String(e)),
+            ),
+          ),
+        ).toContain("postgres-temporary-role-cleanup-unproved");
+        expect(revokes).toEqual([]);
+        expect(f.membershipRows).toEqual(granted);
+        if (mode === "masked") expect(pool.events).toContain("released:fallback");
+        return;
+      }
+      expect(revokes).toEqual([
+        'REVOKE "' +
+          plane.migrationOwner +
+          '" FROM "' +
+          workflowAllocator +
+          '" GRANTED BY "' +
+          workflowAllocator +
+          '"',
+      ]);
+      expect(f.membershipRows).toEqual(granted.filter((row) => row !== temporary[0]));
+      expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+    }),
+  );

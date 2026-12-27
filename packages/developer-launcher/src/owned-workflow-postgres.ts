@@ -477,10 +477,9 @@ WHERE role.rolname=$1 AND member.rolname=$2`;
   const reserveRecovery = Effect.gen(function* () {
     const scope = yield* Effect.scope;
     const pending = yield* Effect.forkDetach(Scope.provide(control.reserve, scope));
-    const result = yield* Fiber.await(pending).pipe(
-      Effect.interruptible,
-      Effect.timeoutOption("5 seconds"),
-    );
+    // Keep the cleanup parent masked. timeoutOption races the wait and timer
+    // in separate interruptible fibers, without racing reconciliation SQL.
+    const result = yield* Fiber.await(pending).pipe(Effect.timeoutOption("5 seconds"));
     if (Option.isNone(result)) {
       pending.interruptUnsafe();
       return yield* fail("postgres-temporary-role-cleanup-unproved");
