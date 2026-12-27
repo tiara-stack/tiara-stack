@@ -236,7 +236,22 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
       ]);
     },
   };
-  const workflow: Parameters<typeof runSheetStatus>[2] = {
+  const queued: unknown[] = [];
+  const workflow: Parameters<typeof runSheetRange>[2] & Parameters<typeof runSheetActivation>[2] = {
+    enqueueSheetConfigurationEditDraft: (input) => {
+      queued.push(input);
+      return Effect.succeed({
+        ...reference,
+        contractIdentity: "sheetConfiguration.editDraft" as const,
+      });
+    },
+    enqueueSheetConfigurationActivate: (input) => {
+      queued.push(input);
+      return Effect.succeed({
+        ...reference,
+        contractIdentity: "sheetConfiguration.activate" as const,
+      });
+    },
     authorizationLoadWorkspaceCapabilities: {
       enqueue: (input) => {
         expect(input.workspaceId).toBe(north);
@@ -247,6 +262,7 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
     },
   };
   return {
+    queued,
     client,
     workflow,
     response,
@@ -278,30 +294,10 @@ const inspect = (
   } = {},
 ) =>
   Effect.gen(function* () {
-    const { client, workflow, response, interaction, reads, replies } = yield* Harness;
-    const queued: unknown[] = [];
+    const { client, workflow, response, interaction, reads, replies, queued } = yield* Harness;
     yield* (
       grid
-        ? runSheetRange(
-            Option.some(north),
-            client,
-            {
-              ...workflow,
-              enqueueSheetConfigurationEditDraft: (input) => {
-                queued.push(input);
-                return Effect.succeed({
-                  invocationId: workflowInvocationIdFromString(
-                    "123e4567-e89b-42d3-a456-426614174000",
-                  ),
-                  contractIdentity: "sheetConfiguration.editDraft" as const,
-                  wireVersion: "1" as const,
-                });
-              },
-            },
-            field,
-            entry,
-            a1,
-          )
+        ? runSheetRange(Option.some(north), client, workflow, field, entry, a1)
         : runSheetStatus(Option.some(north), client, workflow)
     ).pipe(
       Effect.provide(
@@ -435,28 +431,11 @@ it.effect("only queues a matching legacy revision with the current version and b
       ["candidate", "r1", false],
       ["candidate", "r1", true],
     ] as const) {
-      const { client, workflow, response, interaction, replies, reads } = makeHarness(
-        mode,
-        manage,
-        north,
-      );
-      const queued: unknown[] = [];
-      yield* runSheetActivation(
-        Option.some(north),
-        client,
-        {
-          ...workflow,
-          enqueueSheetConfigurationActivate: (input) => {
-            queued.push(input);
-            return Effect.succeed({
-              invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174000"),
-              contractIdentity: "sheetConfiguration.activate" as const,
-              wireVersion: "1" as const,
-            });
-          },
-        },
-        revision,
-      ).pipe(
+      const { client, workflow, response, interaction, replies, reads, queued } =
+        yield* Harness.pipe(
+          Effect.provide(Layer.sync(Harness, () => makeHarness(mode, manage, north))),
+        );
+      yield* runSheetActivation(Option.some(north), client, workflow, revision).pipe(
         Effect.provide(
           ConfigProvider.layer(
             ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
@@ -534,51 +513,75 @@ it.effect("keeps known A1 edits available for an unset optional range", () =>
   }),
 );
 
+const makeProposalSession = () => {
+  const harness = makeHarness("pending", true, north);
+  const proposal = JSON.stringify({
+    format: "tiarastack.sheet-configuration",
+    version: 1,
+    configuration: { ...live, spreadsheetId: "private-proposal", teams: [], schedules: [] },
+  });
+  const file = {
+    filename: "proposal.json",
+    size: proposal.length,
+    url: "https://cdn.discordapp.com/attachments/1/proposal.json",
+  };
+  let downloads = 0;
+  const http = HttpClient.make((request) => {
+    downloads++;
+    return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(proposal)));
+  });
+  const writes: string[] = [];
+  const commands = {
+    ...harness.workflow,
+    enqueueSheetConfigurationSaveDraft: () => {
+      writes.push("save");
+      return Effect.die("unexpected save");
+    },
+    enqueueSheetConfigurationEditDraft: () => {
+      writes.push("edit");
+      return Effect.die("unexpected edit");
+    },
+  };
+  return {
+    ...harness,
+    file,
+    http,
+    commands,
+    writes,
+    get downloads() {
+      return downloads;
+    },
+  };
+};
+const ProposalSession =
+  Context.Service<ReturnType<typeof makeProposalSession>>("SheetProposalSession");
+
 it.effect(
   "keeps the preview private through a grid handoff and denies confirmation after access loss",
   () =>
     Effect.gen(function* () {
-      const { client, workflow, response, interaction, reads, replies, revoke } = makeHarness(
-        "pending",
-        true,
-        north,
-      );
-      const proposal = JSON.stringify({
-        format: "tiarastack.sheet-configuration",
-        version: 1,
-        configuration: { ...live, spreadsheetId: "private-proposal", teams: [], schedules: [] },
-      });
-      const file = {
-        filename: "proposal.json",
-        size: proposal.length,
-        url: "https://cdn.discordapp.com/attachments/1/proposal.json",
-      };
-      let downloads = 0;
-      const http = HttpClient.make((request) => {
-        downloads++;
-        return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(proposal)));
-      });
-      const writes: string[] = [];
-      const commands = {
-        ...workflow,
-        enqueueSheetConfigurationSaveDraft: () => {
-          writes.push("save");
-          return Effect.die("unexpected save");
-        },
-        enqueueSheetConfigurationEditDraft: () => {
-          writes.push("edit");
-          return Effect.die("unexpected edit");
-        },
-      };
+      const session = yield* ProposalSession;
+      const {
+        client,
+        response,
+        interaction,
+        reads,
+        replies,
+        revoke,
+        file,
+        http,
+        commands,
+        writes,
+      } = session;
       const server = Option.some(north);
-      const submit = (confirm: boolean) =>
+      const submit = ({ confirm }: { confirm: boolean }) =>
         runSheetImport(server, client, commands, http, file, confirm);
       const invoke = (action: ReturnType<typeof submit>, id: string) =>
         action.pipe(
           Effect.provideService(Ix.Interaction, { ...interaction, id }),
           Effect.provideService(InteractionResponse, response),
         );
-      yield* invoke(submit(false), "123456789012345670");
+      yield* invoke(submit({ confirm: false }), "123456789012345670");
       expect(JSON.stringify(replies[1])).toContain("confirm:true");
       const preview = JSON.stringify(replies[1]);
       yield* invoke(
@@ -589,7 +592,7 @@ it.effect(
       expect(link).toContain("sheetHandoff=grid");
       expect(link).not.toContain("private-proposal");
       revoke();
-      yield* invoke(submit(true), "123456789012345672");
+      yield* invoke(submit({ confirm: true }), "123456789012345672");
       expect(replies).toHaveLength(6);
       for (const index of [0, 2, 4])
         expect(replies[index]).toEqual({ flags: MessageFlags.Ephemeral });
@@ -598,9 +601,10 @@ it.effect(
         content: "You aren't allowed to manage Sheet Configuration in that server.",
       });
       expect(reads).toEqual([north, north]);
-      expect(downloads).toBe(1);
+      expect(session.downloads).toBe(1);
       expect(writes).toEqual([]);
     }).pipe(
+      Effect.provide(Layer.sync(ProposalSession, makeProposalSession)),
       Effect.provide(Unstorage.memoryLayer),
       Effect.provide(
         ConfigProvider.layer(
