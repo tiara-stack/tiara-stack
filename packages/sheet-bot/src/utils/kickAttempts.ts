@@ -217,22 +217,23 @@ const reconcile = (
   report: KickReport,
   attempts: readonly AttemptOutcome[] | undefined,
   retry: boolean,
-  confirmed: ReadonlySet<string>,
+  confirmed: Set<string>,
 ): KickReport => {
-  const done = new Set([...report.removedMemberIds, ...confirmed]);
   const failed = new Set(report.failedMemberIds);
   const unresolved = unresolvedMembers(report, attempts);
   for (const { ids, result } of attempts ?? []) {
     const outcome = dispositions(result, report);
     if (outcome === "skipped") continue;
     for (const id of ids) {
-      if (outcome?.removedMemberIds.includes(id)) done.add(id);
+      // A later index failure can hide even cached terminal attempts.
+      if (outcome?.removedMemberIds.includes(id)) confirmed.add(id);
       if (outcome?.failedMemberIds.includes(id)) failed.add(id);
       else failed.delete(id);
     }
   }
   // An earlier success remains final even if a concurrent retry has no response.
   for (const id of unresolved) failed.delete(id);
+  const done = new Set([...report.removedMemberIds, ...confirmed]);
   const outstanding = report.reviewed.memberIds.filter(
     (id) => !done.has(id) && !(retry && unresolved.has(id)),
   );

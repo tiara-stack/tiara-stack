@@ -35,7 +35,7 @@ import {
 } from "../services";
 import { queuedReceipt, requestIndexKey, requestKey, retryClaimKey } from "../utils/requestReceipt";
 import { interaction } from "./commandFixture";
-import { ResponseReference, DeliveryKey } from "sheet-bot-api";
+import { BotDependencyUnavailable, ResponseReference, DeliveryKey } from "sheet-bot-api";
 import { makeKickProgress, recordKickAttempt } from "../utils/kickAttempts";
 import type { Outcome } from "../utils/requestObservation";
 import { enqueueKick, loadKickRecovery } from "./kick";
@@ -1074,8 +1074,9 @@ it.effect(
           ),
         );
       const store = yield* makeBotCapabilityStore;
+      const receipt = vi.fn(store.findMemberRoleReceipt);
       const handlers = yield* requestHandlers({
-        findMemberRoleReceipt: store.findMemberRoleReceipt,
+        findMemberRoleReceipt: receipt,
         access: () => Effect.succeed({ workspaceId, capabilities: ["monitor"] }),
         observe,
       });
@@ -1088,12 +1089,7 @@ it.effect(
           allowed_mentions: { parse: [] },
         },
       ]);
-      const load = loadKickRecovery(
-        yield* Unstorage,
-        observe,
-        store.findMemberRoleReceipt,
-        yield* makeKickProgress,
-      );
+      const load = loadKickRecovery(yield* Unstorage, observe, receipt, yield* makeKickProgress);
       expect(
         yield* load(original.id, () => true).pipe(Effect.provideService(Ix.Interaction, original)),
       ).toEqual({ invocationId: reference.invocationId, report: kickReport });
@@ -1190,6 +1186,34 @@ it.effect(
           uncertainMemberIds: ["901"],
         },
       });
+      // Both independent caches have seen 900 succeed. Losing both sources of
+      // delivery evidence must not release 901 or erase the observed success.
+      const index = vi
+        .spyOn(yield* Unstorage, "orderedPage")
+        .mockRejectedValue(new Error("index unavailable"));
+      receipt.mockImplementation(() =>
+        Effect.fail(new BotDependencyUnavailable({ message: "receipt unavailable" })),
+      );
+      expect(yield* lookup(handlers, original.id)).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        {
+          content: expect.stringMatching(
+            /Succeeded \(2\) <@800> <@900>.*Failed \(0\).*Uncertain \(1\) <@901>/s,
+          ),
+          allowed_mentions: { parse: [] },
+        },
+      ]);
+      expect(
+        yield* load(original.id, () => true).pipe(Effect.provideService(Ix.Interaction, original)),
+      ).toMatchObject({
+        report: { removedMemberIds: ["800", "900"], failedMemberIds: [], uncertainMemberIds: [] },
+      });
+      yield* TestClock.adjust("11 minutes");
+      expect((yield* lookup(handlers, original.id))[1]).toMatchObject({
+        content: expect.stringMatching(/Succeeded \(1\) <@800>.*Uncertain \(2\) <@900> <@901>/s),
+      });
+      index.mockRestore();
+      receipt.mockImplementation(store.findMemberRoleReceipt);
       // The original write resolves without another submitted retry for 901.
       const deliveryKey = Schema.decodeUnknownSync(DeliveryKey)(
         "members.kick:1:" + reference.invocationId + ":remove-member-role:901",
