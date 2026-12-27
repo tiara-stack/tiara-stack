@@ -64,7 +64,11 @@ import {
   type SheetConfigurationState,
 } from "#/lib/sheetConfiguration";
 import { useSheetDescriptionResult, useSheetSnapshotResult } from "#/lib/sheetSnapshot";
-import { formatRunnerHours, parseRunnerHoursInput } from "#/lib/sheetConfigurationInput";
+import {
+  formatRunnerHours,
+  parseRunnerHoursInput,
+  matchesGridEntry,
+} from "#/lib/sheetConfigurationInput";
 import {
   LegacySourceBinding,
   ScheduleTimeReferenceMetadata,
@@ -103,6 +107,7 @@ const SheetConfigurationSearch = Schema.Struct({
     Schema.Literals(["overview", "users", "teams", "schedules", "runners"]),
   ),
   sheetField: Schema.optional(Schema.String),
+  sheetEntry: Schema.optional(Schema.String),
 });
 
 export const Route = createFileRoute("/_authenticated/dashboard/guilds/$guildId/settings/sheet")({
@@ -1059,6 +1064,7 @@ function SheetConfigurationRoute() {
 // This component coordinates the atom-backed loading state before mounting the editable studio.
 // fallow-ignore-next-line complexity
 function ConfigurationStudio({ workspaceId }: { readonly workspaceId: typeof WorkspaceId.Type }) {
+  const search = Route.useSearch();
   const configurationResult = useSheetConfigurationResult(workspaceId);
   const revisionsResult = useSheetConfigurationRevisionsResult(workspaceId);
   const refreshConfiguration = useRefreshSheetConfiguration(workspaceId);
@@ -1088,6 +1094,21 @@ function ConfigurationStudio({ workspaceId }: { readonly workspaceId: typeof Wor
       ? undefined
       : revisions.find(({ revisionId }) => revisionId === configurationState.activeRevisionId)
           ?.configuration;
+
+  // Check the link before the studio can fall back to another entry's first field.
+  if (search.sheetEntry !== undefined) {
+    const configuration = configurationState.configuration ?? activeConfiguration;
+    if (!configuration && revisionsResult.waiting)
+      return <FullState label="Loading Sheet Mappings" busy />;
+    if (
+      !configuration ||
+      !matchesGridEntry(search, configuration, configurationRanges(configuration))
+    ) {
+      return (
+        <FullState label="This sheet link is out of date. Request a new grid link with /sheet edit_range." />
+      );
+    }
+  }
 
   return (
     <StudioLoaded

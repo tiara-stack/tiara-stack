@@ -574,7 +574,7 @@ export const requireSheetConfigurationManageAccess = (
     }
   });
 
-const editorUrl = (workspaceId: string, section = "overview", field?: string) =>
+const editorUrl = (workspaceId: string, section = "overview", field?: string, entryId?: string) =>
   Effect.gen(function* () {
     const url = new URL(
       `/dashboard/guilds/${workspaceId}/settings/sheet`,
@@ -582,6 +582,8 @@ const editorUrl = (workspaceId: string, section = "overview", field?: string) =>
     );
     url.searchParams.set("sheetSection", section);
     if (field !== undefined) url.searchParams.set("sheetField", field);
+    // Prefix numeric IDs so the router keeps them as strings.
+    if (entryId !== undefined) url.searchParams.set("sheetEntry", `entry:${entryId}`);
     return url.href;
   });
 
@@ -1273,11 +1275,13 @@ const gridHandoff = Effect.fn("sheet.gridHandoff")(function* (
 ) {
   const [section] = path.split(".");
   let selected: string = path;
+  let entryId: string | undefined;
   if (section === "teams" || section === "schedules") {
     const id = yield* commandStringOption(entry, "entry_id");
     const index = draft[section].findIndex((candidate) => candidate.entryId === id);
     if (index < 0)
       return yield* Effect.fail(new SheetCommandError({ message: "Choose an existing entry ID." }));
+    entryId = id;
     selected = path.replace(section, `${section}[${index}]`);
   }
   // SheetWeb falls back to the first field when the requested range is absent.
@@ -1286,7 +1290,7 @@ const gridHandoff = Effect.fn("sheet.gridHandoff")(function* (
   if (!sheetConfigurationRanges(draft).some(([key]) => key === persisted)) {
     return "This field has no selectable grid range. Nothing was saved. To enter a known A1 range, use /sheet edit_range with range.";
   }
-  const url = yield* editorUrl(workspaceId, section, selected);
+  const url = yield* editorUrl(workspaceId, section, selected, entryId);
   return `[Select cells in SheetWeb](${url}). Nothing was saved. To enter a known A1 range here, use /sheet edit_range with range.`;
 });
 

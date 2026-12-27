@@ -45,3 +45,25 @@ export const parseRunnerHoursInput = (value: string): RunnerHoursInputResult => 
 
 export const formatRunnerHours = (hours: ReadonlyArray<RunnerHourInterval>): string =>
   hours.map(({ start, end }) => `${start}-${end}`).join(", ");
+
+/** An indexed handoff is valid only while the same entry owns the requested range. */
+export const matchesGridEntry = (
+  search: {
+    readonly sheetSection?: string | undefined;
+    readonly sheetEntry?: string | undefined;
+    readonly sheetField?: string | undefined;
+  },
+  configuration: Record<"teams" | "schedules", ReadonlyArray<{ readonly entryId: string }>>,
+  targets: ReadonlyArray<{ readonly path: string }>,
+): boolean => {
+  const { sheetSection, sheetEntry, sheetField } = search;
+  if (sheetSection !== "teams" && sheetSection !== "schedules") return false;
+  const index = configuration[sheetSection].findIndex(
+    ({ entryId }) => `entry:${entryId}` === sheetEntry,
+  );
+  return (
+    index >= 0 &&
+    sheetField?.startsWith(`${sheetSection}[${index}].`) === true &&
+    targets.some(({ path }) => path === sheetField)
+  );
+};

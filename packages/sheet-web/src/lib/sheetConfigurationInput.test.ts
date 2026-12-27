@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { formatRunnerHours, parseRunnerHoursInput } from "./sheetConfigurationInput";
+import {
+  formatRunnerHours,
+  parseRunnerHoursInput,
+  matchesGridEntry,
+} from "./sheetConfigurationInput";
 
 describe("parseRunnerHoursInput", () => {
   it("accepts comma-separated inclusive intervals", () => {
@@ -60,4 +64,24 @@ describe("formatRunnerHours", () => {
       ]),
     ).toBe("8-10, 12-14");
   });
+});
+
+describe("indexed grid handoffs", () => {
+  for (const [sheetSection, field] of [
+    ["teams", "userNames"],
+    ["schedules", "hourRange"],
+  ] as const) {
+    it(`rejects reordered or removed ${sheetSection} even when another entry occupies the position`, () => {
+      const a = { entryId: "001" },
+        b = { entryId: "002" };
+      const sheetField = `${sheetSection}[0].${field}`;
+      const search = { sheetSection, sheetField, sheetEntry: "entry:001" };
+      const matches = (entries: (typeof a)[], targets = [{ path: sheetField }]) =>
+        matchesGridEntry(search, { teams: entries, schedules: entries }, targets);
+      expect(matches([a, b])).toBe(true);
+      expect(matches([b, a])).toBe(false);
+      expect(matches([b])).toBe(false);
+      expect(matches([a, b], [])).toBe(false);
+    });
+  }
 });

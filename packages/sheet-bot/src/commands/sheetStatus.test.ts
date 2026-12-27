@@ -484,7 +484,7 @@ it.effect("matches indexed grid targets and refuses automatic, absent or incompa
       ["schedules.hourRange", "schedule", "schedules[0].hourRange"],
     ] as const) {
       expect(yield* inspect("pending", true, north, true, field, Option.some(id))).toContain(
-        "sheetField=" + encodeURIComponent(target),
+        `sheetField=${encodeURIComponent(target)}&sheetEntry=entry%3A${id}`,
       );
     }
     for (const [field, id] of [
