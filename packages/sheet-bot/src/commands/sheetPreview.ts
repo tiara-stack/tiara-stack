@@ -78,6 +78,11 @@ const findSchedules = (input: EditInput, source: WebSheetConfiguration | null, t
   };
 };
 
+// Reserve space for five tab-qualified hours ranges, navigation and the resume hint.
+// Only abbreviate the display name. Matching always uses the complete room name.
+const roomLabel = (name: string) =>
+  name.length <= 56 ? name : name.slice(0, 55).replace(/[\uD800-\uDBFF]$/u, "") + "…";
+
 const selectionPage = (
   matches: readonly SheetScheduleConfiguration[],
   input: EditInput,
@@ -107,7 +112,7 @@ export const schedulePreview = (
   const { matches, needsSelection } = findSchedules(input, draft ?? live, tabs);
   const row = matches[0];
   const label = (r: SheetScheduleConfiguration) =>
-    `${r.channel} · Day ${r.day} · hours ${display(tabs, r, "hourRange")}`;
+    `${roomLabel(r.channel)} · Day ${r.day} · hours ${display(tabs, r, "hourRange")}`;
   if (!row)
     return "No match. Correct the room, day, tab or hours in /sheet edit. Nothing was created.";
   if (needsSelection) return selectionPage(matches, input, label);

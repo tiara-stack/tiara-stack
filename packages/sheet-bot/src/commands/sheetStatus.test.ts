@@ -249,6 +249,7 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
                   ...live,
                   schedules: Array.from({ length: 6 }, (_, index) => ({
                     ...schedule,
+                    channel: "A".repeat(2100),
                     entryId: String(index),
                     day: index + 1,
                   })),
@@ -318,6 +319,7 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
     },
   };
   return {
+    blockNextSubmission: false,
     metadata: { submissions: 0, observations: 0 },
     queued,
     client,
@@ -937,6 +939,8 @@ it.effect("guides schedule group selection and shows remaining results on the ne
     expect(yield* preview({}, "paged")).toContain("group:Schedules");
     const first = yield* preview({ group: "schedules" }, "paged");
     expect(first).toContain("Page 1 of 2");
+    expect(first).toContain("Day 5 · hours 'Day Two'!B8:B");
+    expect(first).toContain("resume:true");
     expect(first).not.toContain("Day 6");
     expect(yield* preview({ group: "schedules", page: 2 }, "paged")).toContain("Day 6");
   }),
@@ -1003,11 +1007,13 @@ it.effect("polls pending North tabs once more and stops /sheet edit on revoked a
             enqueueSheetsDescribe: (input) => {
               h.metadata.submissions++;
               expect(input.workspaceId).toBe(north);
-              if (h.metadata.submissions === 6)
+              if (h.blockNextSubmission) {
+                h.blockNextSubmission = false;
                 return Deferred.succeed(started, undefined).pipe(
                   Effect.andThen(Deferred.await(release)),
                   Effect.as(ref),
                 );
+              }
               return Effect.succeed(ref);
             },
             observeSheetsDescribe: (reference) => {
@@ -1066,10 +1072,15 @@ it.effect("polls pending North tabs once more and stops /sheet edit on revoked a
         | { type: Kind.Boolean; name: string; value: boolean }
         | { type: Kind.Integer; name: string; value: number }
       >,
+      scope: "caller" | "channel" | "original" = "original",
     ) =>
       Effect.gen(function* () {
         const interaction = {
           ...h.interaction,
+          ...(scope === "caller" && h.interaction.user
+            ? { user: { ...h.interaction.user, id: "123456789012345671" } }
+            : {}),
+          ...(scope === "channel" ? { channel_id: "123456789012345672" } : {}),
           id,
           data: {
             ...h.interaction.data,
@@ -1082,7 +1093,7 @@ it.effect("polls pending North tabs once more and stops /sheet edit on revoked a
             ],
           },
         };
-        const destination = makeHarness("correction", true, north);
+        const destination = yield* Harness;
         yield* command
           .handler(new CommandHelper(interaction))
           .pipe(
@@ -1092,13 +1103,25 @@ it.effect("polls pending North tabs once more and stops /sheet edit on revoked a
         yield* destination.response.awaitInitialResponse;
         expect(destination.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
         return JSON.stringify(destination.replies[1]);
-      });
+      }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))));
     const opening = yield* invoke("123456789012345690", start).pipe(Effect.forkChild);
     yield* TestClock.adjust("1 second");
     const prompt = yield* Fiber.join(opening);
     expect(prompt).toContain("Room A · Day 2");
     expect(prompt).toContain("resume:true");
     expect(h.metadata).toEqual({ submissions: 1, observations: 2 });
+    for (const scope of ["caller", "channel"] as const) {
+      const unavailable = yield* invoke("123456789012345701", [resume], scope);
+      expect(unavailable).toContain("start a new");
+      expect(unavailable).not.toContain("North");
+      expect(
+        yield* invoke(
+          "123456789012345702",
+          [{ type: Kind.Boolean, name: "cancel", value: true }],
+          scope,
+        ),
+      ).toContain("Cancelled");
+    }
     // Abandoning the prompt has no persistence effect.
     expect(h.queued).toEqual([]);
     const selected = yield* invoke("123456789012345691", [
@@ -1125,6 +1148,7 @@ it.effect("polls pending North tabs once more and stops /sheet edit on revoked a
         { type: Kind.String, name: "room", value: "unknown" },
       ]),
     ).toContain("No match");
+    h.blockNextSubmission = true;
     const pending = yield* invoke("123456789012345699", [resume]).pipe(Effect.forkChild);
     yield* Deferred.await(started);
     expect(
