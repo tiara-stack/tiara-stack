@@ -1,3 +1,13 @@
+import { createHash } from "node:crypto";
+import { Schema } from "effect";
+import { isApprovedDevelopmentPostgresEndpoint } from "./preview-workflow-api-supervisor";
+import type { WorkflowExecutionEvidenceBinding } from "./owned-workflow-execution";
+import {
+  RepositoryOwnedWorkflowProviderPlanSchema,
+  workflowPlanBindingsAgree,
+  type RepositoryOwnedWorkflowProviderPlan,
+} from "./owned-workflow-provider-plan";
+import type { OwnedWorkflowProviderResourceBinding } from "./owned-workflow-provider-evidence";
 import {
   identifier,
   literal,
@@ -720,3 +730,262 @@ WHERE role.rolname=$1 AND member.rolname=$2`;
       }),
   };
 };
+
+const Identifier = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9_]{0,62}$/));
+const HexDigest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+const Sha256Identity = Schema.String.check(Schema.isPattern(/^sha256:[a-f0-9]{64}$/));
+const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+/** Non-secret inputs used to derive a plan identity without reading DB credentials. */
+const OwnedWorkflowPostgresPlanIdentityConfigurationSchema = Schema.Struct({
+  authorityId: Schema.NonEmptyString,
+  serverEndpoint: Schema.NonEmptyString,
+  controlDatabase: Identifier,
+});
+export type OwnedWorkflowPostgresPlanIdentityConfiguration =
+  typeof OwnedWorkflowPostgresPlanIdentityConfigurationSchema.Type;
+const OwnedWorkflowPostgresIdentitySchema = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  authorityId: Schema.NonEmptyString,
+  serverIdentity: Sha256Identity,
+  sessionId: Schema.NonEmptyString,
+  generation: Schema.Int.check(Schema.isGreaterThan(0)),
+  attemptId: Schema.NonEmptyString,
+  sourceRevision: Schema.NonEmptyString,
+  checkout: Schema.NonEmptyString,
+  resource: Schema.Literal("workflow-execution"),
+  providerResourceId: Schema.NonEmptyString,
+  database: Identifier,
+  app: Schema.String.check(Schema.isPattern(/^p[a-f0-9]{32}$/)),
+  apiRole: Identifier,
+  runnerRole: Identifier,
+  migrationRole: Identifier,
+  applicationStore: Identifier,
+  commandStore: Identifier,
+  runStore: Identifier,
+  clusterStore: Identifier,
+  groupDigest: HexDigest,
+  executionDatabaseIdentity: Sha256Identity,
+  ownerMarker: Schema.NonEmptyString,
+});
+export type OwnedWorkflowPostgresIdentity = typeof OwnedWorkflowPostgresIdentitySchema.Type;
+
+class OwnedWorkflowPostgresError extends Schema.TaggedErrorClass<OwnedWorkflowPostgresError>()(
+  "OwnedWorkflowPostgresError",
+  { reason: Schema.String },
+) {}
+const ownedWorkflowPostgresServerIdentity = (endpoint: string) => {
+  const url = new URL(endpoint);
+  return (
+    "sha256:" +
+    digest(JSON.stringify([url.protocol, url.hostname.toLowerCase(), url.port || "5432"]))
+  );
+};
+
+const controlTargetIsApproved = (input: OwnedWorkflowPostgresPlanIdentityConfiguration) => {
+  try {
+    const endpoint = new URL(input.serverEndpoint);
+    return (
+      isApprovedDevelopmentPostgresEndpoint(input.serverEndpoint) &&
+      endpoint.pathname === "/" + input.controlDatabase &&
+      endpoint.username.length === 0 &&
+      endpoint.password.length === 0 &&
+      endpoint.search.length === 0 &&
+      endpoint.hash.length === 0
+    );
+  } catch {
+    return false;
+  }
+};
+
+const ownedWorkflowPostgresDatabaseName = (input: {
+  readonly authorityId: string;
+  readonly serverIdentity: string;
+  readonly attempt: RepositoryOwnedWorkflowProviderPlan["attempt"];
+  readonly providerResourceId: string;
+}) => {
+  const app =
+    "p" +
+    digest(
+      JSON.stringify([
+        input.authorityId,
+        input.serverIdentity,
+        input.attempt.sessionId,
+        input.attempt.generation,
+        input.attempt.attemptId,
+        input.providerResourceId,
+      ]),
+    ).slice(0, 32);
+  return app + "_db";
+};
+
+const ownedWorkflowPostgresExecutionDatabaseIdentity = (input: {
+  readonly authorityId: string;
+  readonly serverIdentity: string;
+  readonly attempt: RepositoryOwnedWorkflowProviderPlan["attempt"];
+  readonly providerResourceId: string;
+  readonly workflowStateBinding: WorkflowExecutionEvidenceBinding;
+}) =>
+  "sha256:" +
+  digest(
+    JSON.stringify([
+      input.authorityId,
+      input.serverIdentity,
+      input.attempt.sessionId,
+      input.attempt.generation,
+      input.attempt.attemptId,
+      input.attempt.sourceRevision,
+      input.attempt.checkout,
+      input.providerResourceId,
+      input.workflowStateBinding.groupDigest,
+      input.workflowStateBinding.artifactsDigest,
+      input.workflowStateBinding.ownershipRecordIds.database,
+      input.workflowStateBinding.ownershipRecordIds.applicationStore,
+      input.workflowStateBinding.ownershipRecordIds.commandStore,
+      input.workflowStateBinding.ownershipRecordIds.runStore,
+      input.workflowStateBinding.ownershipRecordIds.clusterStore,
+    ]),
+  );
+export const ownedPostgresPlaneForIdentity = (
+  identity: Omit<OwnedWorkflowPostgresIdentity, "ownerMarker">,
+): OwnedPostgresPlane => ({
+  sessionId: identity.sessionId,
+  ownerToken: identity.executionDatabaseIdentity,
+  server: identity.authorityId,
+  app: identity.app,
+  database: identity.database,
+  role: identity.apiRole,
+  replicationRole: identity.runnerRole,
+  migrationOwner: identity.migrationRole,
+  resources: [
+    { kind: "database", name: identity.database },
+    { kind: "role", name: identity.apiRole },
+    { kind: "role", name: identity.runnerRole },
+    { kind: "role", name: identity.migrationRole },
+  ],
+});
+const executionProviderResourceId = (
+  bindings: readonly OwnedWorkflowProviderResourceBinding[],
+): Effect.Effect<string, OwnedWorkflowPostgresError> =>
+  Effect.gen(function* () {
+    const resources = bindings.map((binding) => binding.resource);
+    const providerIds = bindings.flatMap((binding) =>
+      binding.providerResourceId === null ? [] : [binding.providerResourceId],
+    );
+    if (
+      new Set(resources).size !== resources.length ||
+      new Set(providerIds).size !== providerIds.length
+    )
+      return yield* Effect.fail(
+        new OwnedWorkflowPostgresError({ reason: "workflow-resource-binding-ambiguous" }),
+      );
+    const executionBindings = bindings.filter(
+      (binding) => binding.resource === "workflow-execution" && binding.providerResourceId !== null,
+    );
+    if (executionBindings.length !== 1)
+      return yield* Effect.fail(
+        new OwnedWorkflowPostgresError({ reason: "workflow-execution-allocation-unavailable" }),
+      );
+    return executionBindings[0]!.providerResourceId!;
+  });
+const workflowStoreIdentitiesMatch = (
+  ids: WorkflowExecutionEvidenceBinding["ownershipRecordIds"],
+  database: string,
+) =>
+  ids.database === database &&
+  new Set([ids.database, ids.applicationStore, ids.commandStore, ids.runStore, ids.clusterStore])
+    .size === 5;
+
+export const ownedWorkflowPostgresIdentityForPlan = (
+  configuration: OwnedWorkflowPostgresPlanIdentityConfiguration,
+  plan: RepositoryOwnedWorkflowProviderPlan,
+): Effect.Effect<OwnedWorkflowPostgresIdentity, OwnedWorkflowPostgresError> =>
+  Effect.gen(function* () {
+    if (
+      !Schema.is(OwnedWorkflowPostgresPlanIdentityConfigurationSchema)(configuration) ||
+      !controlTargetIsApproved(configuration)
+    )
+      return yield* Effect.fail(
+        new OwnedWorkflowPostgresError({ reason: "postgres-control-target-not-approved" }),
+      );
+    const decoded = yield* Schema.decodeUnknownEffect(RepositoryOwnedWorkflowProviderPlanSchema)(
+      plan,
+    ).pipe(
+      Effect.mapError(
+        () => new OwnedWorkflowPostgresError({ reason: "owned-workflow-plan-invalid" }),
+      ),
+    );
+    if (decoded.providerAuthorityId !== configuration.authorityId)
+      return yield* Effect.fail(
+        new OwnedWorkflowPostgresError({ reason: "postgres-authority-mismatch" }),
+      );
+    const bindings = decoded.resourceBindings;
+    const attempt = decoded.attempt;
+    const resourceId = yield* executionProviderResourceId(bindings);
+    if (!workflowPlanBindingsAgree(decoded))
+      return yield* Effect.fail(
+        new OwnedWorkflowPostgresError({ reason: "workflow-state-attempt-binding-mismatch" }),
+      );
+    const stateBinding = decoded.workflowStateBinding;
+    const serverIdentity = ownedWorkflowPostgresServerIdentity(configuration.serverEndpoint);
+    const database = ownedWorkflowPostgresDatabaseName({
+      authorityId: configuration.authorityId,
+      serverIdentity,
+      attempt,
+      providerResourceId: resourceId,
+    });
+    const ids = stateBinding.ownershipRecordIds;
+    if (!workflowStoreIdentitiesMatch(ids, database))
+      return yield* Effect.fail(
+        new OwnedWorkflowPostgresError({ reason: "workflow-state-record-identities-mismatch" }),
+      );
+    const executionDatabaseIdentity = ownedWorkflowPostgresExecutionDatabaseIdentity({
+      authorityId: configuration.authorityId,
+      serverIdentity,
+      attempt,
+      providerResourceId: resourceId,
+      workflowStateBinding: stateBinding,
+    });
+    if (decoded.executionDatabaseIdentity !== executionDatabaseIdentity)
+      return yield* Effect.fail(
+        new OwnedWorkflowPostgresError({ reason: "workflow-database-identity-mismatch" }),
+      );
+    if (
+      decoded.workflowRuntime.databaseCredentialSecretName !==
+      "wfpg-" + digest(database).slice(0, 24)
+    )
+      return yield* Effect.fail(
+        new OwnedWorkflowPostgresError({ reason: "workflow-database-identity-mismatch" }),
+      );
+    const app = database.slice(0, -3);
+    const partial = {
+      schemaVersion: 1 as const,
+      authorityId: configuration.authorityId,
+      serverIdentity,
+      sessionId: attempt.sessionId,
+      generation: attempt.generation,
+      attemptId: attempt.attemptId,
+      sourceRevision: attempt.sourceRevision,
+      checkout: attempt.checkout,
+      resource: "workflow-execution" as const,
+      providerResourceId: resourceId,
+      database,
+      app,
+      apiRole: app + "_api",
+      runnerRole: app + "_runner",
+      migrationRole: app + "_migrate",
+      applicationStore: ids.applicationStore,
+      commandStore: ids.commandStore,
+      runStore: ids.runStore,
+      clusterStore: ids.clusterStore,
+      groupDigest: stateBinding.groupDigest,
+      executionDatabaseIdentity,
+    };
+    return yield* Schema.decodeUnknownEffect(OwnedWorkflowPostgresIdentitySchema)({
+      ...partial,
+      ownerMarker: ownerMarker(ownedPostgresPlaneForIdentity(partial)),
+    }).pipe(
+      Effect.mapError(
+        () => new OwnedWorkflowPostgresError({ reason: "workflow-postgres-identity-invalid" }),
+      ),
+    );
+  });
