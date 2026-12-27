@@ -40,6 +40,7 @@ import {
   Users,
 } from "lucide-react";
 import { ensureResultAtomData, isBrowserRuntime } from "#/lib/atomRegistry";
+import { useActiveSheetRevision } from "#/lib/useActiveSheetRevision";
 import { resultValue } from "#/lib/asyncResult";
 import {
   guildCapabilities,
@@ -1073,6 +1074,7 @@ function ConfigurationStudio({ workspaceId }: { readonly workspaceId: typeof Wor
   const refreshRevisions = useRefreshSheetConfigurationRevisions(workspaceId);
   const configurationState = resultValue(configurationResult);
   const revisions = resultValue(revisionsResult) ?? [];
+  const activeConfiguration = useActiveSheetRevision(configurationState, revisionsResult);
 
   if (configurationState === undefined) {
     return (
@@ -1090,12 +1092,6 @@ function ConfigurationStudio({ workspaceId }: { readonly workspaceId: typeof Wor
       />
     );
   }
-
-  const activeConfiguration =
-    configurationState.activeRevisionId === null
-      ? undefined
-      : revisions.find(({ revisionId }) => revisionId === configurationState.activeRevisionId)
-          ?.configuration;
 
   // Check the link before the studio can fall back to another entry's first field.
   if (search.sheetEntry !== undefined || search.sheetHandoff === "grid") {
