@@ -952,15 +952,26 @@ export const KickReport = Schema.Struct({
   uncertainMemberIds: Schema.Array(Schema.String),
 });
 export type KickReport = typeof KickReport.Type;
-export const formatKickReport = (report: KickReport, number: string) => {
+export const formatKickReport = (
+  report: KickReport,
+  number: string,
+  scope: "request" | "retry" = "request",
+) => {
   const groups = [
     ["Succeeded", report.removedMemberIds],
     ["Failed", report.failedMemberIds],
     ["Uncertain", report.uncertainMemberIds],
   ] as const;
+  const nextStep = () => {
+    if (scope === "retry")
+      return `Check /requests number:${number} for all removals, including any skipped by this retry.`;
+    return report.failedMemberIds.length + report.uncertainMemberIds.length === 0
+      ? "All removals confirmed."
+      : `Use /kick manual retry:${number} in the same room to check outstanding removals before confirming again.`;
+  };
   const summary = (details: boolean) =>
     [
-      `Lockdown request #${number} · <#${report.conversationId}> · hour ${report.reviewed.hour}`,
+      `${scope === "retry" ? "Retry for lockdown request" : "Lockdown request"} #${number} · <#${report.conversationId}> · hour ${report.reviewed.hour}`,
       ...groups.map(
         ([label, ids]) =>
           label +
@@ -969,9 +980,7 @@ export const formatKickReport = (report: KickReport, number: string) => {
           ")" +
           (details ? " " + ids.map((id) => "<@" + id + ">").join(" ") : ""),
       ),
-      report.failedMemberIds.length + report.uncertainMemberIds.length === 0
-        ? "All removals confirmed."
-        : `Use /kick manual retry:${number} in the same room to check outstanding removals before confirming again.`,
+      nextStep(),
     ].join("\n");
   const full = summary(true);
   return full.length <= 1900 ? full : summary(false);

@@ -1136,3 +1136,67 @@ it.effect("keeps unknown deliveries distinct from rejected removals on the priva
     ]);
   }),
 );
+
+it.effect(
+  "retains committed removals when a response disappears and keeps revoked access private",
+  () =>
+    Effect.gen(function* () {
+      for (const failure of [
+        { _tag: "ResourceNotFound", resource: "response" },
+        { _tag: "AuthorizationRevoked", policy: "monitor" },
+      ] as const) {
+        const error = yield* Effect.flip(
+          makeMembersKickSerializedWorkflowBody({
+            completedRemoval: () => Effect.succeed(Option.none()),
+            loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
+            discoverTargets: () => Effect.succeed({ memberIds: ["a"] }),
+            removeRole: ({ memberId }) => Effect.succeed(removalReceipt(memberId)),
+            respond: () => Effect.fail(failure),
+            removalConcurrency: 1,
+          })(approved(["a"])),
+        );
+        if (failure._tag === "AuthorizationRevoked") expect(error).toEqual(failure);
+        else
+          expect(error).toMatchObject({
+            _tag: "DeliveryRejected",
+            recoveryRequired: true,
+            kickReport: { removedMemberIds: ["a"], failedMemberIds: [], uncertainMemberIds: [] },
+          });
+      }
+    }),
+);
+
+it.effect(
+  "scopes a successful subset retry to this attempt and points to the original request",
+  () =>
+    Effect.gen(function* () {
+      const request = approved(["safe"]);
+      const replies: unknown[] = [];
+      yield* makeMembersKickSerializedWorkflowBody({
+        completedRemoval: () => Effect.succeed(Option.none()),
+        loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
+        discoverTargets: () => Effect.succeed({ memberIds: ["safe"] }),
+        removeRole: ({ memberId }) => Effect.succeed(removalReceipt(memberId)),
+        respond: ({ message }) =>
+          Effect.sync(() => {
+            replies.push(message);
+            return responseReceipt;
+          }),
+        removalConcurrency: 1,
+      })({
+        ...request,
+        input: {
+          ...request.input,
+          requestNumber: "123",
+          recovery: { invocationId, memberIds: ["safe", "unresolved"] },
+        },
+      });
+      expect(replies).toEqual([
+        {
+          allowedMentions: "none",
+          content: expect.stringMatching(/Retry.*#123.*<@safe>.*\/requests number:123/s),
+        },
+      ]);
+      expect(JSON.stringify(replies)).not.toContain("All removals confirmed");
+    }),
+);

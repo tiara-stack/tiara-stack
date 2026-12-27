@@ -376,7 +376,11 @@ export const makeMembersKickSerializedWorkflowBody = <
     const message =
       report && input.requestNumber
         ? {
-            content: formatKickReport(report, input.requestNumber),
+            content: formatKickReport(
+              report,
+              input.requestNumber,
+              input.recovery ? "retry" : "request",
+            ),
             allowedMentions: "none" as const,
           }
         : responseMessageFor(context, schedule.scheduleFound, removedMemberIds, failedCount);
@@ -424,7 +428,11 @@ export const makeMembersKickSerializedWorkflowBody = <
       const failure = failureFrom(response.exit);
       if (report && failure?._tag === "DeliveryRejected")
         return yield* Effect.fail({ ...failure, kickReport: report });
-      if (report && !failure && Cause.hasDies(response.exit.cause))
+      if (
+        report &&
+        failure?._tag !== "AuthorizationRevoked" &&
+        (failure || Cause.hasDies(response.exit.cause))
+      )
         return yield* Effect.fail({
           _tag: "DeliveryRejected" as const,
           operation: "members.kick.deliver-member-kick-result",
