@@ -1414,7 +1414,6 @@ const makeScalarEditSubCommand = Effect.gen(function* () {
                 };
               }),
           };
-          const connectSubCommand = yield* makeConnectSubCommand;
           const edit = yield* scalarEditBuilders[field]();
           const input = yield* decodeCommandValue(
             SheetConfigurationEditDraftInput,
@@ -1634,7 +1633,6 @@ const makeEntryEditSubCommand = Effect.gen(function* () {
               }),
             );
           }
-          const connectSubCommand = yield* makeConnectSubCommand;
           const edit = yield* Match.value(action).pipe(
             Match.when("add", () =>
               Effect.gen(function* () {
