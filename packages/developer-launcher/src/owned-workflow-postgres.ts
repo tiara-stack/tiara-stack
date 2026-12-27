@@ -736,7 +736,7 @@ const HexDigest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
 const Sha256Identity = Schema.String.check(Schema.isPattern(/^sha256:[a-f0-9]{64}$/));
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 /** Non-secret inputs used to derive a plan identity without reading DB credentials. */
-const OwnedWorkflowPostgresPlanIdentityConfigurationSchema = Schema.Struct({
+export const OwnedWorkflowPostgresPlanIdentityConfigurationSchema = Schema.Struct({
   authorityId: Schema.NonEmptyString,
   serverEndpoint: Schema.NonEmptyString,
   controlDatabase: Identifier,
@@ -773,7 +773,7 @@ class OwnedWorkflowPostgresError extends Schema.TaggedErrorClass<OwnedWorkflowPo
   "OwnedWorkflowPostgresError",
   { reason: Schema.String },
 ) {}
-const ownedWorkflowPostgresServerIdentity = (endpoint: string) => {
+export const ownedWorkflowPostgresServerIdentity = (endpoint: string) => {
   const url = new URL(endpoint);
   return (
     "sha256:" +
@@ -781,7 +781,7 @@ const ownedWorkflowPostgresServerIdentity = (endpoint: string) => {
   );
 };
 
-const controlTargetIsApproved = (input: OwnedWorkflowPostgresPlanIdentityConfiguration) => {
+export const controlTargetIsApproved = (input: OwnedWorkflowPostgresPlanIdentityConfiguration) => {
   try {
     const endpoint = new URL(input.serverEndpoint);
     return (
