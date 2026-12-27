@@ -620,6 +620,21 @@ const loadOwnedCommandState = (
     return { workspaceId, state };
   });
 
+const runOwnedServerCommand = <A, E, R>(
+  server: Option.Option<string>,
+  client: SheetConfigurationZeroClient,
+  workflow: SheetConfigurationAuthorizationClient,
+  action: (
+    context: { workspaceId: typeof WorkspaceId.Type; state: OwnedSheetConfigurationState },
+    response: Pick<CommandInteractionResponseContext, "editReply">,
+  ) => Effect.Effect<A, E, R>,
+) =>
+  runDeferredCommand(server, (target, response) =>
+    loadOwnedCommandState(client, workflow, target).pipe(
+      Effect.flatMap((context) => action(context, response)),
+    ),
+  );
+
 const requireConfigurationDraft = (
   configuration: typeof WebSheetConfiguration.Type | null,
 ): Effect.Effect<typeof WebSheetConfiguration.Type, SheetCommandError, never> => {
@@ -900,16 +915,12 @@ const makeListSubCommand = Effect.gen(function* () {
         .setName("list")
         .setDescription("Show the active Sheet Configuration and drafts")
         .addStringOption(serverIdOption("The server to inspect")),
-    Effect.fn("sheet.list")(function* (command) {
-      yield* runDeferredCommand(command, (command, response) =>
-        // Listing combines the compatibility source state with immutable revision metadata.
-        // fallow-ignore-next-line complexity
-        Effect.gen(function* () {
-          const { workspaceId, state } = yield* loadOwnedCommandState(
-            zeroClient,
-            workflowClient,
-            command.optionValueOptional("server_id"),
-          );
+    (command) =>
+      runOwnedServerCommand(
+        command.optionValueOptional("server_id"),
+        zeroClient,
+        workflowClient,
+        Effect.fn("sheet.list")(function* ({ workspaceId, state }, response) {
           const revisions = yield* zeroClient.getSheetConfigurationRevisions(workspaceId);
           const draft = state.configuration === null ? "no draft" : `draft v${state.draftVersion}`;
           return yield* response.editReply({
@@ -922,8 +933,7 @@ const makeListSubCommand = Effect.gen(function* () {
             },
           });
         }),
-      );
-    }),
+      ),
   );
 });
 
@@ -1555,14 +1565,12 @@ const makeSaveSubCommand = Effect.gen(function* () {
         .setName("save")
         .setDescription("Save the current owned draft as an immutable revision")
         .addStringOption(serverIdOption("The server to configure")),
-    Effect.fn("sheet.save")(function* (command) {
-      yield* runDeferredCommand(command, (command, response) =>
-        Effect.gen(function* () {
-          const { workspaceId, state } = yield* loadOwnedCommandState(
-            zeroClient,
-            workflowClient,
-            command.optionValueOptional("server_id"),
-          );
+    (command) =>
+      runOwnedServerCommand(
+        command.optionValueOptional("server_id"),
+        zeroClient,
+        workflowClient,
+        Effect.fn("sheet.save")(function* ({ workspaceId, state }, response) {
           if (state.configuration === null) {
             return yield* Effect.fail(
               new SheetCommandError({ message: "There is no editable draft to save." }),
@@ -1592,8 +1600,7 @@ const makeSaveSubCommand = Effect.gen(function* () {
               ),
           );
         }),
-      );
-    }),
+      ),
   );
 });
 
@@ -1690,14 +1697,12 @@ const makeRollbackSubCommand = Effect.gen(function* () {
             .setRequired(true),
         )
         .addStringOption(serverIdOption("The server to configure")),
-    Effect.fn("sheet.rollback")(function* (command) {
-      yield* runDeferredCommand(command, (command, response) =>
-        Effect.gen(function* () {
-          const { workspaceId, state } = yield* loadOwnedCommandState(
-            zeroClient,
-            workflowClient,
-            command.optionValueOptional("server_id"),
-          );
+    (command) =>
+      runOwnedServerCommand(
+        command.optionValueOptional("server_id"),
+        zeroClient,
+        workflowClient,
+        Effect.fn("sheet.rollback")(function* ({ workspaceId, state }, response) {
           const revisionText = yield* requireString(
             command.optionValue("revision_id"),
             "revision_id",
@@ -1719,8 +1724,7 @@ const makeRollbackSubCommand = Effect.gen(function* () {
               ),
           );
         }),
-      );
-    }),
+      ),
   );
 });
 
@@ -1734,14 +1738,12 @@ const makeDiscardSubCommand = Effect.gen(function* () {
         .setName("discard")
         .setDescription("Discard the current Sheet Configuration draft")
         .addStringOption(serverIdOption("The server to configure")),
-    Effect.fn("sheet.discard")(function* (command) {
-      yield* runDeferredCommand(command, (command, response) =>
-        Effect.gen(function* () {
-          const { workspaceId, state } = yield* loadOwnedCommandState(
-            zeroClient,
-            workflowClient,
-            command.optionValueOptional("server_id"),
-          );
+    (command) =>
+      runOwnedServerCommand(
+        command.optionValueOptional("server_id"),
+        zeroClient,
+        workflowClient,
+        Effect.fn("sheet.discard")(function* ({ workspaceId, state }, response) {
           if (state.configuration === null && state.baselineDigest === null) {
             return yield* Effect.fail(
               new SheetCommandError({
@@ -1764,8 +1766,7 @@ const makeDiscardSubCommand = Effect.gen(function* () {
               ),
           );
         }),
-      );
-    }),
+      ),
   );
 });
 

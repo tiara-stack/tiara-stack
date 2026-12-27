@@ -123,7 +123,7 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
       ),
     getSheetConfiguration: (id) => {
       reads.push(id);
-      if (mode === "candidate" || mode === "needs-review" || mode === "changed") {
+      if (["candidate", "needs-review", "changed"].includes(mode)) {
         return Effect.succeed(
           Option.some({
             ...row,
