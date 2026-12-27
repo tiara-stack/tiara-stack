@@ -1,4 +1,4 @@
-import { observeWithKickAttempts, recordKickAttempt } from "../utils/kickAttempts";
+import { kickFailure, observeWithKickAttempts, recordKickAttempt } from "../utils/kickAttempts";
 import { Interaction } from "dfx-discord-utils";
 import { Ix } from "dfx";
 import { InteractionsRegistry } from "dfx/gateway";
@@ -97,7 +97,11 @@ export const enqueueKick = Effect.fn("kick.enqueueWorkflow")(function* (
 });
 
 export const loadKickRecovery =
-  (storage: typeof Unstorage.Service, observe: SheetWorkflowHttpClientShape["observeRequest"]) =>
+  (
+    storage: typeof Unstorage.Service,
+    observe: SheetWorkflowHttpClientShape["observeRequest"],
+    lookup: typeof BotCapabilityStore.Service.findMemberRoleReceipt,
+  ) =>
   (number: string) =>
     Effect.gen(function* () {
       const owner = yield* Interaction.user();
@@ -106,19 +110,13 @@ export const loadKickRecovery =
       if (record?.reference.contractIdentity !== "members.kick") return;
       const result = Option.getOrUndefined(
         yield* SheetWorkflowHttpRequestContext.asInteractionUser(() =>
-          observeWithKickAttempts(storage, owner.id, number, record, observe),
+          observeWithKickAttempts(storage, owner.id, number, record, observe, lookup),
         )(),
       );
-      if (
-        result?._tag !== "Failure" ||
-        result.failure._tag !== "Declared" ||
-        result.failure.error._tag !== "DeliveryRejected"
-      )
-        return;
-      const report = result.failure.error.kickReport;
-      if (!report || report.workspaceId !== record.workspaceId) return;
+      const failure = kickFailure(result, record.workspaceId);
+      if (!failure) return;
       return {
-        report,
+        report: failure.report,
         invocationId: yield* decodeWorkflowInvocationId(record.reference.invocationId),
       };
     });
@@ -132,7 +130,11 @@ const makeManualSubCommand = Effect.gen(function* () {
   const storage = yield* Unstorage;
   const handler = yield* makeKickHandler({
     ...(yield* checkinServices),
-    recover: loadKickRecovery(storage, workflowClient.observeRequest),
+    recover: loadKickRecovery(
+      storage,
+      workflowClient.observeRequest,
+      capabilityStore.findMemberRoleReceipt,
+    ),
     review: (target, hour, recovery) =>
       SheetWorkflowHttpRequestContext.asInteractionUser(() =>
         Effect.gen(function* () {

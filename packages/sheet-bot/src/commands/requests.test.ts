@@ -5,7 +5,17 @@ import { CommandHelper } from "dfx/Interactions/commandHelper";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { InteractionResponse, provideInteractionToken } from "dfx-discord-utils/utils";
 import { ApplicationCommandOptionType, ComponentType, MessageFlags } from "discord-api-types/v10";
-import { ConfigProvider, Deferred, Effect, Fiber, Layer, Option, Schema, Stream } from "effect";
+import {
+  ConfigProvider,
+  Context,
+  Deferred,
+  Effect,
+  Fiber,
+  Layer,
+  Option,
+  Schema,
+  Stream,
+} from "effect";
 import { TestClock } from "effect/testing";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import { AuthorizationLoadWorkspaceCapabilities, WorkspaceId } from "sheet-workflow-contracts";
@@ -15,6 +25,8 @@ import {
   workflowInvocationIdFromString,
 } from "sheet-workflow-http-client";
 import {
+  BotCapabilityStore,
+  makeBotCapabilityStore,
   SheetWorkflowHttpClient,
   SheetWorkflowHttpRequestContext,
   SheetZeroClient,
@@ -22,7 +34,7 @@ import {
 } from "../services";
 import { queuedReceipt, requestIndexKey, requestKey, retryClaimKey } from "../utils/requestReceipt";
 import { interaction } from "./commandFixture";
-import { ResponseReference } from "sheet-bot-api";
+import { ResponseReference, DeliveryKey } from "sheet-bot-api";
 import type { Outcome } from "../utils/requestObservation";
 import { enqueueKick, loadKickRecovery } from "./kick";
 import { makeSheetCommand } from "./sheet";
@@ -301,6 +313,7 @@ it.effect(
       );
       const workflow = makeSheetWorkflowHttpClientShape(clients, clients);
       const command = yield* makeRequests.pipe(
+        Effect.provide(Layer.mock(BotCapabilityStore, {})),
         Effect.provideService(SheetWorkflowHttpClient, {
           ...workflow,
           authorizationLoadWorkspaceCapabilities: {
@@ -1017,6 +1030,11 @@ it.effect(
     }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
 
+class KickRetryState extends Context.Service<
+  KickRetryState,
+  { retryId: string | undefined; result: Outcome }
+>()("test/KickRetryState") {}
+
 it.effect(
   "shows the owner all three lockdown outcomes privately and binds retry to the original request",
   () =>
@@ -1041,20 +1059,21 @@ it.effect(
         failedMemberIds: ["900"],
         uncertainMemberIds: ["901"],
       };
-      let retryId: string | undefined;
-      let retried: Outcome = { _tag: "Pending", phase: "running" };
+      const retryState = yield* KickRetryState;
       const observe = (ref: { invocationId: string }) =>
         Effect.succeed(
           Option.some<Outcome>(
-            ref.invocationId === retryId
-              ? retried
+            ref.invocationId === retryState.retryId
+              ? retryState.result
               : {
                   _tag: "Failure",
                   failure: { _tag: "Declared", error: { _tag: "DeliveryRejected", kickReport } },
                 },
           ),
         );
+      const store = yield* makeBotCapabilityStore;
       const handlers = yield* requestHandlers({
+        findMemberRoleReceipt: store.findMemberRoleReceipt,
         access: () => Effect.succeed({ workspaceId, capabilities: ["monitor"] }),
         observe,
       });
@@ -1067,7 +1086,7 @@ it.effect(
           allowed_mentions: { parse: [] },
         },
       ]);
-      const load = loadKickRecovery(yield* Unstorage, observe);
+      const load = loadKickRecovery(yield* Unstorage, observe, store.findMemberRoleReceipt);
       expect(
         yield* load(original.id).pipe(Effect.provideService(Ix.Interaction, original)),
       ).toEqual({ invocationId: reference.invocationId, report: kickReport });
@@ -1083,7 +1102,7 @@ it.effect(
             Effect.gen(function* () {
               if (!options?.invocationId)
                 return yield* Effect.die("Retry requires a stable invocation");
-              retryId = options.invocationId;
+              retryState.retryId = options.invocationId;
               return { ...reference, invocationId: options.invocationId };
             }),
         },
@@ -1108,11 +1127,26 @@ it.effect(
           ConfigProvider.layer(ConfigProvider.fromUnknown({ SHEET_BOT_CLIENT_ID: "discord-main" })),
         ),
       );
-      expect(retryId).toBeDefined();
+      expect(retryState.retryId).toBeDefined();
       expect((yield* lookup(handlers, original.id))[1]).toMatchObject({
         content: expect.stringMatching(/Uncertain \(2\).*<@900>/),
       });
-      retried = {
+      retryState.result = {
+        _tag: "Success",
+        value: {
+          workspaceId,
+          runningConversationId: "200",
+          hour: 3,
+          roleId: "700",
+          status: "empty",
+          removedMemberIds: [],
+          deliveryReceipts: [],
+        },
+      };
+      expect((yield* lookup(handlers, original.id))[1]).toMatchObject({
+        content: expect.stringMatching(/Failed \(1\) <@900>.*Uncertain \(1\) <@901>/s),
+      });
+      retryState.result = {
         _tag: "Success",
         value: {
           workspaceId,
@@ -1139,5 +1173,50 @@ it.effect(
           uncertainMemberIds: ["901"],
         },
       });
-    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+      // The original write resolves without another submitted retry for 901.
+      const deliveryKey = Schema.decodeUnknownSync(DeliveryKey)(
+        "members.kick:1:" + reference.invocationId + ":remove-member-role:901",
+      );
+      const workspace = {
+        client: { platform: "discord" as const, clientId: "discord-main" },
+        workspaceId,
+      };
+      const target = { _tag: "MemberRole" as const, workspace, userId: "901", roleId: "700" };
+      yield* store.executeDelivery({
+        deliveryKey,
+        operation: "setMemberRole",
+        encodedInput: { workspace, userId: "901", roleId: "700", present: false, deliveryKey },
+        effect: Effect.succeed({ deliveryKey, operation: "setMemberRole" as const, target }),
+        isDefinitiveFailure: () => false,
+      });
+      expect((yield* lookup(handlers, original.id))[1]).toMatchObject({
+        content: expect.stringMatching(
+          /Succeeded \(3\) <@800> <@900> <@901>.*Uncertain \(0\).*All removals confirmed/s,
+        ),
+      });
+      expect(
+        yield* load(original.id).pipe(Effect.provideService(Ix.Interaction, original)),
+      ).toMatchObject({
+        report: {
+          removedMemberIds: ["800", "900", "901"],
+          failedMemberIds: [],
+          uncertainMemberIds: [],
+        },
+      });
+    }).pipe(
+      Effect.provide(Unstorage.memoryLayer),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            SHEET_BOT_CAPABILITY_ENCRYPTION_SECRET: "test-sheet-bot-capability-encryption-secret",
+          }),
+        ),
+      ),
+      Effect.provide(
+        Layer.sync(KickRetryState, () => ({
+          retryId: undefined,
+          result: { _tag: "Pending" as const, phase: "running" },
+        })),
+      ),
+    ),
 );

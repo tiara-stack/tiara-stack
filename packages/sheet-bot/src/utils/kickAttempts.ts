@@ -1,6 +1,10 @@
 import type { Unstorage } from "dfx-discord-utils/discord/cache";
-import { Effect, Option, Schema } from "effect";
-import type { KickReport } from "sheet-workflow-contracts";
+import { Effect, Match, Option, Predicate, Schema } from "effect";
+import { workspaceRefFrom } from "sheet-bot-api";
+import { decodeWorkflowInvocationId } from "sheet-workflow-http-client";
+import { config } from "../config";
+import type { BotCapabilityStoreShape } from "../services/botCapabilityStore";
+import { makeMemberKickRemovalDeliveryKey, type KickReport } from "sheet-workflow-contracts";
 import type { Outcome } from "./requestObservation";
 import type { RequestRecord } from "./requestReceipt";
 
@@ -58,23 +62,35 @@ const readAttempts = (storage: Storage, key: string) =>
     );
   });
 
-const attemptResult = (result: Outcome | undefined) => {
-  if (result?._tag === "Success" && "removedMemberIds" in result.value) {
-    const value = result.value;
-    return {
-      workspaceId: value.workspaceId,
-      conversationId: value.runningConversationId,
-      reviewed: value,
-      removedMemberIds: value.removedMemberIds,
-      failedMemberIds: Array<string>(),
-    };
-  }
-  if (result?._tag === "Failure" && result.failure._tag === "Declared")
-    return result.failure.error.kickReport;
-};
+export const kickFailure = (result: Outcome | undefined, workspaceId: string) =>
+  Match.value(result).pipe(
+    Match.when(
+      { _tag: "Failure", failure: { _tag: "Declared", error: { _tag: "DeliveryRejected" } } },
+      ({ failure }) => {
+        const report = failure.error.kickReport;
+        if (report?.workspaceId === workspaceId) return { error: failure.error, report };
+      },
+    ),
+    Match.orElse(() => undefined),
+  );
+
+const attemptResult = (result: Outcome | undefined, workspaceId: string) =>
+  Match.value(result).pipe(
+    Match.when({ _tag: "Success" }, ({ value }) => {
+      if (!Predicate.hasProperty(value, "removedMemberIds")) return;
+      return {
+        workspaceId: value.workspaceId,
+        conversationId: value.runningConversationId,
+        reviewed: value,
+        removedMemberIds: value.removedMemberIds,
+        failedMemberIds: Array<string>(),
+      };
+    }),
+    Match.orElse(() => kickFailure(result, workspaceId)?.report),
+  );
 
 const dispositions = (result: Outcome | undefined, original: KickReport) => {
-  const outcome = attemptResult(result);
+  const outcome = attemptResult(result, original.workspaceId);
   if (
     outcome &&
     outcome.workspaceId === original.workspaceId &&
@@ -92,6 +108,12 @@ const reconcile = (
   const done = new Set(report.removedMemberIds);
   const failed = new Set(report.failedMemberIds);
   for (const { ids, result } of attempts) {
+    if (
+      result?._tag === "Success" &&
+      Predicate.hasProperty(result.value, "removedMemberIds") &&
+      result.value.status !== "removed"
+    )
+      continue;
     const outcome = dispositions(result, report);
     for (const id of ids) {
       if (outcome?.removedMemberIds.includes(id)) done.add(id);
@@ -109,27 +131,57 @@ const reconcile = (
   };
 };
 
+type Lookup = BotCapabilityStoreShape["findMemberRoleReceipt"];
+
+// The store can acquire a completed receipt after the original workflow has
+// finished, including when there was never another confirmation.
+const confirmedRemovals = (report: KickReport, root: string, lookup: Lookup) =>
+  Effect.gen(function* () {
+    const roleId = report.reviewed.roleId;
+    if (!roleId) return [];
+    const invocationId = yield* decodeWorkflowInvocationId(root);
+    const clientId = yield* config.sheetBotClientId;
+    const workspace = workspaceRefFrom({ platform: "discord", clientId }, report.workspaceId);
+    return yield* Effect.filter(
+      [...report.failedMemberIds, ...report.uncertainMemberIds],
+      (userId) => {
+        const deliveryKey = makeMemberKickRemovalDeliveryKey(invocationId, userId);
+        return lookup({ workspace, userId, roleId, deliveryKey, present: false }).pipe(
+          Effect.map(
+            (receipt) =>
+              receipt?.deliveryKey === deliveryKey &&
+              receipt.target.userId === userId &&
+              receipt.target.roleId === roleId &&
+              receipt.target.workspace.workspaceId === report.workspaceId &&
+              receipt.target.workspace.client.clientId === clientId,
+          ),
+          Effect.catch(() => Effect.succeed(false)),
+        );
+      },
+      { concurrency: 8 },
+    );
+  });
+
 export const observeWithKickAttempts = (
   storage: Storage,
   owner: string,
   number: string,
   record: typeof RequestRecord.Type,
   observe: Observe,
+  lookup?: Lookup,
 ) =>
   Effect.gen(function* () {
     const original = yield* observe(record.reference);
     if (record.reference.contractIdentity !== "members.kick" || Option.isNone(original))
       return original;
-    const result = original.value;
-    if (result._tag !== "Failure" || result.failure._tag !== "Declared") return original;
-    const { error } = result.failure;
-    const report = error.kickReport;
-    if (!report || report.workspaceId !== record.workspaceId) return original;
+    const failure = kickFailure(original.value, record.workspaceId);
+    if (!failure) return original;
+    const { error, report } = failure;
     const attempts = yield* readAttempts(
       storage,
       attemptKey(owner, number, record.reference.invocationId),
     );
-    if (!attempts.length) return original;
+
     const outcomes = yield* Effect.forEach(
       attempts,
       ([, invocationId, ids]) =>
@@ -139,8 +191,20 @@ export const observeWithKickAttempts = (
         ),
       { concurrency: 4 },
     );
+    const latest = reconcile(report, outcomes);
+    const confirmed = lookup
+      ? yield* confirmedRemovals(latest, record.reference.invocationId, lookup)
+      : [];
+    const updated = confirmed.length
+      ? {
+          ...latest,
+          removedMemberIds: [...latest.removedMemberIds, ...confirmed],
+          failedMemberIds: latest.failedMemberIds.filter((id) => !confirmed.includes(id)),
+          uncertainMemberIds: latest.uncertainMemberIds.filter((id) => !confirmed.includes(id)),
+        }
+      : latest;
     return Option.some<Outcome>({
       _tag: "Failure",
-      failure: { _tag: "Declared", error: { ...error, kickReport: reconcile(report, outcomes) } },
+      failure: { _tag: "Declared", error: { ...error, kickReport: updated } },
     });
   });

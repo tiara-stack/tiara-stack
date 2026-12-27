@@ -19,6 +19,7 @@ import { Cache, Effect, Layer, Match, Option, Predicate, Schema } from "effect";
 import { formatKickReport, type WorkspaceCapabilities } from "sheet-workflow-contracts";
 import { prefixedUnstorageLayer } from "../discord/cache";
 import {
+  BotCapabilityStore,
   SheetWorkflowHttpClient,
   SheetWorkflowHttpRequestContext,
   SheetZeroClient,
@@ -151,6 +152,7 @@ const outcomeReply = (number: string, record: typeof RequestRecord.Type, result:
 };
 
 export const requestHandlers = (deps: {
+  findMemberRoleReceipt?: typeof BotCapabilityStore.Service.findMemberRoleReceipt;
   access: (server: string) => Effect.Effect<WorkspaceCapabilities, unknown, Ix.Interaction>;
   observe: (reference: Reference) => Effect.Effect<Option.Option<Outcome>, unknown>;
 }) =>
@@ -260,7 +262,14 @@ export const requestHandlers = (deps: {
             if (redirect) return redirect;
           }
           const result = yield* SheetWorkflowHttpRequestContext.asInteractionUser(() =>
-            observeWithKickAttempts(storage, owner.id, number, record, deps.observe),
+            observeWithKickAttempts(
+              storage,
+              owner.id,
+              number,
+              record,
+              deps.observe,
+              deps.findMemberRoleReceipt,
+            ),
           )().pipe(
             Effect.timeout("10 seconds"),
             Effect.catch(() => Effect.succeed(Option.none<Outcome>())),
@@ -292,6 +301,7 @@ const makeHandlers = Effect.gen(function* () {
         server,
       ),
     observe: workflow.observeRequest,
+    findMemberRoleReceipt: (yield* BotCapabilityStore).findMemberRoleReceipt,
   });
 });
 
@@ -332,5 +342,10 @@ export const requestsCommandLayer = Layer.mergeAll(
   registerGlobalCommandLayer(makeRequests),
   registerGlobalAutocompleteLayer(makeCheckStatus),
 ).pipe(
-  Layer.provide([SheetWorkflowHttpClient.layer, SheetZeroClient.layer, prefixedUnstorageLayer]),
+  Layer.provide([
+    SheetWorkflowHttpClient.layer,
+    SheetZeroClient.layer,
+    prefixedUnstorageLayer,
+    BotCapabilityStore.layer.pipe(Layer.provide(prefixedUnstorageLayer)),
+  ]),
 );

@@ -102,6 +102,11 @@ const responseReceipt: RespondReceipt = {
   target: { _tag: "Response", responseReference },
 };
 
+const expectFailure = <A, E>(exit: Exit.Exit<A, E>) => {
+  if (Exit.isSuccess(exit)) throw new Error("Expected member cleanup to fail");
+  return Option.getOrThrow(Cause.findErrorOption(exit.cause));
+};
+
 const makeResolutionOperations = (
   currentRoom = {
     roleId: "cleanup-role",
@@ -762,8 +767,10 @@ describe("member cleanup serialized body", () => {
             respond: () => Effect.succeed(responseReceipt),
             removalConcurrency: 1,
           });
-          const error = yield* Effect.flip(
-            run({ ...request, input: { ...request.input, requestNumber: "123" } }),
+          const error = expectFailure(
+            yield* Effect.exit(
+              run({ ...request, input: { ...request.input, requestNumber: "123" } }),
+            ),
           );
           expect(error).toMatchObject({
             kickReport: {
@@ -1171,8 +1178,8 @@ it.effect("keeps unknown deliveries distinct from rejected removals on the priva
         }),
       removalConcurrency: 2,
     });
-    const error = yield* Effect.flip(
-      run({ ...request, input: { ...request.input, requestNumber: "123" } }),
+    const error = expectFailure(
+      yield* Effect.exit(run({ ...request, input: { ...request.input, requestNumber: "123" } })),
     );
     expect(error).toMatchObject({
       kickReport: { removedMemberIds: ["a"], failedMemberIds: ["b"], uncertainMemberIds: ["c"] },
@@ -1196,15 +1203,17 @@ it.effect(
         { _tag: "ResourceNotFound", resource: "response" },
         { _tag: "AuthorizationRevoked", policy: "monitor" },
       ] as const) {
-        const error = yield* Effect.flip(
-          makeMembersKickSerializedWorkflowBody({
-            completedRemoval: () => Effect.succeed(Option.none()),
-            loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
-            discoverTargets: () => Effect.succeed({ memberIds: ["a"] }),
-            removeRole: ({ memberId }) => Effect.succeed(removalReceipt(memberId)),
-            respond: () => Effect.fail(failure),
-            removalConcurrency: 1,
-          })(approved(["a"])),
+        const error = expectFailure(
+          yield* Effect.exit(
+            makeMembersKickSerializedWorkflowBody({
+              completedRemoval: () => Effect.succeed(Option.none()),
+              loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
+              discoverTargets: () => Effect.succeed({ memberIds: ["a"] }),
+              removeRole: ({ memberId }) => Effect.succeed(removalReceipt(memberId)),
+              respond: () => Effect.fail(failure),
+              removalConcurrency: 1,
+            })(approved(["a"])),
+          ),
         );
         if (failure._tag === "AuthorizationRevoked") expect(error).toEqual(failure);
         else

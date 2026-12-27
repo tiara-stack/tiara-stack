@@ -2,6 +2,7 @@ import { InvocationId } from "effect-zero-workflow/contract";
 import { RoomAssignment } from "./roomAssignment";
 import { Schema } from "effect";
 import {
+  DeliveryKey,
   DeliveryReceipt,
   MessageRef,
   ResponseReference,
@@ -936,6 +937,16 @@ export const KickReview = Schema.Struct({
   memberIds: Schema.Array(Schema.String),
 });
 export type KickReview = typeof KickReview.Type;
+
+// Persisted v1 identity shared by the workflow writer and private status lookup.
+// A retry always uses the original invocation, even after a workflow upgrade.
+export const makeMemberKickRemovalDeliveryKey = (
+  invocationId: typeof InvocationId.Type,
+  memberId: string,
+) =>
+  Schema.decodeUnknownSync(DeliveryKey)(
+    `members.kick:1:${invocationId}:remove-member-role:${memberId}`,
+  );
 
 export const KickRecovery = Schema.Struct({
   invocationId: InvocationId,
