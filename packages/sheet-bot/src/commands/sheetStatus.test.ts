@@ -1,3 +1,6 @@
+import { CommandHelper } from "dfx/Interactions/commandHelper";
+import { SheetZeroClient, SheetWorkflowHttpClient } from "../services";
+import { SheetsDescribe } from "sheet-workflow-contracts";
 import { expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
 import type { APIChatInputApplicationCommandInteraction } from "dfx/types";
@@ -7,6 +10,7 @@ import {
 } from "dfx-discord-utils/utils";
 import {
   ApplicationCommandType,
+  ApplicationCommandOptionType as Kind,
   ChannelType,
   InteractionType,
   Locale,
@@ -25,6 +29,8 @@ import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import {
   runSheetConnect,
+  runSheetEdit,
+  makeSheetCommand,
   runSheetImport,
   runSheetActivation,
   runSheetRange,
@@ -46,8 +52,8 @@ const team = {
 };
 const schedule = {
   entryId: "schedule",
-  channel: "main",
-  day: 1,
+  channel: "Room A",
+  day: 2,
   sheetId: 0,
   hourRange: localRange,
   breakRange: "auto",
@@ -83,6 +89,9 @@ const candidate = {
   },
 };
 type Mode =
+  | "multiple"
+  | "live-only"
+  | "correction"
   | "candidate"
   | "initial"
   | "pending"
@@ -221,7 +230,20 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
                     },
                   ]
                 : [],
-              draft: mode !== "active" ? { ...live, spreadsheetId: "next-sheet" } : live,
+              draft: (() => {
+                if (mode === "live-only") return null;
+                if (mode === "multiple")
+                  return {
+                    ...live,
+                    schedules: [schedule, { ...schedule, entryId: "second", sheetId: 1 }],
+                  };
+                if (mode === "correction")
+                  return {
+                    ...live,
+                    schedules: [{ ...schedule, fillRange: { ...localRange, startRow: 8 } }],
+                  };
+                return mode !== "active" ? { ...live, spreadsheetId: "next-sheet" } : live;
+              })(),
             }),
       );
     },
@@ -823,4 +845,197 @@ it.effect(
         expect(result.reply).not.toMatch(/live-sheet|next-sheet|new-sheet/);
       }
     }),
+);
+
+const preview = (
+  input: Parameters<typeof runSheetEdit>[4],
+  mode: Mode = "pending",
+  manage = true,
+  revokeDuringRead = false,
+) =>
+  Effect.gen(function* () {
+    const h = makeHarness(mode, manage, north);
+    const before = JSON.stringify(live);
+    yield* runSheetEdit(
+      Effect.succeed({ id: north, name: "North" }),
+      h.client,
+      h.workflow,
+      (workspace) => {
+        expect(workspace).toBe(north);
+        if (revokeDuringRead) h.revoke();
+        return Effect.succeed([
+          { sheetId: 0, title: "Day Two" },
+          { sheetId: 1, title: "Evening" },
+        ]);
+      },
+      input,
+    ).pipe(
+      Effect.provideService(Ix.Interaction, h.interaction),
+      Effect.provideService(InteractionResponse, h.response),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+        ),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    );
+    expect(h.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
+    expect(h.replies).toHaveLength(2);
+    expect(h.queued).toEqual([]);
+    expect(JSON.stringify(live)).toBe(before);
+    if (!manage) expect(h.reads).toEqual([]);
+    return JSON.stringify(h.replies[1]);
+  });
+it.effect("privately previews a schedule from South and checks access again on retry", () =>
+  Effect.gen(function* () {
+    const input = { room: "Room A", day: 2, field: "fill" as const, range: "'Day Two'!D3:F5" };
+    const result = yield* preview(input, "correction");
+    for (const label of [
+      "North",
+      "Live: 'Day Two'!B8:B",
+      "Pending: 'Day Two'!B9:B",
+      "Proposed: 'Day Two'!D3:F5",
+    ])
+      expect(result).toContain(label);
+    expect(yield* preview({ ...input, range: "Wrong!A1:B2" })).toContain("Invalid range");
+    expect(yield* preview({ ...input, room: "unknown" })).toContain("No match");
+    expect(yield* preview({ cancel: true })).toContain("Cancelled");
+    expect(yield* preview({}, "empty")).toContain("setup");
+    expect(yield* preview(input, "legacy")).toContain("read-only");
+    const denied = yield* preview(input, "pending", false);
+    expect(denied).toContain("allowed");
+    expect(denied).not.toContain("Day Two");
+    const revoked = yield* preview(input, "correction", true, true);
+    expect(revoked).toContain("allowed");
+    expect(revoked).not.toContain("Room A");
+  }),
+);
+
+it.effect("narrows ambiguous schedules by tab and hours and opens a single live match", () =>
+  Effect.gen(function* () {
+    const choices = yield* preview({ room: "Room A", day: 2 }, "multiple");
+    expect(choices).toContain("'Day Two'!B8:B");
+    expect(choices).toContain("Evening!B8:B");
+    expect(choices).not.toContain("Proposed");
+    const selection = yield* preview({ tab: "Evening", hours: "Evening!B8:B" }, "multiple");
+    expect(selection).toContain("Choose a field");
+    expect(selection).not.toContain("Day Two");
+    const single = yield* preview({ field: "fill" }, "live-only");
+    expect(single).toContain("Room A · Day 2");
+    expect(single).toContain("Pending: none");
+    expect(single).toContain("tab-qualified");
+  }),
+);
+
+it.effect("routes /sheet edit to North and stops a follow-up after access is revoked", () =>
+  Effect.gen(function* () {
+    const h = makeHarness("correction", true, north);
+    const ref = {
+      invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174001"),
+      contractIdentity: SheetsDescribe.identity,
+      wireVersion: SheetsDescribe.wireVersion,
+    };
+    const command = yield* makeSheetCommand((choice) =>
+      Effect.succeed(choice === "north-choice" ? { id: north, name: "North" } : undefined),
+    ).pipe(
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make(() => Effect.die("unexpected HTTP")),
+      ),
+      Effect.provide(
+        Layer.merge(
+          Layer.mock(SheetWorkflowHttpClient, {
+            ...h.workflow,
+            sheetsVerifyMetadata: {
+              enqueue: () => Effect.die("unexpected consent"),
+              get: () => Stream.never,
+              list: () => Stream.never,
+            },
+            checkinMessagesLoad: {
+              enqueue: () => Effect.die("unexpected"),
+              get: () => Stream.never,
+              list: () => Stream.never,
+            },
+            checkinMessagesSave: {
+              enqueue: () => Effect.die("unexpected"),
+              get: () => Stream.never,
+              list: () => Stream.never,
+            },
+            enqueueSheetsDescribe: (input) => {
+              expect(input.workspaceId).toBe(north);
+              return Effect.succeed(ref);
+            },
+            observeSheetsDescribe: () =>
+              Stream.make(
+                Option.some({
+                  reference: ref,
+                  result: {
+                    _tag: "Success" as const,
+                    value: Schema.decodeUnknownSync(SheetsDescribe.success)({
+                      workspaceId: north,
+                      spreadsheetId: "live-sheet",
+                      metadataFetchedAtEpochMs: 1,
+                      tabs: [
+                        {
+                          sheetId: 0,
+                          title: "Day Two",
+                          hidden: false,
+                          sheetType: "GRID",
+                          rowCount: 100,
+                          columnCount: 20,
+                        },
+                      ],
+                    }),
+                    completedAt: new Date(),
+                  },
+                  submittedAt: new Date(),
+                  updatedAt: new Date(),
+                }),
+              ),
+          }),
+          Layer.mock(SheetZeroClient, h.client),
+        ),
+      ),
+    );
+    const invoke = (id: string) =>
+      Effect.gen(function* () {
+        const interaction = {
+          ...h.interaction,
+          id,
+          data: {
+            ...h.interaction.data,
+            options: [
+              {
+                type: Kind.Subcommand as const,
+                name: "edit",
+                options: [
+                  { type: Kind.String as const, name: "server", value: "north-choice" },
+                  { type: Kind.String as const, name: "room", value: "Room A" },
+                  { type: Kind.Integer as const, name: "day", value: 2 },
+                  { type: Kind.String as const, name: "field", value: "fill" },
+                  { type: Kind.String as const, name: "range", value: "'Day Two'!D3:F5" },
+                ],
+              },
+            ],
+          },
+        };
+        const destination = makeHarness("correction", true, north);
+        yield* command
+          .handler(new CommandHelper(interaction))
+          .pipe(
+            Effect.provideService(Ix.Interaction, interaction),
+            Effect.provideService(InteractionResponse, destination.response),
+          );
+        yield* destination.response.awaitInitialResponse;
+        expect(destination.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
+        return JSON.stringify(destination.replies[1]);
+      });
+    expect(yield* invoke("123456789012345690")).toContain("Proposed: 'Day Two'!D3:F5");
+    h.revoke();
+    const denied = yield* invoke("123456789012345691");
+    expect(denied).toContain("allowed");
+    expect(denied).not.toContain("North");
+    expect(h.reads).toEqual([north, north]);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );

@@ -1,5 +1,6 @@
 import { Unstorage } from "dfx-discord-utils/discord/cache";
-import { prefixedUnstorageLayer } from "../discord/cache";
+import { type Ix } from "dfx";
+import { fields, schedulePreview, type Tabs, type EditInput } from "./sheetPreview";
 import { enqueueWithReceipt, type RequestRecord } from "../utils/requestReceipt";
 import {
   ApplicationIntegrationType,
@@ -18,7 +19,6 @@ import {
   Duration,
   Effect,
   Equal,
-  Layer,
   Match,
   Option,
   Predicate,
@@ -71,7 +71,7 @@ import {
   serverOption,
 } from "../utils/commandHelpers";
 import { config } from "../config";
-import { registerGlobalCommandLayer } from "../utils/registerGlobalCommandLayer";
+
 import { terminalRunFromSubscription } from "../utils/workflowObservation";
 
 class SheetCommandError extends Data.TaggedError("SheetCommandError")<{
@@ -1414,6 +1414,7 @@ const makeScalarEditSubCommand = Effect.gen(function* () {
                 };
               }),
           };
+          const connectSubCommand = yield* makeConnectSubCommand;
           const edit = yield* scalarEditBuilders[field]();
           const input = yield* decodeCommandValue(
             SheetConfigurationEditDraftInput,
@@ -1633,6 +1634,7 @@ const makeEntryEditSubCommand = Effect.gen(function* () {
               }),
             );
           }
+          const connectSubCommand = yield* makeConnectSubCommand;
           const edit = yield* Match.value(action).pipe(
             Match.when("add", () =>
               Effect.gen(function* () {
@@ -1920,72 +1922,197 @@ const makeDiscardSubCommand = Effect.gen(function* () {
   );
 });
 
-export const makeSheetCommand = Effect.gen(function* () {
-  const storage = yield* Unstorage;
-  const connectSubCommand = yield* makeConnectSubCommand;
-  const statusSubCommand = yield* makeStatusSubCommand;
-  const listSubCommand = yield* makeListSubCommand;
-  const exportSubCommand = yield* makeExportSubCommand;
-  const importSubCommand = yield* makeImportSubCommand;
-  const setSubCommand = yield* makeSetSubCommand;
-  const scalarEditSubCommand = yield* makeScalarEditSubCommand;
-  const rangeEditSubCommand = yield* makeRangeEditSubCommand;
-  const entryEditSubCommand = yield* makeEntryEditSubCommand;
-  const saveSubCommand = yield* makeSaveSubCommand;
-  const activateSubCommand = yield* makeActivateSubCommand;
-  const rollbackSubCommand = yield* makeRollbackSubCommand;
-  const discardSubCommand = yield* makeDiscardSubCommand;
-
-  return yield* CommandHelper.makeCommand(
-    (builder) =>
-      builder
-        .setName("sheet")
-        .setDescription("Manage the web-native Sheet Configuration")
-        .setIntegrationTypes(
-          ApplicationIntegrationType.GuildInstall,
-          ApplicationIntegrationType.UserInstall,
-        )
-        .setContexts(
-          InteractionContextType.BotDM,
-          InteractionContextType.Guild,
-          InteractionContextType.PrivateChannel,
-        )
-        .addSubcommand(() => connectSubCommand.data)
-        .addSubcommand(() => statusSubCommand.data)
-        .addSubcommand(() => listSubCommand.data)
-        .addSubcommand(() => exportSubCommand.data)
-        .addSubcommand(() => importSubCommand.data)
-        .addSubcommand(() => setSubCommand.data)
-        .addSubcommand(() => scalarEditSubCommand.data)
-        .addSubcommand(() => rangeEditSubCommand.data)
-        .addSubcommand(() => entryEditSubCommand.data)
-        .addSubcommand(() => saveSubCommand.data)
-        .addSubcommand(() => activateSubCommand.data)
-        .addSubcommand(() => rollbackSubCommand.data)
-        .addSubcommand(() => discardSubCommand.data),
-    (command) =>
-      command
-        .subCommands({
-          connect: connectSubCommand.handler,
-          status: statusSubCommand.handler,
-          list: listSubCommand.handler,
-          export: exportSubCommand.handler,
-          import: importSubCommand.handler,
-          set: setSubCommand.handler,
-          edit_scalar: scalarEditSubCommand.handler,
-          edit_range: rangeEditSubCommand.handler,
-          edit_entry: entryEditSubCommand.handler,
-          save: saveSubCommand.handler,
-          activate: activateSubCommand.handler,
-          rollback: rollbackSubCommand.handler,
-          discard: discardSubCommand.handler,
-        })
-        .pipe(Effect.provideService(Unstorage, storage)),
+type Target = Effect.Effect<{ id: string; name: string } | undefined, unknown, Ix.Interaction>;
+export const runSheetEdit = (
+  target: Target,
+  client: StatusClient,
+  workflow: SheetConfigurationAuthorizationClient,
+  describe: (
+    workspace: string,
+    spreadsheet: string,
+  ) => Effect.Effect<Tabs, unknown, Ix.Interaction>,
+  input: EditInput,
+) =>
+  runDeferredCommand(input, (_, response) =>
+    Effect.gen(function* () {
+      const reply = (content: string) =>
+        response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
+      if (input.cancel) return yield* reply("Cancelled. Nothing was saved.");
+      const server = yield* target;
+      if (!server) return yield* reply("Choose an accessible server in /sheet edit.");
+      const { workspaceId, state } = yield* loadOwnedCommandState(
+        client,
+        workflow,
+        Option.some(server.id),
+      );
+      const { live } = yield* loadLiveStatus(client, workspaceId, state);
+      const draft = changedSections(live, state.configuration).length ? state.configuration : null;
+      const source = draft ?? live;
+      if (!source)
+        return yield* reply(
+          `Start a new setup in [SheetWeb](${yield* editorUrl(workspaceId)}). Nothing was created.`,
+        );
+      const tabs = yield* describe(workspaceId, source.spreadsheetId);
+      const liveTabs =
+        live && live.spreadsheetId !== source.spreadsheetId
+          ? yield* describe(workspaceId, live.spreadsheetId)
+          : tabs;
+      // Metadata reads can outlive a permission change.
+      yield* requireSheetConfigurationManageAccess(
+        workflow,
+        client.observeAuthorizationLoadWorkspaceCapabilities,
+        workspaceId,
+      );
+      const preview = schedulePreview(input, draft, live, tabs, liveTabs);
+      return yield* reply(
+        `${server.name === server.id ? "Current server" : server.name} · ${draft ? "Shared draft" : "Live"} · Preview only. Nothing was saved.\n${preview}`.slice(
+          0,
+          2000,
+        ),
+      );
+    }),
   );
-});
 
-export const sheetCommandLayer = registerGlobalCommandLayer(makeSheetCommand).pipe(
-  Layer.provide(
-    Layer.mergeAll(SheetWorkflowHttpClient.layer, SheetZeroClient.layer, prefixedUnstorageLayer),
-  ),
-);
+const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
+  Effect.gen(function* () {
+    const client = yield* SheetZeroClient;
+    const workflow = yield* SheetWorkflowHttpClient;
+    const describe = SheetWorkflowHttpRequestContext.asInteractionUser(
+      (workspace: string, spreadsheet: string) =>
+        Effect.gen(function* () {
+          const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(workspace);
+          const spreadsheetId = yield* Schema.decodeUnknownEffect(SpreadsheetId)(spreadsheet);
+          const ref = yield* workflow.enqueueSheetsDescribe({
+            workspaceId,
+            spreadsheetId,
+            readPolicy: "fresh",
+          });
+          const { result } = yield* terminalRunFromSubscription(
+            () => workflow.observeSheetsDescribe(ref),
+            workflowObservationTimeout,
+          );
+          if (
+            result._tag !== "Success" ||
+            result.value.workspaceId !== workspaceId ||
+            result.value.spreadsheetId !== spreadsheetId
+          )
+            return yield* Effect.fail(
+              new SheetCommandError({
+                message: "Could not verify schedule tabs. Retry /sheet edit.",
+              }),
+            );
+          return result.value.tabs;
+        }),
+    );
+    return yield* CommandHelper.makeSubCommand(
+      (b) =>
+        b
+          .setName("edit")
+          .setDescription(
+            "Find and privately preview a schedule correction. Omit options for guidance.",
+          )
+          .addStringOption((o) =>
+            o.setName("server").setDescription("Choose a server").setAutocomplete(true),
+          )
+          .addStringOption((o) => o.setName("room").setDescription("Schedule room name"))
+          .addIntegerOption((o) => o.setName("day").setDescription("Event day").setMinValue(1))
+          .addStringOption((o) => o.setName("tab").setDescription("Schedule tab name"))
+          .addStringOption((o) =>
+            o.setName("hours").setDescription("Full hours range shown in the selection"),
+          )
+          .addStringOption((o) =>
+            o
+              .setName("field")
+              .setDescription("Schedule field")
+              .addChoices(...fields.literals.map((value) => ({ name: value, value }))),
+          )
+          .addStringOption((o) =>
+            o.setName("range").setDescription("Proposed range, for example 'Day Two'!D3:F5"),
+          )
+          .addBooleanOption((o) => o.setName("cancel").setDescription("Cancel without saving")),
+      (c) =>
+        runSheetEdit(
+          resolve(Option.getOrUndefined(c.optionValueOptional("server"))),
+          client,
+          workflow,
+          describe,
+          {
+            room: Option.getOrUndefined(c.optionValueOptional("room")),
+            day: Option.getOrUndefined(c.optionValueOptional("day")),
+            tab: Option.getOrUndefined(c.optionValueOptional("tab")),
+            hours: Option.getOrUndefined(c.optionValueOptional("hours")),
+            field: Option.getOrUndefined(c.optionValueOptional("field")),
+            range: Option.getOrUndefined(c.optionValueOptional("range")),
+            cancel: Option.getOrUndefined(c.optionValueOptional("cancel")),
+          },
+        ),
+    );
+  });
+
+export const makeSheetCommand = (resolve: (value: string | undefined) => Target) =>
+  Effect.gen(function* () {
+    const connectSubCommand = yield* makeConnectSubCommand;
+    const edit = yield* makeEditSubCommand(resolve);
+    const storage = yield* Unstorage;
+    const statusSubCommand = yield* makeStatusSubCommand;
+    const listSubCommand = yield* makeListSubCommand;
+    const exportSubCommand = yield* makeExportSubCommand;
+    const importSubCommand = yield* makeImportSubCommand;
+    const setSubCommand = yield* makeSetSubCommand;
+    const scalarEditSubCommand = yield* makeScalarEditSubCommand;
+    const rangeEditSubCommand = yield* makeRangeEditSubCommand;
+    const entryEditSubCommand = yield* makeEntryEditSubCommand;
+    const saveSubCommand = yield* makeSaveSubCommand;
+    const activateSubCommand = yield* makeActivateSubCommand;
+    const rollbackSubCommand = yield* makeRollbackSubCommand;
+    const discardSubCommand = yield* makeDiscardSubCommand;
+
+    return yield* CommandHelper.makeCommand(
+      (builder) =>
+        builder
+          .setName("sheet")
+          .setDescription("Manage the web-native Sheet Configuration")
+          .setIntegrationTypes(
+            ApplicationIntegrationType.GuildInstall,
+            ApplicationIntegrationType.UserInstall,
+          )
+          .setContexts(
+            InteractionContextType.BotDM,
+            InteractionContextType.Guild,
+            InteractionContextType.PrivateChannel,
+          )
+          .addSubcommand(() => connectSubCommand.data)
+          .addSubcommand(() => edit.data)
+          .addSubcommand(() => statusSubCommand.data)
+          .addSubcommand(() => listSubCommand.data)
+          .addSubcommand(() => exportSubCommand.data)
+          .addSubcommand(() => importSubCommand.data)
+          .addSubcommand(() => setSubCommand.data)
+          .addSubcommand(() => scalarEditSubCommand.data)
+          .addSubcommand(() => rangeEditSubCommand.data)
+          .addSubcommand(() => entryEditSubCommand.data)
+          .addSubcommand(() => saveSubCommand.data)
+          .addSubcommand(() => activateSubCommand.data)
+          .addSubcommand(() => rollbackSubCommand.data)
+          .addSubcommand(() => discardSubCommand.data),
+      (command) =>
+        command
+          .subCommands({
+            connect: connectSubCommand.handler,
+            edit: edit.handler,
+            status: statusSubCommand.handler,
+            list: listSubCommand.handler,
+            export: exportSubCommand.handler,
+            import: importSubCommand.handler,
+            set: setSubCommand.handler,
+            edit_scalar: scalarEditSubCommand.handler,
+            edit_range: rangeEditSubCommand.handler,
+            edit_entry: entryEditSubCommand.handler,
+            save: saveSubCommand.handler,
+            activate: activateSubCommand.handler,
+            rollback: rollbackSubCommand.handler,
+            discard: discardSubCommand.handler,
+          })
+          .pipe(Effect.provideService(Unstorage, storage)),
+    );
+  });
