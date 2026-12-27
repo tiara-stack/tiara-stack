@@ -1988,7 +1988,10 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
             readPolicy: "fresh",
           });
           const { result } = yield* terminalRunFromSubscription(
-            () => workflow.observeSheetsDescribe(ref),
+            () =>
+              Stream.suspend(() => workflow.observeSheetsDescribe(ref)).pipe(
+                Stream.repeat(Schedule.spaced("500 millis")),
+              ),
             workflowObservationTimeout,
           );
           if (

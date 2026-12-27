@@ -927,9 +927,11 @@ it.effect("narrows ambiguous schedules by tab and hours and opens a single live 
   }),
 );
 
-it.effect("routes /sheet edit to North and stops a follow-up after access is revoked", () =>
+it.live("polls pending North tabs once more and stops /sheet edit on revoked access", () =>
   Effect.gen(function* () {
     const h = makeHarness("correction", true, north);
+    let submissions = 0;
+    let observations = 0;
     const ref = {
       invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174001"),
       contractIdentity: SheetsDescribe.identity,
@@ -962,11 +964,23 @@ it.effect("routes /sheet edit to North and stops a follow-up after access is rev
               list: () => Stream.never,
             },
             enqueueSheetsDescribe: (input) => {
+              submissions++;
               expect(input.workspaceId).toBe(north);
               return Effect.succeed(ref);
             },
-            observeSheetsDescribe: () =>
-              Stream.make(
+            observeSheetsDescribe: (reference) => {
+              expect(reference).toEqual(ref);
+              observations++;
+              if (observations === 1)
+                return Stream.make(
+                  Option.some({
+                    reference,
+                    result: { _tag: "Pending" as const, phase: "Queued" as const },
+                    submittedAt: new Date(),
+                    updatedAt: new Date(),
+                  }),
+                );
+              return Stream.make(
                 Option.some({
                   reference: ref,
                   result: {
@@ -991,7 +1005,8 @@ it.effect("routes /sheet edit to North and stops a follow-up after access is rev
                   submittedAt: new Date(),
                   updatedAt: new Date(),
                 }),
-              ),
+              );
+            },
           }),
           Layer.mock(SheetZeroClient, h.client),
         ),
@@ -1035,6 +1050,8 @@ it.effect("routes /sheet edit to North and stops a follow-up after access is rev
     const denied = yield* invoke("123456789012345691");
     expect(denied).toContain("allowed");
     expect(denied).not.toContain("North");
+    expect(submissions).toBe(1);
+    expect(observations).toBe(2);
     expect(h.reads).toEqual([north, north]);
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
