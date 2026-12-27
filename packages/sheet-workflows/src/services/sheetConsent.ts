@@ -23,29 +23,49 @@ export const verifiedDraftVersion = (
   });
 // Preview rights expire with the consent ticket. They must never satisfy
 // configuration write checks or outlive the exact pending/live pair.
-const canPreviewDraft = (
+export const currentPreviews = (
   sql: SqlClient.SqlClient,
   principal: EffectivePrincipal,
-  draft: ConsentRow & { revision: string },
+  workspaces: readonly string[],
 ) =>
   Effect.gen(function* () {
     const owner = discordOwner(principal);
-    if (!owner || principal.kind !== "user") return false as const;
-    const rows = yield* sql<{ preview_id: string }>`SELECT c.preview_id FROM sheet_connect_consent c
+    if (!owner || principal.kind !== "user" || workspaces.length === 0) return [];
+    const rows = yield* sql<{
+      preview_id: string;
+      workspace_id: string;
+      spreadsheet_id: string;
+      draft_version: number;
+      active_revision_id: string;
+    }>`SELECT c.preview_id,c.workspace_id,c.spreadsheet_id,c.draft_version,c.active_revision_id FROM sheet_connect_consent c
  JOIN sheet_db_config_workspace_sheet s ON s.workspace_id=c.workspace_id
  JOIN sheet_db_config_workspace_sheet_revision r ON r.workspace_id=s.workspace_id AND r.revision_id=s.active_revision_id
  WHERE c.preview_id IS NOT NULL AND c.preview_user_id=${principal.userId} AND c.discord_id=${owner}
- AND c.workspace_id=${draft.workspaceId} AND c.spreadsheet_id=${draft.spreadsheetId}
- AND c.draft_version=${draft.version} AND c.active_revision_id=${draft.revision}
+ AND c.workspace_id IN ${sql.in(workspaces)}
  AND c.expires_at>CURRENT_TIMESTAMP AND c.stage_id IS NULL
  AND s.deleted_at IS NULL AND s.draft_version=c.draft_version AND s.active_revision_id=c.active_revision_id
  AND s.source->>'kind'='owned' AND s.source->>'revisionId'=s.active_revision_id
  AND s.draft->>'spreadsheetId'=c.spreadsheet_id AND r.deleted_at IS NULL
- AND r.spreadsheet_id=r.configuration->>'spreadsheetId' AND r.spreadsheet_id<>c.spreadsheet_id ORDER BY c.expires_at DESC,c.preview_id DESC LIMIT 1`;
-    const id = rows[0]?.preview_id;
-    if (!id) return false as const;
-    return { id, version: draft.version, revision: draft.revision };
-  }).pipe(Effect.orElseSucceed(() => false as const));
+ AND r.spreadsheet_id=r.configuration->>'spreadsheetId' AND r.spreadsheet_id<>c.spreadsheet_id ORDER BY c.expires_at DESC,c.preview_id DESC`;
+    return rows;
+  }).pipe(Effect.orElseSucceed(() => []));
+
+export const previewFor = (
+  rows: Effect.Success<ReturnType<typeof currentPreviews>>,
+  draft: ConsentRow & { revision: string },
+) => {
+  const row = rows.find((item) => item.workspace_id === draft.workspaceId);
+  if (
+    !row ||
+    row.spreadsheet_id !== draft.spreadsheetId ||
+    row.draft_version !== draft.version ||
+    row.active_revision_id !== draft.revision
+  )
+    return false as const;
+  const id = row.preview_id;
+  if (!id) return false as const;
+  return { id, version: draft.version, revision: draft.revision };
+};
 
 export const consentStore = Effect.gen(function* () {
   const maybe = yield* Effect.serviceOption(SqlClient.SqlClient);
@@ -90,7 +110,9 @@ export const consentStore = Effect.gen(function* () {
   ): Effect.Effect<boolean | typeof RecoveredPreviewScope.Type> => {
     if (revision === null) return trusted(candidate);
     if (!sql) return Effect.succeed(false);
-    return canPreviewDraft(sql, principal, { ...candidate, revision });
+    return currentPreviews(sql, principal, [candidate.workspaceId]).pipe(
+      Effect.map((rows) => previewFor(rows, { ...candidate, revision })),
+    );
   };
   return { trusted, prepare, preview };
 });

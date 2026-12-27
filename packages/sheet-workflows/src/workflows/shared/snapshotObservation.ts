@@ -13,7 +13,7 @@ import {
   RecoveredPreviewScope,
 } from "sheet-workflow-contracts";
 import type { SheetWorkflowZeroContext } from "sheet-zero-server";
-import { consentStore } from "../../services/sheetConsent";
+import { consentStore, currentPreviews, previewFor } from "../../services/sheetConsent";
 import { ReadOnlyWorkflowAuthorization } from "../readOnly/authorization";
 
 type Handler = WorkflowTransportHandler<SheetWorkflowZeroContext, ReadOnlyWorkflowAuthorization>;
@@ -22,6 +22,16 @@ const scope = Schema.Struct({
   spreadsheetId: SpreadsheetId,
   recoveredPreview: Schema.optional(RecoveredPreviewScope),
 });
+type ObservedRun = { readonly result: { readonly _tag: string; readonly value?: unknown } };
+const decodeScopes = <T extends ObservedRun>(runs: readonly T[]) => {
+  const scopes = new Map<T, typeof scope.Type>();
+  for (const run of runs) {
+    if (run.result._tag !== "Success") continue;
+    const decoded = Schema.decodeUnknownOption(scope)(run.result.value);
+    if (Option.isSome(decoded)) scopes.set(run, decoded.value);
+  }
+  return scopes;
+};
 const protectedContract = (contract: AnyWorkflowContract) =>
   contract.identity === SheetsDescribe.identity ||
   contract.identity === SheetsReadSnapshot.identity;
@@ -71,6 +81,53 @@ export const guardSnapshotObservations = (handler: Handler) =>
         );
         return typeof current === "object" && current.id === grant.id;
       }).pipe(Effect.catchCause(() => Effect.succeed(false)));
+    const visible = <T extends ObservedRun>(
+      contract: AnyWorkflowContract,
+      context: SheetWorkflowZeroContext,
+      runs: readonly T[],
+    ) =>
+      Effect.gen(function* () {
+        if (!protectedContract(contract)) return runs;
+        const scopes = decodeScopes(runs);
+        const unrestricted = (run: T) => run.result._tag !== "Success";
+        if (Option.isNone(db) || context.principal.kind !== "user")
+          return runs.filter(unrestricted);
+        const authorization = yield* ReadOnlyWorkflowAuthorization;
+        const manages = (workspaceId: typeof WorkspaceId.Type) =>
+          authorization.authorize(contract, context.principal, { workspaceId }).pipe(
+            Effect.as(true),
+            Effect.catchCause(() => Effect.succeed(false)),
+          );
+        const workspaces = new Set(Array.from(scopes.values(), (value) => value.workspaceId));
+        const initial = yield* Effect.filter(workspaces, manages);
+        const trusted = new Set<T>();
+        for (const [run, value] of scopes) {
+          if (value.recoveredPreview || !initial.includes(value.workspaceId)) continue;
+          if (
+            (yield* consent.trusted(value)) ||
+            (yield* currentBinding(db.value, value).pipe(
+              Effect.catchCause(() => Effect.succeed(false)),
+            ))
+          )
+            trusted.add(run);
+        }
+        // Finish all asynchronous checks before selecting any rows for this response.
+        const managed = yield* Effect.filter(initial, manages);
+        const grants = yield* currentPreviews(db.value, context.principal, managed);
+        return runs.filter((run) => {
+          const value = scopes.get(run);
+          if (!value) return unrestricted(run);
+          if (!managed.includes(value.workspaceId)) return false;
+          const grant = value.recoveredPreview;
+          if (!grant) return trusted.has(run);
+          const current = previewFor(grants, {
+            ...value,
+            version: grant.version,
+            revision: grant.revision,
+          });
+          return current && current.id === grant.id;
+        });
+      });
     const guarded: Handler = {
       enqueue: handler.enqueue,
       get: (contract, context, id) =>
@@ -89,11 +146,7 @@ export const guardSnapshotObservations = (handler: Handler) =>
       list: (contract, context, filter) =>
         handler
           .list(contract, context, filter)
-          .pipe(
-            Effect.flatMap((runs) =>
-              Effect.filter(runs, (run) => allowed(contract, context, run.result)),
-            ),
-          ),
+          .pipe(Effect.flatMap((runs) => visible(contract, context, runs))),
     };
     return guarded;
   });

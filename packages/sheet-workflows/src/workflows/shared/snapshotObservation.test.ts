@@ -1,6 +1,6 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
-import { Effect, Exit, Layer, Option, Stream } from "effect";
+import { Effect, Exit, Layer, Option, Schema, Stream } from "effect";
 import { SqlClient } from "effect/unstable/sql";
 import { workflowHttpServerExecutorFromHandler } from "effect-zero-workflow/contract/http/server";
 import { WorkflowInvocationUnauthorized } from "effect-zero-workflow/contract/transport";
@@ -150,4 +150,65 @@ for (const contract of [SheetsDescribe, SheetsReadSnapshot] as const) {
     it.effect(contract.identity + " denies stored get/list after " + change, () =>
       observe(contract, change).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
     );
+}
+
+const previewRow = (index: number, workspaceId: string, id: string) => ({
+  runId: "123e4567-e89b-42d3-a456-42661417400" + index,
+  status: "succeeded" as const,
+  result: {
+    tabs: [tab],
+    workspaceId,
+    spreadsheetId: "pending",
+    metadataFetchedAtEpochMs: index,
+    recoveredPreview: { id, version: 3, revision: "r1" },
+  },
+  createdAt: 1,
+  updatedAt: 1,
+  completedAt: 1,
+  error: null,
+});
+
+for (const loss of ["management", "expiry", "none"] as const) {
+  it.effect("decides all rows together when list assembly encounters " + loss, () =>
+    Effect.gen(function* () {
+      const sql = yield* fixture;
+      yield* sql`INSERT INTO sheet_db_config_workspace_sheet SELECT 'x',draft_version,NULL,draft,active_revision_id,source FROM sheet_db_config_workspace_sheet`;
+      yield* sql`INSERT INTO sheet_db_config_workspace_sheet_revision SELECT 'x',revision_id,spreadsheet_id,configuration,NULL FROM sheet_db_config_workspace_sheet_revision`;
+      yield* sql`INSERT INTO sheet_connect_consent SELECT 'other',preview_user_id,discord_id,'x',spreadsheet_id,draft_version,active_revision_id,expires_at,NULL FROM sheet_connect_consent`;
+      let checks = 0;
+      const auth = Layer.mock(ReadOnlyWorkflowAuthorization)({
+        authorize: (_contract, _principal, input) =>
+          Effect.gen(function* () {
+            if (!Schema.is(Schema.Struct({ workspaceId: Schema.Literal("w") }))(input)) return;
+            if (++checks < 2) return;
+            if (loss === "management")
+              return yield* Effect.fail(new WorkflowInvocationUnauthorized({ message: "revoked" }));
+            if (loss === "expiry")
+              yield* sql`UPDATE sheet_connect_consent SET expires_at=datetime('now','-1 second') WHERE workspace_id='w'`.pipe(
+                Effect.orDie,
+              );
+          }),
+      });
+      const rows = [
+        previewRow(1, "w", "proof"),
+        previewRow(2, "x", "other"),
+        previewRow(3, "w", "proof"),
+        previewRow(4, "x", "proof"),
+        previewRow(5, "x", "other"),
+      ];
+      const handler = yield* makeReadOnlyWorkflowTransportHandler({
+        enqueue: () => Effect.die("unexpected enqueue"),
+        get: () => Effect.die("unexpected get"),
+        list: () => Effect.succeed(rows),
+      });
+      const result = yield* workflowHttpServerExecutorFromHandler(handler)
+        .list(SheetsDescribe, context, { limit: 10 })
+        .pipe(Stream.runHead, Effect.provide(auth));
+      expect(Option.getOrThrow(result)).toMatchObject(
+        (loss === "none" ? [1, 2, 3, 5] : [2, 5]).map((metadataFetchedAtEpochMs) => ({
+          result: { value: { metadataFetchedAtEpochMs } },
+        })),
+      );
+    }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+  );
 }
