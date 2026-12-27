@@ -617,6 +617,20 @@ describe("Sheet Configuration timing reference lifecycle", () => {
               },
               attribution,
             );
+          const blocked = yield* Effect.exit(
+            operations.saveRevision(
+              {
+                ...input,
+                revisionId: "other",
+                configuration: { ...configuration, spreadsheetId: draft.spreadsheetId },
+              },
+              attribution,
+            ),
+          );
+          expect(Exit.findErrorOption(blocked)).toMatchObject({
+            _tag: "Some",
+            value: { _tag: "InvalidRequest", code: "ConsentRequired" },
+          });
           expect(yield* Effect.isFailure(replace("foreign"))).toBe(true);
           expect(
             yield* Effect.isFailure(

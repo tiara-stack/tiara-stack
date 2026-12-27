@@ -18,9 +18,33 @@ export const verifiedDraftVersion = (
       draft_version: number;
     }>`SELECT s.draft_version FROM sheet_verified_binding b JOIN sheet_db_config_workspace_sheet s ON b.workspace_id=s.workspace_id
  WHERE b.workspace_id=${workspaceId} AND b.spreadsheet_id=${spreadsheetId} AND s.deleted_at IS NULL
- AND s.draft->>'spreadsheetId'=b.spreadsheet_id`;
+ AND s.active_revision_id IS NULL AND s.draft->>'spreadsheetId'=b.spreadsheet_id`;
     return rows[0]?.draft_version;
   });
+// Preview rights expire with the consent ticket. They must never satisfy
+// configuration write checks or outlive the exact pending/live pair.
+const canPreviewDraft = (
+  sql: SqlClient.SqlClient,
+  principal: EffectivePrincipal,
+  draft: ConsentRow & { revision: string },
+) =>
+  Effect.gen(function* () {
+    const owner = discordOwner(principal);
+    if (!owner || principal.kind !== "user") return false;
+    const rows = yield* sql`SELECT 1 FROM sheet_connect_consent c
+ JOIN sheet_db_config_workspace_sheet s ON s.workspace_id=c.workspace_id
+ JOIN sheet_db_config_workspace_sheet_revision r ON r.workspace_id=s.workspace_id AND r.revision_id=s.active_revision_id
+ WHERE c.preview_id IS NOT NULL AND c.preview_user_id=${principal.userId} AND c.discord_id=${owner}
+ AND c.workspace_id=${draft.workspaceId} AND c.spreadsheet_id=${draft.spreadsheetId}
+ AND c.draft_version=${draft.version} AND c.active_revision_id=${draft.revision}
+ AND c.expires_at>CURRENT_TIMESTAMP AND c.stage_id IS NULL
+ AND s.deleted_at IS NULL AND s.draft_version=c.draft_version AND s.active_revision_id=c.active_revision_id
+ AND s.source->>'kind'='owned' AND s.source->>'revisionId'=s.active_revision_id
+ AND s.draft->>'spreadsheetId'=c.spreadsheet_id AND r.deleted_at IS NULL
+ AND r.spreadsheet_id=r.configuration->>'spreadsheetId' AND r.spreadsheet_id<>c.spreadsheet_id LIMIT 1`;
+    return rows.length === 1;
+  }).pipe(Effect.orElseSucceed(() => false));
+
 export const consentStore = Effect.gen(function* () {
   const maybe = yield* Effect.serviceOption(SqlClient.SqlClient);
   const sql = Option.getOrUndefined(maybe);
@@ -57,5 +81,14 @@ export const consentStore = Effect.gen(function* () {
  VALUES(${ticket},${owner},${workspaceId},${spreadsheetId},${input.version ?? 0},(SELECT active_revision_id FROM sheet_db_config_workspace_sheet WHERE workspace_id=${workspaceId} AND deleted_at IS NULL))`;
       return { workspaceId, spreadsheetId, ticket };
     }).pipe(Effect.catch(consentDenied));
-  return { trusted, prepare };
+  const preview = (
+    candidate: ConsentRow,
+    revision: string | null,
+    principal: EffectivePrincipal,
+  ) => {
+    if (revision === null) return trusted(candidate);
+    if (!sql) return Effect.succeed(false);
+    return canPreviewDraft(sql, principal, { ...candidate, revision });
+  };
+  return { trusted, prepare, preview };
 });

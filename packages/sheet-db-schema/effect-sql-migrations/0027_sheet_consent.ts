@@ -8,6 +8,7 @@ export default Effect.gen(function* () {
   ticket uuid PRIMARY KEY, discord_id text NOT NULL, workspace_id text NOT NULL,
   spreadsheet_id text NOT NULL, draft_version integer NOT NULL, active_revision_id text,
   expires_at timestamptz NOT NULL DEFAULT now() + interval '5 minutes',
+  preview_id uuid UNIQUE, preview_user_id text,
   state_hash text, probe_id uuid UNIQUE, stage_id uuid UNIQUE, verified boolean NOT NULL DEFAULT false
  )`;
   yield* sql`CREATE INDEX sheet_connect_expiry ON sheet_connect_consent (expires_at)`;

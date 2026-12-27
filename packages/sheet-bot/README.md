@@ -56,3 +56,15 @@ this before Google consent. No replacement is staged and no ranges are copied.
 Individual mapping review is required before replacement can be enabled (TIA-402).
 Initial setup and same-file verification remain available. Existing trusted
 revision history retains its normal rollback checks.
+
+### Recovering preview for a draft created before migration 0027
+
+If a different spreadsheet is already pending while another is live, run
+`/sheet connect` with the **pending** file ID or link. Open the private
+dashboard link and select **Re-verify draft preview**. After the manager and
+runner checks succeed, reopen the draft from `/sheet status`. Preview is only
+available to that manager for the remainder of the five-minute ticket and
+ends when the draft version, file or live revision changes. Repeat the flow
+after expiry. This records a value-free audit without changing the draft,
+trusted binding, live configuration or history. It cannot authorize staging
+or publication. Migration 0027 does not backfill trust from draft contents.

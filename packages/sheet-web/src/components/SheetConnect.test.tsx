@@ -166,3 +166,25 @@ it("explains preview-only access before Google consent and never offers a replac
   fireEvent.click(screen.getByText("Cancel"));
   await screen.findByText("Cancelled. Nothing was staged.");
 });
+
+it("explicitly re-verifies an existing replacement draft without offering staging", async () => {
+  const { fetch, callbacks } = setup();
+  fetch.mockResolvedValueOnce(Response.json({ ...begin, previewOnly: true, recoverable: true }));
+  const script = document.querySelector('script[src*="accounts.google.com"]');
+  if (!script) throw new Error("missing consent script");
+  fireEvent.load(script);
+  fireEvent.click(await screen.findByText("Re-verify draft preview"));
+  fetch.mockResolvedValueOnce(
+    Response.json({
+      title: "Pending event",
+      spreadsheetId: "pending",
+      tabNames: ["Roster"],
+      verifiedAt: "now",
+      previewOnly: true,
+    }),
+  );
+  await act(async () => callbacks[0]?.({ code: "simulated" }));
+  await screen.findByText(/Draft preview restored for your account/);
+  expect(screen.queryByText(/Verify and stage/)).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(2);
+});

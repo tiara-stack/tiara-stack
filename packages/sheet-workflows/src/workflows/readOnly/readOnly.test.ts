@@ -515,7 +515,7 @@ describe("read-only Sheet Workflow Definition slice", () => {
           spreadsheetId: "candidate-sheet",
           readPolicy: "fresh",
         });
-        const description = yield* dataSource.describeSheets(describeInput);
+        const description = yield* dataSource.describeSheets(describeInput, principal);
         expect(description.spreadsheetId).toBe("candidate-sheet");
         expect(description.tabs).toEqual([previewTab]);
 
@@ -526,7 +526,7 @@ describe("read-only Sheet Workflow Definition slice", () => {
           window: { startRow: 0, startColumn: 0, rowCount: 4, columnCount: 4 },
           readPolicy: "fresh",
         });
-        const snapshot = yield* dataSource.readSheetSnapshot(snapshotInput);
+        const snapshot = yield* dataSource.readSheetSnapshot(snapshotInput, principal);
         expect(snapshot.spreadsheetId).toBe("candidate-sheet");
         expect(calls).toEqual(["describe:candidate-sheet", "snapshot:candidate-sheet"]);
         expect(policies).toEqual(["describe:fresh", "snapshot:fresh"]);
@@ -559,7 +559,12 @@ describe("read-only Sheet Workflow Definition slice", () => {
     },
   );
 
-  for (const binding of ["no SQL", "missing binding", "matching binding"] as const) {
+  for (const binding of [
+    "no SQL",
+    "missing binding",
+    "matching binding",
+    "recovered preview",
+  ] as const) {
     it.effect("checks draft preview with " + binding, () => {
       const calls: Array<string> = [];
       const policies: Array<string> = [];
@@ -568,7 +573,18 @@ describe("read-only Sheet Workflow Definition slice", () => {
       const configurationPersistence: NonNullable<
         TrustedSheetPersistenceShape["sheetConfiguration"]
       > = {
-        getSheetConfiguration: () => Effect.succeed(Option.some(configurationRow)),
+        getSheetConfiguration: () =>
+          Effect.succeed(
+            Option.some(
+              binding === "recovered preview"
+                ? {
+                    ...configurationRow,
+                    activeRevisionId: "live",
+                    source: { kind: "owned", revisionId: "live" },
+                  }
+                : configurationRow,
+            ),
+          ),
         getSheetConfigurationRevisions: () => Effect.die("unused"),
         getSheetConfigurationRevisionById: () => Effect.die("unused"),
         getSheetConfigurationRevisionsBySpreadsheetId: () => Effect.die("unused"),
@@ -594,14 +610,31 @@ describe("read-only Sheet Workflow Definition slice", () => {
         if (Option.isSome(sql)) {
           const db = sql.value;
           yield* db`CREATE TABLE sheet_verified_binding(workspace_id text,spreadsheet_id text)`;
-          yield* db`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,draft_version integer,deleted_at integer,draft text)`;
-          yield* db`INSERT INTO sheet_db_config_workspace_sheet VALUES ('workspace-1',1,NULL,${JSON.stringify(configurationRow.draft)})`;
+          yield* db`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,draft_version integer,deleted_at integer,draft text,active_revision_id text,source text)`;
+          yield* db`INSERT INTO sheet_db_config_workspace_sheet VALUES ('workspace-1',1,NULL,${JSON.stringify(configurationRow.draft)},NULL,NULL)`;
           yield* db`INSERT INTO sheet_verified_binding VALUES ('other','candidate-sheet'),('workspace-1','different')`;
+          if (binding === "recovered preview") {
+            yield* db`UPDATE sheet_db_config_workspace_sheet SET active_revision_id='live',source='{"kind":"owned","revisionId":"live"}'`;
+            yield* db`CREATE TABLE sheet_db_config_workspace_sheet_revision(workspace_id text,revision_id text,spreadsheet_id text,configuration text,deleted_at integer)`;
+            yield* db`INSERT INTO sheet_db_config_workspace_sheet_revision VALUES ('workspace-1','live','original','{"spreadsheetId":"original"}',NULL)`;
+            yield* db`CREATE TABLE sheet_connect_consent(preview_id text,preview_user_id text,discord_id text,workspace_id text,spreadsheet_id text,draft_version integer,active_revision_id text,expires_at text,stage_id text)`;
+            yield* db`INSERT INTO sheet_connect_consent VALUES ('probe',${principal.userId},${accountId},'workspace-1','candidate-sheet',1,'live',datetime('now','+5 minutes'),NULL)`;
+            const foreign = Schema.decodeUnknownSync(EffectivePrincipal)({
+              ...principal,
+              userId: "different",
+            });
+            const denied = yield* Effect.exit(dataSource.describeSheets(request, foreign));
+            expect(Exit.findErrorOption(denied)).toMatchObject({
+              _tag: "Some",
+              value: { _tag: "ConfigurationMissing", configuration: "spreadsheet" },
+            });
+            expect(calls).toEqual([]);
+          }
           if (binding === "matching binding")
             yield* db`INSERT INTO sheet_verified_binding VALUES ('workspace-1','candidate-sheet')`;
         }
-        if (binding === "matching binding") {
-          expect(yield* dataSource.describeSheets(request)).toMatchObject({
+        if (binding === "matching binding" || binding === "recovered preview") {
+          expect(yield* dataSource.describeSheets(request, principal)).toMatchObject({
             workspaceId: "workspace-1",
             spreadsheetId: "candidate-sheet",
             tabs: [previewTab],
@@ -610,7 +643,7 @@ describe("read-only Sheet Workflow Definition slice", () => {
           expect(policies).toEqual(["describe:fresh"]);
           return;
         }
-        const exit = yield* Effect.exit(dataSource.describeSheets(request));
+        const exit = yield* Effect.exit(dataSource.describeSheets(request, principal));
         expect(Exit.findErrorOption(exit)).toMatchObject({
           _tag: "Some",
           value: { _tag: "ConfigurationMissing", configuration: "spreadsheet" },
@@ -659,6 +692,7 @@ describe("read-only Sheet Workflow Definition slice", () => {
             spreadsheetId: "unrelated-sheet",
             readPolicy: "fresh",
           }),
+          principal,
         ),
       );
       expect(Exit.isFailure(exit)).toBe(true);

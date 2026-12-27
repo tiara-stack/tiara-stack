@@ -12,6 +12,7 @@ import { ensureSheetWebOAuthAccessToken } from "#/lib/oauth";
 
 const Start = Schema.Struct({
   clientId: Schema.NonEmptyString,
+  recoverable: Schema.optional(Schema.Boolean),
   previewOnly: Schema.optional(Schema.Boolean),
   state: Schema.String.check(Schema.isUUID()),
 });
@@ -103,6 +104,26 @@ export function SheetConnect() {
   return <TicketConsent key={ticket} ticket={ticket} />;
 }
 
+function PreviewNotice({ start }: { readonly start: typeof Start.Type | undefined }) {
+  return (
+    <>
+      {" "}
+      {start?.previewOnly && (
+        <p>
+          Preview only. Replacing a spreadsheet requires individual mapping review, which is not yet
+          available. Your draft and live settings will stay unchanged.
+        </p>
+      )}
+      {start?.recoverable && (
+        <p>
+          Re-verify this exact pending draft for your account only. Preview access ends when the
+          five-minute link expires or the draft changes. This does not approve a replacement.
+        </p>
+      )}
+    </>
+  );
+}
+
 function TicketConsent({ ticket }: { readonly ticket: string }) {
   const base = useAtomSuspense(sheetWorkflowsBaseUrlAtom).value;
   const mounted = useRef(false);
@@ -153,7 +174,8 @@ function TicketConsent({ ticket }: { readonly ticket: string }) {
     const google = window.google;
     if (!start || !google) return fail();
     setBusy(true);
-    const action = preview ? "stage" : "preview";
+    const firstAction = start.recoverable ? "recover" : "preview";
+    const action = preview ? "stage" : firstAction;
     const callback = async (code: string) => {
       if (!isCurrent()) return;
       const payload = { ticket, action, state: start.state, code };
@@ -167,7 +189,13 @@ function TicketConsent({ ticket }: { readonly ticket: string }) {
       } else {
         const info = await post(base, payload, Preview);
         if (!isCurrent()) return;
-        if (!info.previewOnly) setStart(await post(base, { ticket, action: "begin" }, Start));
+        if (action === "recover") {
+          setStart(undefined);
+          setMessage(
+            "Draft preview restored for your account until this link expires. Reopen the draft from /sheet status. Nothing was staged or approved.",
+          );
+        } else if (!info.previewOnly)
+          setStart(await post(base, { ticket, action: "begin" }, Start));
         setPreview(info);
       }
       setBusy(false);
@@ -188,6 +216,7 @@ function TicketConsent({ ticket }: { readonly ticket: string }) {
       })
       .catch(() => setMessage("Cancellation could not be confirmed. Check /sheet status."));
   };
+  const verifyLabel = start?.recoverable ? "Re-verify draft preview" : "Verify with Google";
   return (
     <section className="mx-auto max-w-xl space-y-5 rounded-2xl border border-white/20 bg-slate-900 p-7">
       <h1 className="text-2xl font-semibold">Connect a spreadsheet</h1>
@@ -195,12 +224,7 @@ function TicketConsent({ ticket }: { readonly ticket: string }) {
         Google will ask for read-only access to your spreadsheets. We request only this file’s ID,
         title and tab names. We discard the Google token after each check.
       </p>
-      {start?.previewOnly && (
-        <p>
-          Preview only. Replacing a spreadsheet requires individual mapping review, which is not yet
-          available. Your draft and live settings will stay unchanged.
-        </p>
-      )}
+      <PreviewNotice start={start} />
       <p role="status">{message}</p>
       {preview && (
         <div className="space-y-2 break-words">
@@ -222,7 +246,7 @@ function TicketConsent({ ticket }: { readonly ticket: string }) {
         <div className="flex flex-wrap gap-3">
           {!preview?.previewOnly && (
             <button type="button" className={button} disabled={busy} onClick={consent}>
-              {preview ? "Verify and stage draft" : "Verify with Google"}
+              {preview ? "Verify and stage draft" : verifyLabel}
             </button>
           )}
           <button type="button" disabled={busy} onClick={cancel}>

@@ -152,12 +152,14 @@ const SheetsVerifyMetadataDefinition = makeDefinition(
     dataSource.verifyMetadata(input, principal, invocationId),
 );
 
-const SheetsDescribeDefinition = makeDefinition(SheetsDescribe, (dataSource, { input }) =>
-  dataSource.describeSheets(input),
+const SheetsDescribeDefinition = makeDefinition(
+  SheetsDescribe,
+  (dataSource, { input, principal }) => dataSource.describeSheets(input, principal),
 );
 
-const SheetsReadSnapshotDefinition = makeDefinition(SheetsReadSnapshot, (dataSource, { input }) =>
-  dataSource.readSheetSnapshot(input),
+const SheetsReadSnapshotDefinition = makeDefinition(
+  SheetsReadSnapshot,
+  (dataSource, { input, principal }) => dataSource.readSheetSnapshot(input, principal),
 );
 
 export const ReadOnlySheetWorkflowDefinitions = Object.freeze([
