@@ -25,6 +25,7 @@ import {
   Predicate,
   Random,
   Schedule,
+  Semaphore,
   Schema,
   Stream,
 } from "effect";
@@ -1938,7 +1939,7 @@ export const runSheetEdit = (
     spreadsheet: string,
   ) => Effect.Effect<Tabs, unknown, Ix.Interaction>,
   input: EditInput,
-  remember?: (server: EditServer) => Effect.Effect<void>,
+  remember: (server: EditServer) => Effect.Effect<boolean> = () => Effect.succeed(true),
 ) =>
   runDeferredCommand(input, (_, response) =>
     Effect.gen(function* () {
@@ -1970,7 +1971,8 @@ export const runSheetEdit = (
         client.observeAuthorizationLoadWorkspaceCapabilities,
         workspaceId,
       );
-      if (remember) yield* remember(server);
+      if (!(yield* remember(server)))
+        return yield* reply("This prompt was cancelled, replaced or expired. Nothing was saved.");
       const preview = schedulePreview(input, draft, live, tabs, liveTabs);
       return yield* reply(
         `${previewHeading(server, draft !== null)}\n${preview}\nUse /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.`.slice(
@@ -1982,10 +1984,35 @@ export const runSheetEdit = (
   );
 
 type EditPrompt = { choice: string | undefined; serverId: string; input: EditInput };
-const makePrompts = Cache.make<string, EditPrompt>({
-  capacity: 2048,
-  timeToLive: "5 minutes",
-  lookup: () => Effect.die("Unknown prompt"),
+const makePrompts = Effect.gen(function* () {
+  const prompts = yield* Cache.make<string, { prompt: EditPrompt | undefined }>({
+    capacity: 2048,
+    timeToLive: "5 minutes",
+    lookup: () => Effect.die("Unknown prompt"),
+  });
+  // Serialize only ownership changes. Metadata reads must never block cancellation.
+  const locked = (yield* Semaphore.make(1)).withPermits(1);
+  const current = (key: string) =>
+    Cache.getOption(prompts, key).pipe(Effect.map(Option.getOrUndefined));
+  return (key: string, resume: boolean, cancel: boolean, choice: string | undefined) =>
+    locked(
+      Effect.gen(function* () {
+        const previous = resume ? (yield* current(key))?.prompt : undefined;
+        if (!cancel && resume && (!previous || choice !== undefined)) return;
+        const slot = { prompt: previous };
+        if (cancel) yield* Cache.invalidate(prompts, key);
+        else yield* Cache.set(prompts, key, slot);
+        const remember = (prompt: EditPrompt) =>
+          locked(
+            Effect.gen(function* () {
+              if ((yield* current(key)) !== slot) return false;
+              yield* Cache.set(prompts, key, { prompt });
+              return true;
+            }),
+          );
+        return { previous, remember };
+      }),
+    );
 });
 
 const promptKey = Effect.gen(function* () {
@@ -1996,13 +2023,6 @@ const promptKey = Effect.gen(function* () {
     ix.guild_id ?? ix.guild?.id,
   ]);
 });
-const invalidResume = (
-  resume: boolean,
-  input: EditInput,
-  previous: EditPrompt | undefined,
-  choice: string | undefined,
-) => resume && !input.cancel && (!previous || choice !== undefined);
-
 const continueEdit =
   (
     prompts: Effect.Success<typeof makePrompts>,
@@ -2010,17 +2030,14 @@ const continueEdit =
     run: (
       target: Target,
       input: EditInput,
-      remember: (server: EditServer) => Effect.Effect<void>,
+      remember: (server: EditServer) => Effect.Effect<boolean>,
     ) => ReturnType<typeof runSheetEdit>,
   ) =>
   (choice: string | undefined, input: EditInput, resume: boolean) =>
     Effect.gen(function* () {
       const key = yield* promptKey;
-      const previous = resume
-        ? Option.getOrUndefined(yield* Cache.getOption(prompts, key))
-        : undefined;
-      if (input.cancel || !resume) yield* Cache.invalidate(prompts, key);
-      if (invalidResume(resume, input, previous, choice))
+      const request = yield* prompts(key, resume, input.cancel === true, choice);
+      if (!request)
         return yield* runDeferredCommand(input, (_, r) =>
           r.editReply({
             payload: {
@@ -2029,6 +2046,7 @@ const continueEdit =
             },
           }),
         );
+      const { previous, remember } = request;
       const selected = previous?.choice ?? choice;
       const target = resolve(selected).pipe(
         Effect.map((server) => (previous && previous.serverId !== server?.id ? undefined : server)),
@@ -2038,7 +2056,7 @@ const continueEdit =
         ...Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined)),
       };
       return yield* run(target, merged, (server) =>
-        Cache.set(prompts, key, { choice: selected, serverId: server.id, input: merged }),
+        remember({ choice: selected, serverId: server.id, input: merged }),
       );
     });
 

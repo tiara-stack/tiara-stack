@@ -1,3 +1,4 @@
+import { Fiber } from "effect";
 import { CommandHelper } from "dfx/Interactions/commandHelper";
 import { SheetZeroClient, SheetWorkflowHttpClient } from "../services";
 import { SheetsDescribe } from "sheet-workflow-contracts";
@@ -970,6 +971,8 @@ it.live("polls pending North tabs once more and stops /sheet edit on revoked acc
       contractIdentity: SheetsDescribe.identity,
       wireVersion: SheetsDescribe.wireVersion,
     };
+    const started = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
     const command = yield* makeSheetCommand((choice) =>
       Effect.succeed(choice === "north-choice" ? { id: north, name: "North" } : undefined),
     ).pipe(
@@ -999,6 +1002,11 @@ it.live("polls pending North tabs once more and stops /sheet edit on revoked acc
             enqueueSheetsDescribe: (input) => {
               h.metadata.submissions++;
               expect(input.workspaceId).toBe(north);
+              if (h.metadata.submissions === 6)
+                return Deferred.succeed(started, undefined).pipe(
+                  Effect.andThen(Deferred.await(release)),
+                  Effect.as(ref),
+                );
               return Effect.succeed(ref);
             },
             observeSheetsDescribe: (reference) => {
@@ -1114,17 +1122,21 @@ it.live("polls pending North tabs once more and stops /sheet edit on revoked acc
         { type: Kind.String, name: "room", value: "unknown" },
       ]),
     ).toContain("No match");
+    const pending = yield* invoke("123456789012345699", [resume]).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
     expect(
       yield* invoke("123456789012345695", [{ type: Kind.Boolean, name: "cancel", value: true }]),
     ).toContain("Cancelled");
+    yield* Deferred.succeed(release, undefined);
+    expect(yield* Fiber.join(pending)).toContain("cancelled, replaced or expired");
     expect(yield* invoke("123456789012345696", [resume])).toContain("start a new");
     yield* invoke("123456789012345697", start);
     h.revoke();
     const denied = yield* invoke("123456789012345698", [resume]);
     expect(denied).toContain("allowed");
     expect(denied).not.toContain("North");
-    expect(h.metadata).toEqual({ submissions: 6, observations: 7 });
-    expect(h.reads).toEqual(Array.from({ length: 12 }, () => north));
+    expect(h.metadata).toEqual({ submissions: 7, observations: 8 });
+    expect(h.reads).toEqual(Array.from({ length: 14 }, () => north));
     expect(h.queued).toEqual([]);
   }).pipe(
     Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))),
