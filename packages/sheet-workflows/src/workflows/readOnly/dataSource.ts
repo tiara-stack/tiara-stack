@@ -325,14 +325,19 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
         configuration: "spreadsheet",
       });
       // A candidate is valid only when it is the same authoritative spreadsheet bound to the workspace.
-      const matchCandidate = (spreadsheetId: typeof SpreadsheetId.Type) =>
+      const matchCandidate = (
+        spreadsheetId: typeof SpreadsheetId.Type,
+      ): SnapshotReadResult<typeof SpreadsheetId.Type> =>
         Predicate.isUndefined(candidateSpreadsheetId) // oxlint-disable-line no-nested-ternary -- inherited master site
           ? Effect.succeed(spreadsheetId)
           : spreadsheetId === candidateSpreadsheetId
             ? Effect.succeed(spreadsheetId)
             : candidateNotBound;
       const resolveAuthoritativeCandidate = () =>
-        resolveSpreadsheetId(workspaceId).pipe(Effect.flatMap(matchCandidate));
+        resolveSpreadsheetId(workspaceId).pipe(
+          Effect.flatMap(matchCandidate),
+          Effect.map((spreadsheetId) => ({ spreadsheetId, recoveredPreview: undefined })),
+        );
       if (Predicate.isUndefined(configurationPersistence)) return resolveAuthoritativeCandidate();
       return configurationPersistence.getSheetConfiguration({ workspaceId }).pipe(
         Effect.mapError(
@@ -367,7 +372,14 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
                     )
                     .pipe(
                       Effect.flatMap((ok) =>
-                        ok ? matchCandidate(spreadsheetId) : candidateNotBound,
+                        ok
+                          ? matchCandidate(spreadsheetId).pipe(
+                              Effect.map((id) => ({
+                                spreadsheetId: id,
+                                recoveredPreview: ok === true ? undefined : ok,
+                              })),
+                            )
+                          : candidateNotBound,
                       ),
                     ),
                 ),
@@ -381,8 +393,12 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
 
     const describeSheets: ReadOnlyWorkflowDataSourceShape["describeSheets"] = (input, principal) =>
       resolveSnapshotSpreadsheetId(input.workspaceId, input.spreadsheetId, principal).pipe(
-        Effect.flatMap((spreadsheetId) =>
-          snapshotProvider.describe(spreadsheetId, input.readPolicy),
+        Effect.flatMap(({ spreadsheetId, recoveredPreview }) =>
+          snapshotProvider
+            .describe(spreadsheetId, recoveredPreview ? "fresh" : input.readPolicy)
+            .pipe(
+              Effect.map((result) => (recoveredPreview ? { ...result, recoveredPreview } : result)),
+            ),
         ),
         Effect.map((result) => ({ ...result, workspaceId: input.workspaceId })),
         Effect.mapError(mapSnapshotFailure),
@@ -393,13 +409,17 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
       principal,
     ) =>
       resolveSnapshotSpreadsheetId(input.workspaceId, input.spreadsheetId, principal).pipe(
-        Effect.flatMap((spreadsheetId) =>
-          snapshotProvider.readSnapshot(
-            spreadsheetId,
-            input.sheetId,
-            input.window,
-            input.readPolicy,
-          ),
+        Effect.flatMap(({ spreadsheetId, recoveredPreview }) =>
+          snapshotProvider
+            .readSnapshot(
+              spreadsheetId,
+              input.sheetId,
+              input.window,
+              recoveredPreview ? "fresh" : input.readPolicy,
+            )
+            .pipe(
+              Effect.map((result) => (recoveredPreview ? { ...result, recoveredPreview } : result)),
+            ),
         ),
         Effect.map((result) => ({ ...result, workspaceId: input.workspaceId })),
         Effect.mapError(mapSnapshotFailure),

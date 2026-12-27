@@ -1,7 +1,7 @@
 import { Effect, Option } from "effect";
 import { SqlClient } from "effect/unstable/sql";
 import type { EffectivePrincipal } from "sheet-auth/identity";
-import type { SheetsVerifyMetadataInput } from "sheet-workflow-contracts";
+import type { SheetsVerifyMetadataInput, RecoveredPreviewScope } from "sheet-workflow-contracts";
 
 export const consentDenied = () =>
   Effect.fail({ _tag: "AuthorizationRevoked" as const, policy: "sheet.connect" });
@@ -30,8 +30,8 @@ const canPreviewDraft = (
 ) =>
   Effect.gen(function* () {
     const owner = discordOwner(principal);
-    if (!owner || principal.kind !== "user") return false;
-    const rows = yield* sql`SELECT 1 FROM sheet_connect_consent c
+    if (!owner || principal.kind !== "user") return false as const;
+    const rows = yield* sql<{ preview_id: string }>`SELECT c.preview_id FROM sheet_connect_consent c
  JOIN sheet_db_config_workspace_sheet s ON s.workspace_id=c.workspace_id
  JOIN sheet_db_config_workspace_sheet_revision r ON r.workspace_id=s.workspace_id AND r.revision_id=s.active_revision_id
  WHERE c.preview_id IS NOT NULL AND c.preview_user_id=${principal.userId} AND c.discord_id=${owner}
@@ -41,9 +41,11 @@ const canPreviewDraft = (
  AND s.deleted_at IS NULL AND s.draft_version=c.draft_version AND s.active_revision_id=c.active_revision_id
  AND s.source->>'kind'='owned' AND s.source->>'revisionId'=s.active_revision_id
  AND s.draft->>'spreadsheetId'=c.spreadsheet_id AND r.deleted_at IS NULL
- AND r.spreadsheet_id=r.configuration->>'spreadsheetId' AND r.spreadsheet_id<>c.spreadsheet_id LIMIT 1`;
-    return rows.length === 1;
-  }).pipe(Effect.orElseSucceed(() => false));
+ AND r.spreadsheet_id=r.configuration->>'spreadsheetId' AND r.spreadsheet_id<>c.spreadsheet_id ORDER BY c.expires_at DESC,c.preview_id DESC LIMIT 1`;
+    const id = rows[0]?.preview_id;
+    if (!id) return false as const;
+    return { id, version: draft.version, revision: draft.revision };
+  }).pipe(Effect.orElseSucceed(() => false as const));
 
 export const consentStore = Effect.gen(function* () {
   const maybe = yield* Effect.serviceOption(SqlClient.SqlClient);
@@ -85,7 +87,7 @@ export const consentStore = Effect.gen(function* () {
     candidate: ConsentRow,
     revision: string | null,
     principal: EffectivePrincipal,
-  ) => {
+  ): Effect.Effect<boolean | typeof RecoveredPreviewScope.Type> => {
     if (revision === null) return trusted(candidate);
     if (!sql) return Effect.succeed(false);
     return canPreviewDraft(sql, principal, { ...candidate, revision });

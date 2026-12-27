@@ -1,0 +1,153 @@
+import { SqliteClient } from "@effect/sql-sqlite-node";
+import { expect, it } from "@effect/vitest";
+import { Effect, Exit, Layer, Option, Stream } from "effect";
+import { SqlClient } from "effect/unstable/sql";
+import { workflowHttpServerExecutorFromHandler } from "effect-zero-workflow/contract/http/server";
+import { WorkflowInvocationUnauthorized } from "effect-zero-workflow/contract/transport";
+import { SheetsDescribe, SheetsReadSnapshot } from "sheet-workflow-contracts";
+import { ReadOnlyWorkflowAuthorization } from "../readOnly/authorization";
+import { makeReadOnlyWorkflowTransportHandler } from "../readOnly/registry";
+import {
+  workflowTestContext as context,
+  workflowTestInvocationId as invocationId,
+} from "./testHelpers";
+
+const tab = {
+  sheetId: 0,
+  title: "private roster",
+  sheetType: "GRID",
+  hidden: false,
+  rowCount: 10,
+  columnCount: 5,
+};
+const fixture = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`CREATE TABLE sheet_verified_binding(workspace_id text,spreadsheet_id text)`;
+  yield* sql`CREATE TABLE sheet_db_config_workspace(workspace_id text,sheet_id text,deleted_at integer)`;
+  yield* sql`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,draft_version integer,deleted_at integer,draft text,active_revision_id text,source text)`;
+  yield* sql`INSERT INTO sheet_db_config_workspace_sheet VALUES ('w',3,NULL,'{"spreadsheetId":"pending"}','r1','{"kind":"owned","revisionId":"r1"}')`;
+  yield* sql`CREATE TABLE sheet_db_config_workspace_sheet_revision(workspace_id text,revision_id text,spreadsheet_id text,configuration text,deleted_at integer)`;
+  yield* sql`INSERT INTO sheet_db_config_workspace_sheet_revision VALUES ('w','r1','live','{"spreadsheetId":"live"}',NULL)`;
+  yield* sql`CREATE TABLE sheet_connect_consent(preview_id text,preview_user_id text,discord_id text,workspace_id text,spreadsheet_id text,draft_version integer,active_revision_id text,expires_at text,stage_id text)`;
+  yield* sql`INSERT INTO sheet_connect_consent VALUES ('proof','user-1','discord-1','w','pending',3,'r1',datetime('now','+5 minutes'),NULL)`;
+  return sql;
+});
+const scenarios = [
+  "expired",
+  "revoked",
+  "before first observation",
+  "draft",
+  "revision",
+  "new proof",
+  "other file",
+  "unavailable",
+  "other owner",
+] as const;
+const changeGrant = (change: (typeof scenarios)[number]) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    if (change === "draft") yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft_version=4`;
+    if (change === "revision")
+      yield* sql`UPDATE sheet_db_config_workspace_sheet SET active_revision_id='r2'`;
+    if (change === "other file")
+      yield* sql`UPDATE sheet_connect_consent SET spreadsheet_id='another'`;
+    if (change === "other owner")
+      yield* sql`UPDATE sheet_connect_consent SET preview_user_id='another'`;
+    if (change === "expired")
+      yield* sql`UPDATE sheet_connect_consent SET expires_at=datetime('now','-1 second')`;
+    if (change === "unavailable") yield* sql`DROP TABLE sheet_connect_consent`;
+    if (change === "new proof") yield* sql`UPDATE sheet_connect_consent SET preview_id='renewed'`;
+  });
+const observe = (
+  contract: typeof SheetsDescribe | typeof SheetsReadSnapshot,
+  change: (typeof scenarios)[number],
+) =>
+  Effect.gen(function* () {
+    yield* fixture;
+    let revoked = false;
+    const auth = Layer.mock(ReadOnlyWorkflowAuthorization)({
+      authorize: () =>
+        Effect.suspend(() =>
+          revoked
+            ? Effect.fail(new WorkflowInvocationUnauthorized({ message: "revoked" }))
+            : Effect.void,
+        ),
+    });
+    const contents =
+      contract === SheetsDescribe
+        ? { tabs: [tab] }
+        : {
+            tab,
+            window: { startRow: 0, startColumn: 0, rowCount: 1, columnCount: 1 },
+            cells: [{ row: 0, column: 0, formattedValue: "private cell" }],
+            rowMetadata: [],
+            columnMetadata: [],
+            merges: [],
+            windowFetchedAtEpochMs: 1,
+          };
+    const value = {
+      ...contents,
+      workspaceId: "w",
+      spreadsheetId: "pending",
+      metadataFetchedAtEpochMs: 1,
+      recoveredPreview: { id: "proof", version: 3, revision: "r1" },
+    };
+    const row = {
+      runId: invocationId,
+      status: "succeeded" as const,
+      result: value,
+      createdAt: 1,
+      updatedAt: 1,
+      completedAt: 1,
+      error: null,
+    };
+    const history =
+      change === "expired"
+        ? [
+            {
+              ...row,
+              runId: "123e4567-e89b-42d3-a456-426614174001",
+              result: {
+                ...contents,
+                workspaceId: "w",
+                spreadsheetId: "live",
+                metadataFetchedAtEpochMs: 1,
+              },
+            },
+          ]
+        : [];
+    const handler = yield* makeReadOnlyWorkflowTransportHandler({
+      enqueue: () => Effect.die("must not enqueue"),
+      get: () => Effect.succeed(row),
+      list: () => Effect.succeed([row, ...history]),
+    });
+    const http = workflowHttpServerExecutorFromHandler(handler);
+    const get = http
+      .get(contract, context, invocationId)
+      .pipe(Stream.runHead, Effect.provide(auth));
+    const list = http
+      .list(contract, context, { limit: 10 })
+      .pipe(Stream.runHead, Effect.provide(auth));
+    if (change !== "before first observation") {
+      expect(yield* get).toMatchObject({
+        value: { value: { result: { _tag: "Success", value } } },
+      });
+      expect(Option.getOrThrow(yield* list)).toHaveLength(1 + history.length);
+    }
+    if (change === "revoked" || change === "before first observation") revoked = true;
+    yield* changeGrant(change);
+    const denied = yield* Effect.exit(get);
+    expect(Exit.findErrorOption(denied)).toMatchObject({
+      _tag: "Some",
+      value: { _tag: "WorkflowObservationUnauthorized" },
+    });
+    expect(Option.getOrThrow(yield* list)).toMatchObject(
+      history.map(({ result }) => ({ result: { _tag: "Success", value: result } })),
+    );
+  });
+for (const contract of [SheetsDescribe, SheetsReadSnapshot] as const) {
+  for (const change of scenarios)
+    it.effect(contract.identity + " denies stored get/list after " + change, () =>
+      observe(contract, change).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+    );
+}

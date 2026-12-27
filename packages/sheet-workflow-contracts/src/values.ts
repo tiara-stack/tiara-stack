@@ -143,7 +143,14 @@ export const SheetsDescribeInput = Schema.Struct({
 });
 export type SheetsDescribeInput = Schema.Schema.Type<typeof SheetsDescribeInput>;
 
+// Captured before the provider call so a later grant cannot revive a previous result.
+export const RecoveredPreviewScope = Schema.Struct({
+  id: Schema.NonEmptyString,
+  version: Schema.Int,
+  revision: Schema.NonEmptyString,
+});
 export const SheetsDescribeSuccess = Schema.Struct({
+  recoveredPreview: Schema.optional(RecoveredPreviewScope),
   ...WorkspaceFields,
   spreadsheetId: SpreadsheetId,
   tabs: Schema.Array(SheetSnapshotTab),
@@ -162,6 +169,7 @@ export const SheetsReadSnapshotInput = Schema.Struct({
 export type SheetsReadSnapshotInput = Schema.Schema.Type<typeof SheetsReadSnapshotInput>;
 
 export const SheetsReadSnapshotSuccess = Schema.Struct({
+  recoveredPreview: Schema.optional(RecoveredPreviewScope),
   ...WorkspaceFields,
   spreadsheetId: SpreadsheetId,
   tab: SheetSnapshotTab,

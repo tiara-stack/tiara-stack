@@ -460,7 +460,7 @@ const observationResponse = <Requirements>(
     );
     return HttpServerResponse.stream(Stream.encodeText(body), {
       contentType: "text/event-stream",
-      headers: { "cache-control": "no-cache", "x-accel-buffering": "no" },
+      headers: { "cache-control": "private, no-store", "x-accel-buffering": "no" },
     });
   });
 

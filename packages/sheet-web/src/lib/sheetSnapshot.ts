@@ -1,6 +1,6 @@
 import { useAtomSuspense } from "@effect/atom-react";
-import { Duration, Effect, Predicate, Schema } from "effect";
-import { AsyncResult, Atom } from "effect/unstable/reactivity";
+import { Effect, Predicate, Schema } from "effect";
+import { Atom } from "effect/unstable/reactivity";
 import { useMemo } from "react";
 import {
   SheetsDescribeInput,
@@ -11,20 +11,6 @@ import {
 } from "sheet-workflow-contracts";
 import type { SheetSnapshotReadPolicy } from "sheet-workflow-contracts";
 import { runSheetWorkflow, sheetZeroClientAtom } from "#/lib/sheetZero";
-
-const describeAsyncResultSchema = Schema.revealCodec(
-  AsyncResult.Schema({
-    success: SheetsDescribeSuccess,
-    error: Schema.Unknown,
-  }),
-);
-
-const snapshotAsyncResultSchema = Schema.revealCodec(
-  AsyncResult.Schema({
-    success: SheetsReadSnapshotSuccess,
-    error: Schema.Unknown,
-  }),
-);
 
 const normalizeSpreadsheetId = (spreadsheetId: string | undefined): string | undefined => {
   if (Predicate.isUndefined(spreadsheetId)) return undefined;
@@ -58,13 +44,7 @@ const sheetDescriptionAtom = Atom.family(
           SheetsDescribeSuccess,
         );
       }),
-    ).pipe(
-      Atom.setIdleTTL(Duration.seconds(30)),
-      Atom.serializable({
-        key: `sheetSnapshot.describe.${input.workspaceId}.${input.spreadsheetId ?? "persisted"}.${input.readPolicy}.${input.refreshKey}`,
-        schema: describeAsyncResultSchema,
-      }),
-    ),
+    ).pipe(Atom.setIdleTTL(0)),
 );
 
 const sheetSnapshotAtom = Atom.family(
@@ -92,13 +72,7 @@ const sheetSnapshotAtom = Atom.family(
           SheetsReadSnapshotSuccess,
         );
       }),
-    ).pipe(
-      Atom.setIdleTTL(Duration.seconds(30)),
-      Atom.serializable({
-        key: `sheetSnapshot.window.${input.workspaceId}.${input.spreadsheetId ?? "persisted"}.${input.sheetId}.${input.window.startRow}.${input.window.startColumn}.${input.window.rowCount}.${input.window.columnCount}.${input.readPolicy}.${input.refreshKey}`,
-        schema: snapshotAsyncResultSchema,
-      }),
-    ),
+    ).pipe(Atom.setIdleTTL(0)),
 );
 
 export const useSheetDescriptionResult = (input: {
@@ -118,7 +92,7 @@ export const useSheetDescriptionResult = (input: {
     [input.readPolicy, input.refreshKey, input.workspaceId, spreadsheetId],
   );
   return useAtomSuspense(sheetDescriptionAtom(descriptionInput), {
-    suspendOnWaiting: false,
+    suspendOnWaiting: true,
     includeFailure: true,
   });
 };
@@ -155,7 +129,7 @@ export const useSheetSnapshotResult = (input: {
     ],
   );
   return useAtomSuspense(sheetSnapshotAtom(snapshotInput), {
-    suspendOnWaiting: false,
+    suspendOnWaiting: true,
     includeFailure: true,
   });
 };

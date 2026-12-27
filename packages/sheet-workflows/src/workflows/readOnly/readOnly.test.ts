@@ -603,7 +603,7 @@ describe("read-only Sheet Workflow Definition slice", () => {
         const request = Schema.decodeUnknownSync(SheetsDescribeInput)({
           workspaceId: "workspace-1",
           spreadsheetId: "candidate-sheet",
-          readPolicy: "fresh",
+          readPolicy: binding === "recovered preview" ? "cached" : "fresh",
         });
         const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
         expect(Option.isSome(sql)).toBe(binding !== "no SQL");
@@ -634,13 +634,31 @@ describe("read-only Sheet Workflow Definition slice", () => {
             yield* db`INSERT INTO sheet_verified_binding VALUES ('workspace-1','candidate-sheet')`;
         }
         if (binding === "matching binding" || binding === "recovered preview") {
-          expect(yield* dataSource.describeSheets(request, principal)).toMatchObject({
+          const description = yield* dataSource.describeSheets(request, principal);
+          expect(description.recoveredPreview).toEqual(
+            binding === "recovered preview"
+              ? { id: "probe", version: 1, revision: "live" }
+              : undefined,
+          );
+          expect(description).toMatchObject({
             workspaceId: "workspace-1",
             spreadsheetId: "candidate-sheet",
             tabs: [previewTab],
           });
           expect(calls).toEqual(["describe:candidate-sheet"]);
           expect(policies).toEqual(["describe:fresh"]);
+          if (binding === "recovered preview") {
+            const snapshot = yield* dataSource.readSheetSnapshot(
+              {
+                ...request,
+                sheetId: 0,
+                window: { startRow: 0, startColumn: 0, rowCount: 1, columnCount: 1 },
+              },
+              principal,
+            );
+            expect(snapshot.recoveredPreview).toEqual(description.recoveredPreview);
+            expect(policies).toEqual(["describe:fresh", "snapshot:fresh"]);
+          }
           return;
         }
         const exit = yield* Effect.exit(dataSource.describeSheets(request, principal));

@@ -1,3 +1,4 @@
+import { protectedSheetRuns } from "../workflows";
 import { makeZeroWorkflowComponent, type ZeroWorkflowComponent } from "effect-zero-workflow";
 import { schema, zql } from "../schema";
 
@@ -7,7 +8,7 @@ type SheetWorkflowComponent = ZeroWorkflowComponent<typeof schema>;
 
 const workflowComponent: SheetWorkflowComponent = makeZeroWorkflowComponent({
   schema,
-  workflowRun: zql.workflowRun,
+  workflowRun: zql.workflowRun.where("workflowName", "NOT IN", protectedSheetRuns),
   tablePrefix: sheetZeroTablePrefix,
   delegatedContext: (principalId) => ({
     principalId,

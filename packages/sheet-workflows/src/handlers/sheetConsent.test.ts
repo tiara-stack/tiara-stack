@@ -561,7 +561,7 @@ it.effect(
         calls.length = 0;
         expect((yield* submit("recover")).status).toBe(200);
         expect(calls).toEqual(["personal:pending", "runner:pending"]);
-        expect(yield* check).toBe(true);
+        expect(yield* check).toMatchObject({ id: expect.any(String), version: 3, revision: "r1" });
         expect(yield* store.trusted(candidate)).toBe(false);
         const other = Schema.decodeUnknownSync(EffectivePrincipal)({
           kind: "user",

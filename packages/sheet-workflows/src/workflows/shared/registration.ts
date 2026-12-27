@@ -1,3 +1,4 @@
+import { guardSnapshotObservations } from "./snapshotObservation";
 import { Effect, Layer, Schema } from "effect";
 import {
   makeWorkflowTransportHandler,
@@ -88,7 +89,10 @@ export const makeSheetWorkflowTransportHandler = (
     ReadOnlyWorkflowAuthorization,
     NonNullable<SheetWorkflowZeroContext["actorProvenance"]>
   >,
-) => makeWorkflowTransportHandler({ contracts, registrations, store });
+) =>
+  makeWorkflowTransportHandler({ contracts, registrations, store }).pipe(
+    Effect.flatMap(guardSnapshotObservations),
+  );
 
 const transactionStore = (
   transaction: Parameters<EnqueueSheetWorkflowContract>[0]["transaction"],
