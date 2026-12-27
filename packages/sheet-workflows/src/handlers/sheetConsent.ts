@@ -1,3 +1,4 @@
+import { stageSheetConsent } from "../services/stageSheetConsent";
 import { createHash } from "node:crypto";
 import { Config, Effect, Option, Redacted, Schedule, Schema, Stream } from "effect";
 import { SqlClient } from "effect/unstable/sql";
@@ -10,11 +11,7 @@ import {
   type WorkflowContractInput,
 } from "effect-zero-workflow/contract";
 import type { WorkflowHttpServerExecutor } from "effect-zero-workflow/contract/http/server";
-import {
-  SheetConfigurationSaveDraft,
-  SheetsVerifyMetadata,
-  SheetsVerifyMetadataInput,
-} from "sheet-workflow-contracts";
+import { SheetsVerifyMetadata, SheetsVerifyMetadataInput } from "sheet-workflow-contracts";
 import type { SheetWorkflowZeroContext } from "sheet-zero-server";
 import { config } from "@/config";
 import { discordOwner, consentDenied, type ConsentRow } from "@/services/sheetConsent";
@@ -121,73 +118,30 @@ export const claimConsent = (
   });
 const noStore = { headers: { "cache-control": "no-store" } };
 const json = (value: unknown) => HttpServerResponse.json(value, noStore);
-const starterRange = {
-  sheetId: 0,
-  startRow: 7,
-  endRow: "sheet-end",
-  startColumn: 0,
-  endColumn: 0,
-} as const;
-
 const credentials = Effect.gen(function* () {
   const clientId = yield* Config.nonEmptyString("SHEET_CONNECT_GOOGLE_CLIENT_ID");
   const secret = yield* Config.redacted("SHEET_CONNECT_GOOGLE_CLIENT_SECRET");
   if (!Redacted.value(secret)) return yield* consentDenied();
   return { clientId, secret };
 });
-export const completeConsent = (
+export const completePreview = (
   sql: SqlClient.SqlClient,
   ticket: string,
   owner: string,
   probe: string,
-  action: "stage" | "preview",
 ) =>
   Effect.gen(function* () {
-    const stage = action === "stage" ? newId() : null;
     const updated =
-      yield* sql`UPDATE sheet_connect_consent SET verified=true,probe_id=NULL,stage_id=${stage} WHERE ticket=${ticket} AND discord_id=${owner} AND probe_id=${probe} AND expires_at>CURRENT_TIMESTAMP AND stage_id IS NULL RETURNING ticket`;
+      yield* sql`UPDATE sheet_connect_consent SET verified=true,probe_id=NULL WHERE ticket=${ticket} AND discord_id=${owner} AND probe_id=${probe} AND expires_at>CURRENT_TIMESTAMP AND stage_id IS NULL RETURNING ticket`;
     if (!updated.length) return yield* consentDenied();
-    return stage;
   });
-const stageDraft = <R>(
-  sql: SqlClient.SqlClient,
-  executor: WorkflowHttpServerExecutor<SheetWorkflowZeroContext, R>,
-  context: SheetWorkflowZeroContext,
-  input: SheetsVerifyMetadataInput,
-  stage: typeof InvocationId.Type,
-) =>
+const beginConsent = (sql: SqlClient.SqlClient, ticket: string, owner: string, clientId: string) =>
   Effect.gen(function* () {
-    // Reauthorizing an old pending draft must never reset its ranges.
-    const resumed = yield* sql`INSERT INTO sheet_verified_binding(workspace_id,spreadsheet_id)
- SELECT workspace_id,draft->>'spreadsheetId' FROM sheet_db_config_workspace_sheet
- WHERE workspace_id=${input.workspaceId} AND draft_version=${input.version ?? 0} AND deleted_at IS NULL AND active_revision_id IS NULL AND draft->>'spreadsheetId'=${input.spreadsheetId}
- ON CONFLICT(workspace_id,spreadsheet_id) DO UPDATE SET spreadsheet_id=excluded.spreadsheet_id RETURNING workspace_id`;
-    if (resumed.length) return yield* json({ staged: true });
-    yield* run(
-      executor,
-      context,
-      SheetConfigurationSaveDraft,
-      {
-        workspaceId: input.workspaceId,
-        expectedDraftVersion: input.version ?? 0,
-        source: { kind: "owned", revisionId: null },
-        legacyBinding: null,
-        baseRevisionId: null,
-        baselineDigest: null,
-        configuration: {
-          schemaVersion: 1,
-          spreadsheetId: input.spreadsheetId,
-          users: { userIds: starterRange, userSheetNames: starterRange },
-          teams: [],
-          schedules: [],
-          runners: [],
-          event: { startTimeEpochMs: 0 },
-        },
-        diagnostics: [],
-      },
-      stage,
-    );
-    return yield* json({ staged: true });
+    const nonce = crypto.randomUUID();
+    const rows =
+      yield* sql`UPDATE sheet_connect_consent SET state_hash=${hash(nonce)} WHERE ticket=${ticket} AND discord_id=${owner} AND stage_id IS NULL RETURNING ticket`;
+    if (!rows.length) return yield* consentDenied();
+    return yield* json({ state: nonce, clientId });
   });
 export const consentRoute = <R>(
   authenticate: (
@@ -216,27 +170,30 @@ export const consentRoute = <R>(
       const auth = yield* ReadOnlyWorkflowAuthorization;
       const authorize = auth.authorize(SheetsVerifyMetadata, context.principal, input);
       yield* authorize;
-      if (action === "begin") {
-        const nonce = crypto.randomUUID();
-        const rows =
-          yield* sql`UPDATE sheet_connect_consent SET state_hash=${hash(nonce)} WHERE ticket=${ticket} AND discord_id=${owner} AND stage_id IS NULL RETURNING ticket`;
-        if (!rows.length) return yield* consentDenied();
-        return yield* json({ state: nonce, clientId });
-      }
+      if (action === "begin") return yield* beginConsent(sql, ticket, owner, clientId);
       if (!state || !code) return yield* consentDenied();
       const probe = yield* claimConsent(sql, ticket, owner, state, action);
       const info = yield* readGoogle(input.spreadsheetId, clientId, secret, origin, code);
       yield* run(executor, context, SheetsVerifyMetadata, { ...input, probe: true }, probe);
       yield* consentCandidate(sql, ticket, owner);
       yield* authorize;
-      const stage = yield* completeConsent(sql, ticket, owner, probe, action);
-      if (stage === null)
+      if (action === "preview") {
+        yield* completePreview(sql, ticket, owner, probe);
         return yield* json({
           ...info,
           spreadsheetId: input.spreadsheetId,
           verifiedAt: new Date().toISOString(),
         });
-      return yield* stageDraft(sql, executor, context, input, stage);
+      }
+      yield* stageSheetConsent(sql, {
+        ticket,
+        probe,
+        principal: context.principal,
+        workspaceId: input.workspaceId,
+        spreadsheetId: input.spreadsheetId,
+        version: input.version ?? 0,
+      });
+      return yield* json({ staged: true });
     }).pipe(
       Effect.catchCause(() =>
         Effect.succeed(HttpServerResponse.empty({ ...noStore, status: 403 })),

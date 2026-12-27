@@ -1706,22 +1706,8 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
         const source = yield* sourceForDraft(persistence, input.workspaceId);
         const configuration =
           input.configuration === null ? null : normalizeConfiguration(input.configuration);
-        const candidate =
-          configuration === null
-            ? null
-            : { workspaceId: input.workspaceId, spreadsheetId: configuration.spreadsheetId };
-        const staging =
-          candidate !== null &&
-          source.kind === "owned" &&
-          source.revisionId === null &&
-          (yield* consent.stage(
-            candidate,
-            input.expectedDraftVersion,
-            attribution.principal,
-            attribution.invocationId,
-          ));
-        if (candidate && !staging)
-          yield* requireBinding(input.workspaceId, candidate.spreadsheetId, source);
+        if (configuration)
+          yield* requireBinding(input.workspaceId, configuration.spreadsheetId, source);
         const semanticDiagnostics =
           configuration === null
             ? input.diagnostics
@@ -1749,7 +1735,6 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
             ...attributionFields(attribution),
           })
           .pipe(Effect.mapError(mapPersistenceError("sheetConfiguration.saveDraft")));
-        if (staging && candidate) yield* consent.remember(candidate);
         return {
           workspaceId: input.workspaceId,
           draftVersion: input.expectedDraftVersion + 1,

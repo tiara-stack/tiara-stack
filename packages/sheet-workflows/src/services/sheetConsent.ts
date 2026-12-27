@@ -44,24 +44,5 @@ export const consentStore = Effect.gen(function* () {
  VALUES(${ticket},${owner},${workspaceId},${spreadsheetId},${input.version ?? 0})`;
       return { workspaceId, spreadsheetId, ticket };
     }).pipe(Effect.catch(consentDenied));
-  const stage = (
-    candidate: Candidate,
-    version: number,
-    principal: EffectivePrincipal,
-    invocation: string,
-  ) =>
-    Effect.gen(function* () {
-      const owner = discordOwner(principal);
-      if (!sql || !owner) return false;
-      const rows =
-        yield* sql`SELECT 1 FROM sheet_connect_consent WHERE stage_id=${invocation} AND verified AND discord_id=${owner}
- AND workspace_id=${candidate.workspaceId} AND spreadsheet_id=${candidate.spreadsheetId} AND draft_version=${version} AND expires_at>CURRENT_TIMESTAMP`;
-      return rows.length === 1;
-    }).pipe(Effect.orElseSucceed(() => false));
-  const remember = ({ workspaceId, spreadsheetId }: Candidate) =>
-    Effect.gen(function* () {
-      if (!sql) return yield* consentDenied();
-      yield* sql`INSERT INTO sheet_verified_binding(workspace_id,spreadsheet_id) VALUES(${workspaceId},${spreadsheetId}) ON CONFLICT DO NOTHING`;
-    }).pipe(Effect.catch(consentDenied));
-  return { trusted, prepare, stage, remember };
+  return { trusted, prepare };
 });
