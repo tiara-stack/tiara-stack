@@ -1,5 +1,5 @@
 import { Unstorage } from "dfx-discord-utils/discord/cache";
-import { type Ix } from "dfx";
+import { Ix } from "dfx";
 import { fields, schedulePreview, type Tabs, type EditInput } from "./sheetPreview";
 import { enqueueWithReceipt, type RequestRecord } from "../utils/requestReceipt";
 import {
@@ -14,6 +14,7 @@ import {
   type CommandInteractionResponseContext,
 } from "dfx-discord-utils/utils";
 import {
+  Cache,
   Cause,
   Data,
   Duration,
@@ -1937,6 +1938,7 @@ export const runSheetEdit = (
     spreadsheet: string,
   ) => Effect.Effect<Tabs, unknown, Ix.Interaction>,
   input: EditInput,
+  remember?: (server: EditServer) => Effect.Effect<void>,
 ) =>
   runDeferredCommand(input, (_, response) =>
     Effect.gen(function* () {
@@ -1968,10 +1970,77 @@ export const runSheetEdit = (
         client.observeAuthorizationLoadWorkspaceCapabilities,
         workspaceId,
       );
+      if (remember) yield* remember(server);
       const preview = schedulePreview(input, draft, live, tabs, liveTabs);
-      return yield* reply(`${previewHeading(server, draft !== null)}\n${preview}`.slice(0, 2000));
+      return yield* reply(
+        `${previewHeading(server, draft !== null)}\n${preview}\nUse /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.`.slice(
+          0,
+          2000,
+        ),
+      );
     }),
   );
+
+type EditPrompt = { choice: string | undefined; serverId: string; input: EditInput };
+const makePrompts = Cache.make<string, EditPrompt>({
+  capacity: 2048,
+  timeToLive: "5 minutes",
+  lookup: () => Effect.die("Unknown prompt"),
+});
+
+const promptKey = Effect.gen(function* () {
+  const ix = yield* Ix.Interaction;
+  return JSON.stringify([
+    (yield* Interaction.user()).id,
+    ix.channel_id,
+    ix.guild_id ?? ix.guild?.id,
+  ]);
+});
+const invalidResume = (
+  resume: boolean,
+  input: EditInput,
+  previous: EditPrompt | undefined,
+  choice: string | undefined,
+) => resume && !input.cancel && (!previous || choice !== undefined);
+
+const continueEdit =
+  (
+    prompts: Effect.Success<typeof makePrompts>,
+    resolve: (value: string | undefined) => Target,
+    run: (
+      target: Target,
+      input: EditInput,
+      remember: (server: EditServer) => Effect.Effect<void>,
+    ) => ReturnType<typeof runSheetEdit>,
+  ) =>
+  (choice: string | undefined, input: EditInput, resume: boolean) =>
+    Effect.gen(function* () {
+      const key = yield* promptKey;
+      const previous = resume
+        ? Option.getOrUndefined(yield* Cache.getOption(prompts, key))
+        : undefined;
+      if (input.cancel || !resume) yield* Cache.invalidate(prompts, key);
+      if (invalidResume(resume, input, previous, choice))
+        return yield* runDeferredCommand(input, (_, r) =>
+          r.editReply({
+            payload: {
+              content:
+                "To resume, omit server and use your latest private prompt here within five minutes. Otherwise start a new /sheet edit.",
+            },
+          }),
+        );
+      const selected = previous?.choice ?? choice;
+      const target = resolve(selected).pipe(
+        Effect.map((server) => (previous && previous.serverId !== server?.id ? undefined : server)),
+      );
+      const merged = {
+        ...previous?.input,
+        ...Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined)),
+      };
+      return yield* run(target, merged, (server) =>
+        Cache.set(prompts, key, { choice: selected, serverId: server.id, input: merged }),
+      );
+    });
 
 const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
   Effect.gen(function* () {
@@ -2007,6 +2076,9 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
           return result.value.tabs;
         }),
     );
+    const edit = continueEdit(yield* makePrompts, resolve, (target, input, remember) =>
+      runSheetEdit(target, client, workflow, describe, input, remember),
+    );
     return yield* CommandHelper.makeSubCommand(
       (b) =>
         b
@@ -2016,6 +2088,20 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
           )
           .addStringOption((o) =>
             o.setName("server").setDescription("Choose a server").setAutocomplete(true),
+          )
+          .addStringOption((o) =>
+            o
+              .setName("group")
+              .setDescription("Configuration group to inspect")
+              .addChoices({ name: "Schedules", value: "schedules" }),
+          )
+          .addBooleanOption((o) =>
+            o
+              .setName("resume")
+              .setDescription("Continue your latest private schedule prompt in this channel"),
+          )
+          .addIntegerOption((o) =>
+            o.setName("page").setMinValue(1).setDescription("Page of matching schedules"),
           )
           .addStringOption((o) => o.setName("room").setDescription("Schedule room name"))
           .addIntegerOption((o) => o.setName("day").setDescription("Event day").setMinValue(1))
@@ -2034,12 +2120,11 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
           )
           .addBooleanOption((o) => o.setName("cancel").setDescription("Cancel without saving")),
       (c) =>
-        runSheetEdit(
-          resolve(Option.getOrUndefined(c.optionValueOptional("server"))),
-          client,
-          workflow,
-          describe,
+        edit(
+          Option.getOrUndefined(c.optionValueOptional("server")),
           {
+            group: Option.getOrUndefined(c.optionValueOptional("group")),
+            page: Option.getOrUndefined(c.optionValueOptional("page")),
             room: Option.getOrUndefined(c.optionValueOptional("room")),
             day: Option.getOrUndefined(c.optionValueOptional("day")),
             tab: Option.getOrUndefined(c.optionValueOptional("tab")),
@@ -2048,6 +2133,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
             range: Option.getOrUndefined(c.optionValueOptional("range")),
             cancel: Option.getOrUndefined(c.optionValueOptional("cancel")),
           },
+          Option.getOrElse(c.optionValueOptional("resume"), () => false),
         ),
     );
   });

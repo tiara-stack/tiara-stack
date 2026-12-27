@@ -16,7 +16,17 @@ import {
   Locale,
   MessageFlags,
 } from "discord-api-types/v10";
-import { ConfigProvider, Context, Deferred, Effect, Layer, Option, Schema, Stream } from "effect";
+import {
+  ConfigProvider,
+  Context,
+  Deferred,
+  Effect,
+  Layer,
+  Match,
+  Option,
+  Schema,
+  Stream,
+} from "effect";
 import {
   SheetsVerifyMetadata,
   AuthorizationLoadWorkspaceCapabilities as Access,
@@ -89,6 +99,7 @@ const candidate = {
   },
 };
 type Mode =
+  | "paged"
   | "multiple"
   | "live-only"
   | "correction"
@@ -230,20 +241,27 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
                     },
                   ]
                 : [],
-              draft: (() => {
-                if (mode === "live-only") return null;
-                if (mode === "multiple")
-                  return {
-                    ...live,
-                    schedules: [schedule, { ...schedule, entryId: "second", sheetId: 1 }],
-                  };
-                if (mode === "correction")
-                  return {
-                    ...live,
-                    schedules: [{ ...schedule, fillRange: { ...localRange, startRow: 8 } }],
-                  };
-                return mode !== "active" ? { ...live, spreadsheetId: "next-sheet" } : live;
-              })(),
+              draft: Match.value(mode).pipe(
+                Match.when("live-only", () => null),
+                Match.when("paged", () => ({
+                  ...live,
+                  schedules: Array.from({ length: 6 }, (_, index) => ({
+                    ...schedule,
+                    entryId: String(index),
+                    day: index + 1,
+                  })),
+                })),
+                Match.when("multiple", () => ({
+                  ...live,
+                  schedules: [schedule, { ...schedule, entryId: "second", sheetId: 1 }],
+                })),
+                Match.when("correction", () => ({
+                  ...live,
+                  schedules: [{ ...schedule, fillRange: { ...localRange, startRow: 8 } }],
+                })),
+                Match.when("active", () => live),
+                Match.orElse(() => ({ ...live, spreadsheetId: "next-sheet" })),
+              ),
             }),
       );
     },
@@ -298,6 +316,7 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
     },
   };
   return {
+    metadata: { submissions: 0, observations: 0 },
     queued,
     client,
     workflow,
@@ -854,7 +873,7 @@ const preview = (
   revokeDuringRead = false,
 ) =>
   Effect.gen(function* () {
-    const h = makeHarness(mode, manage, north);
+    const h = yield* Harness;
     const before = JSON.stringify(live);
     yield* runSheetEdit(
       Effect.succeed({ id: north, name: "North" }),
@@ -885,7 +904,7 @@ const preview = (
     expect(JSON.stringify(live)).toBe(before);
     if (!manage) expect(h.reads).toEqual([]);
     return JSON.stringify(h.replies[1]);
-  });
+  }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness(mode, manage, north))));
 it.effect("privately previews a schedule from South and checks access again on retry", () =>
   Effect.gen(function* () {
     const input = { room: "Room A", day: 2, field: "fill" as const, range: "'Day Two'!D3:F5" };
@@ -911,12 +930,28 @@ it.effect("privately previews a schedule from South and checks access again on r
   }),
 );
 
+it.effect("guides schedule group selection and shows remaining results on the next page", () =>
+  Effect.gen(function* () {
+    expect(yield* preview({}, "paged")).toContain("group:Schedules");
+    const first = yield* preview({ group: "schedules" }, "paged");
+    expect(first).toContain("Page 1 of 2");
+    expect(first).not.toContain("Day 6");
+    expect(yield* preview({ group: "schedules", page: 2 }, "paged")).toContain("Day 6");
+  }),
+);
+
 it.effect("narrows ambiguous schedules by tab and hours and opens a single live match", () =>
   Effect.gen(function* () {
     const choices = yield* preview({ room: "Room A", day: 2 }, "multiple");
     expect(choices).toContain("'Day Two'!B8:B");
     expect(choices).toContain("Evening!B8:B");
     expect(choices).not.toContain("Proposed");
+    expect(yield* preview({ tab: "Evening", field: "fill" }, "multiple")).toContain(
+      "both tab and hours",
+    );
+    expect(yield* preview({ hours: "Evening!B8:B", field: "fill" }, "multiple")).toContain(
+      "both tab and hours",
+    );
     const selection = yield* preview({ tab: "Evening", hours: "Evening!B8:B" }, "multiple");
     expect(selection).toContain("Choose a field");
     expect(selection).not.toContain("Day Two");
@@ -929,9 +964,7 @@ it.effect("narrows ambiguous schedules by tab and hours and opens a single live 
 
 it.live("polls pending North tabs once more and stops /sheet edit on revoked access", () =>
   Effect.gen(function* () {
-    const h = makeHarness("correction", true, north);
-    let submissions = 0;
-    let observations = 0;
+    const h = yield* Harness;
     const ref = {
       invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174001"),
       contractIdentity: SheetsDescribe.identity,
@@ -964,14 +997,14 @@ it.live("polls pending North tabs once more and stops /sheet edit on revoked acc
               list: () => Stream.never,
             },
             enqueueSheetsDescribe: (input) => {
-              submissions++;
+              h.metadata.submissions++;
               expect(input.workspaceId).toBe(north);
               return Effect.succeed(ref);
             },
             observeSheetsDescribe: (reference) => {
               expect(reference).toEqual(ref);
-              observations++;
-              if (observations === 1)
+              h.metadata.observations++;
+              if (h.metadata.observations === 1)
                 return Stream.make(
                   Option.some({
                     reference,
@@ -1012,7 +1045,19 @@ it.live("polls pending North tabs once more and stops /sheet edit on revoked acc
         ),
       ),
     );
-    const invoke = (id: string) =>
+    const start = [
+      { type: Kind.String as const, name: "server", value: "north-choice" },
+      { type: Kind.String as const, name: "group", value: "schedules" },
+    ];
+    const resume = { type: Kind.Boolean as const, name: "resume", value: true };
+    const invoke = (
+      id: string,
+      options: Array<
+        | { type: Kind.String; name: string; value: string }
+        | { type: Kind.Boolean; name: string; value: boolean }
+        | { type: Kind.Integer; name: string; value: number }
+      >,
+    ) =>
       Effect.gen(function* () {
         const interaction = {
           ...h.interaction,
@@ -1023,13 +1068,7 @@ it.live("polls pending North tabs once more and stops /sheet edit on revoked acc
               {
                 type: Kind.Subcommand as const,
                 name: "edit",
-                options: [
-                  { type: Kind.String as const, name: "server", value: "north-choice" },
-                  { type: Kind.String as const, name: "room", value: "Room A" },
-                  { type: Kind.Integer as const, name: "day", value: 2 },
-                  { type: Kind.String as const, name: "field", value: "fill" },
-                  { type: Kind.String as const, name: "range", value: "'Day Two'!D3:F5" },
-                ],
+                options,
               },
             ],
           },
@@ -1045,14 +1084,50 @@ it.live("polls pending North tabs once more and stops /sheet edit on revoked acc
         expect(destination.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
         return JSON.stringify(destination.replies[1]);
       });
-    expect(yield* invoke("123456789012345690")).toContain("Proposed: 'Day Two'!D3:F5");
+    const prompt = yield* invoke("123456789012345690", start);
+    expect(prompt).toContain("Room A · Day 2");
+    expect(prompt).toContain("resume:true");
+    expect(h.metadata).toEqual({ submissions: 1, observations: 2 });
+    // Abandoning the prompt has no persistence effect.
+    expect(h.queued).toEqual([]);
+    const selected = yield* invoke("123456789012345691", [
+      resume,
+      { type: Kind.String, name: "room", value: "Room A" },
+      { type: Kind.Integer, name: "day", value: 2 },
+      { type: Kind.String, name: "field", value: "fill" },
+    ]);
+    expect(selected).toContain("Pending: 'Day Two'!B9:B");
+    const proposed = yield* invoke("123456789012345692", [
+      resume,
+      { type: Kind.String, name: "range", value: "'Day Two'!D3:F5" },
+    ]);
+    expect(proposed).toContain("Proposed: 'Day Two'!D3:F5");
+    expect(
+      yield* invoke("123456789012345693", [
+        resume,
+        { type: Kind.String, name: "range", value: "Wrong!A1" },
+      ]),
+    ).toContain("Invalid range");
+    expect(
+      yield* invoke("123456789012345694", [
+        resume,
+        { type: Kind.String, name: "room", value: "unknown" },
+      ]),
+    ).toContain("No match");
+    expect(
+      yield* invoke("123456789012345695", [{ type: Kind.Boolean, name: "cancel", value: true }]),
+    ).toContain("Cancelled");
+    expect(yield* invoke("123456789012345696", [resume])).toContain("start a new");
+    yield* invoke("123456789012345697", start);
     h.revoke();
-    const denied = yield* invoke("123456789012345691");
+    const denied = yield* invoke("123456789012345698", [resume]);
     expect(denied).toContain("allowed");
     expect(denied).not.toContain("North");
-    expect(submissions).toBe(1);
-    expect(observations).toBe(2);
-    expect(h.reads).toEqual([north, north]);
+    expect(h.metadata).toEqual({ submissions: 6, observations: 7 });
+    expect(h.reads).toEqual(Array.from({ length: 12 }, () => north));
     expect(h.queued).toEqual([]);
-  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
 );
