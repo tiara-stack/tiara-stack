@@ -25,6 +25,7 @@ type Request = {
   room: unknown;
   hour: number | undefined;
 };
+type ReviewRequest = Request & { previewIds?: readonly string[] };
 type Dependencies<R> = Pick<Effect.Success<typeof checkinServices>, "resolve"> & {
   rooms: (server: string) => Effect.Effect<readonly Room[], unknown>;
   recover?: (
@@ -47,7 +48,7 @@ const retry =
 const reviewTimeoutMs = 30_000;
 const resolveCleanup =
   <R>(deps: Dependencies<R>) =>
-  (request: Request) =>
+  (request: ReviewRequest) =>
     Effect.gen(function* () {
       const deadline = (yield* Clock.currentTimeMillis) + reviewTimeoutMs;
       const resolved = yield* resolveReviewRoom(deps, request);
@@ -66,7 +67,7 @@ const matchesCleanup = (reviewed: KickReview, room: Room, hour: number | undefin
 
 const reviewRoom = <R>(
   deps: Dependencies<R>,
-  request: Request,
+  request: ReviewRequest,
   server: Parameters<typeof roomValue>[0],
   workspaceId: WorkspaceId,
   room: Room,
@@ -128,14 +129,16 @@ const describeReview = (
     input: {
       ...target,
       ...(hour === undefined ? {} : { hour }),
-      ...(recovery ? { recovery, requestNumber: number } : {}),
+      ...(recovery
+        ? { recovery: { ...recovery, memberIds: reviewed.memberIds }, requestNumber: number }
+        : {}),
     },
   };
 };
 
 const cleanupScope = <R>(
   deps: Dependencies<R>,
-  request: Request,
+  request: ReviewRequest,
   workspaceId: WorkspaceId,
   room: Room,
 ) =>
@@ -151,12 +154,16 @@ const cleanupScope = <R>(
       !matchesCleanup(report.reviewed, room, request.hour)
     )
       return;
+    // A fresh receipt can make additional members safe, but the approval only
+    // covers the members shown on the original confirmation screen.
+    const outstanding = [...report.failedMemberIds, ...report.uncertainMemberIds];
+    if (request.previewIds?.some((id) => !outstanding.includes(id))) return;
     return {
       hour: report.hour,
       report,
       recovery: {
         invocationId,
-        memberIds: [...report.failedMemberIds, ...report.uncertainMemberIds],
+        memberIds: request.previewIds ?? outstanding,
       },
     };
   });
@@ -222,7 +229,7 @@ export const makeKickHandler = <R>(deps: Dependencies<R>) =>
         content.length > 2000
           ? new File([ids.join("\n")], "lockdown-members.txt", { type: "text/plain" })
           : undefined;
-      yield* save(ix.id, user, request, target);
+      yield* save(ix.id, user, request.retry ? { ...request, previewIds: ids } : request, target);
       const payload: Parameters<typeof response.editReply>[0]["payload"] = {
         content: attachment
           ? `Remove lockdown role? ${target.label} · Review ${ids.length} members in lockdown-members.txt. Confirm within five minutes.`

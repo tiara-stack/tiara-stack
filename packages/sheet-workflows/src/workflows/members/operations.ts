@@ -509,7 +509,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
             ) {
               return { memberIds: [] };
             }
-            const { recovery, preview } = yield* decodeMemberKickInput(execution.input);
+            const { recovery, preview, reviewed } = yield* decodeMemberKickInput(execution.input);
             if (!recovery) return { memberIds: canonicalSort(targetIds) };
             const outstanding = new Set(recovery.memberIds);
             const roleId = context.roleId;
@@ -521,7 +521,12 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
                 ? receiptBudgetMs
                 : Math.min(receiptBudgetMs, deadline - (yield* Clock.currentTimeMillis) - 1_000);
             if (budget <= 0) return { memberIds: [] };
-            const candidates = targetIds.filter((id) => outstanding.has(id));
+            // Older submissions can contain a wider recovery list than the
+            // approved subset. Revalidate that subset without expanding it.
+            const approved = preview ? undefined : new Set(reviewed?.memberIds);
+            const candidates = targetIds.filter(
+              (id) => outstanding.has(id) && (!approved || approved.has(id)),
+            );
             // Give the last batch time even when every earlier read stalls.
             // Reserve one extra slice for scheduling and cancellation overhead.
             const batches = Math.ceil(candidates.length / receiptConcurrency);

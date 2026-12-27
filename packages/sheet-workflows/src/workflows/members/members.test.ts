@@ -188,6 +188,7 @@ const makeResolutionOperations = (
       }: {
         payload: { deliveryKey: string; userId: string };
       }) => {
+        if (payload.userId === "slow") return Effect.delay(Effect.succeed(null), "800 millis");
         if (payload.userId.startsWith("stalled-")) return Effect.never;
         if (payload.userId === "blocked") return Effect.fail(new Error("unresolved"));
         return Effect.sync(() => receipts.get(payload.deliveryKey) ?? null);
@@ -1323,4 +1324,36 @@ it.effect(
       );
       expect(deliveries).toMatchObject([{ userId: "done" }]);
     }),
+);
+
+it.effect("rechecks only approved recovery members when a slow receipt misses the preview", () =>
+  Effect.gen(function* () {
+    const deliveries: unknown[] = [];
+    const fast = Array.from({ length: 8 }, (_, i) => "fast-" + i);
+    const memberIds = [...fast, "slow"];
+    const operations = yield* makeResolutionOperations(undefined, deliveries, memberIds);
+    const schedule = { scheduleFound: true, scheduledMemberIds: [] };
+    const recovery = { invocationId, memberIds };
+    const receiptDeadline = (yield* Clock.currentTimeMillis) + 3000;
+    const preview = {
+      ...execution,
+      input: {
+        workspaceId: input.workspaceId,
+        conversationId: "conversation-1",
+        preview: true,
+        recovery: { ...recovery, receiptDeadline },
+      },
+    };
+    const first = yield* operations.discoverTargets(preview, schedule).pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    const reviewed = yield* Fiber.join(first);
+    expect(reviewed.memberIds).toEqual(fast);
+    const confirmed = approved([...reviewed.memberIds]);
+    const second = yield* operations
+      .discoverTargets({ ...confirmed, input: { ...confirmed.input, recovery } }, schedule)
+      .pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    expect(yield* Fiber.join(second)).toEqual(reviewed);
+    expect(deliveries).toEqual([]);
+  }),
 );

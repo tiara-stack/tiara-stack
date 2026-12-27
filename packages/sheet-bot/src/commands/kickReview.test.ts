@@ -28,6 +28,7 @@ const fixture = Effect.gen(function* () {
     retry: undefined as string | undefined,
     deadlines: Array<number | undefined>(),
     configured: true,
+    slowReceipt: true,
     members: ["800", "900"],
     room: { ...room },
     hour: 3,
@@ -71,7 +72,9 @@ const fixture = Effect.gen(function* () {
             hour: hour ?? state.hour,
             scheduledMemberIds: [state.roster],
             memberIds: recovery
-              ? state.members.filter((id) => recovery.memberIds.includes(id) && id !== "901")
+              ? state.members.filter(
+                  (id) => recovery.memberIds.includes(id) && (!state.slowReceipt || id !== "901"),
+                )
               : state.members,
           })
         : Effect.fail(new Error("unconfigured"));
@@ -318,6 +321,7 @@ it.effect("privately reconfirms only outstanding safe members on the original re
     expect(JSON.stringify(events[1])).not.toMatch(/<@(800|901|new)>/);
     expect(sends).toEqual([]);
     expect(state.deadlines).toEqual([started + 30_000]);
+    state.slowReceipt = false;
     yield* TestClock.adjust("4 seconds");
     yield* run(buttons()[0]);
     expect(state.deadlines).toEqual([started + 30_000, started + 34_000]);
@@ -329,7 +333,7 @@ it.effect("privately reconfirms only outstanding safe members on the original re
         conversationId: "200",
         reviewed: { memberIds: ["900"] },
         recovery: {
-          memberIds: ["900", "901"],
+          memberIds: ["900"],
           invocationId: "123e4567-e89b-42d3-a456-426614174000",
         },
       },
