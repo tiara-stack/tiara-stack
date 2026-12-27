@@ -1,6 +1,6 @@
-import { useAtomSuspense } from "@effect/atom-react";
+import { useAtomSuspense, useAtomValue } from "@effect/atom-react";
 import { Effect, Predicate, Schema } from "effect";
-import { Atom } from "effect/unstable/reactivity";
+import { AsyncResult, Atom } from "effect/unstable/reactivity";
 import { useMemo } from "react";
 import {
   SheetsDescribeInput,
@@ -47,33 +47,31 @@ const sheetDescriptionAtom = Atom.family(
     ).pipe(Atom.setIdleTTL(0)),
 );
 
-const sheetSnapshotAtom = Atom.family(
-  (input: {
-    readonly workspaceId: string;
-    readonly sheetId: number;
-    readonly spreadsheetId?: string | undefined;
-    readonly window: SheetSnapshotWindow;
-    readonly readPolicy: SheetSnapshotReadPolicy;
-    readonly refreshKey: string | number;
-  }) =>
-    Atom.make<Schema.Schema.Type<typeof SheetsReadSnapshotSuccess>, unknown>(
-      Effect.fnUntraced(function* (get) {
-        const runtime = yield* get.result(sheetZeroClientAtom);
-        const decoded = yield* Schema.decodeUnknownEffect(SheetsReadSnapshotInput)({
-          workspaceId: input.workspaceId,
-          sheetId: input.sheetId,
-          window: input.window,
-          ...spreadsheetIdField(input.spreadsheetId),
-          readPolicy: input.readPolicy,
-        });
-        return yield* runSheetWorkflow(
-          runtime.workflows.sheets.readSnapshot,
-          decoded,
-          SheetsReadSnapshotSuccess,
-        );
-      }),
-    ).pipe(Atom.setIdleTTL(0)),
-);
+const makeSheetSnapshotAtom = (input: {
+  readonly workspaceId: string;
+  readonly sheetId: number;
+  readonly spreadsheetId?: string | undefined;
+  readonly window: SheetSnapshotWindow;
+  readonly readPolicy: SheetSnapshotReadPolicy;
+  readonly refreshKey: string | number;
+}) =>
+  Atom.make<Schema.Schema.Type<typeof SheetsReadSnapshotSuccess>, unknown>(
+    Effect.fnUntraced(function* (get) {
+      const runtime = yield* get.result(sheetZeroClientAtom);
+      const decoded = yield* Schema.decodeUnknownEffect(SheetsReadSnapshotInput)({
+        workspaceId: input.workspaceId,
+        sheetId: input.sheetId,
+        window: input.window,
+        ...spreadsheetIdField(input.spreadsheetId),
+        readPolicy: input.readPolicy,
+      });
+      return yield* runSheetWorkflow(
+        runtime.workflows.sheets.readSnapshot,
+        decoded,
+        SheetsReadSnapshotSuccess,
+      );
+    }),
+  ).pipe(Atom.setIdleTTL(0));
 
 export const useSheetDescriptionResult = (input: {
   readonly workspaceId: string;
@@ -107,15 +105,16 @@ export const useSheetSnapshotResult = (input: {
 }) => {
   const spreadsheetId = normalizeSpreadsheetId(input.spreadsheetId);
   const { columnCount, rowCount, startColumn, startRow } = input.window;
-  const snapshotInput = useMemo(
-    () => ({
-      workspaceId: input.workspaceId,
-      sheetId: input.sheetId,
-      ...spreadsheetIdField(spreadsheetId),
-      window: { startRow, startColumn, rowCount, columnCount },
-      readPolicy: input.readPolicy ?? "cached",
-      refreshKey: input.refreshKey ?? 0,
-    }),
+  const snapshotAtom = useMemo(
+    () =>
+      makeSheetSnapshotAtom({
+        workspaceId: input.workspaceId,
+        sheetId: input.sheetId,
+        ...spreadsheetIdField(spreadsheetId),
+        window: { startRow, startColumn, rowCount, columnCount },
+        readPolicy: input.readPolicy ?? "cached",
+        refreshKey: input.refreshKey ?? 0,
+      }),
     [
       columnCount,
       input.readPolicy,
@@ -128,8 +127,9 @@ export const useSheetSnapshotResult = (input: {
       spreadsheetId,
     ],
   );
-  return useAtomSuspense(sheetSnapshotAtom(snapshotInput), {
-    suspendOnWaiting: true,
-    includeFailure: true,
-  });
+  // Commit the metadata subscription while dependent windows load. Suspending
+  // here can evict the idle metadata atom before a slow window completes.
+  const result = useAtomValue(snapshotAtom);
+  // Never display an earlier success while permissions are being revalidated.
+  return result.waiting ? AsyncResult.initial(true) : result;
 };
