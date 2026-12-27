@@ -20,7 +20,7 @@ import {
   SheetZeroClient,
   makeSheetWorkflowHttpClientShape,
 } from "../services";
-import { queuedReceipt, requestIndexKey } from "../utils/requestReceipt";
+import { queuedReceipt, requestIndexKey, requestKey, retryClaimKey } from "../utils/requestReceipt";
 import { interaction } from "./commandFixture";
 import { makeSheetCommand } from "./sheet";
 import { requestHandlers, makeRequests } from "./requests";
@@ -872,4 +872,144 @@ it.effect("stops paging once five accessible requests are found", () =>
       },
     ]);
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect(
+  "checks a monitor's original check-in after reply expiry and offers Retry only before commit",
+  () =>
+    Effect.gen(function* () {
+      const original = interaction("200", "400", "checkin");
+      const reference = { ...activation.reference, contractIdentity: "checkins.open" } as const;
+      const record = {
+        workspaceId: activation.workspaceId,
+        operation: "Check-in",
+        reference,
+        checkin: { server: "north", room: "room", destination: "300" },
+      };
+      yield* queuedReceipt(record).pipe(Effect.provideService(Ix.Interaction, original));
+      const events: unknown[] = [];
+      let monitor = true;
+      const browser = yield* requestHandlers({
+        access: () =>
+          Effect.succeed({
+            workspaceId: activation.workspaceId,
+            capabilities: monitor ? ["monitor"] : ["manage"],
+          }),
+        observe: () => Effect.die("Browsing and denied selection must not observe check-ins"),
+      });
+      const browse = browser
+        .show(Option.none())
+        .pipe(
+          Effect.provideService(Ix.Interaction, interaction("300", "400", "requests")),
+          Effect.provide(recordReplies(events)),
+        );
+      yield* browse;
+      expect(events.at(-1)).toMatchObject({
+        content: "My requests",
+        components: [{ components: [{ custom_id: "request:" + original.id }] }],
+      });
+      monitor = false;
+      yield* browse;
+      expect(events.at(-1)).toEqual({ content: "No recent requests available." });
+      yield* expectUnavailable(browser, original.id);
+      const rejected = (
+        recoveryRequired: boolean,
+        operation = "checkins.open.deliver-checkin",
+        committedReference?: string,
+      ) =>
+        ({
+          _tag: "Failure",
+          failure: {
+            _tag: "Declared",
+            error: { _tag: "DeliveryRejected", operation, recoveryRequired, committedReference },
+          },
+        }) as const;
+      const delivered = {
+        _tag: "Success",
+        value: { checkinConversationId: "300", checkinMessageId: "500" },
+      } as const;
+      const check = (result: import("../utils/requestObservation").Outcome) =>
+        Effect.gen(function* () {
+          const handlers = yield* requestHandlers({
+            access: () =>
+              Effect.succeed({ workspaceId: activation.workspaceId, capabilities: ["monitor"] }),
+            observe: (ref) => {
+              expect(ref).toEqual(reference);
+              return Effect.succeed(Option.some(result));
+            },
+          });
+          return (yield* lookup(handlers, original.id))[1];
+        });
+      for (const result of [
+        { _tag: "Pending", phase: "Running" },
+        rejected(true),
+        rejected(false, "checkins.open.finalize-checkin"),
+        { _tag: "Failure", failure: { _tag: "System" } },
+      ] as const)
+        expect(yield* check(result)).toEqual({
+          content: expect.stringContaining("Check status"),
+          components: [
+            {
+              type: 1,
+              components: [
+                expect.objectContaining({
+                  label: "Check status",
+                  custom_id: "request:" + original.id,
+                }),
+              ],
+            },
+          ],
+        });
+      expect(yield* check(rejected(false))).toMatchObject({
+        components: [
+          { components: [{ label: "Retry", custom_id: "checkin-send:retry:" + original.id }] },
+        ],
+      });
+      for (const result of [
+        delivered,
+        delivered,
+        rejected(true, "checkins.open.deliver-primary", "500"),
+      ])
+        expect(yield* check(result)).toEqual({
+          content: expect.stringContaining("Sent to <#300>"),
+        });
+      const storage = yield* Unstorage;
+      yield* Effect.tryPromise(() =>
+        storage.setItem(retryClaimKey("400", original.id), {
+          number: "222",
+          invocationId: "new-invocation",
+        }),
+      );
+      expect(yield* check(rejected(false))).toMatchObject({
+        components: [
+          { components: [{ label: "Check status", custom_id: "request:" + original.id }] },
+        ],
+      });
+      yield* Effect.tryPromise(() => storage.setItem(requestKey("400", "222"), record));
+      expect(yield* check(rejected(false))).toMatchObject({
+        components: [
+          { components: [{ label: "Check status", custom_id: "request:" + original.id }] },
+        ],
+      });
+      yield* Effect.tryPromise(() =>
+        storage.setItem(requestKey("400", "222"), {
+          ...record,
+          reference: { ...reference, invocationId: "new-invocation" },
+        }),
+      );
+      expect(yield* check(rejected(false))).toMatchObject({
+        components: [{ components: [{ label: "Check status", custom_id: "request:222" }] }],
+      });
+      // Older claims have no invocation ID. Malformed claims must never redirect.
+      for (const [claim, expected] of [
+        [{ number: "222" }, "request:222"],
+        [{ number: "222", invocationId: 42 }, "request:" + original.id],
+        [{ number: "222:retry" }, "request:" + original.id],
+      ] as const) {
+        yield* Effect.tryPromise(() => storage.setItem(retryClaimKey("400", original.id), claim));
+        expect(yield* check(rejected(false))).toMatchObject({
+          components: [{ components: [{ label: "Check status", custom_id: expected }] }],
+        });
+      }
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );

@@ -134,6 +134,7 @@ const makeServices = (command: "room" | "lockdown" | "checkin") =>
     const rest = yield* DiscordREST;
     const zero = yield* SheetZeroClient;
     return {
+      servers: reads.servers,
       channelNames: reads.channelNames,
       search: (query: string) => contextAutocomplete(reads, query),
       resolve: (explicit: unknown) =>
