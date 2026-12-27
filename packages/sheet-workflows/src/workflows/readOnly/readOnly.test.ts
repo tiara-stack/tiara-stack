@@ -637,7 +637,7 @@ describe("read-only Sheet Workflow Definition slice", () => {
           const description = yield* dataSource.describeSheets(request, principal);
           expect(description.recoveredPreview).toEqual(
             binding === "recovered preview"
-              ? { id: "probe", version: 1, revision: "live" }
+              ? { id: "probe", version: 1, revision: "live", expiresAtEpochMs: expect.any(Number) }
               : undefined,
           );
           expect(description).toMatchObject({

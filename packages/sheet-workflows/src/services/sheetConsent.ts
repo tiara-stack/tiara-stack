@@ -31,13 +31,18 @@ export const currentPreviews = (
   Effect.gen(function* () {
     const owner = discordOwner(principal);
     if (!owner || principal.kind !== "user" || workspaces.length === 0) return [];
+    const expiry = sql.onDialectOrElse({
+      sqlite: () => sql`unixepoch(c.expires_at) * 1000`,
+      orElse: () => sql`floor(extract(epoch from c.expires_at) * 1000)::double precision`,
+    });
     const rows = yield* sql<{
+      expires_at_ms: number;
       preview_id: string;
       workspace_id: string;
       spreadsheet_id: string;
       draft_version: number;
       active_revision_id: string;
-    }>`SELECT c.preview_id,c.workspace_id,c.spreadsheet_id,c.draft_version,c.active_revision_id FROM sheet_connect_consent c
+    }>`SELECT ${expiry} AS expires_at_ms,c.preview_id,c.workspace_id,c.spreadsheet_id,c.draft_version,c.active_revision_id FROM sheet_connect_consent c
  JOIN sheet_db_config_workspace_sheet s ON s.workspace_id=c.workspace_id
  JOIN sheet_db_config_workspace_sheet_revision r ON r.workspace_id=s.workspace_id AND r.revision_id=s.active_revision_id
  WHERE c.preview_id IS NOT NULL AND c.preview_user_id=${principal.userId} AND c.discord_id=${owner}
@@ -64,7 +69,12 @@ export const previewFor = (
     return false as const;
   const id = row.preview_id;
   if (!id) return false as const;
-  return { id, version: draft.version, revision: draft.revision };
+  return {
+    id,
+    expiresAtEpochMs: row.expires_at_ms,
+    version: draft.version,
+    revision: draft.revision,
+  };
 };
 
 export const consentStore = Effect.gen(function* () {

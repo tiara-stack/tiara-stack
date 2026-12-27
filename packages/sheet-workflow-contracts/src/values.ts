@@ -145,6 +145,8 @@ export type SheetsDescribeInput = Schema.Schema.Type<typeof SheetsDescribeInput>
 
 // Captured before the provider call so a later grant cannot revive a previous result.
 export const RecoveredPreviewScope = Schema.Struct({
+  // Older persisted runs lack this field. Readers must hide those previews.
+  expiresAtEpochMs: Schema.optional(Schema.Int),
   id: Schema.NonEmptyString,
   version: Schema.Int,
   revision: Schema.NonEmptyString,

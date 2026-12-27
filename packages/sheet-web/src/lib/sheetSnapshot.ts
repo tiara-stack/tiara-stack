@@ -1,7 +1,7 @@
 import { useAtomSuspense, useAtomValue } from "@effect/atom-react";
 import { Effect, Predicate, Schema } from "effect";
 import { AsyncResult, Atom } from "effect/unstable/reactivity";
-import { useMemo } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
 import {
   SheetsDescribeInput,
   SheetsDescribeSuccess,
@@ -9,7 +9,7 @@ import {
   SheetsReadSnapshotSuccess,
   SheetSnapshotWindow,
 } from "sheet-workflow-contracts";
-import type { SheetSnapshotReadPolicy } from "sheet-workflow-contracts";
+import type { RecoveredPreviewScope, SheetSnapshotReadPolicy } from "sheet-workflow-contracts";
 import { runSheetWorkflow, sheetZeroClientAtom } from "#/lib/sheetZero";
 
 const normalizeSpreadsheetId = (spreadsheetId: string | undefined): string | undefined => {
@@ -73,6 +73,37 @@ const makeSheetSnapshotAtom = (input: {
     }),
   ).pipe(Atom.setIdleTTL(0));
 
+// Check during render as well as on wakeup: a response may arrive late and
+// browsers can defer timers while a tab is backgrounded.
+const usePreviewLifetime = <
+  A extends { readonly recoveredPreview?: typeof RecoveredPreviewScope.Type | undefined },
+>(
+  result: AsyncResult.AsyncResult<A, unknown>,
+) => {
+  const grant = AsyncResult.isSuccess(result) ? result.value.recoveredPreview : undefined;
+  const deadline = grant ? (grant.expiresAtEpochMs ?? 0) : undefined;
+  const subscribe = useCallback(
+    (notify: () => void) => {
+      if (deadline === undefined || deadline <= Date.now()) return () => {};
+      const timer = window.setTimeout(notify, deadline - Date.now());
+      document.addEventListener("visibilitychange", notify);
+      window.addEventListener("pageshow", notify);
+      return () => {
+        window.clearTimeout(timer);
+        document.removeEventListener("visibilitychange", notify);
+        window.removeEventListener("pageshow", notify);
+      };
+    },
+    [deadline],
+  );
+  const expired = useSyncExternalStore(
+    subscribe,
+    () => deadline !== undefined && Date.now() >= deadline,
+    () => deadline !== undefined,
+  );
+  return expired ? AsyncResult.fail<unknown, A>("Preview expired") : result;
+};
+
 export const useSheetDescriptionResult = (input: {
   readonly workspaceId: string;
   readonly spreadsheetId?: string | undefined;
@@ -89,10 +120,12 @@ export const useSheetDescriptionResult = (input: {
     }),
     [input.readPolicy, input.refreshKey, input.workspaceId, spreadsheetId],
   );
-  return useAtomSuspense(sheetDescriptionAtom(descriptionInput), {
-    suspendOnWaiting: true,
-    includeFailure: true,
-  });
+  return usePreviewLifetime(
+    useAtomSuspense(sheetDescriptionAtom(descriptionInput), {
+      suspendOnWaiting: true,
+      includeFailure: true,
+    }),
+  );
 };
 
 export const useSheetSnapshotResult = (input: {
@@ -131,5 +164,5 @@ export const useSheetSnapshotResult = (input: {
   // here can evict the idle metadata atom before a slow window completes.
   const result = useAtomValue(snapshotAtom);
   // Never display an earlier success while permissions are being revalidated.
-  return result.waiting ? AsyncResult.initial(true) : result;
+  return usePreviewLifetime(result.waiting ? AsyncResult.initial(true) : result);
 };
