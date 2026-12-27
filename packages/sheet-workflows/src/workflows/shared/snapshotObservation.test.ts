@@ -212,3 +212,70 @@ for (const loss of ["management", "expiry", "none"] as const) {
     }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
   );
 }
+
+it.effect(
+  "pages past expired previews and resumes from the last visible run at equal timestamps",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* fixture;
+      yield* sql`INSERT INTO sheet_connect_consent SELECT 'expired',preview_user_id,discord_id,workspace_id,spreadsheet_id,draft_version,active_revision_id,datetime('now','-1 second'),NULL FROM sheet_connect_consent`;
+      const rows = [6, 5, 4, 3, 2, 1].map((index) =>
+        previewRow(index, "w", [6, 5, 3].includes(index) ? "expired" : "proof"),
+      );
+      const cursors: string[] = [];
+      const handler = yield* makeReadOnlyWorkflowTransportHandler({
+        enqueue: () => Effect.die("unexpected enqueue"),
+        get: () => Effect.die("unexpected get"),
+        list: (_, __, { cursor, limit }) => {
+          if (cursor) {
+            expect(cursor.submittedAt.getTime()).toBe(1);
+            cursors.push(cursor.invocationId);
+          }
+          return Effect.succeed(
+            rows.filter((row) => !cursor || row.runId < cursor.invocationId).slice(0, limit),
+          );
+        },
+      });
+      const auth = Layer.mock(ReadOnlyWorkflowAuthorization)({ authorize: () => Effect.void });
+      const first = yield* handler
+        .list(SheetsDescribe, context, { limit: 2 })
+        .pipe(Effect.provide(auth));
+      expect(first.map((run) => run.reference.invocationId)).toEqual([
+        rows[2]?.runId,
+        rows[4]?.runId,
+      ]);
+      const last = first.at(-1);
+      if (!last) return yield* Effect.die("missing first page");
+      const second = yield* handler
+        .list(SheetsDescribe, context, {
+          limit: 2,
+          cursor: { submittedAt: last.submittedAt, invocationId: last.reference.invocationId },
+        })
+        .pipe(Effect.provide(auth));
+      expect(second.map((run) => run.reference.invocationId)).toEqual([rows[5]?.runId]);
+      expect(cursors[0]).toBe(rows[1]?.runId);
+    }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("drops retained previews when consent expires during a refill", () =>
+  Effect.gen(function* () {
+    const sql = yield* fixture;
+    const handler = yield* makeReadOnlyWorkflowTransportHandler({
+      enqueue: () => Effect.die("unexpected enqueue"),
+      get: () => Effect.die("unexpected get"),
+      list: (_, __, { cursor }) =>
+        cursor
+          ? changeGrant("expired").pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+              Effect.orDie,
+              Effect.as([previewRow(1, "w", "proof")]),
+            )
+          : Effect.succeed([previewRow(3, "w", "proof"), previewRow(2, "w", "obsolete")]),
+    });
+    const auth = Layer.mock(ReadOnlyWorkflowAuthorization)({ authorize: () => Effect.void });
+    const runs = yield* handler
+      .list(SheetsDescribe, context, { limit: 2 })
+      .pipe(Effect.provide(auth));
+    expect(runs).toEqual([]);
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);

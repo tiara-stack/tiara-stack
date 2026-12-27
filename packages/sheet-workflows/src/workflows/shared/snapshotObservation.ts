@@ -4,7 +4,10 @@ import {
   WorkflowObservationUnauthorized,
   type WorkflowTransportHandler,
 } from "effect-zero-workflow/contract/transport";
-import type { AnyWorkflowContract } from "effect-zero-workflow/contract";
+import {
+  defaultWorkflowRunListLimit,
+  type AnyWorkflowContract,
+} from "effect-zero-workflow/contract";
 import {
   SheetsDescribe,
   SheetsReadSnapshot,
@@ -87,7 +90,6 @@ export const guardSnapshotObservations = (handler: Handler) =>
       runs: readonly T[],
     ) =>
       Effect.gen(function* () {
-        if (!protectedContract(contract)) return runs;
         const scopes = decodeScopes(runs);
         const unrestricted = (run: T) => run.result._tag !== "Success";
         if (Option.isNone(db) || context.principal.kind !== "user")
@@ -143,10 +145,30 @@ export const guardSnapshotObservations = (handler: Handler) =>
                   ),
             ),
           ),
-      list: (contract, context, filter) =>
-        handler
-          .list(contract, context, filter)
-          .pipe(Effect.flatMap((runs) => visible(contract, context, runs))),
+      list: (contract, context, filter) => {
+        if (!protectedContract(contract)) return handler.list(contract, context, filter);
+        return Effect.gen(function* () {
+          const limit = filter?.limit ?? defaultWorkflowRunListLimit;
+          let batchSize = limit;
+          let page = yield* handler.list(contract, context, filter);
+          let allowedRuns = yield* visible(contract, context, page);
+          while (allowedRuns.length < limit && page.length === batchSize) {
+            const last = page.at(-1);
+            if (!last) break;
+            // Advance past hidden rows too. A small client limit should not force
+            // one database round trip per expired preview.
+            batchSize = Math.max(limit, defaultWorkflowRunListLimit);
+            page = yield* handler.list(contract, context, {
+              ...filter,
+              limit: batchSize,
+              cursor: { submittedAt: last.submittedAt, invocationId: last.reference.invocationId },
+            });
+            // Recheck retained rows together in case access changed during the fetch.
+            allowedRuns = yield* visible(contract, context, [...allowedRuns, ...page]);
+          }
+          return allowedRuns.slice(0, limit);
+        });
+      },
     };
     return guarded;
   });
