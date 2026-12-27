@@ -17,11 +17,14 @@ import { zeroTableAccess } from "../accessors";
 import { activeRecord, preserveOmitted } from "../timestamps";
 import type { SheetZeroApiSuccessSchemas } from "./successSchemas";
 
-// Public Zero mutations cannot create or replace a spreadsheet binding.
+// Clearing a legacy binding would allow replacement through initial setup.
+const clearMessage =
+  "Clearing a spreadsheet binding is unsupported. Omit sheetId to keep the current binding.";
 const retainedSheetId = (
   requested: string | null | undefined,
   current: string | null | undefined,
 ) => {
+  if (requested === null) throw makeArgumentError(clearMessage);
   if (requested !== undefined && requested !== (current ?? null))
     throw makeArgumentError(
       "Use /sheet connect for initial setup. Replacement is unavailable until mapping review is supported.",
@@ -346,7 +349,7 @@ export const makeWorkspaceConfigGroup = <const SuccessSchemas extends SheetZeroA
     ZeroApiEndpoint.mutator("upsertWorkspaceConfig", {
       request: Schema.Struct({
         workspaceId: Schema.String,
-        sheetId: Schema.optional(Schema.NullOr(Schema.String)),
+        sheetId: Schema.optional(Schema.String).annotate({ message: clearMessage }),
         autoCheckin: Schema.optional(Schema.NullOr(Schema.Boolean)),
         monitorConversationId: Schema.optional(Schema.NullOr(Schema.String)),
         announcementConversationId: Schema.optional(Schema.NullOr(Schema.String)),

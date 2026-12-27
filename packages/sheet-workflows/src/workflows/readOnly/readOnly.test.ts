@@ -559,9 +559,8 @@ describe("read-only Sheet Workflow Definition slice", () => {
     },
   );
 
-  it.effect(
-    "rejects an unverified persisted draft spreadsheet for a pre-activation preview",
-    () => {
+  for (const binding of ["no SQL", "missing binding", "matching binding"] as const) {
+    it.effect("checks draft preview with " + binding, () => {
       const calls: Array<string> = [];
       const policies: Array<string> = [];
       const { configurationRow } = emptySheetFixture();
@@ -590,10 +589,38 @@ describe("read-only Sheet Workflow Definition slice", () => {
           spreadsheetId: "candidate-sheet",
           readPolicy: "fresh",
         });
-        expect(yield* Effect.isFailure(dataSource.describeSheets(request))).toBe(true);
+        const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
+        expect(Option.isSome(sql)).toBe(binding !== "no SQL");
+        if (Option.isSome(sql)) {
+          const db = sql.value;
+          yield* db`CREATE TABLE sheet_verified_binding(workspace_id text,spreadsheet_id text)`;
+          yield* db`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,draft_version integer,deleted_at integer,draft text)`;
+          yield* db`INSERT INTO sheet_db_config_workspace_sheet VALUES ('workspace-1',1,NULL,${JSON.stringify(configurationRow.draft)})`;
+          yield* db`INSERT INTO sheet_verified_binding VALUES ('other','candidate-sheet'),('workspace-1','different')`;
+          if (binding === "matching binding")
+            yield* db`INSERT INTO sheet_verified_binding VALUES ('workspace-1','candidate-sheet')`;
+        }
+        if (binding === "matching binding") {
+          expect(yield* dataSource.describeSheets(request)).toMatchObject({
+            workspaceId: "workspace-1",
+            spreadsheetId: "candidate-sheet",
+            tabs: [previewTab],
+          });
+          expect(calls).toEqual(["describe:candidate-sheet"]);
+          expect(policies).toEqual(["describe:fresh"]);
+          return;
+        }
+        const exit = yield* Effect.exit(dataSource.describeSheets(request));
+        expect(Exit.findErrorOption(exit)).toMatchObject({
+          _tag: "Some",
+          value: { _tag: "ConfigurationMissing", configuration: "spreadsheet" },
+        });
         expect(calls).toEqual([]);
       }).pipe(
         Effect.provide(readOnlyWorkflowDataSourceLayer),
+        Effect.provide(
+          binding === "no SQL" ? Layer.empty : SqliteClient.layer({ filename: ":memory:" }),
+        ),
         Effect.provide(SheetSnapshotProvider.testLayer(makeSnapshotProvider(calls, policies))),
         Effect.provide(
           SheetBotCacheClient.testLayer({
@@ -619,9 +646,8 @@ describe("read-only Sheet Workflow Definition slice", () => {
           ),
         ),
       );
-    },
-  );
-
+    });
+  }
   it.effect("rejects a preview candidate that is not the bound spreadsheet", () => {
     const calls: Array<string> = [];
     return Effect.gen(function* () {

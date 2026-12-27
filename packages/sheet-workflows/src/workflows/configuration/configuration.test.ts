@@ -465,11 +465,36 @@ describe("workspace and conversation configuration Workflow Definition slice", (
         responseReference,
         patch: { spreadsheetId: "sheet-2", autoCheckin: false },
       });
-      expect(
-        yield* Effect.isFailure(
-          operations.updateWorkspace(workspaceInput, workspaceState, "policy"),
-        ),
-      ).toBe(true);
+      const rejected = yield* Effect.exit(
+        operations.updateWorkspace(workspaceInput, workspaceState, "policy"),
+      );
+      expect(Exit.findErrorOption(rejected)).toMatchObject({
+        _tag: "Some",
+        value: { _tag: "InvalidRequest", code: "ConsentRequired" },
+      });
+      const clear = Schema.decodeUnknownSync(WorkspacesUpdateConfigAndDeliver.input)({
+        ...workspaceInput,
+        patch: { spreadsheetId: null, autoCheckin: false },
+      });
+      const denied = yield* Effect.exit(
+        operations.updateWorkspace(clear, workspaceState, "policy"),
+      );
+      expect(Exit.findErrorOption(denied)).toMatchObject({
+        _tag: "Some",
+        value: {
+          _tag: "InvalidRequest",
+          code: "SpreadsheetClearUnsupported",
+          message: expect.stringContaining("Omit spreadsheetId"),
+        },
+      });
+      expect(calls).not.toContainEqual(expect.objectContaining({ method: "upsertWorkspace" }));
+      const same = Schema.decodeUnknownSync(WorkspacesUpdateConfigAndDeliver.input)({
+        ...workspaceInput,
+        patch: { spreadsheetId: "sheet-1" },
+      });
+      expect(yield* operations.updateWorkspace(same, workspaceState, "policy")).toMatchObject({
+        sheetId: "sheet-1",
+      });
       expect(
         yield* operations.updateWorkspace(
           { ...workspaceInput, patch: { autoCheckin: false } },
