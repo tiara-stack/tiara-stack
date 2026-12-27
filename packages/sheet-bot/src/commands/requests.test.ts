@@ -1618,17 +1618,20 @@ it.effect(
             failure: { _tag: "Declared", error: { _tag: "DeliveryRejected", kickReport } },
           }),
         );
+      const receiptSeen = yield* Deferred.make<void>();
       const handlers = yield* requestHandlers({
         access: () => Effect.succeed({ workspaceId, capabilities: ["monitor"] }),
         observe,
         findMemberRoleReceipt: ({ deliveryKey, workspace, userId, roleId }) =>
-          userId !== "908"
-            ? Effect.never
-            : Effect.succeed({
-                deliveryKey,
-                operation: "setMemberRole",
-                target: { _tag: "MemberRole", workspace, userId, roleId },
-              }),
+          Effect.gen(function* () {
+            if (userId !== "908" || !(yield* Deferred.succeed(receiptSeen, undefined)))
+              return yield* Effect.never;
+            return {
+              deliveryKey,
+              operation: "setMemberRole" as const,
+              target: { _tag: "MemberRole" as const, workspace, userId, roleId },
+            };
+          }),
       });
       for (const summary of ["Succeeded (0)", "Succeeded (1) <@908>", "Succeeded (1) <@908>"]) {
         const fiber = yield* lookup(handlers, original.id).pipe(Effect.forkChild);
