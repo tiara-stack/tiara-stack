@@ -596,16 +596,7 @@ const legacyHandoff = (workspaceId: string, state: SheetConfigurationState) =>
     );
   });
 
-const loadOwnedConfigurationState = (client: SheetConfigurationZeroClient, workspaceId: string) =>
-  Effect.gen(function* () {
-    const state = yield* loadConfigurationState(client, workspaceId);
-    if (state.source.kind === "legacy") {
-      return yield* legacyHandoff(workspaceId, state);
-    }
-    return { ...state, source: state.source } satisfies OwnedSheetConfigurationState;
-  });
-
-const loadOwnedCommandState = (
+const loadCommandState = (
   client: SheetConfigurationZeroClient,
   workflowClient: SheetConfigurationAuthorizationClient,
   serverId: Option.Option<string>,
@@ -617,8 +608,21 @@ const loadOwnedCommandState = (
       client.observeAuthorizationLoadWorkspaceCapabilities,
       workspaceId,
     );
-    const state = yield* loadOwnedConfigurationState(client, workspaceId);
+    const state = yield* loadConfigurationState(client, workspaceId);
     return { workspaceId, state };
+  });
+
+const loadOwnedCommandState = (
+  client: SheetConfigurationZeroClient,
+  workflowClient: SheetConfigurationAuthorizationClient,
+  serverId: Option.Option<string>,
+) =>
+  Effect.gen(function* () {
+    const { workspaceId, state } = yield* loadCommandState(client, workflowClient, serverId);
+    if (state.source.kind === "legacy") {
+      return yield* legacyHandoff(workspaceId, state);
+    }
+    return { workspaceId, state: { ...state, source: state.source } };
   });
 
 const runOwnedServerCommand = <A, E, R>(
@@ -648,22 +652,6 @@ const requireConfigurationDraft = (
   }
   return Effect.succeed(configuration);
 };
-
-const loadCommandState = (
-  client: SheetConfigurationZeroClient,
-  workflowClient: SheetConfigurationAuthorizationClient,
-  serverId: Option.Option<string>,
-) =>
-  Effect.gen(function* () {
-    const workspaceId = yield* resolveWorkspace(serverId);
-    yield* requireSheetConfigurationManageAccess(
-      workflowClient,
-      client.observeAuthorizationLoadWorkspaceCapabilities,
-      workspaceId,
-    );
-    const state = yield* loadConfigurationState(client, workspaceId);
-    return { workspaceId, state };
-  });
 
 const enqueueAndReport = <
   const Identity extends typeof RequestRecord.Type.reference.contractIdentity,
@@ -738,25 +726,18 @@ const rangeEditPath = Schema.Literals([
 const entryCollection = Schema.Literals(["teams", "schedules", "runners"]);
 const entryAction = Schema.Literals(["add", "remove", "reorder"]);
 
+const missingCommandOption = (label: string) =>
+  Effect.fail(new SheetCommandError({ message: `${label} is required.` }));
+
 const commandStringOption = (value: Option.Option<unknown>, label: string) =>
   Option.match(value, {
-    onNone: () =>
-      Effect.fail(
-        new SheetCommandError({
-          message: `${label} is required.`,
-        }),
-      ),
+    onNone: () => missingCommandOption(label),
     onSome: (candidate) => requireString(candidate, label),
   });
 
 const commandNumberOption = (value: Option.Option<unknown>, label: string) =>
   Option.match(value, {
-    onNone: () =>
-      Effect.fail(
-        new SheetCommandError({
-          message: `${label} is required.`,
-        }),
-      ),
+    onNone: () => missingCommandOption(label),
     onSome: (candidate) =>
       Schema.decodeUnknownEffect(Schema.Int)(candidate).pipe(
         Effect.mapError(() => new SheetCommandError({ message: `${label} must be an integer.` })),
