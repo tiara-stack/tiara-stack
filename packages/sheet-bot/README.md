@@ -8,13 +8,42 @@ The in-process adapter serializes updates only within one process. Use Redis acr
 
 ## Private spreadsheet verification
 
-The bot submits `sheets.verifyMetadata` as the invoking user and observes that
-invocation with the same identity. Deploy the workflow runner and API before the
-bot. The runner uses its existing Google credentials and needs Viewer access to
-the spreadsheet. Each verification fetches only the ID, title and tab names.
-The bot requires no Google credentials. Verification leaves the draft and live
-configuration unchanged. Snapshot reads still require a bound spreadsheet.
+Run `/sheet connect` with a Sheets link or ID. Open the private SheetWeb link
+within five minutes while signed in with the same Discord account. If login
+redirects you away, reopen the private link. The dashboard verifies Google
+access before showing the title, ID suffix, full ID on demand, tab names and
+verification time. Cancel before staging to leave configuration unchanged.
+**Verify and stage draft** checks both accounts again and saves incomplete
+setup. Reauthorizing a matching pending draft preserves its ranges. Resume
+with `/sheet status`. After a timeout check status before retrying.
 
-Preview a link or ID, then repeat the command with the same server and spreadsheet
-and choose `full`, `stage` or `cancel`. Staging leaves both user ranges incomplete.
-Use `/sheet status` to resume in SheetWeb.
+### Operator setup
+
+1. Apply sheet database migration 0027 before deploying the workflow API and
+   runner, then deploy SheetWeb and the bot. Both workflow processes need the
+   same PostgreSQL database. Keep the consent tables private to the server.
+2. Enable the Google Sheets API and create a Web application OAuth client.
+   Register the exact HTTPS SheetWeb origin (scheme, host and optional port,
+   e.g. `https://sheets.example.org`) as the authorized JavaScript origin and
+   redirect URI. The Google Identity Services popup code flow uses that origin
+   for server code exchange. It has no redirect page. Keep the existing Discord
+   callback unchanged. Allow the Google Identity Services script and popup.
+3. Set `SHEET_WEB_BASE_URL` to that origin on the workflow API and bot. Supply
+   `SHEET_CONNECT_GOOGLE_CLIENT_ID` and `SHEET_CONNECT_GOOGLE_CLIENT_SECRET`
+   only on the workflow API. Route authenticated POST requests for
+   `/sheet-connect` there. Disable request body and authorization header
+   logging. Missing configuration fails closed.
+4. Share the file with the existing runner account as Viewer. The invoking
+   Google account also needs Viewer access. The popup requests
+   `https://www.googleapis.com/auth/spreadsheets.readonly` because arbitrary
+   pasted IDs are not Picker-selected files. This scope covers all spreadsheets
+   the user can read. The server requests only the selected file’s ID, title
+   and tab names. It discards tokens after each check. Google may retain the
+   user’s consent until revoked in their Google Account.
+
+Discord remains the login provider. The workflow result contains an opaque
+handoff reference or a probe acknowledgement, never Google tokens, titles,
+tab names or cells. A successful stage establishes a workspace binding for the
+matching draft. Previously unverified pending drafts need proof before grid
+reads. Direct draft, revision or legacy configuration changes cannot be used
+to introduce an unverified spreadsheet.

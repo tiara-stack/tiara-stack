@@ -23,6 +23,7 @@ import {
   Option,
   Predicate,
   Random,
+  Schedule,
   Schema,
   Stream,
 } from "effect";
@@ -37,7 +38,6 @@ import {
   scheduleTimeReferenceMetadataForEventFromSource,
   scheduleTimeReferenceMetadataForSource,
   inspectSheetConfigurationFileText,
-  validateDecodedWebSheetConfiguration,
   isSheetConfigurationFileInspectionValid,
   maximumSheetConfigurationFileBytes,
   formatSheetConfigurationSummary,
@@ -49,7 +49,6 @@ import {
   sourceForLegacySettings,
 } from "sheet-domain";
 import {
-  SheetsVerifyMetadataSuccess,
   SheetConfigurationEditDraftInput,
   SheetConfigurationSaveDraftInput,
   SheetConfigurationScalarEdit,
@@ -1062,52 +1061,28 @@ const makeImportSubCommand = Effect.gen(function* () {
   );
 });
 
-const connectActions = Schema.Literals(["preview", "full", "stage", "cancel"]);
-const displayName = (name: string) => name.replace(/[`\r\n]/gu, " ").slice(0, 150);
-const connectPreview = (
-  info: SheetsVerifyMetadataSuccess,
-  action: string,
-  existing: boolean,
-  same: boolean,
-) => {
-  const id = info.spreadsheetId;
-  const instructions = existing
-    ? "Setup exists. Review it with /sheet status before replacing a spreadsheet."
-    : "Run /sheet connect again with the same spreadsheet and action stage to save incomplete setup, full to show the full ID, or cancel to stop.";
-  const next = same
-    ? "This spreadsheet is already connected or pending. Nothing changed. Resume with /sheet status."
-    : instructions;
-
-  const tabs = info.tabNames.map(displayName).join(", ");
-  return [
-    "Spreadsheet: `" + displayName(info.title) + "`",
-    "ID: `" + (action === "full" ? id : "…" + id.slice(-6)) + "`",
-    "Tabs: `" + (tabs.length > 1200 ? tabs.slice(0, 1199) + "…" : tabs) + "`",
-    "Verified " + new Date(info.metadataFetchedAtEpochMs).toISOString(),
-    next,
-  ].join("\n");
-};
-
+const connectActions = Schema.Literals(["preview", "cancel"]);
 type MetadataReader = SheetWorkflowHttpClientShape["sheetsVerifyMetadata"];
 const loadMetadata = SheetWorkflowHttpRequestContext.asInteractionUser(
   (
     reader: MetadataReader,
     workspaceId: typeof WorkspaceId.Type,
     spreadsheetId: typeof SpreadsheetId.Type,
+    version: number,
   ) =>
     Effect.gen(function* () {
-      const reference = yield* reader.enqueue({ workspaceId, spreadsheetId });
-      const run = yield* terminalRunFromSubscription(() => reader.get(reference));
+      const reference = yield* reader.enqueue({ workspaceId, spreadsheetId, version });
+      const run = yield* terminalRunFromSubscription(() =>
+        Stream.suspend(() => reader.get(reference)).pipe(
+          Stream.repeat(Schedule.spaced("500 millis")),
+        ),
+      );
       if (run.reference.invocationId !== reference.invocationId || run.result._tag !== "Success")
         return yield* Effect.fail("Verification unavailable");
       return run.result.value;
     }),
 );
-const verifySpreadsheet = Effect.fn("sheet.verifySpreadsheet")(function* (
-  input: string,
-  workspaceId: typeof WorkspaceId.Type,
-  read: MetadataReader,
-) {
+const connectId = Effect.fn("sheet.connectId")(function* (input: string) {
   const raw = input.trim();
   const key =
     /^https:\/\/docs\.google\.com\/spreadsheets\/(?:u\/\d+\/)?d\/([\w-]+)(?:[/?#].*)?$/u.exec(
@@ -1117,20 +1092,42 @@ const verifySpreadsheet = Effect.fn("sheet.verifySpreadsheet")(function* (
     return yield* Effect.fail(
       new SheetCommandError({ message: "Enter a Google Sheets link or spreadsheet ID." }),
     );
-  const id = yield* decodeCommandValue(SpreadsheetId, key, "spreadsheet ID");
-  const failure =
-    "Could not verify this spreadsheet. Check the link, share it with the Sheets service account as Viewer and retry.";
-  const result = yield* loadMetadata(read, workspaceId, id).pipe(
+  return yield* decodeCommandValue(SpreadsheetId, key, "spreadsheet ID");
+});
+const existingSetup = Effect.fn("sheet.existingSetup")(function* (
+  client: StatusClient,
+  workspaceId: string,
+  state: OwnedSheetConfigurationState,
+  id: string,
+) {
+  const revision = state.activeRevisionId ?? state.source.revisionId;
+  const live = yield* loadActiveConfiguration(client, workspaceId, revision);
+  const same = [live?.spreadsheetId, state.configuration?.spreadsheetId].includes(id);
+  if (same && revision !== null)
+    return "This spreadsheet is already connected or pending. Nothing changed. Resume with /sheet status.";
+  if (revision !== null || (state.configuration !== null && !same))
+    return "Existing setup is unchanged. Review /sheet status before replacing a spreadsheet.";
+  return null;
+});
+const verifySpreadsheet = Effect.fn("sheet.verifySpreadsheet")(function* (
+  id: typeof SpreadsheetId.Type,
+  workspaceId: typeof WorkspaceId.Type,
+  read: MetadataReader,
+  version: number,
+) {
+  const failure = "Could not start private verification. Check the link and retry.";
+  const result = yield* loadMetadata(read, workspaceId, id, version).pipe(
     Effect.timeout("20 seconds"),
     Effect.option,
   );
   if (
     Option.isNone(result) ||
+    result.value.ticket === null ||
     result.value.workspaceId !== workspaceId ||
     result.value.spreadsheetId !== id
   )
     return yield* Effect.fail(new SheetCommandError({ message: failure }));
-  return { id, info: result.value };
+  return { id, ticket: result.value.ticket };
 });
 
 export const runSheetConnect = (
@@ -1139,10 +1136,7 @@ export const runSheetConnect = (
   action: string,
   client: StatusClient,
   workflow: SheetConfigurationAuthorizationClient &
-    Pick<
-      SheetWorkflowHttpClientShape,
-      "enqueueSheetConfigurationSaveDraft" | "sheetsVerifyMetadata"
-    >,
+    Pick<SheetWorkflowHttpClientShape, "sheetsVerifyMetadata">,
 ) =>
   runDeferredCommand(server, (target, response) =>
     Effect.gen(function* () {
@@ -1150,49 +1144,28 @@ export const runSheetConnect = (
         response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
       if (action === "cancel") return yield* reply("Cancelled. Nothing was saved.");
       const { workspaceId, state } = yield* loadOwnedCommandState(client, workflow, target);
-      const { id, info } = yield* verifySpreadsheet(
-        input,
+      const id = yield* connectId(input);
+      const existing = yield* existingSetup(client, workspaceId, state, id);
+      if (existing) return yield* reply(existing);
+      const { ticket } = yield* verifySpreadsheet(
+        id,
         workspaceId,
         workflow.sheetsVerifyMetadata,
+        state.draftVersion,
       );
-      // A provider read can outlast the manager's access.
+      // Preparing the handoff can outlast the manager's access.
       yield* requireSheetConfigurationManageAccess(
         workflow,
         client.observeAuthorizationLoadWorkspaceCapabilities,
         workspaceId,
       );
 
-      const revision = state.activeRevisionId ?? state.source.revisionId;
-      const live = yield* loadActiveConfiguration(client, workspaceId, revision);
-      const same = [live?.spreadsheetId, state.configuration?.spreadsheetId].includes(id);
-      const existing = revision !== null || state.configuration !== null;
-      if (action !== "stage" || existing)
-        return yield* reply(connectPreview(info, action, existing, same));
-      // Zero-width ranges keep the unconfigured columns invalid when the workflow revalidates.
-      const configuration = {
-        ...starterConfiguration(id),
-        users: { userIds: starterRange(0, 0), userSheetNames: starterRange(0, 0) },
-      };
-      return yield* enqueueAndReport(
-        response,
-        workspaceId,
-        "Incomplete Sheet Configuration draft",
-        "sheetConfiguration.saveDraft",
-        (options) =>
-          workflow.enqueueSheetConfigurationSaveDraft(
-            {
-              workspaceId,
-              expectedDraftVersion: state.draftVersion,
-              source: state.source,
-              legacyBinding: null,
-              baseRevisionId: state.baseRevisionId,
-              baselineDigest: state.baselineDigest,
-              configuration,
-              diagnostics: validateDecodedWebSheetConfiguration(configuration),
-            },
-            options,
-          ),
-        "User ID and name ranges need setup. Live is unchanged. Resume with /sheet status.",
+      const url = new URL("/dashboard/?connect=google", yield* config.sheetWebBaseUrl);
+      url.hash = ticket;
+      return yield* reply(
+        "[Continue privately in SheetWeb](" +
+          url.href +
+          "). Sign in with this Discord account and grant one-time Google read access within five minutes. Nothing is staged until you confirm. Resume with /sheet status.",
       );
     }),
   );
@@ -1214,7 +1187,7 @@ const makeConnectSubCommand = Effect.gen(function* () {
         .addStringOption((option) =>
           option
             .setName("action")
-            .setDescription("Preview by default. Stage saves incomplete setup.")
+            .setDescription("Continue in SheetWeb or cancel without saving.")
             .addChoices(...connectActions.literals.map((value) => ({ name: value, value }))),
         )
         .addStringOption(serverOption),

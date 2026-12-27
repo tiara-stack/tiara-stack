@@ -466,8 +466,17 @@ describe("workspace and conversation configuration Workflow Definition slice", (
         patch: { spreadsheetId: "sheet-2", autoCheckin: false },
       });
       expect(
-        yield* operations.updateWorkspace(workspaceInput, workspaceState, "policy"),
-      ).toMatchObject({ sheetId: "sheet-2", autoCheckin: false });
+        yield* Effect.isFailure(
+          operations.updateWorkspace(workspaceInput, workspaceState, "policy"),
+        ),
+      ).toBe(true);
+      expect(
+        yield* operations.updateWorkspace(
+          { ...workspaceInput, patch: { autoCheckin: false } },
+          workspaceState,
+          "policy",
+        ),
+      ).toMatchObject({ sheetId: "sheet-1", autoCheckin: false });
       const monitorRoleInput = Schema.decodeUnknownSync(WorkspacesSetMonitorRoleAndDeliver.input)({
         workspaceId: "workspace-1",
         responseReference,
@@ -500,7 +509,7 @@ describe("workspace and conversation configuration Workflow Definition slice", (
       ).toMatchObject({ running: false, name: null });
       expect(calls).toContainEqual({
         method: "upsertWorkspace",
-        args: { workspaceId: "workspace-1", sheetId: "sheet-2", autoCheckin: false },
+        args: { workspaceId: "workspace-1", autoCheckin: false },
       });
       expect(calls).toContainEqual({
         method: "upsertConversation",

@@ -427,7 +427,6 @@ function ServerEditor({
     shouldBlockFn: () => dirty && !saving,
     withResolver: true,
   });
-  const sheetValid = baseline.sheetId === null || form.sheetId.trim().length > 0;
   const sortedChannels = useMemo(() => sortGuildChannels(channels ?? []), [channels]);
   const channelLabels = useMemo(() => buildChannelLabels(sortedChannels), [sortedChannels]);
   const runningIds = useMemo(
@@ -456,7 +455,7 @@ function ServerEditor({
 
   // fallow-ignore-next-line complexity
   const save = async () => {
-    if (!dirty || !sheetValid || saving) return;
+    if (!dirty || saving) return;
     setSaving(true);
     setStatus({ kind: "idle" });
     try {
@@ -506,28 +505,16 @@ function ServerEditor({
         <Field
           id="sheet-id"
           label="Google Sheet ID"
-          hint="May be replaced, but an existing ID cannot be cleared."
+          hint="Use /sheet connect in Discord to verify a new spreadsheet."
         >
           <input
             id="sheet-id"
-            aria-describedby={sheetValid ? "sheet-id-hint" : "sheet-id-hint sheet-id-error"}
+            aria-describedby="sheet-id-hint"
             value={form.sheetId}
-            disabled={saving}
-            aria-invalid={!sheetValid}
+            readOnly
             className={inputClass}
-            placeholder="1AbC…"
-            onChange={(event) =>
-              setForm((current) => ({
-                ...current,
-                sheetId: event.target.value,
-              }))
-            }
+            placeholder="No legacy spreadsheet"
           />
-          {!sheetValid ? (
-            <p id="sheet-id-error" className="mt-2 text-xs font-bold text-[#ff8a80]">
-              Sheet ID cannot be cleared.
-            </p>
-          ) : null}
         </Field>
 
         <Field
@@ -648,11 +635,7 @@ function ServerEditor({
         </div>
 
         <div className="flex flex-wrap items-center gap-3 border-t border-white/10 pt-5">
-          <button
-            type="submit"
-            disabled={!dirty || !sheetValid || saving}
-            className={primaryButtonClass}
-          >
+          <button type="submit" disabled={!dirty || saving} className={primaryButtonClass}>
             {saving ? (
               <LoaderCircle className="h-4 w-4 animate-spin" />
             ) : (

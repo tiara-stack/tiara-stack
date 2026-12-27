@@ -1,3 +1,4 @@
+import { consentRoute } from "./sheetConsent";
 import {
   Cause,
   Effect,
@@ -569,6 +570,16 @@ export const workflowHttpRoutesLayer = Layer.unwrap(
       serviceEnqueueAuthorizer,
       serviceObservationAuthorizer,
       () => isBrowserRunnerFleetReady,
+    ).pipe(
+      Layer.merge(
+        consentRoute(
+          (req) =>
+            browserEnqueueAuthorizer
+              .requireAuthorizedHeaders(req.headers)
+              .pipe(Effect.flatMap((token) => contextFromToken(token, gatewayIdentity))),
+          executor,
+        ),
+      ),
     );
   }),
 );

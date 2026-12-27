@@ -168,7 +168,6 @@ const makeSnapshotProvider = (
   verifyMetadata: (spreadsheetId) =>
     Effect.sync(() => {
       calls.push("verify:" + spreadsheetId);
-      return { spreadsheetId, title: "Event", tabNames: ["Roster"], metadataFetchedAtEpochMs: 123 };
     }),
   describe: (spreadsheetId, readPolicy) =>
     Effect.sync(() => {
@@ -558,68 +557,68 @@ describe("read-only Sheet Workflow Definition slice", () => {
     },
   );
 
-  it.effect("uses a persisted draft spreadsheet for a pre-activation preview", () => {
-    const calls: Array<string> = [];
-    const policies: Array<string> = [];
-    const { configurationRow } = emptySheetFixture();
-    const basePersistence = makeTrustedSheetPersistenceMock();
-    const configurationPersistence: NonNullable<
-      TrustedSheetPersistenceShape["sheetConfiguration"]
-    > = {
-      getSheetConfiguration: () => Effect.succeed(Option.some(configurationRow)),
-      getSheetConfigurationRevisions: () => Effect.die("unused"),
-      getSheetConfigurationRevisionById: () => Effect.die("unused"),
-      getSheetConfigurationRevisionsBySpreadsheetId: () => Effect.die("unused"),
-      getSheetConfigurationImportAttempt: () => Effect.die("unused"),
-      upsertSheetConfigurationDraft: () => Effect.die("unused"),
-      establishSheetConfigurationScheduleTimeReference: () => Effect.die("unused"),
-      saveSheetConfigurationRevision: () => Effect.die("unused"),
-      activateSheetConfigurationRevision: () => Effect.die("unused"),
-      rollbackSheetConfiguration: () => Effect.die("unused"),
-      discardSheetConfigurationDraft: () => Effect.die("unused"),
-      upsertSheetConfigurationImportAttempt: () => Effect.die("unused"),
-      recordSheetConfigurationAudit: () => Effect.die("unused"),
-    };
-    return Effect.gen(function* () {
-      const dataSource = yield* ReadOnlyWorkflowDataSource;
-      const description = yield* dataSource.describeSheets(
-        Schema.decodeUnknownSync(SheetsDescribeInput)({
+  it.effect(
+    "rejects an unverified persisted draft spreadsheet for a pre-activation preview",
+    () => {
+      const calls: Array<string> = [];
+      const policies: Array<string> = [];
+      const { configurationRow } = emptySheetFixture();
+      const basePersistence = makeTrustedSheetPersistenceMock();
+      const configurationPersistence: NonNullable<
+        TrustedSheetPersistenceShape["sheetConfiguration"]
+      > = {
+        getSheetConfiguration: () => Effect.succeed(Option.some(configurationRow)),
+        getSheetConfigurationRevisions: () => Effect.die("unused"),
+        getSheetConfigurationRevisionById: () => Effect.die("unused"),
+        getSheetConfigurationRevisionsBySpreadsheetId: () => Effect.die("unused"),
+        getSheetConfigurationImportAttempt: () => Effect.die("unused"),
+        upsertSheetConfigurationDraft: () => Effect.die("unused"),
+        establishSheetConfigurationScheduleTimeReference: () => Effect.die("unused"),
+        saveSheetConfigurationRevision: () => Effect.die("unused"),
+        activateSheetConfigurationRevision: () => Effect.die("unused"),
+        rollbackSheetConfiguration: () => Effect.die("unused"),
+        discardSheetConfigurationDraft: () => Effect.die("unused"),
+        upsertSheetConfigurationImportAttempt: () => Effect.die("unused"),
+        recordSheetConfigurationAudit: () => Effect.die("unused"),
+      };
+      return Effect.gen(function* () {
+        const dataSource = yield* ReadOnlyWorkflowDataSource;
+        const request = Schema.decodeUnknownSync(SheetsDescribeInput)({
           workspaceId: "workspace-1",
           spreadsheetId: "candidate-sheet",
           readPolicy: "fresh",
-        }),
+        });
+        expect(yield* Effect.isFailure(dataSource.describeSheets(request))).toBe(true);
+        expect(calls).toEqual([]);
+      }).pipe(
+        Effect.provide(readOnlyWorkflowDataSourceLayer),
+        Effect.provide(SheetSnapshotProvider.testLayer(makeSnapshotProvider(calls, policies))),
+        Effect.provide(
+          SheetBotCacheClient.testLayer({
+            get: () => makeAuthorizationBotClient(() => Effect.die("unused")),
+          }),
+        ),
+        Effect.provide(
+          Layer.succeed(
+            SheetDataProvider,
+            makeDataProvider(undefined, () => Effect.succeed(Option.none())),
+          ),
+        ),
+        Effect.provide(
+          TrustedSheetPersistence.testLayer({
+            ...basePersistence,
+            sheetConfiguration: configurationPersistence,
+          }),
+        ),
+        Effect.provide(allowAuthorizationLayer),
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ SHEET_BOT_GATEWAY_OAUTH_CLIENT_ID: "sheet-bot-client" }),
+          ),
+        ),
       );
-      expect(description.spreadsheetId).toBe("candidate-sheet");
-      expect(calls).toEqual(["describe:candidate-sheet"]);
-      expect(policies).toEqual(["describe:fresh"]);
-    }).pipe(
-      Effect.provide(readOnlyWorkflowDataSourceLayer),
-      Effect.provide(SheetSnapshotProvider.testLayer(makeSnapshotProvider(calls, policies))),
-      Effect.provide(
-        SheetBotCacheClient.testLayer({
-          get: () => makeAuthorizationBotClient(() => Effect.die("unused")),
-        }),
-      ),
-      Effect.provide(
-        Layer.succeed(
-          SheetDataProvider,
-          makeDataProvider(undefined, () => Effect.die("authoritative fallback was used")),
-        ),
-      ),
-      Effect.provide(
-        TrustedSheetPersistence.testLayer({
-          ...basePersistence,
-          sheetConfiguration: configurationPersistence,
-        }),
-      ),
-      Effect.provide(allowAuthorizationLayer),
-      Effect.provide(
-        ConfigProvider.layer(
-          ConfigProvider.fromUnknown({ SHEET_BOT_GATEWAY_OAUTH_CLIENT_ID: "sheet-bot-client" }),
-        ),
-      ),
-    );
-  });
+    },
+  );
 
   it.effect("rejects a preview candidate that is not the bound spreadsheet", () => {
     const calls: Array<string> = [];
@@ -646,13 +645,12 @@ describe("read-only Sheet Workflow Definition slice", () => {
         workspaceId: "workspace-1",
         spreadsheetId: "unrelated-sheet",
       });
-      expect(yield* dataSource.verifyMetadata(input)).toEqual({
-        ...input,
-        title: "Event",
-        tabNames: ["Roster"],
-        metadataFetchedAtEpochMs: 123,
-      });
-      expect(calls).toEqual(["verify:unrelated-sheet"]);
+      expect(
+        yield* Effect.isFailure(
+          dataSource.verifyMetadata({ ...input, probe: true }, principal, invocationId),
+        ),
+      ).toBe(true);
+      expect(calls).toEqual([]);
     }).pipe(
       Effect.provide(readOnlyWorkflowDataSourceLayer),
       Effect.provide(SheetSnapshotProvider.testLayer(makeSnapshotProvider(calls))),

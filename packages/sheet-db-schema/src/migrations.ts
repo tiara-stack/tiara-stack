@@ -26,6 +26,7 @@ import migration0023 from "../effect-sql-migrations/0023_sticky_slot_message_ind
 import migration0024 from "../effect-sql-migrations/0024_migration";
 import migration0025 from "../effect-sql-migrations/0025_migration";
 import migration0026 from "../effect-sql-migrations/0026_migration";
+import migration0027 from "../effect-sql-migrations/0027_sheet_consent";
 export {
   SheetDbMigrationArtifactManifestSchema,
   sheetDbMigrationArtifactDigestFromSources,
@@ -191,6 +192,12 @@ export const sheetDbMigrationArtifacts = [
     "room_move_invocation",
     Effect.succeed(migration0026),
     "packages/sheet-db-schema/effect-sql-migrations/0026_migration.ts",
+  ],
+  [
+    27,
+    "sheet_consent",
+    Effect.succeed(migration0027),
+    "packages/sheet-db-schema/effect-sql-migrations/0027_sheet_consent.ts",
   ],
 ] as const satisfies ReadonlyArray<readonly [number, string, Effect.Effect<unknown>, string]>;
 

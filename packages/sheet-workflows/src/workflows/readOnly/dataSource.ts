@@ -1,3 +1,4 @@
+import { consentStore } from "../../services/sheetConsent";
 import { Context, Data, Effect, Layer, Match, Option, Predicate, Schema } from "effect";
 import type { EffectivePrincipal } from "sheet-auth/identity";
 import type { BotCollectionCursor } from "sheet-bot-api";
@@ -79,6 +80,8 @@ interface ReadOnlyWorkflowDataSourceShape {
   ) => ReadResult<NotificationsLoadSupportedClientsSuccess>;
   readonly verifyMetadata: (
     input: SheetsVerifyMetadataInput,
+    principal: EffectivePrincipal,
+    invocation: string,
   ) => SnapshotReadResult<SheetsVerifyMetadataSuccess>;
   readonly describeSheets: (
     input: SheetsDescribeInput,
@@ -170,7 +173,7 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
   Effect.gen(function* () {
     const bot = yield* SheetBotCacheClient;
     const dataProvider = yield* SheetDataProvider;
-    const snapshotProvider = yield* SheetSnapshotProvider;
+    const [snapshotProvider, consent] = yield* Effect.all([SheetSnapshotProvider, consentStore]);
     const authorization = yield* ReadOnlyWorkflowAuthorization;
     const persistence = yield* TrustedSheetPersistence;
     const clientId = yield* config.sheetBotClientId;
@@ -352,7 +355,15 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
                 ),
                 // A malformed draft must not take down the read-only preview. The active
                 // authoritative binding remains the safe fallback until the draft is repaired.
-                Effect.flatMap(matchCandidate),
+                Effect.flatMap((spreadsheetId) =>
+                  consent
+                    .trusted({ workspaceId, spreadsheetId })
+                    .pipe(
+                      Effect.flatMap((ok) =>
+                        ok ? matchCandidate(spreadsheetId) : candidateNotBound,
+                      ),
+                    ),
+                ),
                 Effect.catch(() => resolveAuthoritativeCandidate()),
               );
             },
@@ -404,10 +415,9 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
           ),
         ),
       loadWorkspaceSchedules,
-      verifyMetadata: (input) =>
-        snapshotProvider.verifyMetadata(input.spreadsheetId).pipe(
-          Effect.map((metadata) => ({ ...metadata, workspaceId: input.workspaceId })),
-          Effect.mapError(mapSnapshotFailure),
+      verifyMetadata: (input, principal, invocation) =>
+        consent.prepare(input, principal, invocation, () =>
+          snapshotProvider.verifyMetadata(input.spreadsheetId),
         ),
       describeSheets,
       readSheetSnapshot,

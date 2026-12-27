@@ -21,7 +21,6 @@ import {
   type SheetSnapshotTab,
   type SheetSnapshotWindow,
   SpreadsheetId,
-  type SheetsVerifyMetadataSuccess,
   type SheetsDescribeSuccess,
   type SheetsReadSnapshotSuccess,
 } from "sheet-workflow-contracts";
@@ -148,7 +147,7 @@ export class SheetSnapshotProviderError extends Data.TaggedError("SheetSnapshotP
 interface SheetSnapshotProviderShape {
   readonly verifyMetadata: (
     id: typeof SpreadsheetId.Type,
-  ) => Effect.Effect<Omit<SheetsVerifyMetadataSuccess, "workspaceId">, SheetSnapshotProviderError>;
+  ) => Effect.Effect<void, SheetSnapshotProviderError>;
   readonly describe: (
     spreadsheetId: string,
     readPolicy: SheetSnapshotReadPolicy,
@@ -764,12 +763,6 @@ const makeSnapshotProvider = (
         );
         if (data.spreadsheetId !== spreadsheetId)
           throw providerError("describe", "InvalidProviderResponse");
-        return {
-          spreadsheetId,
-          title: data.properties.title,
-          tabNames: data.sheets.map(({ properties }) => properties.title),
-          metadataFetchedAtEpochMs: Date.now(),
-        };
       });
     return { verifyMetadata, describe, readSnapshot };
   });

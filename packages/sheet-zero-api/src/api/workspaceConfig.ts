@@ -17,6 +17,16 @@ import { zeroTableAccess } from "../accessors";
 import { activeRecord, preserveOmitted } from "../timestamps";
 import type { SheetZeroApiSuccessSchemas } from "./successSchemas";
 
+// Public Zero mutations cannot create or replace a spreadsheet binding.
+const retainedSheetId = (
+  requested: string | null | undefined,
+  current: string | null | undefined,
+) => {
+  if (requested !== undefined && requested !== (current ?? null))
+    throw makeArgumentError("Use /sheet connect to verify a new spreadsheet.");
+  return current ?? null;
+};
+
 const ConversationUpdate = Schema.Struct({
   workspaceId: Schema.String,
   expectedRoom: Schema.optional(Schema.NullOr(RoomAssignment)),
@@ -370,7 +380,7 @@ export const makeWorkspaceConfigGroup = <const SuccessSchemas extends SheetZeroA
           zeroTableAccess.configWorkspace.upsertWithTimestamps(
             {
               workspaceId: args.workspaceId,
-              sheetId: preserveOmitted(args.sheetId, activeExistingConfigWorkspace?.sheetId),
+              sheetId: retainedSheetId(args.sheetId, activeExistingConfigWorkspace?.sheetId),
               autoCheckin: preserveOmitted(
                 args.autoCheckin,
                 activeExistingConfigWorkspace?.autoCheckin,

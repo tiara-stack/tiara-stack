@@ -148,7 +148,8 @@ const NotificationsLoadSupportedClientsDefinition = makeDefinition(
 
 const SheetsVerifyMetadataDefinition = makeDefinition(
   SheetsVerifyMetadata,
-  (dataSource, { input }) => dataSource.verifyMetadata(input),
+  (dataSource, { input, principal, invocationId }) =>
+    dataSource.verifyMetadata(input, principal, invocationId),
 );
 
 const SheetsDescribeDefinition = makeDefinition(SheetsDescribe, (dataSource, { input }) =>

@@ -141,7 +141,7 @@ describe("guild configuration helpers", () => {
         ...serverConfigFormFrom(config),
         sheetId: "  sheet-2  ",
       }),
-    ).toEqual({ sheetId: "sheet-2" });
+    ).toEqual({});
     expect(
       serverConfigPatch(config, {
         ...serverConfigFormFrom(config),

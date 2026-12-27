@@ -621,5 +621,20 @@ describe("PGlite Sheet Zero contract", () => {
         expect(yield* database.rows("messageRoomOrder")).toEqual([]);
       }),
     );
+    it.effect("blocks direct spreadsheet binding while retaining unrelated workspace edits", () =>
+      Effect.gen(function* () {
+        const { client, database } = yield* resetContractFixture;
+        const patch = client.workspaceConfig.upsertWorkspaceConfig;
+        const workspaceId = "workspace-1";
+        expect(
+          Exit.isFailure(yield* Effect.exit(patch({ workspaceId, sheetId: "foreign-sheet" }))),
+        ).toBe(true);
+        expect(yield* database.rows("configWorkspace")).toEqual([]);
+        yield* patch({ workspaceId, autoCheckin: true });
+        expect(yield* database.rows("configWorkspace")).toMatchObject([
+          { workspaceId, autoCheckin: true, sheetId: null },
+        ]);
+      }),
+    );
   });
 });

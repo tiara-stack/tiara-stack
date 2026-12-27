@@ -51,7 +51,6 @@ const PermissionSetSchema = Schema.HashSet(PermissionSchema);
 const CurrentUserPermissions = Schema.Struct({ permissions: PermissionSetSchema });
 
 type ServerConfigPatch = {
-  sheetId?: string;
   autoCheckin?: boolean;
   monitorConversationId?: string | null;
   announcementConversationId?: string | null;
@@ -524,11 +523,6 @@ export const serverConfigPatch = (
   form: ServerConfigForm,
 ): ServerConfigPatch => {
   const patch: ServerConfigPatch = {};
-  const currentSheetId = config.sheetId ?? "";
-  const sheetId = form.sheetId.trim();
-  if (sheetId !== currentSheetId && sheetId.length > 0) {
-    patch.sheetId = sheetId;
-  }
   const currentAutoCheckin = config.autoCheckin ?? false;
   if (form.autoCheckin !== currentAutoCheckin) {
     patch.autoCheckin = form.autoCheckin;

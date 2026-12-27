@@ -17,7 +17,10 @@ import {
   SheetsVerifyMetadata,
   AuthorizationLoadWorkspaceCapabilities as Access,
 } from "sheet-workflow-contracts";
-import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
+import {
+  WorkflowTransportUnavailable,
+  workflowInvocationIdFromString,
+} from "sheet-workflow-http-client";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import {
@@ -637,9 +640,9 @@ const connect = (
 ) =>
   Effect.gen(function* () {
     const { client, workflow, response, interaction, replies } = makeHarness(mode, manage, north);
-    const writes: unknown[] = [];
     const reads: string[] = [];
     let revoked = false;
+    let pending = provider === "pending";
     const reference = {
       invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174001"),
       contractIdentity: SheetsVerifyMetadata.identity,
@@ -661,21 +664,41 @@ const connect = (
         ...workflow,
         sheetsVerifyMetadata: {
           enqueue: (input) => {
-            expect(input).toEqual({ workspaceId: north, spreadsheetId: id });
+            expect(input).toEqual({
+              workspaceId: north,
+              spreadsheetId: id,
+              version: mode === "empty" ? 0 : 4,
+            });
             reads.push(input.spreadsheetId);
             return Effect.succeed(reference);
           },
           get: (ref) => {
             expect(ref).toEqual(reference);
             revoked = provider === "revoked";
-            if (provider === "failed") return Stream.empty;
+            if (provider === "failed")
+              return Stream.fail(
+                new WorkflowTransportUnavailable({
+                  operation: "Observe",
+                  message: "private details",
+                  retryable: false,
+                }),
+              );
+            if (pending) {
+              pending = false;
+              return Stream.make(
+                Option.some({
+                  reference,
+                  result: { _tag: "Pending" as const, phase: "Queued" as const },
+                  submittedAt: new Date(),
+                  updatedAt: new Date(),
+                }),
+              );
+            }
             const now = new Date();
             const value = Schema.decodeUnknownSync(SheetsVerifyMetadata.success)({
               workspaceId: provider === "wrong-server" ? south : north,
               spreadsheetId: provider === "mismatch" ? "different" : id,
-              title: "Tournament",
-              tabNames: ["Players"],
-              metadataFetchedAtEpochMs: 123,
+              ticket: "123e4567-e89b-42d3-a456-426614174002",
             });
             return Stream.make(
               Option.some({
@@ -687,14 +710,6 @@ const connect = (
             );
           },
           list: () => Stream.die("must observe only the user's invocation"),
-        },
-        enqueueSheetConfigurationSaveDraft: (input) => {
-          writes.push(input);
-          return Effect.succeed({
-            invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174000"),
-            contractIdentity: "sheetConfiguration.saveDraft" as const,
-            wireVersion: "1" as const,
-          });
         },
       },
     ).pipe(
@@ -709,56 +724,49 @@ const connect = (
     );
     expect(replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
     expect(replies).toHaveLength(2);
-    return { reply: JSON.stringify(replies[1]), writes, reads };
+    return { reply: JSON.stringify(replies[1]), reads };
   });
+it.live("polls pending verification without submitting another workflow", () =>
+  Effect.gen(function* () {
+    const result = yield* connect("preview", "empty", true, "pending");
+    expect(result.reads).toEqual(["secret-123456"]);
+    expect(result.reply).toContain("/dashboard/?connect=google#");
+  }),
+);
 it.effect("checks identity privately before staging an incomplete initial draft", () =>
   Effect.gen(function* () {
     const preview = yield* connect("preview");
     expect(preview.reads).toEqual(["secret-123456"]);
-    for (const text of ["Tournament", "Players", "123456", "1970-01-01T00:00:00.123Z", "stage"])
-      expect(preview.reply).toContain(text);
+    expect(preview.reply).toContain("https://example.org/dashboard/?connect=google#123e4567");
     expect(preview.reply).not.toContain("secret");
-    expect(preview.writes).toEqual([]);
-    expect((yield* connect("full")).reply).toContain("secret-123456");
-    const stage = yield* connect("stage");
-    expect(stage.reads).toEqual(preview.reads);
-    expect(stage.writes).toMatchObject([
-      {
-        workspaceId: north,
-        expectedDraftVersion: 0,
-        configuration: { spreadsheetId: "secret-123456" },
-        diagnostics: expect.arrayContaining([expect.objectContaining({ severity: "error" })]),
-      },
-    ]);
-    expect(stage.reply).toContain("/sheet status");
+    expect(preview.reply).not.toContain("Tournament");
+    expect(preview.reply).toContain("Nothing is staged");
   }),
 );
 it.effect("stops on cancellation, denied access, legacy sources and provider failures", () =>
   Effect.gen(function* () {
-    const legacy = yield* connect("stage", "legacy");
+    const legacy = yield* connect("preview", "legacy");
     expect(legacy.reply).toContain("sheetSection=overview");
     for (const result of [
       yield* connect("cancel"),
-      yield* connect("stage", "empty", false),
+      yield* connect("preview", "empty", false),
       legacy,
     ]) {
       expect(result.reads).toEqual([]);
-      expect(result.writes).toEqual([]);
+
       expect(result.reply).not.toContain("secret");
     }
     for (const provider of ["failed", "mismatch", "wrong-server"]) {
-      const result = yield* connect("stage", "empty", true, provider);
+      const result = yield* connect("preview", "empty", true, provider);
       expect(result.reply).toContain("retry");
       expect(result.reply).not.toContain("private details");
-      expect(result.writes).toEqual([]);
     }
-    const revoked = yield* connect("stage", "empty", true, "revoked");
+    const revoked = yield* connect("preview", "empty", true, "revoked");
     expect(revoked.reply).toContain("aren't allowed to manage Sheet Configuration");
     expect(revoked.reply).not.toContain("Tournament");
-    expect(revoked.writes).toEqual([]);
-    const same = yield* connect("stage", "active", true, "ok", "live-sheet");
+
+    const same = yield* connect("preview", "active", true, "ok", "live-sheet");
     expect(same.reply).toContain("already");
-    expect(same.writes).toEqual([]);
   }),
 );
 it.effect("resumes the incomplete draft without showing a live sheet or offering activation", () =>

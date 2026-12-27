@@ -453,6 +453,13 @@ export const configurationWorkflowOperationsLayer = Layer.effect(
     ) =>
       Effect.gen(function* () {
         yield* requireChanges("update workspace config", input.patch);
+        if (
+          Predicate.isString(input.patch.spreadsheetId) &&
+          input.patch.spreadsheetId !== current.sheetId
+        )
+          return yield* Effect.fail(
+            invalidRequest("ConsentRequired", "Use /sheet connect to verify a new spreadsheet."),
+          );
         const projectedPatch = definedWorkspacePatch(input.patch);
         if (Predicate.isString(input.patch.monitorConversationId)) {
           const conversation = yield* validateConversation(
