@@ -1,5 +1,5 @@
 import type { Unstorage } from "dfx-discord-utils/discord/cache";
-import { Clock, Effect, Match, Option, Predicate, Schema } from "effect";
+import { Cache, Clock, Effect, Match, Option, Predicate, Schema } from "effect";
 import { workspaceRefFrom } from "sheet-bot-api";
 import { decodeWorkflowInvocationId } from "sheet-workflow-http-client";
 import { config } from "../config";
@@ -16,7 +16,11 @@ const attemptKey = (owner: string, number: string, root: string) =>
 
 // One ordered entry per confirmation. Concurrent attempts cannot overwrite each other.
 const Attempt = Schema.fromJsonString(
-  Schema.Tuple([Schema.String, Schema.String.check(Schema.isUUID()), Schema.Array(Schema.String)]),
+  Schema.Tuple([
+    Schema.String,
+    Schema.String.check(Schema.isUUID()),
+    Schema.Union([Schema.Array(Schema.String), Schema.Literal("rejected")]),
+  ]),
 );
 export const recordKickAttempt = (
   storage: Storage,
@@ -37,14 +41,17 @@ export const recordKickAttempt = (
   },
 ) =>
   Effect.gen(function* () {
-    const entry = yield* Schema.encodeEffect(Attempt)([
-      confirmation.padStart(20, "0"),
-      invocationId,
-      ids,
-    ]);
-    yield* Effect.tryPromise(() =>
-      storage.addOrderedMember(attemptKey(owner, number, root), entry, 30 * 24 * 60 * 60),
-    );
+    const append = (value: readonly string[] | "rejected") =>
+      Schema.encodeEffect(Attempt)([confirmation.padStart(20, "0"), invocationId, value]).pipe(
+        Effect.flatMap((entry) =>
+          Effect.tryPromise(() =>
+            storage.addOrderedMember(attemptKey(owner, number, root), entry, 30 * 24 * 60 * 60),
+          ),
+        ),
+      );
+    yield* append(ids);
+    // Append a marker for this invocation only. Never remove another concurrent attempt.
+    return { reject: append("rejected") };
   });
 
 const readAttempts = (storage: Storage, key: string) =>
@@ -57,8 +64,14 @@ const readAttempts = (storage: Storage, key: string) =>
       if (page.length < 32) break;
       before = page.at(-1);
     }
-    return yield* Effect.forEach(entries.reverse(), (entry) =>
+    const decoded = yield* Effect.forEach(entries.reverse(), (entry) =>
       Schema.decodeUnknownEffect(Attempt)(entry),
+    );
+    const rejected = new Set(
+      decoded.filter(([, , value]) => value === "rejected").map(([, id]) => id),
+    );
+    return decoded.flatMap(([, invocationId, ids]) =>
+      ids === "rejected" || rejected.has(invocationId) ? [] : [{ invocationId, ids }],
     );
   });
 
@@ -189,12 +202,22 @@ const confirmedRemovals = (report: KickReport, root: string, lookup: Lookup, dur
     return outstanding.filter((id) => confirmed.has(id));
   });
 
+// Retain terminal observations in memory only. Every lookup still verifies the
+// original request, authorizes the caller and reads the latest attempt list.
+export const makeKickProgress = Cache.make({
+  capacity: 128,
+  timeToLive: "10 minutes",
+  lookup: (_key: string) => Effect.sync(() => ({ next: 0, terminal: new Map<string, Outcome>() })),
+});
+type Progress = Effect.Success<typeof makeKickProgress>;
+
 const observeAttempts = (
   storage: Storage,
   key: string,
   reference: Reference,
   observe: Observe,
   deadline: number,
+  progress: Progress,
 ) =>
   Effect.gen(function* () {
     // Fill slots in confirmation order. A timed-out or unstarted observation
@@ -202,22 +225,33 @@ const observeAttempts = (
     let outcomes: AttemptOutcome[] | undefined;
     const collect = Effect.gen(function* () {
       const attempts = yield* readAttempts(storage, key);
-      outcomes = attempts.map(([, invocationId, ids]) => ({
+      const state = yield* Cache.get(progress, key);
+      outcomes = attempts.map(({ invocationId, ids }) => ({
         invocationId,
         ids,
-        result: undefined,
+        result: state.terminal.get(invocationId),
       }));
+      // Rotate only the read order. Reconciliation always uses confirmation order.
+      const queue = outcomes
+        .map((attempt, index) => ({ attempt, index }))
+        .filter(({ attempt }) => !attempt.result);
+      const pivot = queue.findIndex(({ index }) => index >= state.next);
+      const ordered = pivot > 0 ? [...queue.slice(pivot), ...queue.slice(0, pivot)] : queue;
       yield* Effect.forEach(
-        outcomes,
-        (attempt) =>
-          observe({ ...reference, invocationId: attempt.invocationId }).pipe(
+        ordered,
+        ({ attempt, index }) => {
+          state.next = (index + 1) % attempts.length;
+          return observe({ ...reference, invocationId: attempt.invocationId }).pipe(
             Effect.tap((value) =>
               Effect.sync(() => {
                 attempt.result = Option.getOrUndefined(value);
+                if (attempt.result && attempt.result._tag !== "Pending")
+                  state.terminal.set(attempt.invocationId, attempt.result);
               }),
             ),
             Effect.catch(() => Effect.void),
-          ),
+          );
+        },
         { concurrency: 4, discard: true },
       );
     });
@@ -238,6 +272,7 @@ export const observeWithKickAttempts = (
   observe: Observe,
   lookup: Lookup | undefined,
   mode: { kind: "status"; deadline: number } | { kind: "retry" },
+  progress: Progress,
 ) =>
   Effect.gen(function* () {
     const original = yield* observe(record.reference);
@@ -255,6 +290,7 @@ export const observeWithKickAttempts = (
       record.reference,
       observe,
       deadline,
+      progress,
     );
     const latest = reconcile(report, outcomes, mode.kind === "retry");
     const remaining = deadline - (yield* Clock.currentTimeMillis);

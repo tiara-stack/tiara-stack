@@ -35,7 +35,7 @@ import {
 import { queuedReceipt, requestIndexKey, requestKey, retryClaimKey } from "../utils/requestReceipt";
 import { interaction } from "./commandFixture";
 import { ResponseReference, DeliveryKey } from "sheet-bot-api";
-import { recordKickAttempt } from "../utils/kickAttempts";
+import { makeKickProgress, recordKickAttempt } from "../utils/kickAttempts";
 import type { Outcome } from "../utils/requestObservation";
 import { enqueueKick, loadKickRecovery } from "./kick";
 import { makeSheetCommand } from "./sheet";
@@ -1087,7 +1087,12 @@ it.effect(
           allowed_mentions: { parse: [] },
         },
       ]);
-      const load = loadKickRecovery(yield* Unstorage, observe, store.findMemberRoleReceipt);
+      const load = loadKickRecovery(
+        yield* Unstorage,
+        observe,
+        store.findMemberRoleReceipt,
+        yield* makeKickProgress,
+      );
       expect(
         yield* load(original.id).pipe(Effect.provideService(Ix.Interaction, original)),
       ).toEqual({ invocationId: reference.invocationId, report: kickReport });
@@ -1146,6 +1151,16 @@ it.effect(
       };
       expect((yield* lookup(handlers, original.id))[1]).toMatchObject({
         content: expect.stringMatching(/Failed \(1\) <@900>.*Uncertain \(1\) <@901>/s),
+      });
+      // A terminal no-op cannot turn into a successful removal. Submit a new attempt.
+      retryState.retryId = "623e4567-e89b-42d3-a456-426614174000";
+      yield* recordKickAttempt(yield* Unstorage, {
+        owner: "400",
+        number: original.id,
+        root: reference.invocationId,
+        confirmation: "224",
+        invocationId: retryState.retryId,
+        ids: ["900"],
       });
       retryState.result = {
         _tag: "Success",
@@ -1385,9 +1400,12 @@ it.effect("keeps original and completed removals private when a retry observatio
     ]);
     expect(save).not.toHaveBeenCalled();
     expect(append).not.toHaveBeenCalled();
-    const recovery = yield* loadKickRecovery(storage, observe, () => Effect.succeed(null))(
-      original.id,
-    ).pipe(Effect.provideService(Ix.Interaction, original), Effect.forkChild);
+    const recovery = yield* loadKickRecovery(
+      storage,
+      observe,
+      () => Effect.succeed(null),
+      yield* makeKickProgress,
+    )(original.id).pipe(Effect.provideService(Ix.Interaction, original), Effect.forkChild);
     yield* TestClock.adjust("11 seconds");
     expect(yield* Fiber.join(recovery)).toMatchObject({
       report: {
@@ -1396,5 +1414,183 @@ it.effect("keeps original and completed removals private when a retry observatio
         uncertainMemberIds: [],
       },
     });
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+const retryFixture = Effect.gen(function* () {
+  const storage = yield* Unstorage;
+  const { workspaceId } = activation;
+  const original = interaction("200", "400", "kick");
+  const reference = { ...activation.reference, contractIdentity: "members.kick" as const };
+  yield* queuedReceipt({ workspaceId, reference, operation: "Lockdown cleanup" }).pipe(
+    Effect.provideService(Ix.Interaction, original),
+  );
+  const reviewed = {
+    room: "North",
+    hour: 3,
+    roleId: "700",
+    memberIds: ["900"],
+    scheduledMemberIds: [],
+  };
+  const report = {
+    workspaceId,
+    conversationId: "200",
+    reviewed,
+    removedMemberIds: [],
+    failedMemberIds: ["900"],
+    uncertainMemberIds: [],
+  };
+  const failed = Option.some<Outcome>({
+    _tag: "Failure",
+    failure: { _tag: "Declared", error: { _tag: "DeliveryRejected", kickReport: report } },
+  });
+  return { storage, workspaceId, original, reference, reviewed, failed };
+});
+
+for (const ambiguous of [false, true]) {
+  it.effect(
+    ambiguous
+      ? "keeps a retry blocked after an ambiguous enqueue followed by denial"
+      : "allows a fresh review after a definitive retry denial",
+    () =>
+      Effect.gen(function* () {
+        const { storage, workspaceId, original, reference, reviewed, failed } = yield* retryFixture;
+        const first = yield* Deferred.make<void>();
+        const http = HttpClient.make((request) =>
+          Effect.gen(function* () {
+            const initial = yield* Deferred.succeed(first, undefined);
+            return HttpClientResponse.fromWeb(
+              request,
+              new Response(null, { status: initial && ambiguous ? 503 : 403 }),
+            );
+          }),
+        );
+        const clients = makeSheetWorkflowHttpClients(http, {
+          baseUrl: "https://workflows.example.test",
+        });
+        const client = makeSheetWorkflowHttpClientShape(clients, clients);
+        const replies: unknown[] = [];
+        const submission = yield* enqueueKick(
+          {
+            editReply: ({ payload }) =>
+              Effect.sync(() => {
+                replies.push(payload);
+              }),
+          },
+          client,
+          {
+            issueResponseReference: () =>
+              Effect.succeed(Schema.decodeUnknownSync(ResponseReference)("retry-response")),
+          },
+          {
+            workspaceId,
+            conversationId: "200",
+            reviewed,
+            requestNumber: original.id,
+            recovery: {
+              invocationId: workflowInvocationIdFromString(reference.invocationId),
+              memberIds: ["900"],
+            },
+          },
+        ).pipe(
+          provideInteractionToken,
+          Effect.provideService(Ix.Interaction, { ...original, id: "224" }),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(first);
+        yield* TestClock.adjust("1 second");
+        yield* Fiber.join(submission);
+        const load = loadKickRecovery(
+          storage,
+          (ref) =>
+            Effect.succeed(ref.invocationId === reference.invocationId ? failed : Option.none()),
+          () => Effect.succeed(null),
+          yield* makeKickProgress,
+        );
+        expect(
+          yield* load(original.id).pipe(Effect.provideService(Ix.Interaction, original)),
+        ).toMatchObject({ report: { failedMemberIds: ambiguous ? [] : ["900"] } });
+        expect(replies).toMatchObject([
+          { content: expect.stringContaining(ambiguous ? "processing" : "aren't allowed") },
+        ]);
+      }).pipe(Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect(
+  "advances through slow retries without exposing members until every attempt settles",
+  () =>
+    Effect.gen(function* () {
+      const { storage, original, reference, failed } = yield* retryFixture;
+      for (let i = 0; i < 24; i++)
+        yield* recordKickAttempt(storage, {
+          owner: "400",
+          number: original.id,
+          root: reference.invocationId,
+          confirmation: String(300 + i),
+          invocationId: "323e4567-e89b-42d3-a456-" + String(i).padStart(12, "0"),
+          ids: ["900"],
+        });
+      const load = loadKickRecovery(
+        storage,
+        (ref) =>
+          ref.invocationId === reference.invocationId
+            ? Effect.succeed(failed)
+            : Effect.delay(Effect.succeed(failed), "1 second"),
+        () => Effect.succeed(null),
+        yield* makeKickProgress,
+      );
+      for (const expected of [[], ["900"]]) {
+        const fiber = yield* load(original.id).pipe(
+          Effect.provideService(Ix.Interaction, original),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("8 seconds");
+        expect(yield* Fiber.join(fiber)).toMatchObject({ report: { failedMemberIds: expected } });
+      }
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("reaches later confirmations even when the oldest four observations never return", () =>
+  Effect.gen(function* () {
+    const { storage, original, reference, failed, workspaceId } = yield* retryFixture;
+    const last = "323e4567-e89b-42d3-a456-000000000004";
+    for (let i = 0; i < 5; i++)
+      yield* recordKickAttempt(storage, {
+        owner: "400",
+        number: original.id,
+        root: reference.invocationId,
+        confirmation: String(300 + i),
+        invocationId: "323e4567-e89b-42d3-a456-" + String(i).padStart(12, "0"),
+        ids: ["900"],
+      });
+    const handlers = yield* requestHandlers({
+      access: () => Effect.succeed({ workspaceId, capabilities: ["monitor"] }),
+      observe: ({ invocationId }) => {
+        if (invocationId === reference.invocationId) return Effect.succeed(failed);
+        if (invocationId !== last) return Effect.never;
+        return Effect.succeed(
+          Option.some<Outcome>({
+            _tag: "Success",
+            value: {
+              workspaceId,
+              runningConversationId: "200",
+              hour: 3,
+              roleId: "700",
+              removedMemberIds: ["900"],
+              status: "removed",
+              deliveryReceipts: [],
+            },
+          }),
+        );
+      },
+    });
+    for (const expected of ["Uncertain (1) <@900>", "Succeeded (1) <@900>"]) {
+      const fiber = yield* lookup(handlers, original.id).pipe(Effect.forkChild);
+      yield* TestClock.adjust("8 seconds");
+      expect((yield* Fiber.join(fiber))[1]).toMatchObject({
+        content: expect.stringContaining(expected),
+      });
+    }
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );

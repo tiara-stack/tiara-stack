@@ -1,4 +1,9 @@
-import { kickFailure, observeWithKickAttempts, recordKickAttempt } from "../utils/kickAttempts";
+import {
+  makeKickProgress,
+  kickFailure,
+  observeWithKickAttempts,
+  recordKickAttempt,
+} from "../utils/kickAttempts";
 import { Interaction } from "dfx-discord-utils";
 import { Ix } from "dfx";
 import { InteractionsRegistry } from "dfx/gateway";
@@ -21,7 +26,7 @@ import {
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { decodeWorkflowInvocationId, makeWorkflowInvocationId } from "sheet-workflow-http-client";
 import { queuedReceipt, RequestRecord, requestKey } from "../utils/requestReceipt";
-import { Effect, Layer, Option, Schema } from "effect";
+import { Effect, Layer, Option, Predicate, Schema } from "effect";
 
 import {
   BotCapabilityStore,
@@ -87,7 +92,18 @@ export const enqueueKick = Effect.fn("kick.enqueueWorkflow")(function* (
         confirmation,
         invocationId,
         ids: input.reviewed?.memberIds ?? [],
-      }).pipe(Effect.andThen(send));
+      }).pipe(
+        Effect.flatMap(({ reject }) =>
+          send().pipe(
+            Effect.tapError((error) =>
+              Predicate.isTagged("WorkflowInvocationUnauthorized")(error) ||
+              Predicate.isTagged("WorkflowInputRejected")(error)
+                ? reject.pipe(Effect.ignore({ log: true }))
+                : Effect.void,
+            ),
+          ),
+        ),
+      );
     },
     clientOwnsInvocationId: true,
     rejectedMessage: kickEnqueueRejectedMessage,
@@ -101,6 +117,7 @@ export const loadKickRecovery =
     storage: typeof Unstorage.Service,
     observe: SheetWorkflowHttpClientShape["observeRequest"],
     lookup: typeof BotCapabilityStore.Service.findMemberRoleReceipt,
+    progress: Effect.Success<typeof makeKickProgress>,
   ) =>
   (number: string) =>
     Effect.gen(function* () {
@@ -110,9 +127,18 @@ export const loadKickRecovery =
       if (record?.reference.contractIdentity !== "members.kick") return;
       const result = Option.getOrUndefined(
         yield* SheetWorkflowHttpRequestContext.asInteractionUser(() =>
-          observeWithKickAttempts(storage, owner.id, number, record, observe, lookup, {
-            kind: "retry",
-          }),
+          observeWithKickAttempts(
+            storage,
+            owner.id,
+            number,
+            record,
+            observe,
+            lookup,
+            {
+              kind: "retry",
+            },
+            progress,
+          ),
         )(),
       );
       const failure = kickFailure(result, record.workspaceId);
@@ -136,6 +162,7 @@ const makeManualSubCommand = Effect.gen(function* () {
       storage,
       workflowClient.observeRequest,
       capabilityStore.findMemberRoleReceipt,
+      yield* makeKickProgress,
     ),
     review: (target, hour, recovery) =>
       SheetWorkflowHttpRequestContext.asInteractionUser(() =>

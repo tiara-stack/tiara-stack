@@ -1,4 +1,4 @@
-import { observeWithKickAttempts } from "../utils/kickAttempts";
+import { makeKickProgress, observeWithKickAttempts } from "../utils/kickAttempts";
 import { Ix } from "dfx";
 import { Interaction } from "dfx-discord-utils";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
@@ -160,6 +160,7 @@ export const requestHandlers = (deps: {
 }) =>
   Effect.gen(function* () {
     const storage = yield* Unstorage;
+    const progress = yield* makeKickProgress;
     const accessibleRecord = (owner: string, number: string, accessFor = deps.access) =>
       Effect.gen(function* () {
         const raw = yield* Effect.tryPromise(() => storage.getItem(requestKey(owner, number)));
@@ -274,6 +275,7 @@ export const requestHandlers = (deps: {
               deps.observe,
               deps.findMemberRoleReceipt,
               { kind: "status", deadline: Math.min(replyDeadline, observationDeadline) },
+              progress,
             ),
           )().pipe(
             Effect.timeout(observationTimeoutMs),
