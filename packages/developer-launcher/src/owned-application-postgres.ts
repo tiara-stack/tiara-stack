@@ -1,18 +1,18 @@
+import {
+  identifier,
+  literal,
+  ownerMarker,
+  checkPlane,
+  databaseOwners,
+  requireDatabaseOwner,
+  provisionScopedRole,
+} from "./owned-postgres-shared";
 import { Duration, Effect, Option, Redacted } from "effect";
 import type { SqlClient } from "effect/unstable/sql/SqlClient";
-import type { Connection } from "effect/unstable/sql/SqlConnection";
+
 import { OwnedApplicationError, type OwnedApplicationPlane } from "./owned-application-plane";
 
 const fail = (reason: string) => Effect.fail(new OwnedApplicationError({ reason }));
-const identifier = (name: string) => `"${name.replaceAll('"', '""')}"`;
-const literal = (value: string) => `E'${value.replaceAll("\\", "\\\\").replaceAll("'", "''")}'`;
-const ownerMarker = (plane: OwnedApplicationPlane) =>
-  JSON.stringify({
-    session: plane.sessionId,
-    owner: plane.ownerToken,
-    app: plane.app,
-    server: plane.server,
-  });
 const backendTerminationTimeoutMs = 5_000;
 const backendTerminationPollIntervalMs = 50;
 
@@ -39,80 +39,14 @@ export interface OwnedPostgresConnections {
  */
 export const makeOwnedApplicationPostgres = (connections: OwnedPostgresConnections) => {
   const control = connections.control;
-  const scopedRoleStatement = (connection: Connection, statement: string) =>
-    connection
-      .executeUnprepared(statement, [], undefined)
-      .pipe(
-        Effect.mapError(
-          () => new OwnedApplicationError({ reason: "scoped-role-provisioning-failed" }),
-        ),
-      );
-  const provisionScopedRole = (
-    connection: Connection,
-    plane: OwnedApplicationPlane,
-    role: string,
-    verifier: Redacted.Redacted<string>,
-    replication: boolean,
-  ) =>
-    Effect.gen(function* () {
-      const value = Redacted.value(verifier);
-      if (!/^SCRAM-SHA-256\$[0-9]+:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/.test(value))
-        return yield* fail("scram-verifier-required");
-      const createAndMarkRole = Effect.gen(function* () {
-        yield* scopedRoleStatement(
-          connection,
-          `CREATE ROLE ${identifier(role)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT ${replication ? "REPLICATION" : "NOREPLICATION"} PASSWORD ${literal(value)}`,
-        );
-        yield* scopedRoleStatement(
-          connection,
-          `COMMENT ON ROLE ${identifier(role)} IS ${literal(ownerMarker(plane))}`,
-        );
-      });
-      // Install rollback protection before BEGIN. Resolve the transaction before
-      // returning this reserved connection, even if cancellation arrives mid-query.
-      yield* Effect.uninterruptibleMask((restore) =>
-        Effect.gen(function* () {
-          yield* scopedRoleStatement(connection, "BEGIN");
-          yield* restore(createAndMarkRole);
-          yield* scopedRoleStatement(connection, "COMMIT");
-        }).pipe(
-          Effect.onExit((exit) =>
-            exit._tag === "Failure"
-              ? connection.executeUnprepared("ROLLBACK", [], undefined).pipe(
-                  Effect.mapError(
-                    () => new OwnedApplicationError({ reason: "scoped-role-rollback-unproved" }),
-                  ),
-                  Effect.asVoid,
-                )
-              : Effect.void,
-          ),
-        ),
-      );
-    });
   const checked = (plane: OwnedApplicationPlane) =>
-    Effect.gen(function* () {
-      if (
-        connections.server !== plane.server ||
-        !/^p[a-f0-9]{32}$/.test(plane.app) ||
-        plane.database !== `${plane.app}_db` ||
-        plane.role !== `${plane.app}_runtime` ||
-        plane.replicationRole !== `${plane.app}_replication` ||
-        plane.migrationOwner !== `${plane.app}_migrate`
-      )
-        return yield* fail("postgres-identity-mismatch");
-    });
+    checkPlane(connections.server, plane, plane.app + "_runtime", plane.app + "_replication");
   const ownedDatabase = (plane: OwnedApplicationPlane, allowAbsent = false) =>
     Effect.gen(function* () {
       yield* checked(plane);
-      const rows =
-        yield* control`SELECT oid, pg_get_userbyid(datdba) AS owner, shobj_description(oid, 'pg_database') AS marker FROM pg_database WHERE datname=${plane.database}`;
-      if (rows.length === 0 && allowAbsent) return false;
-      if (
-        rows.length !== 1 ||
-        rows[0]!.owner !== plane.migrationOwner ||
-        rows[0]!.marker !== ownerMarker(plane)
-      )
-        return yield* fail("postgres-database-ownership-unproved");
+      const rows = yield* databaseOwners(control, plane);
+      if (!rows.length && allowAbsent) return false;
+      yield* requireDatabaseOwner(plane, rows);
       return true;
     });
   const ownedRole = (plane: OwnedApplicationPlane, role: string, allowAbsent = false) =>
@@ -221,7 +155,14 @@ export const makeOwnedApplicationPostgres = (connections: OwnedPostgresConnectio
           Effect.gen(function* () {
             const connection = yield* control.reserve;
             for (const [role, verifier, replication] of roles) {
-              yield* provisionScopedRole(connection, plane, role, verifier, replication);
+              yield* provisionScopedRole(
+                connection,
+                plane,
+                role,
+                verifier,
+                replication,
+                Effect.void,
+              );
             }
           }),
         );

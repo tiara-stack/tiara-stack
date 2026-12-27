@@ -565,6 +565,10 @@ it.effect("preserves rollback-unproved failure when rollback cannot be confirmed
 );
 for (const [label, mismatchedPlane] of [
   ["server", { ...plane, server: "other-server" }],
+  [
+    "workflow role pair",
+    { ...plane, role: plane.app + "_api", replicationRole: plane.app + "_runner" },
+  ],
   ["runtime role", { ...plane, role: `${plane.app}_foreign_runtime` }],
 ] as const)
   it.effect(`does not fence roles on a mismatched ${label} identity`, () =>
