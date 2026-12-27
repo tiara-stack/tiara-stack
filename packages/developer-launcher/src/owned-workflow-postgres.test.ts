@@ -1,6 +1,7 @@
 import { expect, it } from "@effect/vitest";
-import { Cause, Deferred, Effect, Fiber, Redacted, Stream } from "effect";
+import { Cause, Deferred, Effect, Fiber, Redacted, Stream, Semaphore, Duration } from "effect";
 
+import { TestClock } from "effect/testing";
 import { Reactivity } from "effect/unstable/reactivity";
 import { SqlClient, SqlError, Statement } from "effect/unstable/sql";
 import type { Connection } from "effect/unstable/sql/SqlConnection";
@@ -30,6 +31,55 @@ const marker = JSON.stringify({
   app: plane.app,
   server: plane.server,
 });
+const makePool = Effect.gen(function* () {
+  const permit = yield* Semaphore.make(1);
+  const gate = yield* Deferred.make<void>();
+  const events: string[] = [];
+  const fallbackStarted = yield* Deferred.make<void>();
+  let stall = false;
+  let exhausted = false;
+  let leases = 0;
+  const acquire = (name: string) =>
+    Effect.acquireRelease(
+      Effect.gen(function* () {
+        events.push("waiting:" + name);
+        if (exhausted && name === "fallback") yield* Deferred.succeed(fallbackStarted, undefined);
+        if (stall && name === "fallback") {
+          yield* Deferred.succeed(fallbackStarted, undefined);
+          yield* Effect.uninterruptible(Deferred.await(gate));
+        }
+        yield* permit.take(1);
+        leases++;
+        events.push("acquired:" + name);
+      }),
+      (_, exit) =>
+        Effect.suspend(() => {
+          if (exit._tag === "Failure") events.push("discard:" + name);
+          leases--;
+          events.push("released:" + name);
+          if (exhausted && exit._tag === "Failure") return Effect.void;
+          return permit.release(1);
+        }),
+      { interruptible: !stall },
+    );
+  return {
+    events,
+    gate,
+    acquire,
+    fallbackStarted,
+    exhaust: () => {
+      exhausted = true;
+    },
+    stall: () => {
+      stall = true;
+    },
+    get leases() {
+      return leases;
+    },
+    unblock: permit.release(1),
+  };
+});
+type TestPool = Effect.Success<typeof makePool>;
 const fixture = (
   read: (
     query: string,
@@ -37,6 +87,7 @@ const fixture = (
     reserved: boolean,
   ) => readonly Record<string, unknown>[],
   transaction: {
+    readonly pool?: TestPool | undefined;
     readonly afterStatement?: (query: string) => Effect.Effect<void, SqlError.SqlError>;
     readonly failReservedStatement?: (query: string, parameters: readonly unknown[]) => boolean;
     readonly release?: Effect.Effect<void>;
@@ -76,21 +127,36 @@ const fixture = (
     const controlConnection = transaction.separateControlConnection
       ? makeConnection(false)
       : reservedConnection;
-    const sql = yield* SqlClient.make({
-      acquirer: Effect.succeed(controlConnection),
-      transactionAcquirer: Effect.acquireRelease(
-        Effect.sync(() =>
-          transaction.useControlConnectionForReserve?.() ? controlConnection : reservedConnection,
+    const pool = transaction.pool;
+    const reserve = Effect.suspend(() => {
+      const fallback = transaction.useControlConnectionForReserve?.() === true;
+      const lease = pool?.acquire(fallback ? "fallback" : "reserved") ?? Effect.void;
+      return lease.pipe(
+        Effect.andThen(
+          Effect.acquireRelease(
+            Effect.succeed(fallback ? controlConnection : reservedConnection),
+            () => transaction.release ?? Effect.void,
+          ),
         ),
-        () => transaction.release ?? Effect.void,
-      ),
+      );
+    });
+    const sql = yield* SqlClient.make({
+      acquirer: pool
+        ? pool.acquire("catalog").pipe(Effect.as(controlConnection))
+        : Effect.succeed(controlConnection),
+      transactionAcquirer: reserve,
       compiler: Statement.makeCompilerSqlite(),
       spanAttributes: [],
     }).pipe(Effect.provide(Reactivity.layer));
     const pg = makeOwnedWorkflowPostgresPrimitives({
       server: "test",
       control: sql,
-      database: () => Effect.succeed(sql),
+      database: () =>
+        Effect.acquireRelease(Effect.succeed(sql), () =>
+          Effect.sync(() => {
+            pool?.events.push("database closed");
+          }),
+        ),
       passwordVerifiers: () =>
         Effect.succeed({
           api: Redacted.make("SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy"),
@@ -188,6 +254,7 @@ const workflowMembershipFixture = (
     | "create"
     | "comment"
     | "record",
+  pool?: TestPool,
 ) =>
   Effect.gen(function* () {
     const membershipRows: WorkflowMembershipRow[] = [
@@ -422,6 +489,7 @@ const workflowMembershipFixture = (
       return [];
     };
     const f = yield* fixture(read, {
+      pool,
       separateControlConnection: true,
       useControlConnectionForReserve: () => reservedConnectionLost,
       failReservedStatement: (query) =>
@@ -950,5 +1018,119 @@ it.effect("refuses elevated or incomplete allocator flags before role creation",
       });
       expect(f.commands).toHaveLength(1);
     }
+  }),
+);
+
+for (const scenario of ["success", "connection-loss", "unproved"] as const)
+  it.effect("releases a single creation permit before " + scenario, () =>
+    Effect.gen(function* () {
+      const pool = yield* makePool;
+      const f = yield* workflowMembershipFixture(scenario, false, true, "none", undefined, pool);
+      const done = yield* Deferred.make<void>();
+      const fiber = yield* Effect.forkChild(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const result = yield* Effect.exit(f.pg.provision(plane));
+            yield* Deferred.succeed(done, undefined);
+            yield* Deferred.await(pool.gate);
+            return result;
+          }),
+        ),
+      );
+      yield* TestClock.adjust(Duration.zero);
+      const progressed = yield* Deferred.isDone(done);
+      if (!progressed) yield* pool.unblock;
+      const events = [...pool.events];
+      const held = pool.leases;
+      yield* Deferred.succeed(pool.gate, undefined);
+      const result = yield* Fiber.join(fiber);
+      expect(progressed).toBe(true);
+      expect(held).toBe(0);
+      expect(events).not.toContain("database closed");
+      expect(pool.leases).toBe(0);
+      const end = events.lastIndexOf("released:reserved");
+      expect(end, JSON.stringify(events)).toBeGreaterThan(0);
+      expect(f.commands.filter((c) => c.query.startsWith("CREATE DATABASE"))).toHaveLength(
+        scenario === "success" ? 1 : 0,
+      );
+      if (scenario === "success") {
+        expect(result._tag).toBe("Success");
+        expect(events.indexOf("waiting:catalog", end)).toBeGreaterThan(end);
+        expect(pool.events.at(-1)).toBe("database closed");
+      } else {
+        expect(events).toContain("discard:reserved");
+        expect(events.indexOf("waiting:fallback")).toBeGreaterThan(end);
+        expect(result._tag).toBe("Failure");
+        expect(f.releases.at(-1)).toBe(scenario === "unproved");
+      }
+    }),
+  );
+
+it.effect("bounds masked fallback acquisition and never reconciles a late lease", () =>
+  Effect.gen(function* () {
+    const pool = yield* makePool;
+    pool.stall();
+    const f = yield* workflowMembershipFixture(
+      "connection-loss",
+      false,
+      true,
+      "none",
+      undefined,
+      pool,
+    );
+    const fiber = yield* Effect.forkChild(Effect.scoped(f.pg.provision(plane)));
+    yield* Deferred.await(pool.fallbackStarted);
+    yield* TestClock.adjust(Duration.seconds(5));
+    const exit = fiber.pollUnsafe();
+    const count = f.commands.length;
+    yield* Deferred.succeed(pool.gate, undefined);
+    yield* TestClock.adjust(Duration.zero);
+    yield* Fiber.await(fiber);
+    if (!exit || exit._tag !== "Failure")
+      return yield* Effect.die("expected bounded failure before fallback release");
+    const reasons = Cause.pretty(
+      Cause.map(
+        exit.cause,
+        (e) => new Error(e instanceof OwnedApplicationError ? e.reason : String(e)),
+      ),
+    );
+    expect(reasons).toContain("scoped-role-provisioning-failed");
+    expect(reasons).toContain("postgres-temporary-role-cleanup-unproved");
+    expect(f.commands).toHaveLength(count);
+    expect(pool.events).toContain("released:fallback");
+    expect(f.databaseExists).toBe(false);
+    expect(pool.leases).toBe(0);
+    expect(pool.events).toContain("discard:reserved");
+    expect(
+      f.membershipRows.some(
+        (row) => row.grantor === workflowAllocator && row.role === plane.migrationOwner,
+      ),
+    ).toBe(true);
+  }),
+);
+
+it.effect("cancels a queued fallback when the discarded permit is unavailable", () =>
+  Effect.gen(function* () {
+    const pool = yield* makePool;
+    pool.exhaust();
+    const f = yield* workflowMembershipFixture(
+      "connection-loss",
+      false,
+      true,
+      "none",
+      undefined,
+      pool,
+    );
+    const fiber = yield* Effect.forkChild(Effect.scoped(f.pg.provision(plane)));
+    yield* Deferred.await(pool.fallbackStarted);
+    yield* TestClock.adjust(Duration.seconds(5));
+    const exit = fiber.pollUnsafe();
+    yield* pool.unblock;
+    yield* TestClock.adjust(Duration.zero);
+    yield* Fiber.await(fiber);
+    expect(exit?._tag).toBe("Failure");
+    expect(pool.events).not.toContain("acquired:fallback");
+    expect(pool.leases).toBe(0);
+    expect(f.controlCommands.some((c) => c.query.startsWith("REVOKE "))).toBe(false);
   }),
 );

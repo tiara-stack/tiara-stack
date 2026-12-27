@@ -8,7 +8,7 @@ import {
   provisionScopedRole,
   scopedRoleStatement,
 } from "./owned-postgres-shared";
-import { Cause, Effect, Predicate, Redacted, Scope } from "effect";
+import { Cause, Effect, Fiber, Option, Predicate, Redacted, Scope } from "effect";
 import * as Exit from "effect/Exit";
 import type { SqlClient } from "effect/unstable/sql/SqlClient";
 import type { Connection } from "effect/unstable/sql/SqlConnection";
@@ -471,6 +471,22 @@ WHERE role.rolname=$1 AND member.rolname=$2`;
       return sql;
     });
   const verifyAllocatorGrants = verifyOwnedWorkflowPostgresAllocatorGrants(control);
+  // Only acquisition runs in the detached fiber. A driver may mask interruption
+  // while opening a connection. Closing this scope also releases late arrivals,
+  // and only the waiting parent can authorize reconciliation.
+  const reserveRecovery = Effect.gen(function* () {
+    const scope = yield* Effect.scope;
+    const pending = yield* Effect.forkDetach(Scope.provide(control.reserve, scope));
+    const result = yield* Fiber.await(pending).pipe(
+      Effect.interruptible,
+      Effect.timeoutOption("5 seconds"),
+    );
+    if (Option.isNone(result)) {
+      pending.interruptUnsafe();
+      return yield* fail("postgres-temporary-role-cleanup-unproved");
+    }
+    return yield* result.value;
+  });
   const createOwnedDatabase = (
     plane: OwnedPostgresPlane,
     roleCreationEvidence: {
@@ -491,7 +507,8 @@ WHERE role.rolname=$1 AND member.rolname=$2`;
     // an ADMIN-only row for the bootstrap grantor; only the later SET-capable
     // allocator grant is temporary and eligible for cleanup.
     return Effect.gen(function* () {
-      const connection = yield* control.reserve;
+      const lease = yield* Scope.fork(yield* Effect.scope);
+      const connection = yield* Scope.provide(control.reserve, lease);
       const identity = yield* allocatorIdentityOnConnection(connection);
       if (!identityMatches(identity, createdRoleIdentity))
         return yield* fail("postgres-temporary-role-allocator-unproved");
@@ -548,10 +565,18 @@ WHERE role.rolname=$1 AND member.rolname=$2`;
           );
           if (roleRestored && reservedCleanup._tag === "Success" && reservedCleanup.success) return;
 
+          // No second checkout while holding the first permit. Signal failure to
+          // the discard-capable pool even if independent reconciliation succeeds.
+          yield* Scope.close(
+            lease,
+            Exit.fail(
+              new OwnedApplicationError({ reason: "postgres-temporary-role-cleanup-unproved" }),
+            ),
+          );
           const healthyCleanup = yield* Effect.result(
             Effect.scoped(
               Effect.gen(function* () {
-                const healthyConnection = yield* control.reserve;
+                const healthyConnection = yield* reserveRecovery;
                 return yield* reconcileMembershipOnConnection(
                   healthyConnection,
                   plane,
@@ -667,7 +692,7 @@ WHERE role.rolname=$1 AND member.rolname=$2`;
             };
           }),
         );
-        yield* createOwnedDatabase(plane, roleCreationEvidence);
+        yield* Effect.scoped(createOwnedDatabase(plane, roleCreationEvidence));
         const sql = yield* databaseClient(plane);
         yield* sql.unsafe("REVOKE ALL ON SCHEMA public FROM PUBLIC");
         const schemas =
