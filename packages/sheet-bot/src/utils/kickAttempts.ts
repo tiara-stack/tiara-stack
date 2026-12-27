@@ -1,5 +1,5 @@
 import type { Unstorage } from "dfx-discord-utils/discord/cache";
-import { Effect, Match, Option, Predicate, Schema } from "effect";
+import { Clock, Effect, Match, Option, Predicate, Schema } from "effect";
 import { workspaceRefFrom } from "sheet-bot-api";
 import { decodeWorkflowInvocationId } from "sheet-workflow-http-client";
 import { config } from "../config";
@@ -153,6 +153,7 @@ const confirmedRemovals = (report: KickReport, root: string, lookup: Lookup) =>
               receipt.target.userId === userId &&
               receipt.target.roleId === roleId &&
               receipt.target.workspace.workspaceId === report.workspaceId &&
+              receipt.target.workspace.client.platform === workspace.client.platform &&
               receipt.target.workspace.client.clientId === clientId,
           ),
           Effect.catch(() => Effect.succeed(false)),
@@ -169,6 +170,7 @@ export const observeWithKickAttempts = (
   record: typeof RequestRecord.Type,
   observe: Observe,
   lookup?: Lookup,
+  deadline = Number.POSITIVE_INFINITY,
 ) =>
   Effect.gen(function* () {
     const original = yield* observe(record.reference);
@@ -192,9 +194,17 @@ export const observeWithKickAttempts = (
       { concurrency: 4 },
     );
     const latest = reconcile(report, outcomes);
-    const confirmed = lookup
-      ? yield* confirmedRemovals(latest, record.reference.invocationId, lookup)
-      : [];
+    // Leave time for the private reply even when earlier observations consumed most of the budget.
+    const remaining = deadline - (yield* Clock.currentTimeMillis) - 500;
+    const confirmed =
+      lookup && remaining > 0
+        ? yield* confirmedRemovals(latest, record.reference.invocationId, lookup).pipe(
+            Effect.timeoutOrElse({
+              duration: Math.min(remaining, 2_000),
+              orElse: () => Effect.succeed(Array<string>()),
+            }),
+          )
+        : [];
     const updated = confirmed.length
       ? {
           ...latest,

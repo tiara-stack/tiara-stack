@@ -14,6 +14,7 @@ import {
   MembersKick,
   type KickReport,
   formatKickReport,
+  makeMemberKickRemovalDeliveryKey,
 } from "sheet-workflow-contracts";
 import { config } from "@/config";
 import { MemberKickEntity } from "@/entities/memberKick";
@@ -24,7 +25,6 @@ import {
 import { memberSheetWorkflowDefinitionVersion } from "./catalog";
 import {
   makeMemberKickActionKey,
-  makeMemberKickRemovalDeliveryKey,
   makeMemberKickResponseDeliveryKey,
   makeMemberKickSerializationKey,
 } from "./keys";

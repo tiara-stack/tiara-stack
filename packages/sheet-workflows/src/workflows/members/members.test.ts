@@ -10,7 +10,7 @@ import {
 } from "sheet-bot-api";
 import { WorkflowInvocationUnauthorized } from "effect-zero-workflow/contract/transport";
 import { EffectivePrincipal } from "sheet-auth/identity";
-import { MembersKick } from "sheet-workflow-contracts";
+import { makeMemberKickRemovalDeliveryKey, MembersKick } from "sheet-workflow-contracts";
 import {
   TrustedSheetPersistence,
   type TrustedSheetPersistenceShape,
@@ -24,7 +24,6 @@ import { workflowTestInvocationId as invocationId } from "../shared/testHelpers"
 import { makeMembersKickSerializedWorkflowBody, makeMembersKickWorkflowBody } from "./definition";
 import {
   makeMemberKickAutonomousInvocationId,
-  makeMemberKickRemovalDeliveryKey,
   makeMemberKickResponseDeliveryKey,
   makeMemberKickSerializationKey,
   makeMemberKickUserInvocationId,

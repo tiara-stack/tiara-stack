@@ -15,7 +15,7 @@ import {
   InteractionContextType,
   MessageFlags,
 } from "discord-api-types/v10";
-import { Cache, Effect, Layer, Match, Option, Predicate, Schema } from "effect";
+import { Cache, Clock, Effect, Layer, Match, Option, Predicate, Schema } from "effect";
 import { formatKickReport, type WorkspaceCapabilities } from "sheet-workflow-contracts";
 import { prefixedUnstorageLayer } from "../discord/cache";
 import {
@@ -46,6 +46,8 @@ const isIndexedNumber = Schema.is(Schema.String.check(Schema.isPattern(/^\d{20}$
 const decodeRequestNumber = Schema.decodeUnknownEffect(
   Schema.String.check(Schema.isPattern(/^#?\d{1,20}$/)),
 );
+const replyTimeoutMs = 15_000;
+const observationTimeoutMs = 10_000;
 const denial = { content: "This request is unavailable." };
 const revisionDetails = (value: {
   revision?: { revisionId: string };
@@ -252,6 +254,7 @@ export const requestHandlers = (deps: {
         yield* response.deferReply({ flags: MessageFlags.Ephemeral });
         const payload = yield* Effect.gen(function* () {
           if (Option.isNone(input)) return yield* recent;
+          const replyDeadline = (yield* Clock.currentTimeMillis) + replyTimeoutMs;
           const number = (yield* decodeRequestNumber(input.value)).replace(/^#/, "");
           const owner = yield* Interaction.user();
           const entry = yield* accessibleRecord(owner.id, number);
@@ -261,6 +264,7 @@ export const requestHandlers = (deps: {
             const redirect = yield* retryStatus(owner.id, number, record);
             if (redirect) return redirect;
           }
+          const observationDeadline = (yield* Clock.currentTimeMillis) + observationTimeoutMs;
           const result = yield* SheetWorkflowHttpRequestContext.asInteractionUser(() =>
             observeWithKickAttempts(
               storage,
@@ -269,16 +273,17 @@ export const requestHandlers = (deps: {
               record,
               deps.observe,
               deps.findMemberRoleReceipt,
+              Math.min(replyDeadline, observationDeadline),
             ),
           )().pipe(
-            Effect.timeout("10 seconds"),
+            Effect.timeout(observationTimeoutMs),
             Effect.catch(() => Effect.succeed(Option.none<Outcome>())),
           );
           if (Option.isNone(result) && record.reference.contractIdentity === "checkins.open")
             return outcomeReply(number, record, { _tag: "Pending", phase: "Unknown" });
           return Option.isNone(result) ? denial : outcomeReply(number, record, result.value);
         }).pipe(
-          Effect.timeout("15 seconds"),
+          Effect.timeout(replyTimeoutMs),
           Effect.catch(() => Effect.succeed(denial)),
         );
         yield* response.editReply({ payload });

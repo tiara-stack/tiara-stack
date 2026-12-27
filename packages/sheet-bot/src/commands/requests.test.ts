@@ -1220,3 +1220,66 @@ it.effect(
       ),
     ),
 );
+
+for (const scenario of ["stalled", "wrong platform"] as const) {
+  it.effect("preserves private lockdown outcomes when receipt lookup is " + scenario, () =>
+    Effect.gen(function* () {
+      const { workspaceId } = activation;
+      const original = interaction("200", "400", "kick");
+      const reference = { ...activation.reference, contractIdentity: "members.kick" as const };
+      yield* queuedReceipt({ workspaceId, reference, operation: "Lockdown cleanup" }).pipe(
+        Effect.provideService(Ix.Interaction, original),
+      );
+      const kickReport = {
+        workspaceId,
+        conversationId: "200",
+        reviewed: {
+          roleId: "700",
+          room: "North",
+          hour: 3,
+          scheduledMemberIds: [],
+          memberIds: ["800", "901"],
+        },
+        removedMemberIds: ["800"],
+        failedMemberIds: [],
+        uncertainMemberIds: ["901"],
+      };
+      const started = yield* Deferred.make<void>();
+      const handlers = yield* requestHandlers({
+        access: () => Effect.succeed({ workspaceId, capabilities: ["monitor"] }),
+        observe: () =>
+          Effect.succeed(
+            Option.some<Outcome>({
+              _tag: "Failure",
+              failure: { _tag: "Declared", error: { _tag: "DeliveryRejected", kickReport } },
+            }),
+          ),
+        findMemberRoleReceipt: ({ deliveryKey, workspace, roleId, userId }) =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(started, undefined);
+            if (scenario === "stalled") return yield* Effect.never;
+            return {
+              deliveryKey,
+              operation: "setMemberRole" as const,
+              target: {
+                _tag: "MemberRole" as const,
+                roleId,
+                userId,
+                workspace: { ...workspace, client: { ...workspace.client, platform: "slack" } },
+              },
+            };
+          }),
+      });
+      const fiber = yield* lookup(handlers, original.id).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      if (scenario === "stalled") yield* TestClock.adjust("11 seconds");
+      expect(yield* Fiber.join(fiber)).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        {
+          content: expect.stringMatching(/Succeeded \(1\) <@800>.*Uncertain \(1\) <@901>/s),
+          allowed_mentions: { parse: [] },
+        },
+      ]);
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+  );
+}

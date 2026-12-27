@@ -8,7 +8,11 @@ import {
   workspaceRefFrom,
 } from "sheet-bot-api";
 import type { SheetConfigurationSource } from "sheet-domain";
-import { MembersKick, type MembersKickInput } from "sheet-workflow-contracts";
+import {
+  makeMemberKickRemovalDeliveryKey,
+  MembersKick,
+  type MembersKickInput,
+} from "sheet-workflow-contracts";
 import { TrustedSheetPersistence } from "sheet-zero-server/persistence";
 import { config } from "@/config";
 import { SheetBotCacheClient } from "@/services/sheetBotCacheClient";
@@ -29,7 +33,7 @@ import {
 } from "../shared/interactive";
 import { providerCauseKind } from "../shared/providerFailure";
 import { ReadOnlyWorkflowAuthorization } from "../readOnly/authorization";
-import { makeMemberKickRemovalDeliveryKey, makeMemberKickSerializationKey } from "./keys";
+import { makeMemberKickSerializationKey } from "./keys";
 import { MemberKickProvider, MemberKickProviderError } from "./provider";
 import type { MemberKickContext } from "./schema";
 import { MemberKickWorkflowOperations, MemberKickWorkflowOperationsError } from "./service";

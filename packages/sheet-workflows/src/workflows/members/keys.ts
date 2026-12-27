@@ -35,8 +35,6 @@ export const makeMemberKickActionKey = (
   memberId?: string,
 ): string => stableActionIdentity(invocationId, actionIdentity, memberId);
 
-export { makeMemberKickRemovalDeliveryKey } from "sheet-workflow-contracts";
-
 export const makeMemberKickResponseDeliveryKey = (
   invocationId: typeof InvocationId.Type,
 ): typeof DeliveryKey.Type =>
