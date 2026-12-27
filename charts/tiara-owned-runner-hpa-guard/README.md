@@ -74,12 +74,17 @@ be handled by the platform operator. Do not change or remove the guard while a
 protected owned-runner attempt is active. The application Helm release and its
 rollback path must not install, update, or remove it.
 
-The policy does not remove an existing HPA. The launcher performs a fresh,
-paginated HPA LIST after checking the exact namespace, policy, and binding. Any
-pre-existing HPA, incomplete list, stale UID, missing object, or policy drift
-leaves the stop unresolved and issues no Deployment scale PATCH. The
-operator must resolve pre-existing HPAs under its own authority before the
-launcher can proceed.
+The policy does not remove an existing HPA. The internal launcher guard checks
+the exact namespace, policy and binding, then reads a fresh HPA list. The reader
+also needs namespace-wide HPA list permission, which this chart does not grant.
+The guard requires the current policy generation to have a type-checking
+result without warnings or outstanding conditions. It accepts only an empty
+inventory at one resource version within 20 pages of 500, with a 30-second
+timeout per read. Any HPA or incomplete evidence blocks the check.
+
+This read-only check cannot stop a runner, change replicas or release resources.
+The operator must resolve pre-existing HPAs separately. The caller must ensure
+the injected reader serves fresh API responses and honors cancellation.
 
 ## Validation limits
 
