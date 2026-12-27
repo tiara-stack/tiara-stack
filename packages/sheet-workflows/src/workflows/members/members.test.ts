@@ -936,6 +936,11 @@ describe("member cleanup serialized body", () => {
           message: "response rejected",
           committedReference,
           recoveryRequired: true,
+          kickReport: expect.objectContaining({
+            removedMemberIds: ["member-a"],
+            failedMemberIds: [],
+            uncertainMemberIds: [],
+          }),
         });
       }
     }),

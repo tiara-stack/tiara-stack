@@ -1,3 +1,4 @@
+import { observeWithKickAttempts } from "../utils/kickAttempts";
 import { Ix } from "dfx";
 import { Interaction } from "dfx-discord-utils";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
@@ -259,7 +260,7 @@ export const requestHandlers = (deps: {
             if (redirect) return redirect;
           }
           const result = yield* SheetWorkflowHttpRequestContext.asInteractionUser(() =>
-            deps.observe(record.reference),
+            observeWithKickAttempts(storage, owner.id, number, record, deps.observe),
           )().pipe(
             Effect.timeout("10 seconds"),
             Effect.catch(() => Effect.succeed(Option.none<Outcome>())),

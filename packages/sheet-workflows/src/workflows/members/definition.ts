@@ -362,7 +362,7 @@ export const makeMembersKickSerializedWorkflowBody = <
       else failedMemberIds.push(memberId);
     }
     const report: KickReport | undefined =
-      input.reviewed && failedCount > 0
+      input.reviewed && removals.length > 0
         ? {
             workspaceId: context.workspaceId,
             conversationId: context.runningConversationId,
@@ -421,6 +421,17 @@ export const makeMembersKickSerializedWorkflowBody = <
     }
 
     if (response.attempted && Exit.isFailure(response.exit)) {
+      const failure = failureFrom(response.exit);
+      if (report && failure?._tag === "DeliveryRejected")
+        return yield* Effect.fail({ ...failure, kickReport: report });
+      if (report && !failure && Cause.hasDies(response.exit.cause))
+        return yield* Effect.fail({
+          _tag: "DeliveryRejected" as const,
+          operation: "members.kick.deliver-member-kick-result",
+          message: "Cleanup finished but the private response was not confirmed",
+          recoveryRequired: true,
+          kickReport: report,
+        });
       return yield* Effect.failCause(response.exit.cause);
     }
     const responseReceipts =

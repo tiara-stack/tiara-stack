@@ -3,9 +3,9 @@ import { expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
 import { CommandHelper } from "dfx/Interactions/commandHelper";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
-import { InteractionResponse } from "dfx-discord-utils/utils";
+import { InteractionResponse, provideInteractionToken } from "dfx-discord-utils/utils";
 import { ApplicationCommandOptionType, ComponentType, MessageFlags } from "discord-api-types/v10";
-import { Deferred, Effect, Fiber, Layer, Option, Schema, Stream } from "effect";
+import { ConfigProvider, Deferred, Effect, Fiber, Layer, Option, Schema, Stream } from "effect";
 import { TestClock } from "effect/testing";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import { AuthorizationLoadWorkspaceCapabilities, WorkspaceId } from "sheet-workflow-contracts";
@@ -22,7 +22,9 @@ import {
 } from "../services";
 import { queuedReceipt, requestIndexKey, requestKey, retryClaimKey } from "../utils/requestReceipt";
 import { interaction } from "./commandFixture";
-import { loadKickRecovery } from "./kick";
+import { ResponseReference } from "sheet-bot-api";
+import type { Outcome } from "../utils/requestObservation";
+import { enqueueKick, loadKickRecovery } from "./kick";
 import { makeSheetCommand } from "./sheet";
 import { requestHandlers, makeRequests } from "./requests";
 
@@ -1039,12 +1041,18 @@ it.effect(
         failedMemberIds: ["900"],
         uncertainMemberIds: ["901"],
       };
-      const observe = () =>
+      let retryId: string | undefined;
+      let retried: Outcome = { _tag: "Pending", phase: "running" };
+      const observe = (ref: { invocationId: string }) =>
         Effect.succeed(
-          Option.some({
-            _tag: "Failure",
-            failure: { _tag: "Declared", error: { _tag: "DeliveryRejected", kickReport } },
-          } as const),
+          Option.some<Outcome>(
+            ref.invocationId === retryId
+              ? retried
+              : {
+                  _tag: "Failure",
+                  failure: { _tag: "Declared", error: { _tag: "DeliveryRejected", kickReport } },
+                },
+          ),
         );
       const handlers = yield* requestHandlers({
         access: () => Effect.succeed({ workspaceId, capabilities: ["monitor"] }),
@@ -1068,5 +1076,68 @@ it.effect(
           Effect.provideService(Ix.Interaction, interaction("200", "other", "kick")),
         ),
       ).toBeUndefined();
+      yield* enqueueKick(
+        { editReply: () => Effect.void },
+        {
+          enqueueMembersKick: (_, options) =>
+            Effect.gen(function* () {
+              if (!options?.invocationId)
+                return yield* Effect.die("Retry requires a stable invocation");
+              retryId = options.invocationId;
+              return { ...reference, invocationId: options.invocationId };
+            }),
+        },
+        {
+          issueResponseReference: () =>
+            Effect.succeed(Schema.decodeUnknownSync(ResponseReference)("retry-response")),
+        },
+        {
+          workspaceId,
+          conversationId: "200",
+          requestNumber: original.id,
+          reviewed: { ...kickReport.reviewed, memberIds: ["900"] },
+          recovery: {
+            invocationId: workflowInvocationIdFromString(reference.invocationId),
+            memberIds: ["900", "901"],
+          },
+        },
+      ).pipe(
+        provideInteractionToken,
+        Effect.provideService(Ix.Interaction, { ...original, id: "223" }),
+        Effect.provide(
+          ConfigProvider.layer(ConfigProvider.fromUnknown({ SHEET_BOT_CLIENT_ID: "discord-main" })),
+        ),
+      );
+      expect(retryId).toBeDefined();
+      expect((yield* lookup(handlers, original.id))[1]).toMatchObject({
+        content: expect.stringMatching(/Uncertain \(2\).*<@900>/),
+      });
+      retried = {
+        _tag: "Success",
+        value: {
+          workspaceId,
+          runningConversationId: "200",
+          hour: 3,
+          roleId: "700",
+          status: "removed",
+          removedMemberIds: ["900"],
+          deliveryReceipts: [],
+        },
+      };
+      expect((yield* lookup(handlers, original.id))[1]).toMatchObject({
+        content: expect.stringMatching(
+          /Succeeded \(2\) <@800> <@900>.*Failed \(0\).*Uncertain \(1\) <@901>/s,
+        ),
+      });
+      expect(
+        yield* load(original.id).pipe(Effect.provideService(Ix.Interaction, original)),
+      ).toMatchObject({
+        invocationId: reference.invocationId,
+        report: {
+          removedMemberIds: ["800", "900"],
+          failedMemberIds: [],
+          uncertainMemberIds: ["901"],
+        },
+      });
     }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );

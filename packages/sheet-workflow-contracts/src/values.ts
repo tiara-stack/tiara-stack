@@ -969,7 +969,9 @@ export const formatKickReport = (report: KickReport, number: string) => {
           ")" +
           (details ? " " + ids.map((id) => "<@" + id + ">").join(" ") : ""),
       ),
-      `Use /kick manual retry:${number} in the same room to check outstanding removals before confirming again.`,
+      report.failedMemberIds.length + report.uncertainMemberIds.length === 0
+        ? "All removals confirmed."
+        : `Use /kick manual retry:${number} in the same room to check outstanding removals before confirming again.`,
     ].join("\n");
   const full = summary(true);
   return full.length <= 1900 ? full : summary(false);

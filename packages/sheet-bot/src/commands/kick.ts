@@ -1,3 +1,4 @@
+import { observeWithKickAttempts, recordKickAttempt } from "../utils/kickAttempts";
 import { Interaction } from "dfx-discord-utils";
 import { Ix } from "dfx";
 import { InteractionsRegistry } from "dfx/gateway";
@@ -47,8 +48,12 @@ export const enqueueKick = Effect.fn("kick.enqueueWorkflow")(function* (
   input: Omit<MembersKickInput, "responseReference">,
 ) {
   const invocationId = yield* makeWorkflowInvocationId();
-  const requestNumber = input.requestNumber ?? (yield* Ix.Interaction).id;
-  if (!input.recovery) {
+  const confirmation = (yield* Ix.Interaction).id;
+  const requestNumber = input.requestNumber ?? confirmation;
+  const storage = yield* Unstorage;
+  const owner = yield* Interaction.user();
+  const recovery = input.recovery;
+  if (!recovery) {
     const receipt = yield* queuedReceipt({
       workspaceId: input.workspaceId,
       operation: "Lockdown cleanup",
@@ -72,7 +77,18 @@ export const enqueueKick = Effect.fn("kick.enqueueWorkflow")(function* (
     workspaceId: input.workspaceId,
     capabilityStore,
     makeInput: (responseReference) => ({ ...input, requestNumber, responseReference }),
-    enqueue: (request) => workflowClient.enqueueMembersKick(request, { invocationId }),
+    enqueue: (request) => {
+      const send = () => workflowClient.enqueueMembersKick(request, { invocationId });
+      if (!recovery) return send();
+      return recordKickAttempt(storage, {
+        owner: owner.id,
+        number: requestNumber,
+        root: recovery.invocationId,
+        confirmation,
+        invocationId,
+        ids: input.reviewed?.memberIds ?? [],
+      }).pipe(Effect.andThen(send));
+    },
     clientOwnsInvocationId: true,
     rejectedMessage: kickEnqueueRejectedMessage,
     unauthorizedMessage: kickEnqueueUnauthorizedMessage,
@@ -89,7 +105,9 @@ export const loadKickRecovery =
       const record = Option.getOrUndefined(Schema.decodeUnknownOption(RequestRecord)(raw));
       if (record?.reference.contractIdentity !== "members.kick") return;
       const result = Option.getOrUndefined(
-        yield* SheetWorkflowHttpRequestContext.asInteractionUser(() => observe(record.reference))(),
+        yield* SheetWorkflowHttpRequestContext.asInteractionUser(() =>
+          observeWithKickAttempts(storage, owner.id, number, record, observe),
+        )(),
       );
       if (
         result?._tag !== "Failure" ||
