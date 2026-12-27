@@ -37,6 +37,7 @@
     "dfx-discord-utils": "workspace:*",
     "discord-api-types": "catalog:",
     "effect": "catalog:",
+    "google-auth-library": "^10.5.0",
     "sheet-auth": "workspace:*",
     "sheet-bot-api": "workspace:*",
     "sheet-domain": "workspace:*",

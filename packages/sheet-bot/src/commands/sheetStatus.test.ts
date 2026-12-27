@@ -17,7 +17,13 @@ import { AuthorizationLoadWorkspaceCapabilities as Access } from "sheet-workflow
 import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
-import { runSheetImport, runSheetActivation, runSheetRange, runSheetStatus } from "./sheet";
+import {
+  runSheetConnect,
+  runSheetImport,
+  runSheetActivation,
+  runSheetRange,
+  runSheetStatus,
+} from "./sheet";
 
 const north = "123456789012345680";
 const south = "123456789012345682";
@@ -72,6 +78,7 @@ const candidate = {
 };
 type Mode =
   | "candidate"
+  | "initial"
   | "pending"
   | "invalid"
   | "active"
@@ -80,6 +87,8 @@ type Mode =
   | "legacy"
   | "empty";
 const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) => {
+  const incomplete = mode === "invalid" || mode === "initial";
+  const revisionId = mode === "initial" ? null : "r1";
   const done = Deferred.makeUnsafe<void>();
   const replies: unknown[] = [];
   const interaction: APIChatInputApplicationCommandInteraction = {
@@ -189,24 +198,23 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
           ? Option.none()
           : Option.some({
               ...row,
-              source: { kind: "owned", revisionId: "r1" },
-              activeRevisionId: "r1",
+              source: { kind: "owned", revisionId },
+              activeRevisionId: revisionId,
               draftVersion: 4,
-              baseRevisionId: "r1",
+              baseRevisionId: revisionId,
               baselineDigest: null,
               legacyBinding: null,
               updatedBy: null,
-              diagnostics:
-                mode === "invalid"
-                  ? [
-                      {
-                        severity: "error",
-                        code: "InvalidRange",
-                        path: "users",
-                        message: "private details",
-                      },
-                    ]
-                  : [],
+              diagnostics: incomplete
+                ? [
+                    {
+                      severity: "error",
+                      code: "InvalidRange",
+                      path: "users.userIds",
+                      message: "private details",
+                    },
+                  ]
+                : [],
               draft: mode !== "active" ? { ...live, spreadsheetId: "next-sheet" } : live,
             }),
       );
@@ -324,7 +332,10 @@ const inspect = (
     );
     expect(reads).toEqual(
       manage && capabilityWorkspace === north
-        ? Array.from({ length: grid && mode !== "legacy" ? 1 : 2 }, () => north)
+        ? Array.from(
+            { length: mode === "initial" || (grid && mode !== "legacy") ? 1 : 2 },
+            () => north,
+          )
         : [],
     );
     return JSON.stringify(replies[1]);
@@ -612,4 +623,128 @@ it.effect(
         ),
       ),
     ),
+);
+
+const connect = (
+  action: string,
+  mode: Mode = "empty",
+  manage = true,
+  provider = "ok",
+  id = "secret-123456",
+) =>
+  Effect.gen(function* () {
+    const { client, workflow, response, interaction, replies } = makeHarness(mode, manage, north);
+    const writes: unknown[] = [];
+    const reads: string[] = [];
+    let revoked = false;
+    yield* runSheetConnect(
+      Option.some(north),
+      action === "preview" ? "https://docs.google.com/spreadsheets/d/" + id + "/edit#gid=0" : id,
+      action,
+      {
+        ...client,
+        observeAuthorizationLoadWorkspaceCapabilities: (...args) =>
+          (revoked
+            ? makeHarness(mode, false, north).client
+            : client
+          ).observeAuthorizationLoadWorkspaceCapabilities(...args),
+      },
+      {
+        ...workflow,
+        enqueueSheetConfigurationSaveDraft: (input) => {
+          writes.push(input);
+          return Effect.succeed({
+            invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174000"),
+            contractIdentity: "sheetConfiguration.saveDraft" as const,
+            wireVersion: "1" as const,
+          });
+        },
+      },
+      (key) => {
+        reads.push(key);
+        revoked = provider === "revoked";
+        return provider === "failed"
+          ? Effect.fail("private details")
+          : Effect.succeed({
+              spreadsheetId: provider === "mismatch" ? "different" : key,
+              properties: { title: "Tournament" },
+              sheets: [{ properties: { title: "Players" } }],
+            });
+      },
+    ).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+        ),
+      ),
+      Effect.provideService(Ix.Interaction, interaction),
+      Effect.provideService(InteractionResponse, response),
+      Effect.provide(Unstorage.memoryLayer),
+    );
+    expect(replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
+    expect(replies).toHaveLength(2);
+    return { reply: JSON.stringify(replies[1]), writes, reads };
+  });
+it.effect("checks identity privately before staging an incomplete initial draft", () =>
+  Effect.gen(function* () {
+    const preview = yield* connect("preview");
+    expect(preview.reads).toEqual(["secret-123456"]);
+    for (const text of ["Tournament", "Players", "123456", "Verified", "stage"])
+      expect(preview.reply).toContain(text);
+    expect(preview.reply).not.toContain("secret");
+    expect(preview.writes).toEqual([]);
+    expect((yield* connect("full")).reply).toContain("secret-123456");
+    const stage = yield* connect("stage");
+    expect(stage.reads).toEqual(preview.reads);
+    expect(stage.writes).toMatchObject([
+      {
+        workspaceId: north,
+        expectedDraftVersion: 0,
+        configuration: { spreadsheetId: "secret-123456" },
+        diagnostics: expect.arrayContaining([expect.objectContaining({ severity: "error" })]),
+      },
+    ]);
+    expect(stage.reply).toContain("/sheet status");
+  }),
+);
+it.effect("stops on cancellation, denied access, legacy sources and provider failures", () =>
+  Effect.gen(function* () {
+    const legacy = yield* connect("stage", "legacy");
+    expect(legacy.reply).toContain("sheetSection=overview");
+    for (const result of [
+      yield* connect("cancel"),
+      yield* connect("stage", "empty", false),
+      legacy,
+    ]) {
+      expect(result.reads).toEqual([]);
+      expect(result.writes).toEqual([]);
+      expect(result.reply).not.toContain("secret");
+    }
+    for (const provider of ["failed", "mismatch"]) {
+      const result = yield* connect("stage", "empty", true, provider);
+      expect(result.reply).toContain("retry");
+      expect(result.reply).not.toContain("private details");
+      expect(result.writes).toEqual([]);
+    }
+    const revoked = yield* connect("stage", "empty", true, "revoked");
+    expect(revoked.reply).toContain("aren't allowed to manage Sheet Configuration");
+    expect(revoked.reply).not.toContain("Tournament");
+    expect(revoked.writes).toEqual([]);
+    const same = yield* connect("stage", "active", true, "ok", "live-sheet");
+    expect(same.reply).toContain("already");
+    expect(same.writes).toEqual([]);
+  }),
+);
+it.effect("resumes the incomplete draft without showing a live sheet or offering activation", () =>
+  Effect.gen(function* () {
+    const status = yield* inspect("initial");
+    for (const text of [
+      "Live spreadsheet: none",
+      "next-sheet",
+      "Resume in SheetWeb",
+      "user ranges",
+    ])
+      expect(status).toContain(text);
+    expect(status).not.toContain("Review and activate");
+  }),
 );

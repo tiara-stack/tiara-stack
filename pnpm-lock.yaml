@@ -540,6 +540,9 @@ importers:
       effect:
         specifier: 'catalog:'
         version: 4.0.0-beta.67(patch_hash=10ab2392d23414eebfeb71ece852e826fe34754a00ec9722282d4f5d9d2cf584)
+      google-auth-library:
+        specifier: ^10.5.0
+        version: 10.5.0
       sheet-auth:
         specifier: workspace:*
         version: link:../sheet-auth

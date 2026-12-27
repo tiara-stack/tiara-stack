@@ -1,3 +1,4 @@
+import { readSheetMetadata } from "./sheetMetadata";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { prefixedUnstorageLayer } from "../discord/cache";
 import { enqueueWithReceipt, type RequestRecord } from "../utils/requestReceipt";
@@ -14,6 +15,7 @@ import {
 } from "dfx-discord-utils/utils";
 import {
   Cause,
+  Clock,
   Data,
   Duration,
   Effect,
@@ -37,6 +39,7 @@ import {
   scheduleTimeReferenceMetadataForEventFromSource,
   scheduleTimeReferenceMetadataForSource,
   inspectSheetConfigurationFileText,
+  validateDecodedWebSheetConfiguration,
   isSheetConfigurationFileInspectionValid,
   maximumSheetConfigurationFileBytes,
   formatSheetConfigurationSummary,
@@ -809,6 +812,15 @@ const pendingStatus = (context: StatusContext) => {
   ];
   if (hasConfigurationErrors(state.diagnostics)) {
     lines.push("Resolve draft errors before activation.");
+    if (
+      live === null &&
+      !legacy &&
+      state.diagnostics.some(
+        ({ code, path }) => code === "InvalidRange" && path.startsWith("users."),
+      )
+    ) {
+      lines.push("Finish configuring the user ranges in SheetWeb.");
+    }
   } else if (!legacy) {
     lines.push("Review and activate in SheetWeb when ready.");
   }
@@ -1047,6 +1059,150 @@ const makeImportSubCommand = Effect.gen(function* () {
         httpClient,
         command.optionValue("file"),
         command.optionValue("confirm"),
+      ),
+  );
+});
+
+const connectActions = Schema.Literals(["preview", "full", "stage", "cancel"]);
+const displayName = (name: string) => name.replace(/[`\r\n]/gu, " ").slice(0, 150);
+const connectPreview = (
+  info: Effect.Success<ReturnType<typeof readSheetMetadata>>,
+  action: string,
+  existing: boolean,
+  same: boolean,
+  verifiedAt: number,
+) => {
+  const id = info.spreadsheetId;
+  const instructions = existing
+    ? "Setup exists. Review it with /sheet status before replacing a spreadsheet."
+    : "Run /sheet connect again with the same spreadsheet and action stage to save incomplete setup, full to show the full ID, or cancel to stop.";
+  const next = same
+    ? "This spreadsheet is already connected or pending. Nothing changed. Resume with /sheet status."
+    : instructions;
+
+  const tabs = info.sheets.map(({ properties }) => displayName(properties.title)).join(", ");
+  return [
+    "Spreadsheet: `" + displayName(info.properties.title) + "`",
+    "ID: `" + (action === "full" ? id : "…" + id.slice(-6)) + "`",
+    "Tabs: `" + (tabs.length > 1200 ? tabs.slice(0, 1199) + "…" : tabs) + "`",
+    "Verified " + new Date(verifiedAt).toISOString(),
+    next,
+  ].join("\n");
+};
+
+type MetadataReader = (
+  id: string,
+) => Effect.Effect<Effect.Success<ReturnType<typeof readSheetMetadata>>, unknown>;
+const verifySpreadsheet = Effect.fn("sheet.verifySpreadsheet")(function* (
+  input: string,
+  read: MetadataReader,
+) {
+  const raw = input.trim();
+  const key =
+    /^https:\/\/docs\.google\.com\/spreadsheets\/(?:u\/\d+\/)?d\/([\w-]+)(?:[/?#].*)?$/u.exec(
+      raw,
+    )?.[1] ?? raw;
+  if (!/^[\w-]{1,160}$/u.test(key))
+    return yield* Effect.fail(
+      new SheetCommandError({ message: "Enter a Google Sheets link or spreadsheet ID." }),
+    );
+  const id = yield* decodeCommandValue(SpreadsheetId, key, "spreadsheet ID");
+  const failure =
+    "Could not verify this spreadsheet. Check the link, share it with the Sheets service account as Viewer and retry.";
+  const result = yield* read(id).pipe(Effect.timeout("20 seconds"), Effect.option);
+  if (Option.isNone(result) || result.value.spreadsheetId !== id)
+    return yield* Effect.fail(new SheetCommandError({ message: failure }));
+  return { id, info: result.value };
+});
+
+export const runSheetConnect = (
+  server: Option.Option<string>,
+  input: string,
+  action: string,
+  client: StatusClient,
+  workflow: SheetConfigurationAuthorizationClient &
+    Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationSaveDraft">,
+  read: MetadataReader = readSheetMetadata,
+) =>
+  runDeferredCommand(server, (target, response) =>
+    Effect.gen(function* () {
+      const reply = (content: string) =>
+        response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
+      if (action === "cancel") return yield* reply("Cancelled. Nothing was saved.");
+      const { workspaceId, state } = yield* loadOwnedCommandState(client, workflow, target);
+      const { id, info } = yield* verifySpreadsheet(input, read);
+      // A provider read can outlast the manager's access.
+      yield* requireSheetConfigurationManageAccess(
+        workflow,
+        client.observeAuthorizationLoadWorkspaceCapabilities,
+        workspaceId,
+      );
+
+      const revision = state.activeRevisionId ?? state.source.revisionId;
+      const live = yield* loadActiveConfiguration(client, workspaceId, revision);
+      const same = [live?.spreadsheetId, state.configuration?.spreadsheetId].includes(id);
+      const existing = revision !== null || state.configuration !== null;
+      if (action !== "stage" || existing)
+        return yield* reply(
+          connectPreview(info, action, existing, same, yield* Clock.currentTimeMillis),
+        );
+      // Zero-width ranges keep the unconfigured columns invalid when the workflow revalidates.
+      const configuration = {
+        ...starterConfiguration(id),
+        users: { userIds: starterRange(0, 0), userSheetNames: starterRange(0, 0) },
+      };
+      return yield* enqueueAndReport(
+        response,
+        workspaceId,
+        "Incomplete Sheet Configuration draft",
+        "sheetConfiguration.saveDraft",
+        (options) =>
+          workflow.enqueueSheetConfigurationSaveDraft(
+            {
+              workspaceId,
+              expectedDraftVersion: state.draftVersion,
+              source: state.source,
+              legacyBinding: null,
+              baseRevisionId: state.baseRevisionId,
+              baselineDigest: state.baselineDigest,
+              configuration,
+              diagnostics: validateDecodedWebSheetConfiguration(configuration),
+            },
+            options,
+          ),
+        "User ID and name ranges need setup. Live is unchanged. Resume with /sheet status.",
+      );
+    }),
+  );
+
+const makeConnectSubCommand = Effect.gen(function* () {
+  const client = yield* SheetZeroClient;
+  const workflow = yield* SheetWorkflowHttpClient;
+  return yield* CommandHelper.makeSubCommand(
+    (builder) =>
+      builder
+        .setName("connect")
+        .setDescription("Verify a spreadsheet privately or stage initial setup")
+        .addStringOption((option) =>
+          option
+            .setName("spreadsheet")
+            .setDescription("Google Sheets link or ID")
+            .setRequired(true),
+        )
+        .addStringOption((option) =>
+          option
+            .setName("action")
+            .setDescription("Preview by default. Stage saves incomplete setup.")
+            .addChoices(...connectActions.literals.map((value) => ({ name: value, value }))),
+        )
+        .addStringOption(serverOption),
+    (command) =>
+      runSheetConnect(
+        command.optionValueOptional("server"),
+        String(command.optionValue("spreadsheet")),
+        String(Option.getOrElse(command.optionValueOptional("action"), () => "preview")),
+        client,
+        workflow,
       ),
   );
 });
@@ -1768,6 +1924,7 @@ const makeDiscardSubCommand = Effect.gen(function* () {
 
 export const makeSheetCommand = Effect.gen(function* () {
   const storage = yield* Unstorage;
+  const connectSubCommand = yield* makeConnectSubCommand;
   const statusSubCommand = yield* makeStatusSubCommand;
   const listSubCommand = yield* makeListSubCommand;
   const exportSubCommand = yield* makeExportSubCommand;
@@ -1795,6 +1952,7 @@ export const makeSheetCommand = Effect.gen(function* () {
           InteractionContextType.Guild,
           InteractionContextType.PrivateChannel,
         )
+        .addSubcommand(() => connectSubCommand.data)
         .addSubcommand(() => statusSubCommand.data)
         .addSubcommand(() => listSubCommand.data)
         .addSubcommand(() => exportSubCommand.data)
@@ -1810,6 +1968,7 @@ export const makeSheetCommand = Effect.gen(function* () {
     (command) =>
       command
         .subCommands({
+          connect: connectSubCommand.handler,
           status: statusSubCommand.handler,
           list: listSubCommand.handler,
           export: exportSubCommand.handler,
