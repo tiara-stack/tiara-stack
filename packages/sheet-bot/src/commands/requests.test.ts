@@ -1221,7 +1221,7 @@ it.effect(
     ),
 );
 
-for (const scenario of ["stalled", "wrong platform"] as const) {
+for (const scenario of ["stalled", "wrong platform", "wrong client"] as const) {
   it.effect("preserves private lockdown outcomes when receipt lookup is " + scenario, () =>
     Effect.gen(function* () {
       const { workspaceId } = activation;
@@ -1238,11 +1238,11 @@ for (const scenario of ["stalled", "wrong platform"] as const) {
           room: "North",
           hour: 3,
           scheduledMemberIds: [],
-          memberIds: ["800", "901"],
+          memberIds: ["800", "900", "901"],
         },
         removedMemberIds: ["800"],
         failedMemberIds: [],
-        uncertainMemberIds: ["901"],
+        uncertainMemberIds: ["900", "901"],
       };
       const started = yield* Deferred.make<void>();
       const handlers = yield* requestHandlers({
@@ -1256,6 +1256,12 @@ for (const scenario of ["stalled", "wrong platform"] as const) {
           ),
         findMemberRoleReceipt: ({ deliveryKey, workspace, roleId, userId }) =>
           Effect.gen(function* () {
+            if (userId === "900")
+              return {
+                deliveryKey,
+                operation: "setMemberRole" as const,
+                target: { _tag: "MemberRole" as const, roleId, userId, workspace },
+              };
             yield* Deferred.succeed(started, undefined);
             if (scenario === "stalled") return yield* Effect.never;
             return {
@@ -1265,7 +1271,13 @@ for (const scenario of ["stalled", "wrong platform"] as const) {
                 _tag: "MemberRole" as const,
                 roleId,
                 userId,
-                workspace: { ...workspace, client: { ...workspace.client, platform: "slack" } },
+                workspace: {
+                  ...workspace,
+                  client:
+                    scenario === "wrong client"
+                      ? { ...workspace.client, clientId: "other" }
+                      : { ...workspace.client, platform: "slack" },
+                },
               },
             };
           }),
@@ -1276,7 +1288,7 @@ for (const scenario of ["stalled", "wrong platform"] as const) {
       expect(yield* Fiber.join(fiber)).toEqual([
         { flags: MessageFlags.Ephemeral },
         {
-          content: expect.stringMatching(/Succeeded \(1\) <@800>.*Uncertain \(1\) <@901>/s),
+          content: expect.stringMatching(/Succeeded \(2\) <@800> <@900>.*Uncertain \(1\) <@901>/s),
           allowed_mentions: { parse: [] },
         },
       ]);

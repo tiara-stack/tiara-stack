@@ -74,23 +74,30 @@ export const kickFailure = (result: Outcome | undefined, workspaceId: string) =>
     Match.orElse(() => undefined),
   );
 
-const attemptResult = (result: Outcome | undefined, workspaceId: string) =>
+const successfulKick = (result: Outcome | undefined) =>
   Match.value(result).pipe(
-    Match.when({ _tag: "Success" }, ({ value }) => {
-      if (!Predicate.hasProperty(value, "removedMemberIds")) return;
-      return {
-        workspaceId: value.workspaceId,
-        conversationId: value.runningConversationId,
-        reviewed: value,
-        removedMemberIds: value.removedMemberIds,
-        failedMemberIds: Array<string>(),
-      };
-    }),
-    Match.orElse(() => kickFailure(result, workspaceId)?.report),
+    Match.when({ _tag: "Success" }, ({ value }) =>
+      Predicate.hasProperty(value, "removedMemberIds") ? value : undefined,
+    ),
+    Match.orElse(() => undefined),
   );
+
+const attemptResult = (result: Outcome | undefined, workspaceId: string) => {
+  const value = successfulKick(result);
+  if (!value) return kickFailure(result, workspaceId)?.report;
+  if (value.status !== "removed") return "skipped" as const;
+  return {
+    workspaceId: value.workspaceId,
+    conversationId: value.runningConversationId,
+    reviewed: value,
+    removedMemberIds: value.removedMemberIds,
+    failedMemberIds: Array<string>(),
+  };
+};
 
 const dispositions = (result: Outcome | undefined, original: KickReport) => {
   const outcome = attemptResult(result, original.workspaceId);
+  if (outcome === "skipped") return outcome;
   if (
     outcome &&
     outcome.workspaceId === original.workspaceId &&
@@ -108,13 +115,8 @@ const reconcile = (
   const done = new Set(report.removedMemberIds);
   const failed = new Set(report.failedMemberIds);
   for (const { ids, result } of attempts) {
-    if (
-      result?._tag === "Success" &&
-      Predicate.hasProperty(result.value, "removedMemberIds") &&
-      result.value.status !== "removed"
-    )
-      continue;
     const outcome = dispositions(result, report);
+    if (outcome === "skipped") continue;
     for (const id of ids) {
       if (outcome?.removedMemberIds.includes(id)) done.add(id);
       if (outcome?.failedMemberIds.includes(id)) failed.add(id);
@@ -135,15 +137,18 @@ type Lookup = BotCapabilityStoreShape["findMemberRoleReceipt"];
 
 // The store can acquire a completed receipt after the original workflow has
 // finished, including when there was never another confirmation.
-const confirmedRemovals = (report: KickReport, root: string, lookup: Lookup) =>
+const confirmedRemovals = (report: KickReport, root: string, lookup: Lookup, duration: number) =>
   Effect.gen(function* () {
     const roleId = report.reviewed.roleId;
     if (!roleId) return [];
     const invocationId = yield* decodeWorkflowInvocationId(root);
     const clientId = yield* config.sheetBotClientId;
     const workspace = workspaceRefFrom({ platform: "discord", clientId }, report.workspaceId);
-    return yield* Effect.filter(
-      [...report.failedMemberIds, ...report.uncertainMemberIds],
+    const outstanding = [...report.failedMemberIds, ...report.uncertainMemberIds];
+    // Keep completed lookups when the shared deadline interrupts the remaining reads.
+    const confirmed = new Set<string>();
+    yield* Effect.forEach(
+      outstanding,
       (userId) => {
         const deliveryKey = makeMemberKickRemovalDeliveryKey(invocationId, userId);
         return lookup({ workspace, userId, roleId, deliveryKey, present: false }).pipe(
@@ -156,11 +161,17 @@ const confirmedRemovals = (report: KickReport, root: string, lookup: Lookup) =>
               receipt.target.workspace.client.platform === workspace.client.platform &&
               receipt.target.workspace.client.clientId === clientId,
           ),
-          Effect.catch(() => Effect.succeed(false)),
+          Effect.tap((matches) =>
+            Effect.sync(() => {
+              if (matches) confirmed.add(userId);
+            }),
+          ),
+          Effect.catch(() => Effect.void),
         );
       },
-      { concurrency: 8 },
-    );
+      { concurrency: 8, discard: true },
+    ).pipe(Effect.timeoutOrElse({ duration, orElse: () => Effect.void }));
+    return outstanding.filter((id) => confirmed.has(id));
   });
 
 export const observeWithKickAttempts = (
@@ -198,11 +209,11 @@ export const observeWithKickAttempts = (
     const remaining = deadline - (yield* Clock.currentTimeMillis) - 500;
     const confirmed =
       lookup && remaining > 0
-        ? yield* confirmedRemovals(latest, record.reference.invocationId, lookup).pipe(
-            Effect.timeoutOrElse({
-              duration: Math.min(remaining, 2_000),
-              orElse: () => Effect.succeed(Array<string>()),
-            }),
+        ? yield* confirmedRemovals(
+            latest,
+            record.reference.invocationId,
+            lookup,
+            Math.min(remaining, 2_000),
           )
         : [];
     const updated = confirmed.length
