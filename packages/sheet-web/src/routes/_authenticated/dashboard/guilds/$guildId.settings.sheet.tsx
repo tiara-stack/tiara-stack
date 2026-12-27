@@ -69,7 +69,7 @@ import {
   formatRunnerHours,
   parseRunnerHoursInput,
   matchesGridEntry,
-  gridLocationAfterChange,
+  requestGridChange,
   gridEntryNotice,
 } from "#/lib/sheetConfigurationInput";
 import {
@@ -1530,12 +1530,28 @@ function StudioLoaded({
   };
 
   const handleConfigurationChange = (next: Configuration) => {
-    if (editing !== null) {
-      const location = gridLocationAfterChange(section, selectedPath, editing, next);
-      if (location) updateStudioLocation(location.sheetSection, location.sheetField);
-    }
-    setRangeUndoStack([]);
-    setEditing(next);
+    requestGridChange({
+      section,
+      selectedPath,
+      editing,
+      next,
+      hasPendingEditorState,
+      clearPendingEditorState,
+      updateStudioLocation,
+      confirmDiscard: (onConfirm) =>
+        setConfirmation({
+          title: "Discard staged editor changes?",
+          description:
+            "Moving or removing this entry will clear the pending A1 edit or grid selection. Cancel to apply or revert it first.",
+          confirmLabel: "DISCARD & CONTINUE",
+          tone: "warning",
+          onConfirm,
+        }),
+      apply: (configuration) => {
+        setRangeUndoStack([]);
+        setEditing(configuration);
+      },
+    });
   };
 
   // fallow-ignore-next-line complexity

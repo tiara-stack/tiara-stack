@@ -115,3 +115,31 @@ export const gridEntryNotice = (
     };
   return undefined;
 };
+
+export const requestGridChange = <A extends GridEntries>(options: {
+  section: string;
+  selectedPath: string;
+  editing: A | null;
+  next: A;
+  hasPendingEditorState: boolean;
+  confirmDiscard: (onConfirm: () => void) => void;
+  clearPendingEditorState: () => void;
+  updateStudioLocation: (section: "teams" | "schedules" | "overview", path?: string) => void;
+  apply: (next: A) => void;
+}) => {
+  const location =
+    options.editing &&
+    gridLocationAfterChange(options.section, options.selectedPath, options.editing, options.next);
+  const commit = () => {
+    if (location) options.updateStudioLocation(location.sheetSection, location.sheetField);
+    options.apply(options.next);
+  };
+  if (location && options.hasPendingEditorState) {
+    options.confirmDiscard(() => {
+      options.clearPendingEditorState();
+      commit();
+    });
+    return;
+  }
+  commit();
+};
