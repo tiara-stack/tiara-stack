@@ -1,0 +1,940 @@
+import { expect, it } from "@effect/vitest";
+import { Cause, Deferred, Effect, Fiber, Redacted, Stream } from "effect";
+
+import { Reactivity } from "effect/unstable/reactivity";
+import { SqlClient, SqlError, Statement } from "effect/unstable/sql";
+import type { Connection } from "effect/unstable/sql/SqlConnection";
+import { applicationPlaneIdentity, OwnedApplicationError } from "./owned-application-plane";
+import { makeOwnedWorkflowPostgresPrimitives } from "./owned-workflow-postgres";
+const app = applicationPlaneIdentity({
+  sessionId: "one",
+  ownerToken: "owner",
+  server: "test",
+  generation: 1,
+  callbackOrigin: "https://one-db.test",
+  cacheOrigin: "https://one-cache.test",
+  artifacts: {
+    generatedSchema: "1".repeat(64),
+    callbacks: "2".repeat(64),
+    authorization: "3".repeat(64),
+    client: "4".repeat(64),
+    deployment: "5".repeat(64),
+    zeroVersion: "1.5.0",
+    migrations: [{ id: 1, name: "initial", digest: "6".repeat(64) }],
+  },
+});
+const plane = { ...app, role: app.app + "_api", replicationRole: app.app + "_runner" };
+const marker = JSON.stringify({
+  session: plane.sessionId,
+  owner: plane.ownerToken,
+  app: plane.app,
+  server: plane.server,
+});
+const fixture = (
+  read: (
+    query: string,
+    parameters: readonly unknown[],
+    reserved: boolean,
+  ) => readonly Record<string, unknown>[],
+  transaction: {
+    readonly afterStatement?: (query: string) => Effect.Effect<void, SqlError.SqlError>;
+    readonly failReservedStatement?: (query: string, parameters: readonly unknown[]) => boolean;
+    readonly release?: Effect.Effect<void>;
+    readonly separateControlConnection?: boolean;
+    readonly useControlConnectionForReserve?: () => boolean;
+  } = {},
+) =>
+  Effect.gen(function* () {
+    const commands: { query: string; parameters: readonly unknown[] }[] = [];
+    const controlCommands: { query: string; parameters: readonly unknown[] }[] = [];
+    const makeConnection = (reserved: boolean): Connection => {
+      const execute: Connection["execute"] = (query, parameters) =>
+        Effect.try({
+          try: () => {
+            commands.push({ query, parameters });
+            if (!reserved) controlCommands.push({ query, parameters });
+            if (reserved && transaction.failReservedStatement?.(query, parameters))
+              throw new Error("simulated reserved connection loss");
+            return read(query, parameters, reserved);
+          },
+          catch: (cause) => new SqlError.SqlError({ reason: new SqlError.UnknownError({ cause }) }),
+        });
+      return {
+        execute,
+        executeRaw: (query, parameters) => execute(query, parameters, undefined),
+        executeUnprepared: (query, parameters, transform) =>
+          execute(query, parameters, transform).pipe(
+            Effect.tap(() =>
+              reserved ? (transaction.afterStatement?.(query) ?? Effect.void) : Effect.void,
+            ),
+          ),
+        executeValues: () => Effect.succeed([]),
+        executeStream: () => Stream.empty,
+      };
+    };
+    const reservedConnection = makeConnection(true);
+    const controlConnection = transaction.separateControlConnection
+      ? makeConnection(false)
+      : reservedConnection;
+    const sql = yield* SqlClient.make({
+      acquirer: Effect.succeed(controlConnection),
+      transactionAcquirer: Effect.acquireRelease(
+        Effect.sync(() =>
+          transaction.useControlConnectionForReserve?.() ? controlConnection : reservedConnection,
+        ),
+        () => transaction.release ?? Effect.void,
+      ),
+      compiler: Statement.makeCompilerSqlite(),
+      spanAttributes: [],
+    }).pipe(Effect.provide(Reactivity.layer));
+    const pg = makeOwnedWorkflowPostgresPrimitives({
+      server: "test",
+      control: sql,
+      database: () => Effect.succeed(sql),
+      passwordVerifiers: () =>
+        Effect.succeed({
+          api: Redacted.make("SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy"),
+          migration: Redacted.make("SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy"),
+          runner: Redacted.make("SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy"),
+        }),
+    });
+    return { pg, commands, controlCommands, sql };
+  });
+const workflowAllocator = "workflow_allocator";
+const workflowAllocatorOid = "20001";
+const fixtureBootstrapIdentity: { readonly roleName: string; readonly roleOid: string } = {
+  roleName: "fixture_admin",
+  roleOid: "10",
+};
+type WorkflowMembershipScenario =
+  | "success"
+  | "uncertain"
+  | "connection-loss"
+  | "unproved"
+  | "interrupted"
+  | "foreign-role-marker";
+type BootstrapMembershipFault =
+  | "none"
+  | "wrong-grantor"
+  | "wrong-superuser-grantor"
+  | "wrong-options"
+  | "incomplete-readback"
+  | "extra-row";
+type WorkflowMembershipRow = {
+  readonly role: string;
+  readonly member: string;
+  readonly grantor: string;
+  readonly grantorOid: string;
+  readonly grantorSuperuser: boolean;
+  readonly marker: string;
+  readonly adminOption: boolean;
+  readonly setOption: boolean | null;
+  readonly inheritOption: boolean | null;
+};
+
+const workflowBootstrapMembershipRow = (input: {
+  readonly role: string;
+  readonly migrationOwner: string;
+  readonly marker: string;
+  readonly fault: BootstrapMembershipFault;
+}): WorkflowMembershipRow => {
+  const isMigrationOwner = input.role === input.migrationOwner;
+  const wrongGrantor = isMigrationOwner && input.fault === "wrong-grantor";
+  const wrongSuperuserGrantor = isMigrationOwner && input.fault === "wrong-superuser-grantor";
+  const wrongOptions = isMigrationOwner && input.fault === "wrong-options";
+  const incompleteReadback = input.fault === "incomplete-readback";
+  let setOption: boolean | null = false;
+  let inheritOption: boolean | null = false;
+  if (wrongOptions) {
+    setOption = true;
+    inheritOption = true;
+  } else if (incompleteReadback) {
+    if (isMigrationOwner) setOption = null;
+    inheritOption = null;
+  }
+  let grantor = fixtureBootstrapIdentity.roleName;
+  let grantorOid = fixtureBootstrapIdentity.roleOid;
+  if (wrongSuperuserGrantor) {
+    grantor = "other_superuser";
+    grantorOid = "42";
+  } else if (wrongGrantor) {
+    grantor = "unverified_bootstrap";
+    grantorOid = "41";
+  }
+  return {
+    role: input.role,
+    member: workflowAllocator,
+    grantor,
+    grantorOid,
+    grantorSuperuser: !wrongGrantor,
+    marker: input.marker,
+    adminOption: !wrongOptions,
+    setOption,
+    inheritOption,
+  };
+};
+
+const workflowMembershipFixture = (
+  scenario: WorkflowMembershipScenario,
+  seedTemporaryMembership = false,
+  postgres16BootstrapMemberships = false,
+  bootstrapMembershipFault: BootstrapMembershipFault = "none",
+  fault?:
+    | "missing"
+    | "duplicate"
+    | "malformed"
+    | "changed"
+    | "reset"
+    | "create"
+    | "comment"
+    | "record",
+) =>
+  Effect.gen(function* () {
+    const membershipRows: WorkflowMembershipRow[] = [
+      {
+        role: "unrelated_role",
+        member: workflowAllocator,
+        grantor: workflowAllocator,
+        grantorOid: workflowAllocatorOid,
+        grantorSuperuser: false,
+        marker,
+        adminOption: false,
+        setOption: true,
+        inheritOption: false,
+      },
+      {
+        role: plane.migrationOwner,
+        member: "other_allocator",
+        grantor: "other_grantor",
+        grantorOid: "20002",
+        grantorSuperuser: false,
+        marker,
+        adminOption: false,
+        setOption: true,
+        inheritOption: false,
+      },
+      ...(seedTemporaryMembership
+        ? [
+            {
+              role: plane.migrationOwner,
+              member: workflowAllocator,
+              grantor: workflowAllocator,
+              grantorOid: workflowAllocatorOid,
+              grantorSuperuser: false,
+              marker,
+              adminOption: false,
+              setOption: true,
+              inheritOption: false,
+            },
+          ]
+        : []),
+    ];
+    let bootstrapMembershipCandidate: Record<string, unknown> | undefined;
+    const roleMarkers = new Map<string, string>();
+    let databaseExists = false;
+    let databaseMarker: string | null = null;
+    let reservedCurrentUser = workflowAllocator;
+    let reservedConnectionLost = false;
+    const grantStarted = yield* Deferred.make<void>();
+    const grantResponse = yield* Deferred.make<void>();
+    const releases: boolean[] = [];
+    const grantStatement = `GRANT "${plane.migrationOwner}" TO CURRENT_USER${postgres16BootstrapMemberships ? " WITH SET TRUE" : ""}`;
+    const revokeStatement = `REVOKE "${plane.migrationOwner}" FROM "${workflowAllocator}" GRANTED BY "${workflowAllocator}"`;
+    const ownedAllocatorRoleFlagsRows = (query: string) =>
+      query.includes("rolsuper, rolcreatedb, rolcreaterole, rolreplication")
+        ? [{ rolsuper: false, rolcreatedb: true, rolcreaterole: true, rolreplication: false }]
+        : undefined;
+    const ownedAllocatorIdentityRows = (query: string, reserved: boolean) =>
+      query.includes("current_user AS allocator")
+        ? [
+            {
+              allocator: reserved ? reservedCurrentUser : workflowAllocator,
+              allocator_oid: workflowAllocatorOid,
+              allocator_superuser: false,
+              allocator_createdb: true,
+              allocator_createrole: true,
+              allocator_replication: false,
+              allocator_inherit: false,
+              server_version_num: postgres16BootstrapMemberships ? 160015 : 150015,
+            },
+          ]
+        : undefined;
+    const bootstrapIdentityRows = (query: string) =>
+      query.includes("AS bootstrap_name") && query.includes("bootstrap.oid=10")
+        ? [
+            {
+              bootstrap_name: fixtureBootstrapIdentity.roleName,
+              bootstrap_oid: fixtureBootstrapIdentity.roleOid,
+              bootstrap_superuser: true,
+            },
+          ]
+        : undefined;
+    const ownedRoleMarkerRows = (query: string, parameters: readonly unknown[]) => {
+      if (!query.includes("FROM pg_roles WHERE rolname=$1")) return undefined;
+      let roleMarker = roleMarkers.get(String(parameters[0])) ?? "missing";
+      if (scenario === "foreign-role-marker") roleMarker = "foreign-role-marker";
+      return [{ marker: roleMarker }];
+    };
+    const readAllocatorAndRole = (
+      query: string,
+      parameters: readonly unknown[],
+      reserved: boolean,
+    ) =>
+      ownedAllocatorRoleFlagsRows(query) ??
+      ownedAllocatorIdentityRows(query, reserved) ??
+      bootstrapIdentityRows(query) ??
+      ownedRoleMarkerRows(query, parameters);
+    const readMembership = (
+      query: string,
+      parameters: readonly unknown[],
+    ): readonly Record<string, unknown>[] | undefined => {
+      if (query.includes("FROM pg_auth_members")) {
+        const [roleName, memberName] = parameters.map(String);
+        return membershipRows
+          .filter((row) => row.role === roleName && row.member === memberName)
+          .map((row) => ({
+            role_name: row.role,
+            member_name: row.member,
+            grantor_oid: row.grantorOid,
+            grantor_name: row.grantor,
+            grantor_superuser: row.grantorSuperuser,
+            role_marker: roleMarkers.get(row.role) ?? "missing",
+            admin_option: row.adminOption,
+            set_option: row.setOption,
+            inherit_option: row.inheritOption,
+          }))
+          .map((row) => {
+            if (bootstrapMembershipFault === "wrong-superuser-grantor")
+              bootstrapMembershipCandidate = row;
+            return row;
+          });
+      }
+      return undefined;
+    };
+    const applyRoleCommand = (query: string) => {
+      if (postgres16BootstrapMemberships && query.startsWith("CREATE ROLE ")) {
+        const role = [plane.migrationOwner, plane.role, plane.replicationRole].find((candidate) =>
+          query.startsWith(`CREATE ROLE "${candidate}" `),
+        );
+        if (role !== undefined) {
+          membershipRows.push(
+            workflowBootstrapMembershipRow({
+              role,
+              migrationOwner: plane.migrationOwner,
+              marker,
+              fault: bootstrapMembershipFault,
+            }),
+          );
+          if (role === plane.migrationOwner && bootstrapMembershipFault === "extra-row")
+            membershipRows.push({
+              role,
+              member: workflowAllocator,
+              grantor: "unverified_grantor",
+              grantorOid: "43",
+              grantorSuperuser: false,
+              marker,
+              adminOption: false,
+              setOption: true,
+              inheritOption: false,
+            });
+        }
+      }
+    };
+    const recordRoleMarker = (query: string) => {
+      if (query.startsWith("COMMENT ON ROLE") && query.includes(marker)) {
+        for (const role of [plane.migrationOwner, plane.role, plane.replicationRole])
+          if (query.startsWith(`COMMENT ON ROLE "${role}"`)) roleMarkers.set(role, marker);
+      }
+    };
+    const addAttemptMembership = () =>
+      membershipRows.push({
+        role: plane.migrationOwner,
+        member: reservedCurrentUser,
+        grantor: reservedCurrentUser,
+        grantorOid: workflowAllocatorOid,
+        grantorSuperuser: false,
+        marker: roleMarkers.get(plane.migrationOwner) ?? "missing-owner-marker",
+        adminOption: false,
+        setOption: postgres16BootstrapMemberships ? true : null,
+        inheritOption: postgres16BootstrapMemberships ? false : null,
+      });
+    const removeAttemptMembership = (reserved: boolean) => {
+      if (scenario === "unproved" && !reserved) return;
+      const index = membershipRows.findIndex(
+        (row) =>
+          row.role === plane.migrationOwner &&
+          row.member === workflowAllocator &&
+          row.grantor === workflowAllocator &&
+          row.grantorOid === workflowAllocatorOid,
+      );
+      if (index !== -1) membershipRows.splice(index, 1);
+    };
+    const applyMembershipCommand = (query: string, reserved: boolean) => {
+      if (query === grantStatement) addAttemptMembership();
+      if (query === `SET ROLE "${plane.migrationOwner}"`)
+        reservedCurrentUser = plane.migrationOwner;
+      if (query === "RESET ROLE") reservedCurrentUser = workflowAllocator;
+      if (query === revokeStatement) removeAttemptMembership(reserved);
+    };
+    const applyDatabaseCommand = (query: string) => {
+      if (query.startsWith("CREATE DATABASE ")) databaseExists = true;
+      if (query.startsWith("COMMENT ON DATABASE ") && query.includes(marker))
+        databaseMarker = marker;
+    };
+    const readDatabase = (query: string): readonly Record<string, unknown>[] | undefined => {
+      if (query.includes("FROM pg_database"))
+        return databaseExists
+          ? [{ oid: 123, owner: plane.migrationOwner, marker: databaseMarker }]
+          : [];
+      if (query === "SELECT current_database() AS database") return [{ database: plane.database }];
+      return undefined;
+    };
+    let identityReads = 0;
+    const identityFault = (query: string, reserved: boolean) => {
+      if (query.includes("current_user AS allocator")) {
+        identityReads++;
+        const row = ownedAllocatorIdentityRows(query, reserved)?.[0];
+        if (fault === "missing" || !row) return [];
+        if (fault === "duplicate") return [row, row];
+        if (fault === "malformed") return [{ ...row, allocator_oid: "" }];
+        if (fault === "changed" && identityReads > 1) return [{ ...row, allocator_oid: "20002" }];
+      }
+      return undefined;
+    };
+    const failurePrefix = new Map([
+      ["create", "CREATE DATABASE"],
+      ["comment", "COMMENT ON DATABASE"],
+      ["record", "COMMENT ON ROLE"],
+    ]).get(fault ?? "");
+    const read = (query: string, parameters: readonly unknown[], reserved: boolean) => {
+      const overridden = identityFault(query, reserved);
+      if (overridden) return overridden;
+      if (fault === "reset" && query === "RESET ROLE") throw new Error("reset refused");
+      const readback =
+        readAllocatorAndRole(query, parameters, reserved) ??
+        readMembership(query, parameters) ??
+        readDatabase(query);
+      if (readback !== undefined) return readback;
+      applyRoleCommand(query);
+      recordRoleMarker(query);
+      applyMembershipCommand(query, reserved);
+      applyDatabaseCommand(query);
+      return [];
+    };
+    const f = yield* fixture(read, {
+      separateControlConnection: true,
+      useControlConnectionForReserve: () => reservedConnectionLost,
+      failReservedStatement: (query) =>
+        reservedConnectionLost &&
+        (query.includes("current_user AS allocator") || query.includes("FROM pg_auth_members")),
+      afterStatement: (query) => {
+        if (failurePrefix && query.startsWith(failurePrefix))
+          return Effect.fail(
+            new SqlError.SqlError({ reason: new SqlError.UnknownError({ cause: "lost reply" }) }),
+          );
+        if (query !== grantStatement) return Effect.void;
+        if (scenario === "interrupted")
+          return Deferred.succeed(grantStarted, undefined).pipe(
+            Effect.flatMap(() => Deferred.await(grantResponse)),
+          );
+        if (scenario === "uncertain" || scenario === "connection-loss" || scenario === "unproved") {
+          reservedConnectionLost = scenario !== "uncertain";
+          return Effect.fail(
+            new SqlError.SqlError({
+              reason: new SqlError.UnknownError({
+                cause: new Error("simulated lost GRANT response"),
+              }),
+            }),
+          );
+        }
+        return Effect.void;
+      },
+      release: Effect.sync(() => {
+        releases.push(
+          membershipRows.some(
+            (row) =>
+              row.role === plane.migrationOwner &&
+              row.member === workflowAllocator &&
+              row.grantor === workflowAllocator &&
+              row.adminOption === false &&
+              row.setOption === (postgres16BootstrapMemberships ? true : null) &&
+              row.inheritOption === (postgres16BootstrapMemberships ? false : null),
+          ),
+        );
+      }),
+    });
+    return {
+      ...f,
+      membershipRows,
+      get bootstrapMembershipCandidate() {
+        return bootstrapMembershipCandidate;
+      },
+      releases,
+      grantStarted,
+      grantResponse,
+      get reservedConnectionLost() {
+        return reservedConnectionLost;
+      },
+      get databaseExists() {
+        return databaseExists;
+      },
+    };
+  });
+
+it.effect(
+  "provisions with a workflow allocator and removes only the exact temporary membership",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* workflowMembershipFixture("success");
+      const result = yield* Effect.result(Effect.scoped(f.pg.provision(plane)));
+      expect(result).toMatchObject({ _tag: "Success" });
+      expect(f.databaseExists).toBe(true);
+      expect(
+        f.membershipRows.some(
+          (row) => row.role === plane.migrationOwner && row.member === workflowAllocator,
+        ),
+      ).toBe(false);
+      expect(f.membershipRows).toHaveLength(2);
+      expect(f.releases.at(-1)).toBe(false);
+      expect(f.commands.some(({ query }) => query.startsWith("SET ROLE "))).toBe(true);
+      expect(f.commands.some(({ query }) => query === "RESET ROLE")).toBe(true);
+    }),
+);
+
+it.effect("cleans an uncertain GRANT result while preserving its original failure", () =>
+  Effect.gen(function* () {
+    const f = yield* workflowMembershipFixture("uncertain");
+    const result = yield* Effect.result(Effect.scoped(f.pg.provision(plane)));
+    expect(result).toMatchObject({
+      _tag: "Failure",
+      failure: { _tag: "OwnedApplicationError", reason: "scoped-role-provisioning-failed" },
+    });
+    expect(
+      f.commands.some(({ query }) => query.startsWith("REVOKE ") && query.includes("GRANTED BY")),
+    ).toBe(true);
+    expect(
+      f.membershipRows.some(
+        (row) => row.role === plane.migrationOwner && row.member === workflowAllocator,
+      ),
+    ).toBe(false);
+    expect(f.membershipRows).toHaveLength(2);
+    expect(f.databaseExists).toBe(false);
+    expect(f.releases.at(-1)).toBe(false);
+  }),
+);
+
+it.effect(
+  "preserves PostgreSQL 16 bootstrap ADMIN memberships and removes only the temporary grant",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* workflowMembershipFixture("success", false, true);
+      const result = yield* Effect.result(Effect.scoped(f.pg.provision(plane)));
+      expect(result).toMatchObject({ _tag: "Success" });
+      expect(f.databaseExists).toBe(true);
+      expect(f.commands.filter(({ query }) => query.startsWith("CREATE DATABASE "))).toHaveLength(
+        1,
+      );
+      expect(
+        f.commands.some(
+          ({ query }) => query.includes("AS bootstrap_name") && query.includes("bootstrap.oid=10"),
+        ),
+      ).toBe(true);
+      const bootstrapMemberships = f.membershipRows.filter(
+        (row) =>
+          [plane.migrationOwner, plane.role, plane.replicationRole].includes(row.role) &&
+          row.member === workflowAllocator,
+      );
+      expect(bootstrapMemberships).toHaveLength(3);
+      expect(
+        bootstrapMemberships.every(
+          (row) =>
+            row.grantor === fixtureBootstrapIdentity.roleName &&
+            row.grantorOid === fixtureBootstrapIdentity.roleOid &&
+            row.adminOption === true &&
+            row.setOption === false &&
+            row.inheritOption === false,
+        ),
+      ).toBe(true);
+      expect(
+        f.membershipRows.some(
+          (row) =>
+            row.role === plane.migrationOwner &&
+            row.member === workflowAllocator &&
+            row.grantor === workflowAllocator &&
+            row.grantorOid === workflowAllocatorOid,
+        ),
+      ).toBe(false);
+      expect(f.releases.at(-1)).toBe(false);
+    }),
+);
+
+it.effect(
+  "preserves PostgreSQL 16 bootstrap ADMIN memberships after an uncertain temporary GRANT",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* workflowMembershipFixture("uncertain", false, true);
+      const result = yield* Effect.result(Effect.scoped(f.pg.provision(plane)));
+      expect(result).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "OwnedApplicationError", reason: "scoped-role-provisioning-failed" },
+      });
+      expect(f.databaseExists).toBe(false);
+      expect(
+        f.membershipRows.filter(
+          (row) =>
+            [plane.migrationOwner, plane.role, plane.replicationRole].includes(row.role) &&
+            row.member === workflowAllocator &&
+            row.grantor === fixtureBootstrapIdentity.roleName &&
+            row.grantorOid === fixtureBootstrapIdentity.roleOid &&
+            row.adminOption === true &&
+            row.setOption === false &&
+            row.inheritOption === false,
+        ),
+      ).toHaveLength(3);
+      expect(
+        f.membershipRows.some(
+          (row) => row.role === plane.migrationOwner && row.grantor === workflowAllocator,
+        ),
+      ).toBe(false);
+      expect(f.commands.filter(({ query }) => query.startsWith("CREATE DATABASE "))).toHaveLength(
+        0,
+      );
+      expect(f.releases.at(-1)).toBe(false);
+    }),
+);
+
+it.effect(
+  "uses healthy-connection cleanup after PG16 reserved loss without revoking bootstrap membership",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* workflowMembershipFixture("connection-loss", false, true);
+      const result = yield* Effect.result(Effect.scoped(f.pg.provision(plane)));
+      expect(result).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "OwnedApplicationError", reason: "scoped-role-provisioning-failed" },
+      });
+      expect(f.reservedConnectionLost).toBe(true);
+      expect(f.controlCommands.some(({ query }) => query.includes("FROM pg_auth_members"))).toBe(
+        true,
+      );
+      expect(
+        f.controlCommands.some(
+          ({ query }) => query.startsWith("REVOKE ") && query.includes("GRANTED BY"),
+        ),
+      ).toBe(true);
+      expect(
+        f.membershipRows.some(
+          (row) =>
+            row.role === plane.migrationOwner &&
+            row.member === workflowAllocator &&
+            row.grantor === fixtureBootstrapIdentity.roleName &&
+            row.grantorOid === fixtureBootstrapIdentity.roleOid &&
+            row.adminOption === true &&
+            row.setOption === false &&
+            row.inheritOption === false,
+        ),
+      ).toBe(true);
+      expect(
+        f.membershipRows.some(
+          (row) => row.role === plane.migrationOwner && row.grantor === workflowAllocator,
+        ),
+      ).toBe(false);
+      expect(f.databaseExists).toBe(false);
+      expect(f.releases.at(-1)).toBe(false);
+    }),
+);
+
+it.effect("removes only the interrupted PG16 temporary grant and retains bootstrap rows", () =>
+  Effect.gen(function* () {
+    const f = yield* workflowMembershipFixture("interrupted", false, true);
+    const run = Effect.gen(function* () {
+      const provisioning = yield* Effect.scoped(f.pg.provision(plane)).pipe(Effect.forkChild);
+      yield* Deferred.await(f.grantStarted);
+      yield* Fiber.interrupt(provisioning);
+      expect((yield* Fiber.await(provisioning))._tag).toBe("Failure");
+      expect(
+        f.membershipRows.filter(
+          (row) =>
+            [plane.migrationOwner, plane.role, plane.replicationRole].includes(row.role) &&
+            row.member === workflowAllocator &&
+            row.grantor === fixtureBootstrapIdentity.roleName &&
+            row.grantorOid === fixtureBootstrapIdentity.roleOid &&
+            row.adminOption === true &&
+            row.setOption === false &&
+            row.inheritOption === false,
+        ),
+      ).toHaveLength(3);
+      expect(
+        f.membershipRows.some(
+          (row) => row.role === plane.migrationOwner && row.grantor === workflowAllocator,
+        ),
+      ).toBe(false);
+      expect(f.databaseExists).toBe(false);
+      expect(f.releases.at(-1)).toBe(false);
+    });
+    yield* run.pipe(
+      Effect.ensuring(Deferred.succeed(f.grantResponse, undefined).pipe(Effect.asVoid)),
+    );
+  }),
+);
+
+it.effect("fails before database creation on an unclassified PG16 role membership", () =>
+  Effect.gen(function* () {
+    const f = yield* workflowMembershipFixture("success", false, true, "extra-row");
+    const result = yield* Effect.result(Effect.scoped(f.pg.provision(plane)));
+    expect(result).toMatchObject({
+      _tag: "Failure",
+      failure: {
+        _tag: "OwnedApplicationError",
+        reason: "postgres-bootstrap-role-membership-unproved",
+      },
+    });
+    expect(
+      f.commands.some(
+        ({ query }) => query.startsWith("GRANT ") && query.includes("TO CURRENT_USER"),
+      ),
+    ).toBe(false);
+    expect(f.commands.filter(({ query }) => query.startsWith("CREATE DATABASE "))).toHaveLength(0);
+    expect(
+      f.commands.some(({ query }) => query.startsWith("REVOKE ") && query.includes("GRANTED BY")),
+    ).toBe(false);
+  }),
+);
+
+for (const membershipFault of [
+  "wrong-grantor",
+  "wrong-superuser-grantor",
+  "wrong-options",
+  "incomplete-readback",
+] as const)
+  it.effect(`fails closed on PG16 bootstrap membership ${membershipFault}`, () =>
+    Effect.gen(function* () {
+      const f = yield* workflowMembershipFixture("success", false, true, membershipFault);
+      const result = yield* Effect.result(Effect.scoped(f.pg.provision(plane)));
+      if (membershipFault === "wrong-superuser-grantor") {
+        expect(f.bootstrapMembershipCandidate).toMatchObject({
+          role_name: plane.migrationOwner,
+          member_name: workflowAllocator,
+          grantor_name: "other_superuser",
+          grantor_oid: "42",
+          grantor_superuser: true,
+        });
+      }
+      expect(result).toMatchObject({
+        _tag: "Failure",
+        failure: {
+          _tag: "OwnedApplicationError",
+          reason: "postgres-bootstrap-role-membership-unproved",
+        },
+      });
+      expect(
+        f.commands.some(
+          ({ query }) => query.startsWith("GRANT ") && query.includes("TO CURRENT_USER"),
+        ),
+      ).toBe(false);
+      expect(f.commands.filter(({ query }) => query.startsWith("CREATE DATABASE "))).toHaveLength(
+        0,
+      );
+      expect(
+        f.commands.some(({ query }) => query.startsWith("REVOKE ") && query.includes("GRANTED BY")),
+      ).toBe(false);
+    }),
+  );
+
+it.effect("reconciles an uncertain GRANT on a healthy control connection after reserved loss", () =>
+  Effect.gen(function* () {
+    const f = yield* workflowMembershipFixture("connection-loss");
+    const result = yield* Effect.result(Effect.scoped(f.pg.provision(plane)));
+    expect(result).toMatchObject({
+      _tag: "Failure",
+      failure: { _tag: "OwnedApplicationError", reason: "scoped-role-provisioning-failed" },
+    });
+    expect(f.reservedConnectionLost).toBe(true);
+    expect(f.controlCommands.some(({ query }) => query.includes("FROM pg_auth_members"))).toBe(
+      true,
+    );
+    expect(
+      f.controlCommands.some(
+        ({ query }) => query.startsWith("REVOKE ") && query.includes("GRANTED BY"),
+      ),
+    ).toBe(true);
+    expect(
+      f.membershipRows.some(
+        (row) => row.role === plane.migrationOwner && row.member === workflowAllocator,
+      ),
+    ).toBe(false);
+    expect(f.membershipRows).toHaveLength(2);
+    expect(f.databaseExists).toBe(false);
+    expect(f.releases.at(-1)).toBe(false);
+  }),
+);
+
+it.effect("fails closed and keeps both failures when membership cleanup cannot be proved", () =>
+  Effect.gen(function* () {
+    const f = yield* workflowMembershipFixture("unproved");
+    const result = yield* Effect.exit(Effect.scoped(f.pg.provision(plane)));
+    expect(result._tag).toBe("Failure");
+    if (result._tag !== "Failure") return;
+    const reasons = Cause.pretty(
+      Cause.map(
+        result.cause,
+        (error) => new Error(error instanceof OwnedApplicationError ? error.reason : String(error)),
+      ),
+    );
+    expect(reasons).toContain("scoped-role-provisioning-failed");
+    expect(reasons).toContain("postgres-temporary-role-cleanup-unproved");
+    expect(
+      f.membershipRows.some(
+        (row) => row.role === plane.migrationOwner && row.member === workflowAllocator,
+      ),
+    ).toBe(true);
+    expect(f.databaseExists).toBe(false);
+    expect(f.releases.at(-1)).toBe(true);
+  }),
+);
+
+it.effect("cleans an interrupted GRANT attempt before returning the reserved connection", () =>
+  Effect.gen(function* () {
+    const f = yield* workflowMembershipFixture("interrupted");
+    const run = Effect.gen(function* () {
+      const provisioning = yield* Effect.scoped(f.pg.provision(plane)).pipe(Effect.forkChild);
+      yield* Deferred.await(f.grantStarted);
+      yield* Fiber.interrupt(provisioning);
+      expect((yield* Fiber.await(provisioning))._tag).toBe("Failure");
+      expect(
+        f.membershipRows.some(
+          (row) => row.role === plane.migrationOwner && row.member === workflowAllocator,
+        ),
+      ).toBe(false);
+      expect(f.databaseExists).toBe(false);
+      expect(f.releases.at(-1)).toBe(false);
+    });
+    yield* run.pipe(
+      Effect.ensuring(Deferred.succeed(f.grantResponse, undefined).pipe(Effect.asVoid)),
+    );
+  }),
+);
+
+it.effect("does not revoke a pre-existing exact migration-owner membership", () =>
+  Effect.gen(function* () {
+    const f = yield* workflowMembershipFixture("success", true);
+    const result = yield* Effect.result(Effect.scoped(f.pg.provision(plane)));
+    expect(result).toMatchObject({
+      _tag: "Failure",
+      failure: {
+        _tag: "OwnedApplicationError",
+        reason: "postgres-temporary-role-membership-preexisting",
+      },
+    });
+    expect(
+      f.commands.some(
+        ({ query }) => query.startsWith("GRANT ") && query.includes("TO CURRENT_USER"),
+      ),
+    ).toBe(false);
+    expect(
+      f.commands.some(({ query }) => query.startsWith("REVOKE ") && query.includes("GRANTED BY")),
+    ).toBe(false);
+    expect(
+      f.membershipRows.some(
+        (row) => row.role === plane.migrationOwner && row.member === workflowAllocator,
+      ),
+    ).toBe(true);
+    expect(f.databaseExists).toBe(false);
+  }),
+);
+
+it.effect("does not grant membership to a same-name migration role with a foreign marker", () =>
+  Effect.gen(function* () {
+    const f = yield* workflowMembershipFixture("foreign-role-marker");
+    const result = yield* Effect.result(Effect.scoped(f.pg.provision(plane)));
+    expect(result).toMatchObject({
+      failure: { reason: "postgres-role-ownership-unproved" },
+    });
+    expect(
+      f.commands.some(
+        ({ query }) => query.startsWith("GRANT ") && query.includes("TO CURRENT_USER"),
+      ),
+    ).toBe(false);
+    expect(
+      f.membershipRows.some(
+        (row) => row.role === plane.migrationOwner && row.member === workflowAllocator,
+      ),
+    ).toBe(false);
+  }),
+);
+
+for (const fault of [
+  "missing",
+  "duplicate",
+  "malformed",
+  "changed",
+  "record",
+  "create",
+  "comment",
+  "reset",
+] as const)
+  it.effect("holds workflow bootstrap on " + fault, () =>
+    Effect.gen(function* () {
+      const f = yield* workflowMembershipFixture("success", false, true, "none", fault);
+      const error = yield* Effect.flip(Effect.scoped(f.pg.provision(plane)));
+      const statements = f.commands.map((c) => c.query);
+      if (fault === "reset") {
+        expect(error).toMatchObject({ reason: "postgres-temporary-role-cleanup-unproved" });
+        expect(statements).toContain("RESET ROLE");
+        return;
+      }
+      if (fault === "create" || fault === "comment") {
+        expect(error).toMatchObject({ reason: "scoped-role-provisioning-failed" });
+        expect(statements.filter((q) => q.startsWith("CREATE DATABASE"))).toHaveLength(1);
+        expect(f.releases.at(-1)).toBe(false);
+        expect(yield* Effect.isFailure(Effect.scoped(f.pg.provision(plane)))).toBe(true);
+        expect(f.commands.filter((c) => c.query.startsWith("CREATE DATABASE"))).toHaveLength(1);
+        return;
+      }
+      if (fault === "record") expect(statements).toContain("ROLLBACK");
+      else expect(error).toMatchObject({ reason: "postgres-temporary-role-allocator-unproved" });
+      expect(
+        statements.some((q) => q.startsWith("GRANT ") || q.startsWith("CREATE DATABASE")),
+      ).toBe(false);
+    }),
+  );
+
+it.effect("requires workflow identities and nonreplicating logins without logical WAL", () =>
+  Effect.gen(function* () {
+    const f = yield* workflowMembershipFixture("success", false, true);
+    expect(yield* Effect.flip(Effect.scoped(f.pg.provision(app)))).toMatchObject({
+      reason: "postgres-identity-mismatch",
+    });
+    expect(f.commands).toHaveLength(0);
+    yield* Effect.scoped(f.pg.provision(plane));
+    expect(f.commands.some((c) => c.query.includes("wal_level"))).toBe(false);
+    const roles = f.commands.filter((c) => c.query.startsWith("CREATE ROLE"));
+    expect(roles).toHaveLength(3);
+    expect(roles.every((c) => c.query.includes(" NOREPLICATION "))).toBe(true);
+  }),
+);
+
+it.effect("refuses elevated or incomplete allocator flags before role creation", () =>
+  Effect.gen(function* () {
+    const flags = {
+      rolsuper: false,
+      rolcreatedb: true,
+      rolcreaterole: true,
+      rolreplication: false,
+    };
+    for (const rows of [
+      [],
+      [flags, flags],
+      [{ ...flags, rolsuper: true }],
+      [{ ...flags, rolreplication: true }],
+      [{ ...flags, rolcreatedb: false }],
+      [{ ...flags, rolcreaterole: false }],
+    ]) {
+      const f = yield* fixture(() => rows);
+      expect(yield* Effect.flip(Effect.scoped(f.pg.provision(plane)))).toMatchObject({
+        reason: "postgres-allocator-grants-unverified",
+      });
+      expect(f.commands).toHaveLength(1);
+    }
+  }),
+);
