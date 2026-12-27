@@ -8,6 +8,7 @@ import {
   type SetMemberRoleReceipt,
   workspaceRefFrom,
 } from "sheet-bot-api";
+import { WorkflowInvocationUnauthorized } from "effect-zero-workflow/contract/transport";
 import { EffectivePrincipal } from "sheet-auth/identity";
 import { MembersKick } from "sheet-workflow-contracts";
 import {
@@ -112,6 +113,7 @@ const makeResolutionOperations = (
   roleHolders = ["member-a"],
   schedule = { scheduleFound: true, scheduledMemberIds: Array<string>() },
   loseResponse = false,
+  authorized = () => true,
 ) => {
   const basePersistence = makeTrustedSheetPersistenceMock();
   const persistence: TrustedSheetPersistenceShape = {
@@ -159,7 +161,10 @@ const makeResolutionOperations = (
     },
   };
   const authorization: ReadOnlyWorkflowAuthorization["Service"] = {
-    authorize: () => Effect.void,
+    authorize: () =>
+      authorized()
+        ? Effect.void
+        : Effect.fail(new WorkflowInvocationUnauthorized({ message: "revoked" })),
     authorizeSlotOpen: () => Effect.die("unused"),
     authorizeCheckinRespond: () => Effect.die("unused"),
     authorizeRoomOrdersNavigate: () => Effect.die("unused"),
@@ -725,6 +730,52 @@ describe("member cleanup serialized body", () => {
         expect(deliveries).toHaveLength(1);
       }),
   );
+
+  for (const afterWrite of [false, true]) {
+    it.effect(
+      "reports revocation " +
+        (afterWrite ? "after a lost write as uncertain" : "before a write as failed"),
+      () =>
+        Effect.gen(function* () {
+          const deliveries: unknown[] = [];
+          const operations = yield* makeResolutionOperations(
+            undefined,
+            deliveries,
+            ["member-a"],
+            undefined,
+            true,
+            () => afterWrite && deliveries.length === 0,
+          );
+          const request = approved(["member-a"]);
+          const run = makeMembersKickSerializedWorkflowBody({
+            completedRemoval: () => Effect.succeed(Option.none()),
+            loadSchedule: () => Effect.succeed({ scheduleFound: true, scheduledMemberIds: [] }),
+            discoverTargets: () => Effect.succeed({ memberIds: ["member-a"] }),
+            removeRole: (action) =>
+              preserveInteractiveDeclaredFailure(
+                operations.removeRole(
+                  action,
+                  action.memberId,
+                  makeMemberKickRemovalDeliveryKey(invocationId, action.memberId),
+                ),
+              ),
+            respond: () => Effect.succeed(responseReceipt),
+            removalConcurrency: 1,
+          });
+          const error = yield* Effect.flip(
+            run({ ...request, input: { ...request.input, requestNumber: "123" } }),
+          );
+          expect(error).toMatchObject({
+            kickReport: {
+              removedMemberIds: [],
+              failedMemberIds: afterWrite ? [] : ["member-a"],
+              uncertainMemberIds: afterWrite ? ["member-a"] : [],
+            },
+          });
+          expect(deliveries).toHaveLength(afterWrite ? 1 : 0);
+        }),
+    );
+  }
 
   it.effect("delivers an unchanged manual removal with its original delivery key", () =>
     Effect.gen(function* () {

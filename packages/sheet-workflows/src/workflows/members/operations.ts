@@ -686,9 +686,15 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
               Effect.mapError(mapError),
               Effect.catch((error) =>
                 Effect.gen(function* () {
-                  const recovered = manual ? yield* lookup() : null;
-                  if (!recovered) return yield* Effect.fail(error);
-                  return recovered;
+                  if (!manual) return yield* Effect.fail(error);
+                  // A failed read cannot turn a lost write into a definite rejection.
+                  const recovered = yield* lookup().pipe(Effect.catch(() => Effect.succeed(null)));
+                  if (recovered) return recovered;
+                  if (Predicate.isTagged("MemberKickWorkflowOperationsError")(error))
+                    return yield* Effect.fail(
+                      interactiveDeliveryRejected(removeOperation, "Removal outcome unknown", true),
+                    );
+                  return yield* Effect.fail(error);
                 }),
               ),
             );
