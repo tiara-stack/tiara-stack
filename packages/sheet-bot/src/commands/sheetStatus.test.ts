@@ -100,7 +100,9 @@ const candidate = {
     scheduleTimeReference: { kind: "event-start", instantEpochMs: 0, hour: 1 },
   },
 };
+const roomPrefix = "A".repeat(55);
 type Mode =
+  | "long-rooms"
   | "paged"
   | "multiple"
   | "live-only"
@@ -245,6 +247,14 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
                 : [],
               draft: Match.value(mode).pipe(
                 Match.when("live-only", () => null),
+                Match.when("long-rooms", () => ({
+                  ...live,
+                  schedules: ["East", "West"].map((direction) => ({
+                    ...schedule,
+                    entryId: direction,
+                    channel: roomPrefix + " " + direction,
+                  })),
+                })),
                 Match.when("paged", () => ({
                   ...live,
                   schedules: Array.from({ length: 6 }, (_, index) => ({
@@ -943,6 +953,17 @@ it.effect("guides schedule group selection and shows remaining results on the ne
     expect(first).toContain("resume:true");
     expect(first).not.toContain("Day 6");
     expect(yield* preview({ group: "schedules", page: 2 }, "paged")).toContain("Day 6");
+  }),
+);
+
+it.effect("distinguishes long room names with identical days, tabs and hours", () =>
+  Effect.gen(function* () {
+    const choices = yield* preview({ day: 2 }, "long-rooms");
+    expect(choices).toContain(" East · Day 2");
+    expect(choices).toContain(" West · Day 2");
+    const selected = yield* preview({ room: roomPrefix + " East", day: 2 }, "long-rooms");
+    expect(selected).toContain("Choose a field");
+    expect(selected).not.toContain(" West");
   }),
 );
 

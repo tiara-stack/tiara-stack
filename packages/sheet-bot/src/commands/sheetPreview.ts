@@ -80,8 +80,13 @@ const findSchedules = (input: EditInput, source: WebSheetConfiguration | null, t
 
 // Reserve space for five tab-qualified hours ranges, navigation and the resume hint.
 // Only abbreviate the display name. Matching always uses the complete room name.
-const roomLabel = (name: string) =>
-  name.length <= 56 ? name : name.slice(0, 55).replace(/[\uD800-\uDBFF]$/u, "") + "…";
+const roomLabel = (name: string) => {
+  if (name.length <= 56) return name;
+  // Keep distinguishing suffixes and avoid splitting UTF-16 surrogate pairs.
+  const prefix = name.slice(0, 28).replace(/[\uD800-\uDBFF]$/u, "");
+  const suffix = name.slice(-27).replace(/^[\uDC00-\uDFFF]/u, "");
+  return prefix + "…" + suffix;
+};
 
 const selectionPage = (
   matches: readonly SheetScheduleConfiguration[],
