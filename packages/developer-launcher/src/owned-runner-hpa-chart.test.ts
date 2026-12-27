@@ -50,6 +50,8 @@ const rendered = Schema.Struct({
   spec: Schema.optionalKey(Schema.Unknown),
   subjects: Schema.optionalKey(Schema.Unknown),
   rules: Schema.optionalKey(Schema.Unknown),
+  aggregationRule: Schema.optionalKey(Schema.Unknown),
+  roleRef: Schema.optionalKey(Schema.Unknown),
   apiVersion: Schema.String,
 });
 const checkRendered = (output: string) => {
@@ -65,13 +67,42 @@ const checkRendered = (output: string) => {
       metadata: { ...doc.metadata, uid: kind, resourceVersion: "1", generation: 1 },
     };
   };
-  expect(resource("ClusterRoleBinding").subjects).toEqual([
-    { kind: "ServiceAccount", name: "sheet-workflows", namespace: "tiara-stack-dev" },
+  expect(docs).toHaveLength(4);
+  const role = resource("ClusterRole");
+  const binding = resource("ClusterRoleBinding");
+  const readerName = "tiara-owned-runner-hpa-guard-reader";
+  expect(role.apiVersion).toBe("rbac.authorization.k8s.io/v1");
+  expect(role.metadata.name).toBe(readerName);
+  expect(role.aggregationRule).toBeUndefined();
+  expect(role.rules).toStrictEqual([
+    {
+      apiGroups: [""],
+      resources: ["namespaces"],
+      resourceNames: [protectedRunnerNamespace],
+      verbs: ["get"],
+    },
+    {
+      apiGroups: ["admissionregistration.k8s.io"],
+      resources: ["validatingadmissionpolicies"],
+      resourceNames: ["tiara-owned-runner-hpa-deny"],
+      verbs: ["get"],
+    },
+    {
+      apiGroups: ["admissionregistration.k8s.io"],
+      resources: ["validatingadmissionpolicybindings"],
+      resourceNames: ["tiara-owned-runner-hpa-deny-binding"],
+      verbs: ["get"],
+    },
   ]);
-  expect(resource("ClusterRole").rules).toMatchObject([
-    { resourceNames: [protectedRunnerNamespace] },
-    { resourceNames: ["tiara-owned-runner-hpa-deny"] },
-    { resourceNames: ["tiara-owned-runner-hpa-deny-binding"] },
+  expect(binding.apiVersion).toBe("rbac.authorization.k8s.io/v1");
+  expect(binding.metadata.name).toBe(readerName);
+  expect(binding.roleRef).toStrictEqual({
+    apiGroup: "rbac.authorization.k8s.io",
+    kind: "ClusterRole",
+    name: readerName,
+  });
+  expect(binding.subjects).toStrictEqual([
+    { kind: "ServiceAccount", name: "sheet-workflows", namespace: "tiara-stack-dev" },
   ]);
   const namespaceUid = "namespace-uid-fixture";
   expect(
@@ -157,12 +188,9 @@ describe("owned runner HPA guard chart", () => {
       expect(result.stdout).toContain(
         'tiara.stack.io/protected-namespace-uid: "namespace-uid-fixture"',
       );
-      expect(result.stdout).not.toContain('resources: ["deployments/scale"]');
       expect(result.stdout).not.toContain("kind: Namespace");
       expect(result.stdout).not.toContain(".Release.Namespace");
       checkRendered(result.stdout);
-      const verbs = [...result.stdout.matchAll(/verbs: (\[[^\]]+\])/g)].map(([, value]) => value);
-      expect(verbs).toEqual(['["get"]', '["get"]', '["get"]']);
     }),
   );
 
