@@ -785,18 +785,20 @@ it.effect(
       Effect.gen(function* () {
         const operations = yield* SheetConfigurationWorkflowOperations;
         const input = { workspaceId, expectedDraftVersion: row.draftVersion };
-        expect(
-          yield* Effect.isFailure(
-            operations.saveRevision(
-              {
-                ...input,
-                revisionId: "untrusted",
-                configuration: { ...configuration, spreadsheetId: "untrusted" },
-              },
-              attribution,
-            ),
+        const exit = yield* Effect.exit(
+          operations.saveRevision(
+            {
+              ...input,
+              revisionId: "untrusted",
+              configuration: { ...configuration, spreadsheetId: "untrusted" },
+            },
+            attribution,
           ),
-        ).toBe(true);
+        );
+        expect(Exit.findErrorOption(exit)).toMatchObject({
+          _tag: "Some",
+          value: { _tag: "InvalidRequest", code: "ConsentRequired" },
+        });
         const restored = yield* operations.rollback(
           { ...input, revisionId: "history" },
           attribution,
