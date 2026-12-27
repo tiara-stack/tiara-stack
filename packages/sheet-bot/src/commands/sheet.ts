@@ -1985,7 +1985,7 @@ export const runSheetEdit = (
 
 type EditPrompt = { choice: string | undefined; serverId: string; input: EditInput };
 const makePrompts = Effect.gen(function* () {
-  const prompts = yield* Cache.make<string, { prompt: EditPrompt | undefined }>({
+  const prompts = yield* Cache.make<string, { prompt: EditPrompt | undefined; owner: symbol }>({
     capacity: 2048,
     timeToLive: "5 minutes",
     lookup: () => Effect.die("Unknown prompt"),
@@ -1997,16 +1997,20 @@ const makePrompts = Effect.gen(function* () {
   return (key: string, resume: boolean, cancel: boolean, choice: string | undefined) =>
     locked(
       Effect.gen(function* () {
-        const previous = resume ? (yield* current(key))?.prompt : undefined;
+        const existing = resume ? yield* current(key) : undefined;
+        const previous = existing?.prompt;
         if (!cancel && resume && (!previous || choice !== undefined)) return;
-        const slot = { prompt: previous };
+        const owner = Symbol();
+        // Claim the existing slot under the lock without extending its lifetime.
+        // Only a successful preview may renew the five-minute window.
         if (cancel) yield* Cache.invalidate(prompts, key);
-        else yield* Cache.set(prompts, key, slot);
+        else if (existing) existing.owner = owner;
+        else yield* Cache.set(prompts, key, { prompt: undefined, owner });
         const remember = (prompt: EditPrompt) =>
           locked(
             Effect.gen(function* () {
-              if ((yield* current(key)) !== slot) return false;
-              yield* Cache.set(prompts, key, { prompt });
+              if ((yield* current(key))?.owner !== owner) return false;
+              yield* Cache.set(prompts, key, { prompt, owner });
               return true;
             }),
           );

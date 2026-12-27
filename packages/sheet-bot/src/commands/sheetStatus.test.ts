@@ -1,4 +1,4 @@
-import { Fiber } from "effect";
+import { TestClock } from "effect/testing";
 import { CommandHelper } from "dfx/Interactions/commandHelper";
 import { SheetZeroClient, SheetWorkflowHttpClient } from "../services";
 import { SheetsDescribe } from "sheet-workflow-contracts";
@@ -22,6 +22,7 @@ import {
   Context,
   Deferred,
   Effect,
+  Fiber,
   Layer,
   Match,
   Option,
@@ -963,7 +964,7 @@ it.effect("narrows ambiguous schedules by tab and hours and opens a single live 
   }),
 );
 
-it.live("polls pending North tabs once more and stops /sheet edit on revoked access", () =>
+it.effect("polls pending North tabs once more and stops /sheet edit on revoked access", () =>
   Effect.gen(function* () {
     const h = yield* Harness;
     const ref = {
@@ -1092,7 +1093,9 @@ it.live("polls pending North tabs once more and stops /sheet edit on revoked acc
         expect(destination.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
         return JSON.stringify(destination.replies[1]);
       });
-    const prompt = yield* invoke("123456789012345690", start);
+    const opening = yield* invoke("123456789012345690", start).pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    const prompt = yield* Fiber.join(opening);
     expect(prompt).toContain("Room A · Day 2");
     expect(prompt).toContain("resume:true");
     expect(h.metadata).toEqual({ submissions: 1, observations: 2 });
@@ -1131,10 +1134,13 @@ it.live("polls pending North tabs once more and stops /sheet edit on revoked acc
     expect(yield* Fiber.join(pending)).toContain("cancelled, replaced or expired");
     expect(yield* invoke("123456789012345696", [resume])).toContain("start a new");
     yield* invoke("123456789012345697", start);
+    yield* TestClock.adjust("4 minutes");
     h.revoke();
     const denied = yield* invoke("123456789012345698", [resume]);
     expect(denied).toContain("allowed");
     expect(denied).not.toContain("North");
+    yield* TestClock.adjust("1 minute");
+    expect(yield* invoke("123456789012345700", [resume])).toContain("start a new");
     expect(h.metadata).toEqual({ submissions: 7, observations: 8 });
     expect(h.reads).toEqual(Array.from({ length: 14 }, () => north));
     expect(h.queued).toEqual([]);
