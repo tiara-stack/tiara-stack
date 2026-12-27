@@ -2027,6 +2027,26 @@ const promptKey = Effect.gen(function* () {
     ix.guild_id ?? ix.guild?.id,
   ]);
 });
+const mergeEditInput = (previous: EditInput | undefined, input: EditInput): EditInput => {
+  const supplied = Object.fromEntries(
+    Object.entries(input).filter(([, value]) => value !== undefined),
+  );
+  if (!previous) return input;
+  const changed = (key: keyof EditInput) =>
+    input[key] !== undefined && input[key] !== previous[key];
+  if (changed("room") || changed("day")) {
+    // A different room/day starts a fresh schedule selection. Explicit new filters win.
+    return {
+      group: previous.group,
+      room: previous.room,
+      day: previous.day,
+      field: previous.field,
+      ...supplied,
+    };
+  }
+  return { ...previous, ...supplied };
+};
+
 const continueEdit =
   (
     prompts: Effect.Success<typeof makePrompts>,
@@ -2055,10 +2075,7 @@ const continueEdit =
       const target = resolve(selected).pipe(
         Effect.map((server) => (previous && previous.serverId !== server?.id ? undefined : server)),
       );
-      const merged = {
-        ...previous?.input,
-        ...Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined)),
-      };
+      const merged = mergeEditInput(previous?.input, input);
       return yield* run(target, merged, (server) =>
         remember({ choice: selected, serverId: server.id, input: merged }),
       );

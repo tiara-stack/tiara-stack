@@ -88,6 +88,44 @@ const roomLabel = (name: string) => {
   return prefix + "…" + suffix;
 };
 
+// Sorted extremes share the common prefix of the group. Keep a little context
+// before the difference so a shorter name or a split surrogate remains readable.
+const distinctiveStart = (names: readonly string[]) => {
+  const first = names[0] ?? "";
+  const last = names.at(-1) ?? "";
+  let offset = 0;
+  while (offset < first.length && first[offset] === last[offset]) offset++;
+  return Math.max(0, offset - 8);
+};
+
+// Compare names across the whole configuration so labels remain stable across pages.
+const roomLabels = (rows: readonly SheetScheduleConfiguration[]) => {
+  const labels = new Map<string, string>();
+  const groups = new Map<string, string[]>();
+  for (const { channel } of rows) {
+    if (labels.has(channel)) continue;
+    const label = roomLabel(channel);
+    labels.set(channel, label);
+    const group = groups.get(label);
+    if (group) group.push(channel);
+    else groups.set(label, [channel]);
+  }
+  for (const names of groups.values()) {
+    if (names.length < 2) continue;
+    names.sort();
+    const offset = distinctiveStart(names);
+    // Show the first differing text and a position for any remaining ties.
+    names.forEach((name, index) => {
+      const marker = `${index + 1}. …`;
+      const fragment = name
+        .slice(offset, offset + 56 - marker.length)
+        .replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/gu, "");
+      labels.set(name, marker + fragment);
+    });
+  }
+  return (channel: string) => labels.get(channel) ?? roomLabel(channel);
+};
+
 const selectionPage = (
   matches: readonly SheetScheduleConfiguration[],
   input: EditInput,
@@ -116,8 +154,9 @@ export const schedulePreview = (
     return "Choose group:Schedules or enter a schedule room and day directly.";
   const { matches, needsSelection } = findSchedules(input, draft ?? live, tabs);
   const row = matches[0];
+  const labelForRoom = roomLabels((draft ?? live)?.schedules ?? []);
   const label = (r: SheetScheduleConfiguration) =>
-    `${roomLabel(r.channel)} · Day ${r.day} · hours ${display(tabs, r, "hourRange")}`;
+    `${labelForRoom(r.channel)} · Day ${r.day} · hours ${display(tabs, r, "hourRange")}`;
   if (!row)
     return "No match. Correct the room, day, tab or hours in /sheet edit. Nothing was created.";
   if (needsSelection) return selectionPage(matches, input, label);
