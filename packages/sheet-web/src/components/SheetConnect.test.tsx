@@ -142,3 +142,25 @@ it("removes previously disclosed details when access is revoked before staging",
     /Tournament|private-123456|Players|Scores|Incomplete setup staged/,
   );
 });
+
+it("shows the live and pending IDs and requires a distinct replacement confirmation", async () => {
+  const { fetch, callbacks } = setup();
+  fireEvent.click(await load());
+  fetch.mockResolvedValueOnce(
+    Response.json({
+      title: "Same title",
+      spreadsheetId: "target",
+      verifiedAt: "now",
+      tabNames: ["Roster"],
+      replacement: { live: "active-id", pending: "pending-id" },
+    }),
+  );
+  await act(async () => callbacks[0]?.({ code: "preview" }));
+  await screen.findByText("Live ID: active-id");
+  expect(screen.getByText("Pending ID: pending-id")).toBeTruthy();
+  expect(screen.getByText(/Copied ranges are unapproved/)).toBeTruthy();
+  fireEvent.click(screen.getByText("Verify and stage replacement"));
+  fetch.mockResolvedValueOnce(Response.json({ staged: true }));
+  await act(async () => callbacks[1]?.({ code: "confirm" }));
+  await screen.findByText(/Replacement staged. Live is unchanged/);
+});

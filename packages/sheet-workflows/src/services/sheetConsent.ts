@@ -53,9 +53,16 @@ export const consentStore = Effect.gen(function* () {
         return { workspaceId, spreadsheetId, ticket: null };
       const ticket = crypto.randomUUID();
       yield* sql`DELETE FROM sheet_connect_consent WHERE expires_at<=CURRENT_TIMESTAMP`;
-      yield* sql`INSERT INTO sheet_connect_consent(ticket,discord_id,workspace_id,spreadsheet_id,draft_version)
- VALUES(${ticket},${owner},${workspaceId},${spreadsheetId},${input.version ?? 0})`;
+      yield* sql`INSERT INTO sheet_connect_consent(ticket,discord_id,workspace_id,spreadsheet_id,draft_version,active_revision_id)
+ VALUES(${ticket},${owner},${workspaceId},${spreadsheetId},${input.version ?? 0},(SELECT active_revision_id FROM sheet_db_config_workspace_sheet WHERE workspace_id=${workspaceId} AND deleted_at IS NULL))`;
       return { workspaceId, spreadsheetId, ticket };
     }).pipe(Effect.catch(consentDenied));
-  return { trusted, prepare };
+  const needsReview = ({ workspaceId, spreadsheetId }: Candidate) =>
+    Effect.gen(function* () {
+      if (!sql) return false;
+      const rows =
+        yield* sql`SELECT 1 FROM sheet_verified_binding WHERE workspace_id=${workspaceId} AND spreadsheet_id=${spreadsheetId} AND review_required`;
+      return rows.length > 0;
+    }).pipe(Effect.orElseSucceed(() => true));
+  return { trusted, prepare, needsReview };
 });

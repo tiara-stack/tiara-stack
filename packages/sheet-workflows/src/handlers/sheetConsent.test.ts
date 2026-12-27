@@ -41,7 +41,8 @@ it.effect("accepts exact Viewer metadata and never returns cell data", () =>
 );
 const setup = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
-  yield* sql`CREATE TABLE sheet_connect_consent(ticket text primary key,discord_id text,workspace_id text,spreadsheet_id text,draft_version integer,expires_at text,state_hash text,probe_id text,stage_id text,verified boolean default false)`;
+  yield* sql`CREATE TABLE sheet_connect_consent(ticket text primary key,discord_id text,workspace_id text,spreadsheet_id text,draft_version integer,active_revision_id text,expires_at text,state_hash text,probe_id text,stage_id text,verified boolean default false)`;
+  yield* sql`CREATE TABLE sheet_db_config_workspace_sheet_revision(workspace_id text,revision_id text,spreadsheet_id text,configuration text,deleted_at integer)`;
   const state = crypto.randomUUID();
   const digest = createHash("sha256").update(state).digest("hex");
   yield* sql`INSERT INTO sheet_connect_consent(ticket,discord_id,workspace_id,spreadsheet_id,draft_version,expires_at,state_hash) VALUES ('ticket','123456789012345678','workspace','sheet-a',3,datetime('now','+5 minutes'),${digest})`;
@@ -91,7 +92,7 @@ it.effect("claims once and rejects foreign users, spoofed state and early stagin
   }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );
 it.effect(
-  "rejects stale setup, another Discord account, conflicting drafts, active and legacy sources",
+  "rejects stale setup, another Discord account, stale live revision and legacy sources",
   () =>
     Effect.gen(function* () {
       const { sql } = yield* setup;
@@ -110,7 +111,7 @@ it.effect(
       expect(yield* Effect.isFailure(check)).toBe(true);
       yield* sql`DELETE FROM sheet_db_config_workspace`;
       yield* sql`INSERT INTO sheet_db_config_workspace_sheet VALUES ('workspace',NULL,0,NULL,'{"kind":"owned","revisionId":null}','{"spreadsheetId":"other"}')`;
-      expect(yield* Effect.isFailure(check)).toBe(true);
+      expect((yield* check).replacement).toEqual({ live: null, pending: "other" });
       yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft='{"spreadsheetId":"sheet-a"}'`;
       expect(yield* Effect.isSuccess(check)).toBe(true);
       yield* sql`UPDATE sheet_db_config_workspace_sheet SET active_revision_id='live'`;
@@ -121,8 +122,8 @@ const stagingFixture = (resume: boolean) =>
   Effect.gen(function* () {
     const { sql, state, principal, store, input } = yield* setup;
     yield* sql`CREATE TABLE sheet_db_config_workspace(workspace_id text,deleted_at integer,sheet_id text)`;
-    yield* sql`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text primary key,deleted_at integer,draft_version integer,active_revision_id text,source text,draft text,diagnostics text,created_at text,updated_at text)`;
-    yield* sql`CREATE TABLE sheet_verified_binding(workspace_id text,spreadsheet_id text,primary key(workspace_id,spreadsheet_id))`;
+    yield* sql`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text primary key,deleted_at integer,draft_version integer,active_revision_id text,source text,draft text,base_revision_id text,diagnostics text,created_at text,updated_at text)`;
+    yield* sql`CREATE TABLE sheet_verified_binding(workspace_id text,spreadsheet_id text,review_required boolean default false,primary key(workspace_id,spreadsheet_id))`;
     yield* sql`CREATE TABLE sheet_db_audit_sheet_configuration(event_id text primary key,workspace_id text,operation text,outcome text,invocation_id text,effective_principal text,metadata text,created_at text,updated_at text)`;
     const range = JSON.stringify({
       spreadsheetId: "sheet-a",
@@ -350,6 +351,7 @@ const routeFixture = Effect.gen(function* () {
     });
   return {
     submit,
+    send,
     sql,
     calls,
     deny: (value: string) => {
@@ -413,3 +415,109 @@ it.effect("checks both readers for preview and again before explicit staging", (
     }),
   ).pipe(Effect.provide(routeLayers)),
 );
+
+const replacementFixture = (mode: "active" | "pending" | "both") =>
+  Effect.gen(function* () {
+    const fixture = yield* routeFixture;
+    const { sql } = fixture;
+    const live = mode === "pending" ? null : "r1";
+    const source = JSON.stringify({ kind: "owned", revisionId: live });
+    const ids = { sheetId: 7, startRow: 0, endRow: 4, startColumn: 0, endColumn: 1 };
+    const configuration = {
+      schemaVersion: 1,
+      spreadsheetId: "original",
+      users: { userIds: ids, userSheetNames: { ...ids, startColumn: 1, endColumn: 2 } },
+      teams: [],
+      event: { startTimeEpochMs: 123 },
+      schedules: [],
+      runners: [],
+    };
+    const pending =
+      mode === "active"
+        ? null
+        : { ...configuration, spreadsheetId: "pending", event: { startTimeEpochMs: 456 } };
+    if (live)
+      yield* sql`INSERT INTO sheet_db_config_workspace_sheet_revision VALUES ('workspace','r1','original',${JSON.stringify(configuration)},NULL)`;
+    yield* sql`INSERT INTO sheet_db_config_workspace_sheet(workspace_id,draft_version,source,active_revision_id,draft,diagnostics) VALUES ('workspace',3,${source},${live},${pending ? JSON.stringify(pending) : null},'[]')`;
+    yield* sql`UPDATE sheet_connect_consent SET active_revision_id=${live},draft_version=3`;
+    return { ...fixture, configuration, pending, live };
+  });
+for (const mode of ["active", "pending", "both"] as const) {
+  it.effect("requires explicit verified replacement for " + mode, () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { sql, submit, configuration, pending, live, calls } =
+          yield* replacementFixture(mode);
+        const original = yield* sql`SELECT * FROM sheet_db_config_workspace_sheet_revision`;
+        expect((yield* submit("replace")).status).toBe(403);
+        const preview = yield* submit("preview");
+        expect(preview.status).toBe(200);
+        expect(JSON.parse(preview.body).replacement).toEqual({
+          live: live ? "original" : null,
+          pending: pending?.spreadsheetId ?? null,
+        });
+        expect((yield* submit("stage")).status).toBe(403);
+        expect((yield* submit("replace")).status).toBe(200);
+        expect(calls).toEqual([
+          "personal:sheet-a",
+          "runner:sheet-a",
+          "personal:sheet-a",
+          "runner:sheet-a",
+        ]);
+        const [saved] = yield* sql<{
+          draft: string;
+          diagnostics: string;
+        }>`SELECT * FROM sheet_db_config_workspace_sheet`;
+        expect(saved).toMatchObject({
+          draft_version: 4,
+          active_revision_id: live,
+          base_revision_id: live,
+        });
+        expect(JSON.parse(saved?.draft ?? "null")).toEqual({
+          ...(pending ?? configuration),
+          spreadsheetId: "sheet-a",
+        });
+        expect(JSON.parse(saved?.diagnostics ?? "[]")).toMatchObject([
+          { path: "spreadsheetId", severity: "error" },
+          { path: "users.userIds", severity: "error" },
+          { path: "users.userSheetNames", severity: "error" },
+        ]);
+        expect(yield* sql`SELECT * FROM sheet_db_config_workspace_sheet_revision`).toEqual(
+          original,
+        );
+        expect(
+          yield* (yield* consentStore).needsReview({
+            workspaceId: "workspace",
+            spreadsheetId: "sheet-a",
+          }),
+        ).toBe(true);
+        expect(yield* sql`SELECT metadata FROM sheet_db_audit_sheet_configuration`).toEqual([
+          { metadata: '{"draftVersion":4}' },
+        ]);
+      }),
+    ).pipe(Effect.provide(routeLayers)),
+  );
+}
+for (const failure of ["cancel", "revoked", "stale", "runner", "personal", "source"]) {
+  it.effect("leaves replacement unpublished and pending edits intact on " + failure, () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { sql, deny, submit, send } = yield* replacementFixture("both");
+        expect((yield* submit("preview")).status).toBe(200);
+        if (failure === "stale")
+          yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft_version=4`;
+        if (failure === "source")
+          yield* sql`UPDATE sheet_db_config_workspace_sheet SET active_revision_id=NULL`;
+        const before = yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`;
+        deny(failure);
+        if (failure === "cancel") expect((yield* send("cancel")).status).toBe(200);
+        if (["stale", "source", "cancel"].includes(failure))
+          expect((yield* send("begin")).status).toBe(403);
+        else expect((yield* submit("replace")).status).toBe(403);
+        expect(yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`).toEqual(before);
+        expect(yield* sql`SELECT * FROM sheet_verified_binding`).toEqual([]);
+        expect(yield* sql`SELECT * FROM sheet_db_audit_sheet_configuration`).toEqual([]);
+      }),
+    ).pipe(Effect.provide(routeLayers)),
+  );
+}

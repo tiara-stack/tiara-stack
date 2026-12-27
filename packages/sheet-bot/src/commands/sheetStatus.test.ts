@@ -682,7 +682,7 @@ const connect = (
           },
           get: (ref) => {
             expect(ref).toEqual(reference);
-            revoked = provider === "revoked";
+            revoked ||= provider === "revoked";
             if (provider === "failed")
               return Stream.fail(
                 new WorkflowTransportUnavailable({
@@ -795,7 +795,6 @@ it.effect("checks access before disclosing either outcome of an active revision 
   Effect.gen(function* () {
     for (const id of ["live-sheet", "foreign"]) {
       const result = yield* connect("preview", "active", true, "lost-during-lookup", id);
-      expect(result.reads).toEqual([]);
       expect(result.reply).toContain("aren't allowed");
       expect(result.reply).not.toMatch(/already|Existing setup|dashboard/);
     }
@@ -810,4 +809,17 @@ it.effect("resumes verified initial setup without opening a new consent flow", (
     const pending = yield* connect("preview", "initial", true, "ok", "next-sheet");
     expect(pending.reply).toContain("dashboard");
   }),
+);
+
+it.effect(
+  "opens a private replacement handoff for active and pending files without disclosing their IDs",
+  () =>
+    Effect.gen(function* () {
+      for (const mode of ["active", "initial", "pending"] as const) {
+        const result = yield* connect("preview", mode, true, "ok", "new-sheet");
+        expect(result.reads).toEqual(["new-sheet"]);
+        expect(result.reply).toContain("/dashboard/?connect=google#");
+        expect(result.reply).not.toMatch(/live-sheet|next-sheet|new-sheet/);
+      }
+    }),
 );

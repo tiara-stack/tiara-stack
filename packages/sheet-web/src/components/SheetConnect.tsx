@@ -19,6 +19,9 @@ const Preview = Schema.Struct({
   spreadsheetId: Schema.String,
   tabNames: Schema.Array(Schema.String),
   verifiedAt: Schema.String,
+  replacement: Schema.optional(
+    Schema.Struct({ live: Schema.NullOr(Schema.String), pending: Schema.NullOr(Schema.String) }),
+  ),
 });
 const Done = Schema.Struct({ staged: Schema.Literal(true) });
 type CodeOptions = {
@@ -151,16 +154,19 @@ function TicketConsent({ ticket }: { readonly ticket: string }) {
     const google = window.google;
     if (!start || !google) return fail();
     setBusy(true);
-    const action = preview ? "stage" : "preview";
+    const confirmAction = preview?.replacement ? "replace" : "stage";
+    const action = preview ? confirmAction : "preview";
     const callback = async (code: string) => {
       if (!isCurrent()) return;
       const payload = { ticket, action, state: start.state, code };
-      if (action === "stage") {
+      if (action !== "preview") {
         await post(base, payload, Done);
         setPreview(undefined);
         setStart(undefined);
         setMessage(
-          "Incomplete setup staged. Live is unchanged. Configure user ranges from /sheet status.",
+          action === "replace"
+            ? "Replacement staged. Live is unchanged. Review every mapping before publication. See /sheet status."
+            : "Incomplete setup staged. Live is unchanged. Configure user ranges from /sheet status.",
         );
       } else {
         const info = await post(base, payload, Preview);
@@ -186,6 +192,9 @@ function TicketConsent({ ticket }: { readonly ticket: string }) {
       })
       .catch(() => setMessage("Cancellation could not be confirmed. Check /sheet status."));
   };
+  const stageLabel = preview?.replacement
+    ? "Verify and stage replacement"
+    : "Verify and stage draft";
   return (
     <section className="mx-auto max-w-xl space-y-5 rounded-2xl border border-white/20 bg-slate-900 p-7">
       <h1 className="text-2xl font-semibold">Connect a spreadsheet</h1>
@@ -203,15 +212,28 @@ function TicketConsent({ ticket }: { readonly ticket: string }) {
           </details>
           <p>Tabs · {preview.tabNames.join(", ")}</p>
           <p>Verified {preview.verifiedAt}</p>
-          <p>
-            Confirm Google access again to stage incomplete setup. Live settings stay unchanged.
-          </p>
+          {preview.replacement ? (
+            <div>
+              <p>Live ID: {preview.replacement.live ?? "none"}</p>
+              <p>Pending ID: {preview.replacement.pending ?? "none"}</p>
+              <p>
+                Replace the draft spreadsheet with the file ending in{" "}
+                {preview.spreadsheetId.slice(-6)}? Pending edits are kept. Copied ranges are
+                unapproved and publication stays blocked until every mapping is reviewed. Live
+                settings stay unchanged.
+              </p>
+            </div>
+          ) : (
+            <p>
+              Confirm Google access again to stage incomplete setup. Live settings stay unchanged.
+            </p>
+          )}
         </div>
       )}
       {start && (
         <div className="flex flex-wrap gap-3">
           <button type="button" className={button} disabled={busy} onClick={consent}>
-            {preview ? "Verify and stage draft" : "Verify with Google"}
+            {preview ? stageLabel : "Verify with Google"}
           </button>
           <button type="button" disabled={busy} onClick={cancel}>
             Cancel

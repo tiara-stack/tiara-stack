@@ -47,3 +47,13 @@ tab names or cells. A successful stage establishes a workspace binding for the
 matching draft. Previously unverified pending drafts need proof before grid
 reads. Direct draft, revision or legacy configuration changes cannot be used
 to introduce an unverified spreadsheet.
+
+### Replacing an owned spreadsheet
+
+Use `/sheet connect` with the new file. Review the live, pending and proposed
+identities privately, then choose **Verify and stage replacement**. This copies
+the pending configuration, or the active revision when there is no draft, and
+changes only the target file. Live automation continues using the active file.
+Each copied mapping requires review, including identical tab IDs and ranges.
+Saving a draft does not approve mappings. Revision save and publication of the
+replacement stay blocked until individual mapping review is available and complete.

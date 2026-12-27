@@ -793,6 +793,18 @@ const statusWithoutDiff = ({ state, live, editor }: StatusContext) => {
   return ["No pending changes.", `[Import legacy settings in SheetWeb](${editor})`];
 };
 
+const draftRepairHints = ({ state, live }: StatusContext) => {
+  if (state.diagnostics.some((d) => d.code === "Conflict" && d.path === "spreadsheetId"))
+    return ["Replacement ranges need individual review. Publication is blocked."];
+  if (
+    live === null &&
+    state.source.kind !== "legacy" &&
+    state.diagnostics.some((d) => d.code === "InvalidRange" && d.path.startsWith("users."))
+  )
+    return ["Finish configuring the user ranges in SheetWeb."];
+  return [];
+};
+
 const pendingStatus = (context: StatusContext) => {
   const { state, live, editor } = context;
   const draft = state.configuration;
@@ -810,15 +822,7 @@ const pendingStatus = (context: StatusContext) => {
   ];
   if (hasConfigurationErrors(state.diagnostics)) {
     lines.push("Resolve draft errors before activation.");
-    if (
-      live === null &&
-      !legacy &&
-      state.diagnostics.some(
-        ({ code, path }) => code === "InvalidRange" && path.startsWith("users."),
-      )
-    ) {
-      lines.push("Finish configuring the user ranges in SheetWeb.");
-    }
+    lines.push(...draftRepairHints(context));
   } else if (!legacy) {
     lines.push("Review and activate in SheetWeb when ready.");
   }
@@ -1102,11 +1106,9 @@ const existingSetup = Effect.fn("sheet.existingSetup")(function* (
 ) {
   const revision = state.activeRevisionId ?? state.source.revisionId;
   const live = yield* loadActiveConfiguration(client, workspaceId, revision);
-  const same = [live?.spreadsheetId, state.configuration?.spreadsheetId].includes(id);
-  if (same && revision !== null)
-    return "This spreadsheet is already connected or pending. Nothing changed. Resume with /sheet status.";
-  if (revision !== null || (state.configuration !== null && !same))
-    return "Existing setup is unchanged. Review /sheet status before replacing a spreadsheet.";
+  if (live?.spreadsheetId === id)
+    return "This spreadsheet is already connected. Nothing changed. Resume with /sheet status.";
+  if (revision !== null && !live) return "Live configuration unavailable. Retry /sheet status.";
   return null;
 });
 const verifySpreadsheet = Effect.fn("sheet.verifySpreadsheet")(function* (
