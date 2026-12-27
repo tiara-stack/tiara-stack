@@ -59,12 +59,13 @@ const display = (
     : "tab unavailable";
 };
 
+export const normalizedRoom = (room: string | undefined) => room?.trim().toLowerCase();
+
 const findSchedules = (input: EditInput, source: WebSheetConfiguration | null, tabs: Tabs) => {
   const group =
     source?.schedules.filter(
       (row) =>
-        (input.room === undefined ||
-          row.channel.toLowerCase() === input.room.trim().toLowerCase()) &&
+        (input.room === undefined || normalizedRoom(row.channel) === normalizedRoom(input.room)) &&
         (input.day === undefined || row.day === input.day),
     ) ?? [];
   const matches = group.filter(
@@ -98,6 +99,24 @@ const distinctiveStart = (names: readonly string[]) => {
   return Math.max(0, offset - 8);
 };
 
+// Reserve literal labels too: a user-supplied room can look like a generated choice.
+const makeDistinctLabel = (reserved: Set<string>) => {
+  let position = 0;
+  return (name: string, offset: number) => {
+    const suffix = "…" + name.slice(-8).replace(/^[\uDC00-\uDFFF]/u, "");
+    let label: string;
+    do {
+      const marker = `${++position}. …`;
+      const fragment = name
+        .slice(offset, offset + 56 - marker.length - suffix.length)
+        .replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/gu, "");
+      label = marker + fragment + suffix;
+    } while (reserved.has(label));
+    reserved.add(label);
+    return label;
+  };
+};
+
 // Compare names across the whole configuration so labels remain stable across pages.
 const roomLabels = (rows: readonly SheetScheduleConfiguration[]) => {
   const labels = new Map<string, string>();
@@ -110,18 +129,13 @@ const roomLabels = (rows: readonly SheetScheduleConfiguration[]) => {
     if (group) group.push(channel);
     else groups.set(label, [channel]);
   }
-  for (const names of groups.values()) {
+  const distinctLabel = makeDistinctLabel(new Set(labels.values()));
+  for (const key of Array.from(groups.keys()).sort()) {
+    const names = groups.get(key) ?? [];
     if (names.length < 2) continue;
     names.sort();
     const offset = distinctiveStart(names);
-    // Show the first differing text and a position for any remaining ties.
-    names.forEach((name, index) => {
-      const marker = `${index + 1}. …`;
-      const fragment = name
-        .slice(offset, offset + 56 - marker.length)
-        .replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/gu, "");
-      labels.set(name, marker + fragment);
-    });
+    for (const name of names) labels.set(name, distinctLabel(name, offset));
   }
   return (channel: string) => labels.get(channel) ?? roomLabel(channel);
 };

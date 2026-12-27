@@ -102,6 +102,7 @@ const candidate = {
 };
 const roomPrefix = "A".repeat(55);
 type Mode =
+  | "collision-groups"
   | "middle-rooms"
   | "long-rooms"
   | "paged"
@@ -258,6 +259,14 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
                       " " +
                       direction +
                       (kind === "middle-rooms" ? " " + roomPrefix : ""),
+                  })),
+                })),
+                Match.when("collision-groups", () => ({
+                  ...live,
+                  schedules: ["East 1", "West 1", "East 2", "West 2"].map((key) => ({
+                    ...schedule,
+                    entryId: key.replace(" ", "-"),
+                    channel: roomPrefix + " " + key.slice(0, 4) + " " + roomPrefix + key.slice(-1),
                   })),
                 })),
                 Match.when("paged", () => ({
@@ -981,6 +990,15 @@ it.effect("shows differences hidden by identical room prefixes and suffixes", ()
   }),
 );
 
+it.effect("keeps room labels unique across groups with identical middle fragments", () =>
+  Effect.gen(function* () {
+    const choices = yield* preview({ day: 2 }, "collision-groups");
+    const rows = choices.split("\\n").filter((line) => line.includes(" · Day 2 · hours"));
+    expect(rows).toHaveLength(4);
+    expect(new Set(rows).size).toBe(4);
+  }),
+);
+
 it.effect("narrows ambiguous schedules by tab and hours and opens a single live match", () =>
   Effect.gen(function* () {
     const choices = yield* preview({ room: "Room A", day: 2 }, "multiple");
@@ -1171,6 +1189,11 @@ it.effect("polls pending North tabs once more and stops /sheet edit on revoked a
       { type: Kind.String, name: "range", value: "'Day Two'!D3:F5" },
     ]);
     expect(proposed).toContain("Proposed: 'Day Two'!D3:F5");
+    const same = yield* invoke("123456789012345704", [
+      resume,
+      { type: Kind.String, name: "room", value: "  room a  " },
+    ]);
+    expect(same).toContain("Proposed: 'Day Two'!D3:F5");
     expect(
       yield* invoke("123456789012345693", [
         resume,
@@ -1208,8 +1231,8 @@ it.effect("polls pending North tabs once more and stops /sheet edit on revoked a
     expect(denied).not.toContain("North");
     yield* TestClock.adjust("1 minute");
     expect(yield* invoke("123456789012345700", [resume])).toContain("start a new");
-    expect(h.metadata).toEqual({ submissions: 8, observations: 9 });
-    expect(h.reads).toEqual(Array.from({ length: 16 }, () => north));
+    expect(h.metadata).toEqual({ submissions: 9, observations: 10 });
+    expect(h.reads).toEqual(Array.from({ length: 18 }, () => north));
     expect(h.queued).toEqual([]);
   }).pipe(
     Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))),

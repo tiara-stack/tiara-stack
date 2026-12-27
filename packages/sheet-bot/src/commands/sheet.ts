@@ -1,6 +1,6 @@
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { Ix } from "dfx";
-import { fields, schedulePreview, type Tabs, type EditInput } from "./sheetPreview";
+import { fields, normalizedRoom, schedulePreview, type Tabs, type EditInput } from "./sheetPreview";
 import { enqueueWithReceipt, type RequestRecord } from "../utils/requestReceipt";
 import {
   ApplicationIntegrationType,
@@ -2032,9 +2032,10 @@ const mergeEditInput = (previous: EditInput | undefined, input: EditInput): Edit
     Object.entries(input).filter(([, value]) => value !== undefined),
   );
   if (!previous) return input;
-  const changed = (key: keyof EditInput) =>
-    input[key] !== undefined && input[key] !== previous[key];
-  if (changed("room") || changed("day")) {
+  const roomChanged =
+    input.room !== undefined && normalizedRoom(input.room) !== normalizedRoom(previous.room);
+  const dayChanged = input.day !== undefined && input.day !== previous.day;
+  if (roomChanged || dayChanged) {
     // A different room/day starts a fresh schedule selection. Explicit new filters win.
     return {
       group: previous.group,
