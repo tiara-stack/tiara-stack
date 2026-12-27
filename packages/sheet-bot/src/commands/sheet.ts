@@ -41,6 +41,7 @@ import {
   maximumSheetConfigurationFileBytes,
   formatSheetConfigurationSummary,
   serializeSheetConfigurationFile,
+  sheetConfigurationRanges,
   SheetConfigurationDiagnostic,
   SheetConfigurationSource,
   WebSheetConfiguration,
@@ -1283,35 +1284,71 @@ const makeScalarEditSubCommand = Effect.gen(function* () {
   );
 });
 
-export const runSheetGrid = (
+const gridHandoff = Effect.fn("sheet.gridHandoff")(function* (
+  workspaceId: string,
+  draft: typeof WebSheetConfiguration.Type,
+  path: typeof rangeEditPath.Type,
+  entry: Option.Option<string>,
+) {
+  const [section] = path.split(".");
+  let selected: string = path;
+  if (section === "teams" || section === "schedules") {
+    const id = yield* commandStringOption(entry, "entry_id");
+    const index = draft[section].findIndex((candidate) => candidate.entryId === id);
+    if (index < 0)
+      return yield* Effect.fail(new SheetCommandError({ message: "Choose an existing entry ID." }));
+    selected = path.replace(section, `${section}[${index}]`);
+  }
+  // SheetWeb falls back to the first field when the requested range is absent.
+  // Combined rosters use .isv in the editor and .isv.range in persisted paths.
+  const persisted = path === "teams.isv" ? `${selected}.range` : selected;
+  if (!sheetConfigurationRanges(draft).some(([key]) => key === persisted)) {
+    return "This field has no selectable grid range. Nothing was saved. To enter a known A1 range, use /sheet edit_range with range.";
+  }
+  const url = yield* editorUrl(workspaceId, section, selected);
+  return `[Select cells in SheetWeb](${url}). Nothing was saved. To enter a known A1 range here, use /sheet edit_range with range.`;
+});
+
+export const runSheetRange = (
   server: Option.Option<string>,
-  client: SheetConfigurationZeroClient,
-  workflow: SheetConfigurationAuthorizationClient,
+  client: StatusClient,
+  workflow: SheetConfigurationAuthorizationClient &
+    Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationEditDraft">,
   field: string,
   entry: Option.Option<string>,
+  range: Option.Option<string>,
 ) =>
-  runDeferredCommand(server, (target, response) =>
-    Effect.gen(function* () {
-      const { workspaceId, state } = yield* loadOwnedCommandState(client, workflow, target);
+  runOwnedServerCommand(
+    server,
+    client,
+    workflow,
+    Effect.fn("sheet.editRange")(function* ({ workspaceId, state }, response) {
       const path = yield* decodeCommandValue(rangeEditPath, field, "field");
-      const [section] = path.split(".");
-      let selected: string = path;
-      if (section === "teams" || section === "schedules") {
-        const draft = yield* requireConfigurationDraft(state.configuration);
-        const id = yield* commandStringOption(entry, "entry_id");
-        const index = draft[section].findIndex((candidate) => candidate.entryId === id);
-        if (index < 0)
-          return yield* Effect.fail(
-            new SheetCommandError({ message: "Choose an existing entry ID." }),
-          );
-        selected = path.replace(section, `${section}[${index}]`);
+      if (Option.isNone(range)) {
+        const configuration =
+          state.configuration ??
+          (yield* loadActiveConfiguration(client, workspaceId, state.source.revisionId));
+        const content = yield* gridHandoff(
+          workspaceId,
+          yield* requireConfigurationDraft(configuration),
+          path,
+          entry,
+        );
+        return yield* response.editReply({ payload: { content } });
       }
-      const url = yield* editorUrl(workspaceId, section, selected);
-      yield* response.editReply({
-        payload: {
-          content: `[Select cells in SheetWeb](${url}). Nothing was saved. To enter a known A1 range here, use /sheet edit_range with range.`,
+      yield* requireConfigurationDraft(state.configuration);
+      const a1 = yield* commandStringOption(range, "range");
+      const entryId = Option.isSome(entry) ? yield* requireString(entry.value, "entry_id") : null;
+      const input = yield* decodeCommandValue(
+        SheetConfigurationEditDraftInput,
+        {
+          workspaceId,
+          expectedDraftVersion: state.draftVersion,
+          edit: { kind: "setRange", path, entryId, a1 },
         },
-      });
+        "edit",
+      );
+      return yield* enqueueDraftEdit(response, workflow, input, "Sheet Configuration range edit");
     }),
   );
 
@@ -1338,52 +1375,15 @@ const makeRangeEditSubCommand = Effect.gen(function* () {
           option.setName("entry_id").setDescription("Stable team or schedule entry ID"),
         )
         .addStringOption(serverIdOption("The server to configure")),
-    // fallow-ignore-next-line code-duplication
-    Effect.fn("sheet.editRange")(function* (command) {
-      if (Option.isNone(command.optionValueOptional("range"))) {
-        return yield* runSheetGrid(
-          command.optionValueOptional("server_id"),
-          zeroClient,
-          workflowClient,
-          command.optionValue("field"),
-          command.optionValueOptional("entry_id"),
-        );
-      }
-      yield* runDeferredCommand(command, (command, response) =>
-        Effect.gen(function* () {
-          const { workspaceId, state } = yield* loadOwnedCommandState(
-            zeroClient,
-            workflowClient,
-            command.optionValueOptional("server_id"),
-          );
-          yield* requireConfigurationDraft(state.configuration);
-          const path = yield* decodeCommandValue(
-            rangeEditPath,
-            command.optionValue("field"),
-            "field",
-          );
-          const a1 = yield* commandStringOption(command.optionValueOptional("range"), "range");
-          const rawEntryId = Option.getOrUndefined(command.optionValueOptional("entry_id"));
-          const entryId =
-            rawEntryId === undefined ? null : yield* requireString(rawEntryId, "entry_id");
-          const input = yield* decodeCommandValue(
-            SheetConfigurationEditDraftInput,
-            {
-              workspaceId,
-              expectedDraftVersion: state.draftVersion,
-              edit: { kind: "setRange", path, entryId, a1 },
-            },
-            "edit",
-          );
-          return yield* enqueueDraftEdit(
-            response,
-            workflowClient,
-            input,
-            "Sheet Configuration range edit",
-          );
-        }),
-      );
-    }),
+    (command) =>
+      runSheetRange(
+        command.optionValueOptional("server_id"),
+        zeroClient,
+        workflowClient,
+        command.optionValue("field"),
+        command.optionValueOptional("entry_id"),
+        command.optionValueOptional("range"),
+      ),
   );
 });
 

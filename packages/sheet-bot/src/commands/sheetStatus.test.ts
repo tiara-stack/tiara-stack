@@ -16,18 +16,48 @@ import { ConfigProvider, Context, Deferred, Effect, Layer, Option, Schema, Strea
 import { AuthorizationLoadWorkspaceCapabilities as Access } from "sheet-workflow-contracts";
 import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
-import { runSheetActivation, runSheetGrid, runSheetStatus } from "./sheet";
+import { runSheetActivation, runSheetRange, runSheetStatus } from "./sheet";
 
 const north = "123456789012345680";
 const south = "123456789012345682";
 const row = { workspaceId: north, createdAt: 1, updatedAt: 1, deletedAt: null };
 const range = { sheetId: 0, startRow: 7, endRow: "sheet-end", startColumn: 1, endColumn: 2 };
+const localRange = { startRow: 7, endRow: "sheet-end", startColumn: 1, endColumn: 2 };
+const team = {
+  entryId: "team",
+  sheetId: 0,
+  teamName: "auto",
+  userNames: localRange,
+  isv: { kind: "combined", range: localRange },
+  tags: { kind: "constants", values: [] },
+};
+const schedule = {
+  entryId: "schedule",
+  channel: "main",
+  day: 1,
+  sheetId: 0,
+  hourRange: localRange,
+  breakRange: "auto",
+  encoding: "none",
+  fillRange: localRange,
+  overfillRange: localRange,
+  standbyRange: localRange,
+  visibleCell: localRange,
+};
 const live = {
   schemaVersion: 1,
   spreadsheetId: "live-sheet",
   users: { userIds: range, userSheetNames: range },
-  teams: [],
-  schedules: [],
+  teams: [
+    team,
+    {
+      ...team,
+      entryId: "second",
+      isv: { kind: "split", lead: localRange, backline: localRange, talent: localRange },
+      tags: { kind: "ranges", range: localRange },
+    },
+  ],
+  schedules: [schedule],
   runners: [],
   event: { startTimeEpochMs: 0 },
 };
@@ -217,12 +247,40 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
   return { client, workflow, response, interaction, reads, replies };
 };
 const Harness = Context.Service<ReturnType<typeof makeHarness>>("SheetStatusHarness");
-const inspect = (mode: Mode, manage = true, capabilityWorkspace = north, grid = false) =>
+const inspect = (
+  mode: Mode,
+  manage = true,
+  capabilityWorkspace = north,
+  grid = false,
+  field = "users.userIds",
+  entry = Option.none<string>(),
+  a1 = Option.none<string>(),
+) =>
   Effect.gen(function* () {
     const { client, workflow, response, interaction, reads, replies } = yield* Harness;
+    const queued: unknown[] = [];
     yield* (
       grid
-        ? runSheetGrid(Option.some(north), client, workflow, "users.userIds", Option.none())
+        ? runSheetRange(
+            Option.some(north),
+            client,
+            {
+              ...workflow,
+              enqueueSheetConfigurationEditDraft: (input) => {
+                queued.push(input);
+                return Effect.succeed({
+                  invocationId: workflowInvocationIdFromString(
+                    "123e4567-e89b-42d3-a456-426614174000",
+                  ),
+                  contractIdentity: "sheetConfiguration.editDraft" as const,
+                  wireVersion: "1" as const,
+                });
+              },
+            },
+            field,
+            entry,
+            a1,
+          )
         : runSheetStatus(Option.some(north), client, workflow)
     ).pipe(
       Effect.provide(
@@ -231,10 +289,22 @@ const inspect = (mode: Mode, manage = true, capabilityWorkspace = north, grid = 
         ),
       ),
       Effect.provideService(Ix.Interaction, interaction),
+      Effect.provide(Unstorage.memoryLayer),
       Effect.provideService(InteractionResponse, response),
     );
     expect(replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
     expect(replies).toHaveLength(2);
+    expect(queued).toEqual(
+      Option.isSome(a1)
+        ? [
+            {
+              workspaceId: north,
+              expectedDraftVersion: 4,
+              edit: { kind: "setRange", path: field, entryId: null, a1: a1.value },
+            },
+          ]
+        : [],
+    );
     expect(reads).toEqual(
       manage && capabilityWorkspace === north
         ? Array.from({ length: grid && mode !== "legacy" ? 1 : 2 }, () => north)
@@ -394,5 +464,55 @@ it.effect("only queues a matching legacy revision with the current version and b
         if (!manage) expect(reads).toEqual([]);
       }
     }
+  }),
+);
+it.effect("does not open User IDs when the requested notes range is absent", () =>
+  Effect.gen(function* () {
+    const reply = yield* inspect("pending", true, north, true, "users.userNotes");
+    expect(reply).not.toContain("sheetField");
+    expect(reply).toContain("A1");
+    expect(reply).toContain("Nothing was saved");
+  }),
+);
+
+it.effect("matches indexed grid targets and refuses automatic, absent or incompatible fields", () =>
+  Effect.gen(function* () {
+    for (const [field, id, target] of [
+      ["teams.isv", "team", "teams[0].isv"],
+      ["teams.isv.lead", "second", "teams[1].isv.lead"],
+      ["teams.tags", "second", "teams[1].tags"],
+      ["schedules.hourRange", "schedule", "schedules[0].hourRange"],
+    ] as const) {
+      expect(yield* inspect("pending", true, north, true, field, Option.some(id))).toContain(
+        "sheetField=" + encodeURIComponent(target),
+      );
+    }
+    for (const [field, id] of [
+      ["teams.teamName", "team"],
+      ["teams.tags", "team"],
+      ["teams.isv.lead", "team"],
+      ["teams.isv", "second"],
+      ["schedules.breakRange", "schedule"],
+      ["schedules.noteRange", "schedule"],
+    ] as const) {
+      const reply = yield* inspect("pending", true, north, true, field, Option.some(id));
+      expect(reply).toContain("no selectable grid range");
+      expect(reply).not.toContain("https://");
+    }
+  }),
+);
+it.effect("keeps known A1 edits available for an unset optional range", () =>
+  Effect.gen(function* () {
+    const reply = yield* inspect(
+      "pending",
+      true,
+      north,
+      true,
+      "users.userNotes",
+      Option.none(),
+      Option.some("Users!D3:D5"),
+    );
+    expect(reply).toContain("range edit");
+    expect(reply).not.toContain("sheetField");
   }),
 );
