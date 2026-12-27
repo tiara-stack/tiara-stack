@@ -82,3 +82,63 @@ it("waits for cancellation and reports staging in another tab", async () => {
   expect(screen.queryByText("Cancelled. Nothing was staged.")).toBeNull();
   await screen.findByText(/already staged/);
 });
+
+const showPreview = async () => {
+  const { fetch, callbacks } = setup();
+  fireEvent.click(await load());
+  fetch.mockResolvedValueOnce(
+    Response.json({
+      spreadsheetId: "private-123456",
+      title: "Tournament",
+      tabNames: ["Players", "Scores"],
+      verifiedAt: "2026-12-01T10:00:00Z",
+    }),
+  );
+  await act(async () => callbacks[0]?.({ code: "preview-code" }));
+  await screen.findByText("Tournament");
+  return { fetch, callbacks };
+};
+it("shows tab names, verification time and the full ID on demand, then stages only after confirmation", async () => {
+  const { fetch, callbacks } = await showPreview();
+  expect(screen.getByText("Tabs · Players, Scores")).toBeTruthy();
+  expect(screen.getByText("Verified 2026-12-01T10:00:00Z")).toBeTruthy();
+  const summary = screen.getByText("ID ending in 123456");
+  const details = summary.closest("details");
+  expect(details?.open).toBe(false);
+  fireEvent.click(summary);
+  expect(details?.open).toBe(true);
+  expect(details?.textContent).toContain("private-123456");
+  fireEvent.click(screen.getByText("Verify and stage draft"));
+  expect(fetch).toHaveBeenCalledTimes(3);
+  fetch.mockResolvedValueOnce(Response.json({ staged: true }));
+  await act(async () => callbacks[1]?.({ code: "stage-code" }));
+  await screen.findByText(/Incomplete setup staged.*Live is unchanged.*sheet status/);
+  expect(screen.queryByText("Tournament")).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(4);
+});
+it("confirms successful cancellation and clears the private preview", async () => {
+  const { fetch } = await showPreview();
+  fetch.mockResolvedValueOnce(Response.json({ cancelled: true }));
+  fireEvent.click(screen.getByText("Cancel"));
+  await screen.findByText("Cancelled. Nothing was staged.");
+  expect(screen.queryByText("Tournament")).toBeNull();
+});
+it("explains retry without exposing a provider error", async () => {
+  const { fetch, callbacks } = setup();
+  fireEvent.click(await load());
+  fetch.mockResolvedValueOnce(new Response("private provider details", { status: 403 }));
+  await act(async () => callbacks[0]?.({ code: "preview-code" }));
+  await screen.findByText(/Viewer access.*retry/);
+  expect(screen.queryByText(/private provider details/)).toBeNull();
+  expect(screen.queryByText("Verify and stage draft")).toBeNull();
+});
+it("removes previously disclosed details when access is revoked before staging", async () => {
+  const { fetch, callbacks } = await showPreview();
+  fireEvent.click(screen.getByText("Verify and stage draft"));
+  fetch.mockResolvedValueOnce(new Response(null, { status: 403 }));
+  await act(async () => callbacks[1]?.({ code: "stage-code" }));
+  await screen.findByText(/Viewer access.*retry/);
+  expect(document.body.textContent).not.toMatch(
+    /Tournament|private-123456|Players|Scores|Incomplete setup staged/,
+  );
+});

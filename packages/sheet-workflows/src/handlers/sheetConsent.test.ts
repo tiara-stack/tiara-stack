@@ -1,3 +1,7 @@
+import { ConfigProvider, Layer } from "effect";
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
+import { ReadOnlyWorkflowAuthorization } from "../workflows/readOnly/authorization";
+import { WorkflowInvocationUnauthorized } from "effect-zero-workflow/contract/transport";
 import { stageSheetConsent } from "../services/stageSheetConsent";
 import { createHash } from "node:crypto";
 import { SqliteClient } from "@effect/sql-sqlite-node";
@@ -9,6 +13,7 @@ import { SheetsVerifyMetadataInput } from "sheet-workflow-contracts";
 import { consentStore } from "../services/sheetConsent";
 import {
   cancelConsent,
+  makeConsentRoute,
   consentCandidate,
   completePreview,
   claimConsent,
@@ -246,4 +251,165 @@ it.effect(
       expect(yield* cancelConsent(sql, "pending", owner)).toEqual({ cancelled: true });
       expect(yield* Effect.isFailure(cancelConsent(sql, "pending", owner))).toBe(true);
     }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("does not reissue consent or churn a verified pending draft", () =>
+  Effect.gen(function* () {
+    const { sql, stage, store } = yield* stagingFixture(true);
+    const request = {
+      workspaceId: stage.workspaceId,
+      spreadsheetId: stage.spreadsheetId,
+      version: stage.version,
+    };
+    const prepare = () =>
+      store.prepare(request, stage.principal, crypto.randomUUID(), () =>
+        Effect.die("unexpected provider read"),
+      );
+    expect((yield* prepare()).ticket).not.toBeNull();
+    yield* stageSheetConsent(sql, stage);
+    const before = yield* sql`SELECT * FROM sheet_connect_consent`;
+    expect(
+      (yield* store.prepare({ ...request, version: 4 }, stage.principal, crypto.randomUUID(), () =>
+        Effect.die("unexpected provider read"),
+      )).ticket,
+    ).toBeNull();
+    expect(yield* sql`SELECT * FROM sheet_connect_consent`).toEqual(before);
+    const probe = crypto.randomUUID();
+    yield* sql`INSERT INTO sheet_connect_consent(ticket,discord_id,workspace_id,spreadsheet_id,draft_version,expires_at,probe_id,verified)
+ SELECT 'preissued',discord_id,workspace_id,spreadsheet_id,4,expires_at,${probe},true FROM sheet_connect_consent WHERE ticket='ticket'`;
+    yield* stageSheetConsent(sql, { ...stage, ticket: "preissued", version: 4, probe });
+    expect(yield* sql`SELECT draft_version FROM sheet_db_config_workspace_sheet`).toEqual([
+      { draft_version: 4 },
+    ]);
+    expect(yield* sql`SELECT event_id FROM sheet_db_audit_sheet_configuration`).toHaveLength(1);
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+const origin = "https://dashboard.example.org";
+const privateInfo = { title: "Private event", tabNames: ["Roster", "Times"] };
+const routeFixture = Effect.gen(function* () {
+  const { sql, stage } = yield* stagingFixture(false);
+  const ticket = crypto.randomUUID();
+  yield* sql`UPDATE sheet_connect_consent SET ticket=${ticket},probe_id=NULL,verified=false`;
+  const calls: string[] = [];
+  let denied = "";
+  let revoked = false;
+  const auth = Layer.mock(ReadOnlyWorkflowAuthorization)({
+    authorize: () =>
+      Effect.suspend(() =>
+        revoked
+          ? Effect.fail(new WorkflowInvocationUnauthorized({ message: "revoked" }))
+          : Effect.void,
+      ),
+  });
+  const route = makeConsentRoute(
+    () => Effect.succeed({ ownerKey: "user:user", principal: stage.principal }),
+    (id) =>
+      verifyGoogleFile(id, async () => {
+        calls.push("personal:" + id);
+        if (denied === "personal") throw new Error("private error");
+        return {
+          spreadsheetId: id,
+          properties: { title: privateInfo.title },
+          sheets: privateInfo.tabNames.map((title) => ({ properties: { title } })),
+        };
+      }),
+    (_, input, probe) =>
+      Effect.gen(function* () {
+        calls.push("runner:" + input.spreadsheetId);
+        if (denied === "runner") return yield* Effect.fail("private error");
+        if (denied === "revoked") revoked = true;
+        expect(probe).toBeTruthy();
+      }),
+  );
+  const handler = yield* HttpRouter.toHttpEffect(route.pipe(Layer.provide(HttpRouter.layer)));
+  const send = (action: string, state?: string) =>
+    handler.pipe(
+      Effect.provideService(
+        HttpServerRequest.HttpServerRequest,
+        HttpServerRequest.fromWeb(
+          new Request(origin + "/sheet-connect", {
+            method: "POST",
+            headers: { origin, "content-type": "application/json" },
+            body: JSON.stringify({ action, ticket, state, code: "simulated" }),
+          }),
+        ),
+      ),
+      Effect.provide(auth),
+      Effect.map((response) => HttpServerResponse.toWeb(response)),
+    );
+  const submit = (action: string) =>
+    Effect.gen(function* () {
+      const begin = yield* send("begin");
+      const { state } = yield* Effect.tryPromise(() => begin.json()).pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(Schema.Struct({ state: Schema.String }))),
+      );
+      const response = yield* send(action, state);
+      const body = yield* Effect.tryPromise(() => response.text());
+      return { status: response.status, body };
+    });
+  return {
+    submit,
+    sql,
+    calls,
+    deny: (value: string) => {
+      denied = value;
+    },
+  };
+});
+const routeLayers = Layer.mergeAll(
+  SqliteClient.layer({ filename: ":memory:" }),
+  ConfigProvider.layer(
+    ConfigProvider.fromUnknown({
+      SHEET_WEB_BASE_URL: origin,
+      SHEET_CONNECT_GOOGLE_CLIENT_ID: "simulated",
+      SHEET_CONNECT_GOOGLE_CLIENT_SECRET: "simulated",
+    }),
+  ),
+);
+for (const action of ["preview", "stage"]) {
+  for (const denial of ["personal", "runner", "revoked"]) {
+    it.effect(action + " fails privately on " + denial + " denial", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { submit, sql, calls, deny } = yield* routeFixture;
+          if (action === "stage") expect((yield* submit("preview")).status).toBe(200);
+          calls.length = 0;
+          deny(denial);
+          expect(yield* submit(action)).toEqual({ status: 403, body: "" });
+          expect(calls).toEqual(
+            denial === "personal" ? ["personal:sheet-a"] : ["personal:sheet-a", "runner:sheet-a"],
+          );
+          expect(yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`).toEqual([]);
+          expect(yield* sql`SELECT * FROM sheet_verified_binding`).toEqual([]);
+          expect(yield* sql`SELECT * FROM sheet_db_audit_sheet_configuration`).toEqual([]);
+        }),
+      ).pipe(Effect.provide(routeLayers)),
+    );
+  }
+}
+it.effect("checks both readers for preview and again before explicit staging", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { submit, sql, calls } = yield* routeFixture;
+      const preview = yield* submit("preview");
+      expect(preview.status).toBe(200);
+      expect(JSON.parse(preview.body)).toEqual({
+        ...privateInfo,
+        spreadsheetId: "sheet-a",
+        verifiedAt: expect.any(String),
+      });
+      expect(yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`).toEqual([]);
+      expect(yield* submit("stage")).toEqual({ status: 200, body: '{"staged":true}' });
+      expect(calls).toEqual([
+        "personal:sheet-a",
+        "runner:sheet-a",
+        "personal:sheet-a",
+        "runner:sheet-a",
+      ]);
+      expect(
+        yield* sql`SELECT draft_version,active_revision_id FROM sheet_db_config_workspace_sheet`,
+      ).toEqual([{ draft_version: 1, active_revision_id: null }]);
+    }),
+  ).pipe(Effect.provide(routeLayers)),
 );

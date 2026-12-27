@@ -1122,7 +1122,6 @@ const verifySpreadsheet = Effect.fn("sheet.verifySpreadsheet")(function* (
   );
   if (
     Option.isNone(result) ||
-    result.value.ticket === null ||
     result.value.workspaceId !== workspaceId ||
     result.value.spreadsheetId !== id
   )
@@ -1146,20 +1145,26 @@ export const runSheetConnect = (
       const { workspaceId, state } = yield* loadOwnedCommandState(client, workflow, target);
       const id = yield* connectId(input);
       const existing = yield* existingSetup(client, workspaceId, state, id);
-      if (existing) return yield* reply(existing);
-      const { ticket } = yield* verifySpreadsheet(
-        id,
-        workspaceId,
-        workflow.sheetsVerifyMetadata,
-        state.draftVersion,
-      );
-      // Preparing the handoff can outlast the manager's access.
+      const ticket = existing
+        ? null
+        : (yield* verifySpreadsheet(
+            id,
+            workspaceId,
+            workflow.sheetsVerifyMetadata,
+            state.draftVersion,
+          )).ticket;
+      // Looking up revisions or preparing the handoff can outlast the manager's access.
       yield* requireSheetConfigurationManageAccess(
         workflow,
         client.observeAuthorizationLoadWorkspaceCapabilities,
         workspaceId,
       );
 
+      if (existing) return yield* reply(existing);
+      if (ticket === null)
+        return yield* reply(
+          "This spreadsheet is already verified and pending. Nothing changed. Resume with /sheet status.",
+        );
       const url = new URL("/dashboard/?connect=google", yield* config.sheetWebBaseUrl);
       url.hash = ticket;
       return yield* reply(

@@ -2,7 +2,7 @@ import { Effect } from "effect";
 import type { SqlClient } from "effect/unstable/sql";
 import { validateDecodedWebSheetConfiguration } from "sheet-domain";
 import type { EffectivePrincipal } from "sheet-auth/identity";
-import { consentDenied, discordOwner, type ConsentRow } from "./sheetConsent";
+import { verifiedDraftVersion, consentDenied, discordOwner, type ConsentRow } from "./sheetConsent";
 
 type Stage = ConsentRow & {
   readonly ticket: string;
@@ -74,6 +74,8 @@ export const stageSheetConsent = (sql: SqlClient.SqlClient, stage: Stage) =>
         if (receipt.length) return;
         return yield* consentDenied();
       }
+      // A ticket issued before another tab verified this version cannot restage it.
+      if ((yield* verifiedDraftVersion(sql, stage)) === version) return;
       yield* savePending(sql, stage);
       yield* sql`INSERT INTO sheet_verified_binding(workspace_id,spreadsheet_id) VALUES(${workspaceId},${spreadsheetId}) ON CONFLICT DO NOTHING`;
       const eventId = ["connect", workspaceId, probe].map(encodeURIComponent).join(":");

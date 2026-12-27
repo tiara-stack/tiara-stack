@@ -654,6 +654,14 @@ const connect = (
       action,
       {
         ...client,
+        getSheetConfigurationRevisions: (id) =>
+          client.getSheetConfigurationRevisions(id).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                revoked = provider === "lost-during-lookup";
+              }),
+            ),
+          ),
         observeAuthorizationLoadWorkspaceCapabilities: (...args) =>
           (revoked
             ? makeHarness(mode, false, north).client
@@ -698,7 +706,7 @@ const connect = (
             const value = Schema.decodeUnknownSync(SheetsVerifyMetadata.success)({
               workspaceId: provider === "wrong-server" ? south : north,
               spreadsheetId: provider === "mismatch" ? "different" : id,
-              ticket: "123e4567-e89b-42d3-a456-426614174002",
+              ticket: provider === "trusted" ? null : "123e4567-e89b-42d3-a456-426614174002",
             });
             return Stream.make(
               Option.some({
@@ -780,5 +788,26 @@ it.effect("resumes the incomplete draft without showing a live sheet or offering
     ])
       expect(status).toContain(text);
     expect(status).not.toContain("Review and activate");
+  }),
+);
+
+it.effect("checks access before disclosing either outcome of an active revision lookup", () =>
+  Effect.gen(function* () {
+    for (const id of ["live-sheet", "foreign"]) {
+      const result = yield* connect("preview", "active", true, "lost-during-lookup", id);
+      expect(result.reads).toEqual([]);
+      expect(result.reply).toContain("aren't allowed");
+      expect(result.reply).not.toMatch(/already|Existing setup|dashboard/);
+    }
+  }),
+);
+it.effect("resumes verified initial setup without opening a new consent flow", () =>
+  Effect.gen(function* () {
+    const verified = yield* connect("preview", "initial", true, "trusted", "next-sheet");
+    expect(verified.reply).toContain("already verified");
+    expect(verified.reply).toContain("/sheet status");
+    expect(verified.reply).not.toContain("dashboard");
+    const pending = yield* connect("preview", "initial", true, "ok", "next-sheet");
+    expect(pending.reply).toContain("dashboard");
   }),
 );

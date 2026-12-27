@@ -1,3 +1,4 @@
+import { connectFields, connectMetadata } from "../workflows/shared/connectMetadata";
 import { stageSheetConsent } from "../services/stageSheetConsent";
 import { createHash } from "node:crypto";
 import { Config, Effect, Option, Redacted, Schedule, Schema, Stream } from "effect";
@@ -25,16 +26,9 @@ const body = Schema.Struct({
   code: Schema.optional(Schema.NonEmptyString),
 });
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-const metadata = Schema.Struct({
-  spreadsheetId: Schema.String,
-  properties: Schema.Struct({ title: Schema.NonEmptyString }),
-  sheets: Schema.NonEmptyArray(
-    Schema.Struct({ properties: Schema.Struct({ title: Schema.NonEmptyString }) }),
-  ),
-});
 export const verifyGoogleFile = (id: string, read: () => Promise<unknown>) =>
   Effect.tryPromise(read).pipe(
-    Effect.flatMap(Schema.decodeUnknownEffect(metadata)),
+    Effect.flatMap(Schema.decodeUnknownEffect(connectMetadata)),
     Effect.filterOrFail(
       (data) => data.spreadsheetId === id,
       () => new Error("File mismatch"),
@@ -61,7 +55,7 @@ const readGoogle = (
         {
           spreadsheetId: id,
           includeGridData: false,
-          fields: "spreadsheetId,properties(title),sheets(properties(title))",
+          fields: connectFields,
         },
         { timeout: 10000 },
       )
@@ -153,11 +147,25 @@ export const cancelConsent = (sql: SqlClient.SqlClient, ticket: string, owner: s
     if (completed.length) return { cancelled: false };
     return yield* consentDenied();
   });
+type Authenticate = (
+  req: HttpServerRequest.HttpServerRequest,
+) => Effect.Effect<SheetWorkflowZeroContext, unknown>;
 export const consentRoute = <R>(
-  authenticate: (
-    req: HttpServerRequest.HttpServerRequest,
-  ) => Effect.Effect<SheetWorkflowZeroContext, unknown>,
+  authenticate: Authenticate,
   executor: WorkflowHttpServerExecutor<SheetWorkflowZeroContext, R>,
+) =>
+  makeConsentRoute(authenticate, readGoogle, (context, input, probe) =>
+    run(executor, context, SheetsVerifyMetadata, { ...input, probe: true }, probe),
+  );
+
+export const makeConsentRoute = <R>(
+  authenticate: Authenticate,
+  personal: typeof readGoogle,
+  runner: (
+    context: SheetWorkflowZeroContext,
+    input: SheetsVerifyMetadataInput,
+    probe: typeof InvocationId.Type,
+  ) => Effect.Effect<void, unknown, R>,
 ) =>
   HttpRouter.add(
     "POST",
@@ -180,8 +188,8 @@ export const consentRoute = <R>(
       if (action === "begin") return yield* beginConsent(sql, ticket, owner, clientId);
       if (!state || !code) return yield* consentDenied();
       const probe = yield* claimConsent(sql, ticket, owner, state, action);
-      const info = yield* readGoogle(input.spreadsheetId, clientId, secret, origin, code);
-      yield* run(executor, context, SheetsVerifyMetadata, { ...input, probe: true }, probe);
+      const info = yield* personal(input.spreadsheetId, clientId, secret, origin, code);
+      yield* runner(context, input, probe);
       yield* consentCandidate(sql, ticket, owner);
       yield* authorize;
       if (action === "preview") {

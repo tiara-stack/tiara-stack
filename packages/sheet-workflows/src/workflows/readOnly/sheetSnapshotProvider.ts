@@ -1,3 +1,4 @@
+import { connectFields, connectMetadata } from "../shared/connectMetadata";
 import { sheets, type sheets_v4 } from "@googleapis/sheets";
 import {
   Cache,
@@ -746,21 +747,11 @@ const makeSnapshotProvider = (
           {
             spreadsheetId,
             includeGridData: false,
-            fields: "spreadsheetId,properties(title),sheets(properties(title))",
+            fields: connectFields,
           },
           { timeout: providerRequestTimeoutMillis },
         );
-        const data = decodeProviderResponse(
-          "describe",
-          Schema.Struct({
-            spreadsheetId: SpreadsheetId,
-            properties: Schema.Struct({ title: Schema.NonEmptyString }),
-            sheets: Schema.NonEmptyArray(
-              Schema.Struct({ properties: Schema.Struct({ title: Schema.NonEmptyString }) }),
-            ),
-          }),
-          response.data,
-        );
+        const data = decodeProviderResponse("describe", connectMetadata, response.data);
         if (data.spreadsheetId !== spreadsheetId)
           throw providerError("describe", "InvalidProviderResponse");
       });
