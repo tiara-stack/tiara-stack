@@ -454,7 +454,14 @@ describe("trusted Sheet persistence policy", () => {
             invocationId: "schedule-save",
           });
           yield* save;
-          expect(yield* Effect.isFailure(save)).toBe(true);
+          const staleVersion = {
+            _tag: "ZeroClientExecutorError",
+            causeTag: "ArgumentError",
+            code: "SHEET_CONFIGURATION_VERSION_CONFLICT",
+            message: "The Sheet Configuration draft changed in another session",
+          };
+          const replay = yield* Effect.exit(save);
+          expect(Option.getOrThrow(Exit.findErrorOption(replay))).toMatchObject(staleVersion);
           const activate = (expectedDraftVersion: number) =>
             persistence.sheetConfiguration.activateSheetConfigurationRevision({
               ...checkpoint,
@@ -463,8 +470,16 @@ describe("trusted Sheet persistence policy", () => {
               expectedBaselineDigest: null,
               invocationId: "activate-old",
             });
-          expect(yield* Effect.isFailure(activate(4))).toBe(true);
-          expect(yield* Effect.isFailure(activate(5))).toBe(true);
+          const staleActivation = yield* Effect.exit(activate(4));
+          expect(Option.getOrThrow(Exit.findErrorOption(staleActivation))).toMatchObject(
+            staleVersion,
+          );
+          const invalidCandidate = yield* Effect.exit(activate(5));
+          expect(Option.getOrThrow(Exit.findErrorOption(invalidCandidate))).toMatchObject({
+            _tag: "ZeroClientExecutorError",
+            causeTag: "ArgumentError",
+            message: "The revision is not the current Sheet Configuration activation candidate",
+          });
           expect(yield* database.rows("configWorkspaceSheet")).toMatchObject([
             { draftVersion: 5, draft, source, activeRevisionId: "live" },
           ]);

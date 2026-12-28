@@ -2026,11 +2026,16 @@ for (const [scenario, diagnostics, expected] of [
 }
 
 const savePreview = { type: Kind.String as const, name: "save_to_draft", value: "7001" };
-for (const mode of ["live-only", "correction"] as const) {
-  it.effect(`queues only the reviewed private schedule patch once from ${mode}`, () =>
+for (const [mode, a1] of [
+  ["live-only", proposal.value],
+  ["correction", proposal.value],
+  ["correction", "'Day Two'!D3:F500"],
+] as const) {
+  it.effect(`queues only the reviewed private schedule patch ${a1} once from ${mode}`, () =>
     Effect.gen(function* () {
       const { invoke, resume, h } = yield* editCommandHarness;
-      const preview = yield* invoke("7001", [resume, fillOption, proposal]);
+      const preview = yield* invoke("7001", [resume, fillOption, { ...proposal, value: a1 }]);
+      expect(preview).toContain(`Proposed: ${a1}`);
       expect(preview).toContain("save_to_draft:7001");
       expect(h.queued).toEqual([]);
       for (const scope of ["caller", "channel"] as const)
@@ -2038,6 +2043,9 @@ for (const mode of ["live-only", "correction"] as const) {
       const receipt = yield* invoke("7003", [savePreview]);
       expect(receipt).toContain("Save to draft queued");
       expect(receipt).toContain("Check status");
+      expect(receipt).toContain(
+        "Live is unchanged. Check /sheet status for pending changes and diagnostics.",
+      );
       expect(yield* invoke("7003", [savePreview])).toContain("start a new");
       expect(h.queued).toEqual([
         {
@@ -2047,7 +2055,7 @@ for (const mode of ["live-only", "correction"] as const) {
             kind: "setRange",
             path: "schedules.fillRange",
             entryId: "schedule",
-            a1: proposal.value,
+            a1,
           },
         },
       ]);
