@@ -383,16 +383,26 @@ const diagnostic = (
 const rangeDiagnostics = (
   path: string,
   range: SheetRange,
-): ReadonlyArray<SheetConfigurationDiagnostic> =>
-  isValidRange(range) && isWithinSheetRowBounds(range)
-    ? []
-    : [
-        diagnostic(
-          "InvalidRange",
-          path,
-          "The range must be a non-empty half-open rectangle within the supported sheet bounds.",
-        ),
-      ];
+): ReadonlyArray<SheetConfigurationDiagnostic> => {
+  if (!isValidRange(range) || !isWithinSheetRowBounds(range)) {
+    return [
+      diagnostic(
+        "InvalidRange",
+        path,
+        "The range must be a non-empty half-open rectangle within the supported sheet bounds.",
+      ),
+    ];
+  }
+  if (
+    path.endsWith(".visibleCell") &&
+    (range.endRow !== range.startRow + 1 || range.endColumn !== range.startColumn + 1)
+  ) {
+    return [
+      diagnostic("InvalidRange", path, "Schedule visibility must reference exactly one cell."),
+    ];
+  }
+  return [];
+};
 
 /** Returns every persisted range as a tab-qualified range for provider validation. */
 export const sheetConfigurationRanges = (configuration: WebSheetConfiguration) => {

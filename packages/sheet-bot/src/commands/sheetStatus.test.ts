@@ -74,7 +74,7 @@ const schedule = {
   fillRange: localRange,
   overfillRange: localRange,
   standbyRange: localRange,
-  visibleCell: localRange,
+  visibleCell: { ...localRange, endRow: 8 },
 };
 const live = {
   schemaVersion: 1,
@@ -113,6 +113,8 @@ const selectableRooms = [
 type Mode =
   | "grid-rooms"
   | "selectable"
+  | "wide-visibility"
+  | "tall-visibility"
   | "collision-groups"
   | "middle-rooms"
   | "long-rooms"
@@ -264,6 +266,19 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
                   ]
                 : [],
               draft: Match.value(mode).pipe(
+                Match.whenOr("wide-visibility", "tall-visibility", (kind) => ({
+                  ...live,
+                  schedules: [
+                    {
+                      ...schedule,
+                      visibleCell: {
+                        ...schedule.visibleCell,
+                        endColumn: kind === "wide-visibility" ? 3 : 2,
+                        endRow: kind === "tall-visibility" ? 9 : 8,
+                      },
+                    },
+                  ],
+                })),
                 Match.when("live-only", () => null),
                 Match.whenOr("long-rooms", "middle-rooms", (kind) => ({
                   ...live,
@@ -1710,5 +1725,16 @@ it.effect("stops checks for legacy sources and lost management access", () =>
     const legacy = yield* checkSheet("legacy");
     expect(legacy.requests).toEqual([]);
     expect(legacy.reply).toContain("Legacy settings");
+  }),
+);
+
+it.effect("blocks in-bounds visibility ranges spanning multiple rows or columns", () =>
+  Effect.gen(function* () {
+    for (const mode of ["wide-visibility", "tall-visibility"] as const) {
+      const { reply } = yield* checkSheet(mode);
+      expect(reply).toContain("schedules[0].visibleCell (InvalidRange)");
+      expect(reply).toContain("tab IDs and grid bounds passed");
+      expect(reply).toContain("Readiness: blocked");
+    }
   }),
 );

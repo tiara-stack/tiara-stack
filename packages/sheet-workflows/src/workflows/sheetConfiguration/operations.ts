@@ -529,6 +529,21 @@ const hasBlockingDiagnostics = (
   diagnostics: ReadonlyArray<typeof SheetConfigurationDiagnostic.Type>,
 ): boolean => diagnostics.some(({ severity }) => severity === "error");
 
+// Stored revisions can predate the current field constraints.
+const requireValidStoredRevision = Effect.fn("configuration.requireValidStoredRevision")(function* (
+  configuration: Configuration,
+) {
+  const diagnostics = yield* validateWebSheetConfiguration(configuration);
+  if (hasBlockingDiagnostics(diagnostics)) {
+    return yield* Effect.fail(
+      interactiveInvalidRequest(
+        "InvalidConfiguration",
+        "Resolve Sheet Configuration errors before publishing a revision.",
+      ),
+    );
+  }
+});
+
 type ScheduleTimeReferenceObservation = {
   readonly source: typeof SheetConfigurationSource.Type;
   readonly currentReference: typeof ScheduleTimeReferenceMetadata.Type | null;
@@ -2009,6 +2024,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
         ).pipe(
           Effect.mapError((error) => operationError("sheetConfiguration.decodeRevision", error)),
         );
+        yield* requireValidStoredRevision(candidateConfiguration);
         const bindingDiagnostics = yield* validateConfigurationBindings({
           configuration: candidateConfiguration,
           snapshotProvider,
@@ -2161,6 +2177,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
         ).pipe(
           Effect.mapError((error) => operationError("sheetConfiguration.decodeRevision", error)),
         );
+        yield* requireValidStoredRevision(configuration);
         const bindingDiagnostics = yield* validateConfigurationBindings({
           configuration,
           snapshotProvider,

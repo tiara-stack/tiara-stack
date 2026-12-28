@@ -88,7 +88,7 @@ const legacySettingsCells = (eventStartEpochMs = chapterReferenceInstant, hourRa
   settingsCell(0, 23, "B1:B4"),
   settingsCell(0, 24, "C1:C4"),
   settingsCell(0, 25, "D1:D4"),
-  settingsCell(0, 28, "E1:E4"),
+  settingsCell(0, 28, "E1:E1"),
 ];
 
 const scheduleCells = (hours: ReadonlyArray<number | null>) =>
@@ -883,3 +883,86 @@ it.effect("retains a trusted draft on provider denial but refuses publication", 
     },
   );
 });
+
+for (const [shape, endRow, endColumn] of [
+  ["single", 1, 5],
+  ["tall", 2, 5],
+  ["wide", 1, 6],
+  ["open", "sheet-end", 5],
+] as const) {
+  it.effect("checks " + shape + " schedule visibility on draft save and publication", () => {
+    const configuration = {
+      ...makeOwnedConfiguration(),
+      schedules: makeOwnedLegacyConfiguration().schedules.map((schedule) => ({
+        ...schedule,
+        visibleCell: { ...schedule.visibleCell, endRow, endColumn },
+      })),
+    };
+    const source = { kind: "owned" as const, revisionId: "live" };
+    const row = makeSheetRow(source);
+    const revision = {
+      workspaceId,
+      revisionId: "stored",
+      spreadsheetId,
+      configuration,
+      createdBy: "user-1",
+      createdAt: 0,
+      updatedAt: 0,
+      deletedAt: null,
+    };
+    return runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const saved = yield* operations.saveDraft(
+          {
+            workspaceId,
+            configuration,
+            expectedDraftVersion: row.draftVersion,
+            source,
+            legacyBinding: null,
+            baseRevisionId: "live",
+            baselineDigest: null,
+            diagnostics: [],
+          },
+          attribution,
+        );
+        expect(saved.draftVersion).toBe(row.draftVersion + 1);
+        expect(saved.configuration?.schedules).toEqual(configuration.schedules);
+        const input = {
+          workspaceId,
+          expectedDraftVersion: saved.draftVersion,
+          revisionId: "stored",
+        };
+        const save = operations.saveRevision(
+          { ...input, revisionId: "new", configuration },
+          attribution,
+        );
+        if (shape === "single") {
+          expect(saved.diagnostics).toEqual([]);
+          expect((yield* save).revision.configuration.schedules).toEqual(configuration.schedules);
+          return;
+        }
+        expect(saved.diagnostics).toMatchObject([
+          { path: "schedules[0].visibleCell", code: "InvalidRange", severity: "error" },
+        ]);
+        const invalid = {
+          _tag: "Some",
+          value: { _tag: "InvalidRequest", code: "InvalidConfiguration" },
+        };
+        expect(Exit.findErrorOption(yield* Effect.exit(save))).toMatchObject(invalid);
+        expect(
+          Exit.findErrorOption(
+            yield* Effect.exit(
+              operations.activate({ ...input, expectedBaselineDigest: null }, attribution),
+            ),
+          ),
+        ).toMatchObject(invalid);
+        expect(
+          Exit.findErrorOption(yield* Effect.exit(operations.rollback(input, attribution))),
+        ).toMatchObject(invalid);
+      }),
+      makePersistence({ row, revision }),
+      makeSnapshotProvider(),
+    );
+  });
+}
