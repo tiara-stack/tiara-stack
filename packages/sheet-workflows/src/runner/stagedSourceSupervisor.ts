@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   Cause,
+  Clock,
   Context,
   Duration,
   Effect,
@@ -58,11 +59,17 @@ class RunnerSourceRequestBodyError extends Schema.TaggedErrorClass<RunnerSourceR
 ) {}
 
 export interface RunnerSourceProcessControllerApi {
-  /** Must be an upper bound for the prepared tree, including offline dependency links/copies. */
+  /**
+   * Must be an upper bound for the prepared tree, including offline dependency links/copies.
+   * The read must be interruption-safe; activation times it out while holding the permit.
+   */
   readonly estimatePreparedSnapshotBytes: (
     snapshot: StagedSourceSnapshot,
   ) => Effect.Effect<number, RunnerSourceSupervisorError>;
-  /** True only when settlement/reference evidence proves this revision is safe to prune. */
+  /**
+   * True only when settlement/reference evidence proves this revision is safe to prune.
+   * The read must be interruption-safe; a timed-out scan cannot authorize pruning.
+   */
   readonly isRevisionSafelyReclaimable?: (input: {
     readonly identity: StagedRunnerSnapshotIdentity;
     readonly revision: string;
@@ -85,9 +92,12 @@ export class RunnerSourceProcessController extends Context.Service<
 >()("sheet-workflows/RunnerSourceProcessController") {}
 
 export interface RunnerSourceRuntimeApi {
-  /** Must be an upper bound for the prepared tree, including offline dependency links/copies. */
+  /**
+   * Must be an upper bound for the prepared tree, including offline dependency links/copies.
+   * The read must be interruption-safe; activation times it out while holding the permit.
+   */
   readonly estimatePreparedSnapshotBytes: RunnerSourceProcessControllerApi["estimatePreparedSnapshotBytes"];
-  /** False, missing, or failed evidence retains the revision. */
+  /** False, missing, failed, or timed-out evidence retains the revision. */
   readonly isRevisionSafelyReclaimable?: RunnerSourceProcessControllerApi["isRevisionSafelyReclaimable"];
   readonly prepareSnapshot: (
     sourceRoot: string,
@@ -112,6 +122,20 @@ const withRunnerSourceTimeout = <A, E, R>(
       Cause.isTimeoutError(error) ? new RunnerSourceSupervisorError({ reason }) : error,
     ),
   );
+
+type RunnerSourcePreparationDeadline = bigint;
+
+const withRunnerSourcePreparationDeadline = <A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+  deadlineNanos: RunnerSourcePreparationDeadline,
+  reason: string,
+): Effect.Effect<A, E | RunnerSourceSupervisorError, R> =>
+  Effect.gen(function* () {
+    const remainingNanos = deadlineNanos - (yield* Clock.currentTimeNanos);
+    if (remainingNanos <= 0n)
+      return yield* Effect.fail(new RunnerSourceSupervisorError({ reason }));
+    return yield* withRunnerSourceTimeout(effect, Duration.nanos(remainingNanos), reason);
+  });
 
 const pnpmRunnerSourceInstallCommands = [
   [
@@ -652,11 +676,18 @@ const pruneSettledRevisionsForCapacity = (
     let projectedBytes = inventory.usedBytes + incomingBytes;
     if (!overCapacity(projectedBytes, maxStagedStorageBytes)) return;
 
+    // Finish this read-only scan before deleting anything. The caller applies one absolute
+    // preparation deadline across estimation, this plan, pruning, and snapshot preparation.
+    const pruningPlan: Array<StoredRevision> = [];
     for (const revision of inventory.revisions) {
       if (!overCapacity(projectedBytes, maxStagedStorageBytes)) break;
       if (!(yield* isSafelyPrunableRevision(runtime, revision))) continue;
-      yield* pruneStoredRevision(fileSystem, revision);
+      pruningPlan.push(revision);
       projectedBytes -= revision.metadata.estimatedStorageBytes + metadataReserveBytes;
+    }
+
+    for (const revision of pruningPlan) {
+      yield* pruneStoredRevision(fileSystem, revision);
     }
 
     if (overCapacity(projectedBytes, maxStagedStorageBytes))
@@ -727,11 +758,7 @@ const stageSnapshot = (
         }),
       { concurrency: 1, discard: true },
     );
-    yield* withRunnerSourceTimeout(
-      runtime.prepareSnapshot(paths.temporaryRoot),
-      stagedSourceActivationTimeouts.preparation,
-      "snapshot-preparation-timeout",
-    );
+    yield* runtime.prepareSnapshot(paths.temporaryRoot);
     yield* fileSystem.makeDirectory(paths.stageParent, { recursive: true });
     if (yield* fileSystem.exists(paths.sourceRoot))
       return yield* fileSystem.remove(paths.temporaryRoot, { recursive: true, force: true });
@@ -1065,15 +1092,29 @@ const stageAndPromoteSnapshot = (
 ): Effect.Effect<RunnerRevisionStatus> =>
   Effect.gen(function* () {
     const paths = snapshotPathsFor(dependencies, request.identity, snapshot);
+    // This deadline starts after activation authority and covers every preparation subphase.
+    // Passing the same absolute deadline prevents estimate, reclaim planning, and snapshot
+    // preparation from each resetting the documented 120-second allowance.
+    const preparationDeadlineNanos =
+      (yield* Clock.currentTimeNanos) +
+      Duration.toNanosUnsafe(stagedSourceActivationTimeouts.preparation);
     const storage = yield* Effect.result(
-      prepareStagedStorage(dependencies, request.identity, snapshot, paths),
+      withRunnerSourcePreparationDeadline(
+        prepareStagedStorage(dependencies, request.identity, snapshot, paths),
+        preparationDeadlineNanos,
+        "staged-storage-preparation-timeout",
+      ).pipe(Effect.mapError(() => capacityFailure())),
     );
     if (storage._tag === "Failure") {
       yield* markSnapshotUnavailable(dependencies, key, active, storage.failure.reason);
       return failedStatus(snapshot.revision, active, storage.failure.reason, request.identity.role);
     }
     const staged = yield* Effect.result(
-      stageSnapshot(dependencies, request.identity, snapshot, paths, storage.success),
+      withRunnerSourcePreparationDeadline(
+        stageSnapshot(dependencies, request.identity, snapshot, paths, storage.success),
+        preparationDeadlineNanos,
+        "snapshot-preparation-timeout",
+      ),
     );
     if (staged._tag === "Failure")
       return yield* failedStageStatus(
