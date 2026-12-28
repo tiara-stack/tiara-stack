@@ -19,9 +19,12 @@ with `/sheet status`. After a timeout check status before retrying.
 
 ### Operator setup
 
-1. Apply sheet database migration 0027 before deploying the workflow API and
-   runner, then deploy SheetWeb and the bot. Both workflow processes need the
-   same PostgreSQL database. Keep the consent tables private to the server.
+1. Apply all pending sheet database migrations in order through 0028 before
+   deploying the workflow API and runner. Migration 0027 (`sheet_consent`)
+   creates `sheet_connect_consent`. Migration 0028 (`sheet_replacement`) adds
+   `sheet_connect_consent.review_fingerprint` and creates `sheet_replacement_review`.
+   Both workflow processes must use the same PostgreSQL database. Keep the
+   consent and review tables private to the server. Deploy SheetWeb and the bot last.
 2. Enable the Google Sheets API and create a Web application OAuth client.
    Register the exact HTTPS SheetWeb origin (scheme, host and optional port,
    e.g. `https://sheets.example.org`) as the authorized JavaScript origin and
