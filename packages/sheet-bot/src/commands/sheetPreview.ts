@@ -30,8 +30,9 @@ const paths = {
   note: "noteRange",
   visible: "visibleCell",
 } as const;
-export type EditChoices = ReadonlyMap<number, string>;
+type EditChoices = ReadonlyMap<number, string>;
 export type EditInput = {
+  target?: { key: string; room: string; day: number } | undefined;
   choice?: number | undefined;
   choices?: EditChoices | undefined;
   group?: string | undefined;
@@ -62,7 +63,7 @@ const display = (
     : "tab unavailable";
 };
 
-export const normalizedRoom = (room: string | undefined) => room?.trim().toLowerCase();
+const normalizedRoom = (room: string | undefined) => room?.trim().toLowerCase();
 
 // Bind each private choice to the schedule that was shown, even if rows are reordered.
 const choiceKey = (source: WebSheetConfiguration, row: SheetScheduleConfiguration, tabs: Tabs) =>
@@ -83,7 +84,71 @@ const matchingRooms = (rows: readonly SheetScheduleConfiguration[], room: string
   return rows.filter((row) => normalizedRoom(row.channel) === normalizedRoom(room));
 };
 
+const changesRoom = (
+  previous: EditInput,
+  room: string | undefined,
+  source: WebSheetConfiguration,
+) => {
+  if (room === undefined || room === previous.room) return false;
+  const selected = previous.target?.room ?? previous.room;
+  if (normalizedRoom(room) !== normalizedRoom(selected)) return true;
+  // A spelling change only retargets when it names a distinct exact room.
+  return room !== selected && source.schedules.some((row) => row.channel === room);
+};
+
+const changesScope = (previous: EditInput, input: EditInput, source: WebSheetConfiguration) =>
+  (input.day !== undefined && input.day !== (previous.target?.day ?? previous.day)) ||
+  changesRoom(previous, input.room, source);
+
+// Changing filters must not silently retarget a disappeared room through normalized lookup.
+const canReleaseTarget = (previous: EditInput, source: WebSheetConfiguration, tabs: Tabs) =>
+  !previous.target ||
+  source.schedules.some((row) => choiceKey(source, row, tabs) === previous.target?.key);
+
+const selectionChanged = (previous: EditInput, input: EditInput, merged: EditInput) => {
+  const filtersChanged = (["tab", "hours", "page"] as const).some(
+    (key) => input[key] !== undefined && input[key] !== previous[key],
+  );
+  if (filtersChanged) merged.choice = input.choice;
+  return filtersChanged || merged.choice !== previous.choice;
+};
+
+const mergeEditInput = (
+  previous: EditInput | undefined,
+  input: EditInput,
+  source: WebSheetConfiguration,
+  tabs: Tabs,
+): EditInput => {
+  if (!previous) return { ...input };
+  const supplied = Object.fromEntries(
+    Object.entries(input).filter(([, value]) => value !== undefined),
+  );
+  if (changesScope(previous, input, source)) {
+    return {
+      group: previous.group,
+      room: previous.room,
+      day: previous.day,
+      field: previous.field,
+      ...supplied,
+    };
+  }
+  // Discard inherited proposals until the selected entry has been revalidated.
+  const merged = { ...previous, ...supplied };
+  if (previous.target) merged.range = input.range;
+  if (selectionChanged(previous, input, merged) && canReleaseTarget(previous, source, tabs))
+    merged.target = undefined;
+  return merged;
+};
+
 const findSchedules = (input: EditInput, source: WebSheetConfiguration, tabs: Tabs) => {
+  // A resume must still refer to the exact entry shown, even when a case-insensitive
+  // search would now find a different schedule.
+  if (input.target) {
+    const matches = source.schedules.filter(
+      (row) => choiceKey(source, row, tabs) === input.target?.key,
+    );
+    return { matches, needsSelection: false };
+  }
   const group = matchingRooms(source.schedules, input.room).filter(
     (row) => input.day === undefined || row.day === input.day,
   );
@@ -195,44 +260,70 @@ const proposedRange = (input: EditInput, title: string, sheetId: number) => {
   return `${range ? "Invalid range. " : ""}Enter a tab-qualified range for ${title} in /sheet edit.`;
 };
 
-export const schedulePreview = (
+const renderSchedule = (
+  row: SheetScheduleConfiguration,
+  label: string,
   input: EditInput,
   draft: WebSheetConfiguration | null,
   live: WebSheetConfiguration | null,
   tabs: Tabs,
   liveTabs: Tabs,
-  choices: Map<number, string>,
 ) => {
-  if (input.group !== undefined && input.group !== "schedules")
-    return "Choose Schedules as the configuration group.";
-  if (!Object.values(input).some(Boolean))
-    return "Choose group:Schedules or enter a schedule room and day directly.";
-  const source = draft ?? live;
-  if (!source) return "No schedules available.";
-  const { matches, needsSelection } = findSchedules(input, source, tabs);
-  const row = matches[0];
-  const labelForRoom = roomLabels(source.schedules);
-  const label = (r: SheetScheduleConfiguration) =>
-    `${labelForRoom(r.channel)} · Day ${r.day} · hours ${display(tabs, r, "hourRange")}`;
-  if (input.choice !== undefined && matches.length !== 1)
-    return "This choice is unavailable. Start a new /sheet edit.";
-  if (!row)
-    return "No match. Correct the room, day, tab or hours in /sheet edit. Nothing was created.";
-  if (needsSelection)
-    return selectionPage(matches, input, label, (number, row) =>
-      choices.set(number, choiceKey(source, row, tabs)),
-    );
   const title = tabTitle(tabs, row);
   if (!title) return "Schedule tab unavailable. Check the spreadsheet and retry.";
   if (!Schema.is(fields)(input.field))
-    return label(row) + "\nChoose a field in /sheet edit, for example fill.";
+    return label + "\nChoose a field in /sheet edit, for example fill.";
   const path = paths[input.field];
   const current = live?.schedules.find((r) => r.entryId === row.entryId);
   const lines = [
-    label(row) + " · " + input.field,
+    label + " · " + input.field,
     "Live: " + display(liveTabs, current, path),
     "Pending: " + display(tabs, draft ? row : undefined, path),
     proposedRange(input, title, row.sheetId),
   ];
   return lines.join("\n");
+};
+
+export const schedulePreview = (
+  supplied: EditInput,
+  draft: WebSheetConfiguration | null,
+  live: WebSheetConfiguration | null,
+  tabs: Tabs,
+  liveTabs: Tabs,
+  previous?: EditInput,
+) => {
+  const source = draft ?? live;
+  if (!source) return { preview: "No schedules available.", next: supplied };
+  const input = mergeEditInput(previous, supplied, source, tabs);
+  const prompt = (preview: string) => ({ preview, next: input });
+  if (input.group !== undefined && input.group !== "schedules")
+    return prompt("Choose Schedules as the configuration group.");
+  if (!Object.values(input).some(Boolean))
+    return prompt("Choose group:Schedules or enter a schedule room and day directly.");
+  const { matches, needsSelection } = findSchedules(input, source, tabs);
+  const row = matches[0];
+  if ((input.target || input.choice !== undefined) && matches.length !== 1)
+    return prompt("This choice is unavailable. Start a new /sheet edit.");
+
+  if (!row)
+    return prompt(
+      "No match. Correct the room, day, tab or hours in /sheet edit. Nothing was created.",
+    );
+  const labelForRoom = roomLabels(source.schedules);
+  const label = (r: SheetScheduleConfiguration) =>
+    `${labelForRoom(r.channel)} · Day ${r.day} · hours ${display(tabs, r, "hourRange")}`;
+  if (needsSelection) {
+    const choices = new Map<number, string>();
+    input.choices = choices;
+    return prompt(
+      selectionPage(matches, input, label, (number, row) =>
+        choices.set(number, choiceKey(source, row, tabs)),
+      ),
+    );
+  }
+  const key = choiceKey(source, row, tabs);
+  if (previous?.target?.key === key) input.range = supplied.range ?? previous.range;
+  input.target = { key, room: row.channel, day: row.day };
+  if (input.choice === undefined) input.choices = undefined;
+  return prompt(renderSchedule(row, label(row), input, draft, live, tabs, liveTabs));
 };

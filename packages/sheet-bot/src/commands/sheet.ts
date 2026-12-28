@@ -1,13 +1,6 @@
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { Ix } from "dfx";
-import {
-  fields,
-  normalizedRoom,
-  schedulePreview,
-  type Tabs,
-  type EditChoices,
-  type EditInput,
-} from "./sheetPreview";
+import { fields, schedulePreview, type Tabs, type EditInput } from "./sheetPreview";
 import { enqueueWithReceipt, type RequestRecord } from "../utils/requestReceipt";
 import {
   ApplicationIntegrationType,
@@ -1946,8 +1939,9 @@ export const runSheetEdit = (
     spreadsheet: string,
   ) => Effect.Effect<Tabs, unknown, Ix.Interaction>,
   input: EditInput,
-  remember: (server: EditServer, choices: EditChoices) => Effect.Effect<boolean> = () =>
+  remember: (server: EditServer, next: EditInput) => Effect.Effect<boolean> = () =>
     Effect.succeed(true),
+  previous?: EditInput,
 ) =>
   runDeferredCommand(input, (_, response) =>
     Effect.gen(function* () {
@@ -1979,9 +1973,8 @@ export const runSheetEdit = (
         client.observeAuthorizationLoadWorkspaceCapabilities,
         workspaceId,
       );
-      const choices = new Map<number, string>();
-      const preview = schedulePreview(input, draft, live, tabs, liveTabs, choices);
-      if (!(yield* remember(server, choices)))
+      const { preview, next } = schedulePreview(input, draft, live, tabs, liveTabs, previous);
+      if (!(yield* remember(server, next)))
         return yield* reply("This prompt was cancelled, replaced or expired. Nothing was saved.");
       return yield* reply(
         `${previewHeading(server, draft !== null)}\n${preview}\nUse /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.`.slice(
@@ -2036,30 +2029,6 @@ const promptKey = Effect.gen(function* () {
     ix.guild_id ?? ix.guild?.id,
   ]);
 });
-const mergeEditInput = (previous: EditInput | undefined, input: EditInput): EditInput => {
-  const supplied = Object.fromEntries(
-    Object.entries(input).filter(([, value]) => value !== undefined),
-  );
-  if (!previous) return input;
-  const roomChanged =
-    input.room !== undefined && normalizedRoom(input.room) !== normalizedRoom(previous.room);
-  const dayChanged = input.day !== undefined && input.day !== previous.day;
-  if (roomChanged || dayChanged) {
-    // A different room/day starts a fresh schedule selection. Explicit new filters win.
-    return {
-      group: previous.group,
-      room: previous.room,
-      day: previous.day,
-      field: previous.field,
-      ...supplied,
-    };
-  }
-  const merged = { ...previous, ...supplied };
-  if (input.page !== undefined || input.tab !== undefined || input.hours !== undefined)
-    merged.choice = input.choice;
-  return merged;
-};
-
 const continueEdit =
   (
     prompts: Effect.Success<typeof makePrompts>,
@@ -2067,7 +2036,8 @@ const continueEdit =
     run: (
       target: Target,
       input: EditInput,
-      remember: (server: EditServer, choices: EditChoices) => Effect.Effect<boolean>,
+      remember: (server: EditServer, next: EditInput) => Effect.Effect<boolean>,
+      previous?: EditInput,
     ) => ReturnType<typeof runSheetEdit>,
   ) =>
   (choice: string | undefined, input: EditInput, resume: boolean) =>
@@ -2088,13 +2058,11 @@ const continueEdit =
       const target = resolve(selected).pipe(
         Effect.map((server) => (previous && previous.serverId !== server?.id ? undefined : server)),
       );
-      const merged = mergeEditInput(previous?.input, input);
-      return yield* run(target, merged, (server, choices) =>
-        remember({
-          choice: selected,
-          serverId: server.id,
-          input: { ...merged, choices: merged.choice !== undefined ? merged.choices : choices },
-        }),
+      return yield* run(
+        target,
+        input,
+        (server, next) => remember({ choice: selected, serverId: server.id, input: next }),
+        previous?.input,
       );
     });
 
@@ -2132,8 +2100,8 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
           return result.value.tabs;
         }),
     );
-    const edit = continueEdit(yield* makePrompts, resolve, (target, input, remember) =>
-      runSheetEdit(target, client, workflow, describe, input, remember),
+    const edit = continueEdit(yield* makePrompts, resolve, (target, input, remember, previous) =>
+      runSheetEdit(target, client, workflow, describe, input, remember, previous),
     );
     return yield* CommandHelper.makeSubCommand(
       (b) =>

@@ -128,6 +128,7 @@ type Mode =
   | "legacy"
   | "empty";
 const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) => {
+  const removed = new Set<string>();
   const incomplete = mode === "invalid" || mode === "initial";
   const revisionId = mode === "initial" ? null : "r1";
   const done = Deferred.makeUnsafe<void>();
@@ -272,12 +273,14 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
                 })),
                 Match.when("selectable", () => ({
                   ...live,
-                  schedules: selectableRooms.map((channel, index) => ({
-                    ...schedule,
-                    channel,
-                    entryId: "private-" + index,
-                    fillRange: { ...localRange, startRow: 8 + index },
-                  })),
+                  schedules: selectableRooms
+                    .map((channel, index) => ({
+                      ...schedule,
+                      channel,
+                      entryId: "private-" + index,
+                      fillRange: { ...localRange, startRow: 8 + index },
+                    }))
+                    .filter((row) => !removed.has(row.channel)),
                 })),
                 Match.when("collision-groups", () => ({
                   ...live,
@@ -361,6 +364,7 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
     },
   };
   return {
+    removed,
     tabName: "Day Two",
     blockNextSubmission: false,
     metadata: { submissions: 0, observations: 0 },
@@ -1218,6 +1222,53 @@ it.effect("selects case variants and abbreviated names with identical day, tab a
     Effect.provide(Layer.sync(Harness, () => makeHarness("selectable", true, north))),
     Effect.provide(Unstorage.memoryLayer),
   ),
+);
+
+const fillOption = { type: Kind.String as const, name: "field", value: "fill" };
+const proposal = { type: Kind.String as const, name: "range", value: "'Day Two'!D3:F5" };
+const roomOption = (value: string) => ({ type: Kind.String as const, name: "room", value });
+const selectableLayer = Layer.sync(Harness, () => makeHarness("selectable", true, north));
+
+it.effect("never falls back to another case variant after the selected schedule disappears", () =>
+  Effect.gen(function* () {
+    const { invoke, start, resume, h } = yield* editCommandHarness;
+    expect(yield* invoke("6001", [...start, roomOption("Room A"), fillOption, proposal])).toContain(
+      "Proposed:",
+    );
+    h.removed.add("Room A");
+    for (const id of ["6002", "6003"]) {
+      const stale = yield* invoke(id, [resume]);
+      expect(stale).toContain("unavailable");
+      expect(stale).not.toMatch(/Pending:|Proposed:|room a · Day/);
+    }
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("keeps proposals only for the same resolved schedule or an explicit new range", () =>
+  Effect.gen(function* () {
+    const { invoke, start, resume, h } = yield* editCommandHarness;
+    const pick = (value: number) => ({ type: Kind.Integer as const, name: "choice", value });
+    for (const [index, [first, second]] of (
+      [
+        [roomOption("Room A"), roomOption("room a")],
+        [pick(1), pick(2)],
+      ] as const
+    ).entries()) {
+      const id = String(7000 + index);
+      yield* invoke(id + "0", start);
+      expect(yield* invoke(id + "1", [resume, first, fillOption, proposal])).toContain("Proposed:");
+      expect(yield* invoke(id + "2", [resume, first])).toContain("Proposed:");
+      const changed = yield* invoke(id + "3", [resume, second]);
+      expect(changed).toContain("Pending: 'Day Two'!B10:B");
+      expect(changed).not.toContain("Proposed:");
+      expect(yield* invoke(id + "4", [resume])).not.toContain("Proposed:");
+      expect(
+        yield* invoke(id + "5", [resume, first, { ...proposal, value: "'Day Two'!G3:H5" }]),
+      ).toContain("Proposed: 'Day Two'!G3:H5");
+    }
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
 );
 
 it.effect("only resumes choices displayed on the latest page and rejects stale tabs", () =>
