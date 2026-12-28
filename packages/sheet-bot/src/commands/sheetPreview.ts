@@ -1,4 +1,5 @@
 import {
+  formatSheetRange,
   formatSheetRangeOption,
   parseSheetRange,
   sheetTitleFromRange,
@@ -276,7 +277,7 @@ const proposedRange = (input: EditInput, title: string, sheetId: number) => {
   const range = input.range?.trim();
   const parsed =
     range && sheetTitleFromRange(range) === title ? parseSheetRange(range, sheetId) : undefined;
-  if (parsed) return "Proposed: " + formatSheetRangeOption(title, parsed);
+  if (parsed) return { a1: formatSheetRange(title, parsed) };
   return `${range ? "Invalid range. " : ""}Enter a tab-qualified range for ${title} in /sheet edit.`;
 };
 
@@ -290,18 +291,29 @@ const renderSchedule = (
   liveTabs: Tabs,
 ) => {
   const title = tabTitle(tabs, row);
-  if (!title) return "Schedule tab unavailable. Check the spreadsheet and retry.";
+  if (!title) return { preview: "Schedule tab unavailable. Check the spreadsheet and retry." };
   if (!Schema.is(fields)(input.field))
-    return label + "\nChoose a field in /sheet edit, for example fill.";
+    return { preview: label + "\nChoose a field in /sheet edit, for example fill." };
   const path = paths[input.field];
   const current = live?.schedules.find((r) => r.entryId === row.entryId);
+  const proposal = proposedRange(input, title, row.sheetId);
   const lines = [
     label + " · " + input.field,
     "Live: " + display(liveTabs, current, path),
     "Pending: " + display(tabs, draft ? row : undefined, path),
-    proposedRange(input, title, row.sheetId),
+    typeof proposal === "string" ? proposal : "Proposed: " + proposal.a1,
   ];
-  return lines.join("\n");
+  const preview = lines.join("\n");
+  if (typeof proposal === "string") return { preview };
+  return {
+    preview,
+    edit: {
+      kind: "setRange",
+      path: `schedules.${path}`,
+      entryId: row.entryId,
+      a1: proposal.a1,
+    } as const,
+  };
 };
 
 export const schedulePreview = (
@@ -354,5 +366,6 @@ export const schedulePreview = (
   }
   input.target = { key, room: row.channel, day: row.day };
   if (input.choice === undefined) input.choices = undefined;
-  return prompt(renderSchedule(row, label(row), input, draft, live, tabs, liveTabs));
+  const result = renderSchedule(row, label(row), input, draft, live, tabs, liveTabs);
+  return { ...result, next: input };
 };

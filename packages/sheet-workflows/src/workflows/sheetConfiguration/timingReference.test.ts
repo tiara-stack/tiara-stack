@@ -1275,3 +1275,63 @@ for (const endRow of [20, "sheet-end"] as const) {
     );
   });
 }
+
+for (const pending of [false, true]) {
+  it.effect(
+    `stages a schedule correction with diagnostics from ${pending ? "the shared draft" : "live"}`,
+    () => {
+      const source = { kind: "owned" as const, revisionId: "live" };
+      const configuration = {
+        ...makeOwnedConfiguration(),
+        schedules: makeOwnedLegacyConfiguration().schedules,
+      };
+      const draft = pending
+        ? { ...configuration, event: { ...configuration.event, startTimeEpochMs: 123 } }
+        : null;
+      const revision = {
+        workspaceId,
+        revisionId: source.revisionId,
+        spreadsheetId,
+        configuration,
+        createdBy: "user-1",
+        createdAt: 0,
+        updatedAt: 0,
+        deletedAt: null,
+      };
+      return runWith(
+        Effect.gen(function* () {
+          const operations = yield* SheetConfigurationWorkflowOperations;
+          const input = {
+            workspaceId,
+            expectedDraftVersion: 4,
+            edit: {
+              kind: "setRange",
+              path: "schedules.fillRange",
+              entryId: "schedule-1",
+              a1: "Schedule!D3:F500",
+            },
+          } as const;
+          const saved = yield* operations.editDraft(input, attribution);
+          expect(saved.draftVersion).toBe(5);
+          expect(saved.baseRevisionId).toBe("live");
+          expect(saved.configuration.event).toEqual((draft ?? configuration).event);
+          expect(saved.configuration.schedules[0]?.fillRange).toEqual({
+            startRow: 2,
+            endRow: 500,
+            startColumn: 3,
+            endColumn: 6,
+          });
+          expect(saved.diagnostics).toContainEqual(
+            expect.objectContaining({ code: "SheetOutOfBounds", path: "schedules[0].fillRange" }),
+          );
+          expect(configuration.schedules[0]?.fillRange.endRow).toBe(4);
+        }),
+        makePersistence({
+          row: { ...makeSheetRow(source), draft, baseRevisionId: pending ? "live" : null },
+          revision,
+        }),
+        makeSnapshotProvider(),
+      );
+    },
+  );
+}
