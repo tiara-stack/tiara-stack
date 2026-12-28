@@ -367,6 +367,138 @@ describe("trusted Sheet persistence policy", () => {
       }),
     );
 
+    it.effect(
+      "accepts one schedule patch and rejects replay and the previous activation candidate",
+      () =>
+        Effect.gen(function* () {
+          const { database, persistence } = yield* resetFixture;
+          const workspaceId = "workspace-1";
+          const spreadsheetId = "private-sheet";
+          const source = { kind: "owned", revisionId: "live" } as const;
+          const column = (startColumn: number) => ({
+            startRow: 0,
+            endRow: 4,
+            startColumn,
+            endColumn: startColumn + 1,
+          });
+          const schedule = {
+            entryId: "private-schedule",
+            channel: "private-room",
+            day: 1,
+            sheetId: 3,
+            hourRange: column(0),
+            breakRange: "auto",
+            encoding: "none",
+            fillRange: column(1),
+            overfillRange: column(2),
+            standbyRange: column(3),
+            visibleCell: { ...column(4), endRow: 1 },
+          } as const;
+          const configuration = {
+            schemaVersion: 2,
+            spreadsheetId,
+            users: {
+              userIds: { sheetId: 2, ...column(0) },
+              userSheetNames: { sheetId: 2, ...column(1) },
+            },
+            teams: [],
+            runners: [],
+            schedules: [schedule],
+            event: {
+              startTimeEpochMs: 1000,
+              scheduleTimeReference: { kind: "event-start", instantEpochMs: 1000, hour: 1 },
+            },
+          } as const;
+          const timestamps = { createdAt: 10, updatedAt: 20, deletedAt: null };
+          yield* database.seed({
+            configWorkspaceSheet: [
+              {
+                workspaceId,
+                source,
+                draftVersion: 4,
+                draft: configuration,
+                activeRevisionId: "live",
+                baseRevisionId: "live",
+                legacyBinding: null,
+                baselineDigest: null,
+                updatedBy: null,
+                diagnostics: [],
+                ...timestamps,
+              },
+            ],
+            configWorkspaceSheetRevision: ["live", "candidate"].map((revisionId) => ({
+              workspaceId,
+              revisionId,
+              spreadsheetId,
+              configuration,
+              createdBy: "user-1",
+              ...timestamps,
+            })),
+          });
+          const revisions = yield* database.rows("configWorkspaceSheetRevision");
+          const checkpoint = {
+            workspaceId,
+            expectedDraftVersion: 4,
+            effectivePrincipal: { kind: "user", userId: "user-1" },
+            actorProvenance: null,
+          };
+          const draft = { ...configuration, schedules: [{ ...schedule, fillRange: column(6) }] };
+          const save = persistence.sheetConfiguration.upsertSheetConfigurationDraft({
+            ...checkpoint,
+            source,
+            legacyBinding: null,
+            baseRevisionId: "live",
+            baselineDigest: null,
+            draft,
+            diagnostics: [],
+            invocationId: "schedule-save",
+          });
+          yield* save;
+          const staleVersion = {
+            _tag: "ZeroClientExecutorError",
+            causeTag: "ArgumentError",
+            code: "SHEET_CONFIGURATION_VERSION_CONFLICT",
+            message: "The Sheet Configuration draft changed in another session",
+          };
+          const replay = yield* Effect.exit(save);
+          expect(Option.getOrThrow(Exit.findErrorOption(replay))).toMatchObject(staleVersion);
+          const activate = (expectedDraftVersion: number) =>
+            persistence.sheetConfiguration.activateSheetConfigurationRevision({
+              ...checkpoint,
+              expectedDraftVersion,
+              revisionId: "candidate",
+              expectedBaselineDigest: null,
+              invocationId: "activate-old",
+            });
+          const staleActivation = yield* Effect.exit(activate(4));
+          expect(Option.getOrThrow(Exit.findErrorOption(staleActivation))).toMatchObject(
+            staleVersion,
+          );
+          const invalidCandidate = yield* Effect.exit(activate(5));
+          expect(Option.getOrThrow(Exit.findErrorOption(invalidCandidate))).toMatchObject({
+            _tag: "ZeroClientExecutorError",
+            causeTag: "ArgumentError",
+            message: "The revision is not the current Sheet Configuration activation candidate",
+          });
+          expect(yield* database.rows("configWorkspaceSheet")).toMatchObject([
+            { draftVersion: 5, draft, source, activeRevisionId: "live" },
+          ]);
+          expect(yield* database.rows("configWorkspaceSheetRevision")).toEqual(revisions);
+          const audit = yield* database.rows("auditSheetConfiguration");
+          expect(audit).toHaveLength(1);
+          expect(audit[0]).toMatchObject({
+            operation: "saveDraft",
+            invocationId: "schedule-save",
+            reason: null,
+          });
+          const metadata = audit[0]?.metadata;
+          expect(metadata).toStrictEqual({ draftVersion: 5, diagnosticCount: 0 });
+          expect(JSON.stringify(audit)).not.toMatch(
+            /private-|G1:G4|startRow|endRow|startColumn|endColumn/,
+          );
+        }),
+    );
+
     it.effect("establishes timing metadata without changing the draft or event identity", () =>
       Effect.gen(function* () {
         const { database, persistence } = yield* resetFixture;

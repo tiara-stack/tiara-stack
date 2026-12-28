@@ -166,6 +166,7 @@ const makeHarness = (
   storedDiagnostics?: ReadonlyArray<Record<string, string>>,
 ) => {
   const removed = new Set<string>();
+  let draftVersion = 4;
   const incomplete = mode === "invalid" || mode === "initial";
   let revisionId = mode === "initial" ? null : "r1";
   const done = Deferred.makeUnsafe<void>();
@@ -283,7 +284,7 @@ const makeHarness = (
                 scheduleTimeReference: candidate.event.scheduleTimeReference,
               },
               activeRevisionId: revisionId,
-              draftVersion: 4,
+              draftVersion,
               baseRevisionId: revisionId,
               baselineDigest: null,
               legacyBinding: null,
@@ -437,6 +438,9 @@ const makeHarness = (
   };
   return {
     removed,
+    advanceDraft: () => {
+      draftVersion++;
+    },
     tabName: "Day Two",
     columnCount: 20,
     blockNextSubmission: false,
@@ -2020,3 +2024,84 @@ for (const [scenario, diagnostics, expected] of [
     ),
   );
 }
+
+const savePreview = { type: Kind.String as const, name: "save_to_draft", value: "7001" };
+for (const [mode, a1] of [
+  ["live-only", proposal.value],
+  ["correction", proposal.value],
+  ["correction", "'Day Two'!D3:F500"],
+] as const) {
+  it.effect(`queues only the reviewed private schedule patch ${a1} once from ${mode}`, () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      const preview = yield* invoke("7001", [resume, fillOption, { ...proposal, value: a1 }]);
+      expect(preview).toContain(`Proposed: ${a1}`);
+      expect(preview).toContain("save_to_draft:7001");
+      expect(h.queued).toEqual([]);
+      for (const scope of ["caller", "channel"] as const)
+        expect(yield* invoke("7002", [savePreview], scope)).toContain("start a new");
+      const receipt = yield* invoke("7003", [savePreview]);
+      expect(receipt).toContain("Save to draft queued");
+      expect(receipt).toContain("Check status");
+      expect(receipt).toContain(
+        "Live is unchanged. Check /sheet status for pending changes and diagnostics.",
+      );
+      expect(yield* invoke("7003", [savePreview])).toContain("start a new");
+      expect(h.queued).toEqual([
+        {
+          workspaceId: north,
+          expectedDraftVersion: 4,
+          edit: {
+            kind: "setRange",
+            path: "schedules.fillRange",
+            entryId: "schedule",
+            a1,
+          },
+        },
+      ]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness(mode, true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+const correctionLayer = Layer.sync(Harness, () => makeHarness("correction", true, north));
+it.effect("rejects malformed, replaced and stale previews without writing", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    const invalid = yield* invoke("7001", [
+      resume,
+      fillOption,
+      { ...proposal, value: "'Day Two'!D3:A1" },
+    ]);
+    expect(invalid).toContain("Invalid range");
+    expect(invalid).not.toContain("save_to_draft");
+    expect(yield* invoke("7002", [savePreview])).toContain("start a new");
+    yield* invoke("7003", [resume, proposal]);
+    yield* invoke("7004", [resume, { ...proposal, value: "'Day Two'!D3:F500" }]);
+    expect(yield* invoke("7005", [{ ...savePreview, value: "7003" }])).toContain("start a new");
+    const current = { ...savePreview, value: "7004" };
+    expect(yield* invoke("7006", [current, proposal])).toContain("start a new");
+    h.advanceDraft();
+    expect(yield* invoke("7007", [current])).toContain("changed or expired");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("stops privately when access is lost during save", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h, started, release } = yield* editCommandHarness;
+    yield* invoke("7001", [resume, fillOption, proposal]);
+    h.blockNextSubmission = true;
+    const pending = yield* invoke("7002", [savePreview]).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    h.revoke();
+    yield* Deferred.succeed(release, undefined);
+    const denied = yield* Fiber.join(pending);
+    expect(denied).toContain("allowed");
+    for (const detail of ["North", "Room A", "Day Two", north])
+      expect(denied).not.toContain(detail);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+);

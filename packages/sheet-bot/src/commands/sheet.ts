@@ -2192,18 +2192,100 @@ const previewHeading = (server: EditServer, pending: boolean) => {
   return `${name} · ${pending ? "Shared draft" : "Live"} · Preview only. Nothing was saved.`;
 };
 
+type ReviewedEdit = {
+  id: string;
+  version: number;
+  revision: string | null;
+};
+type RememberEdit = (
+  server: EditServer,
+  next: EditInput,
+  review?: ReviewedEdit,
+) => Effect.Effect<boolean>;
+
+const stalePreview = "This preview changed or expired. Start a new /sheet edit. Nothing was saved.";
+const saveSchedulePreview = (
+  response: Pick<CommandInteractionResponseContext, "editReply">,
+  workflow: Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationEditDraft">,
+  workspaceId: typeof WorkspaceId.Type,
+  save: ReviewedEdit,
+  result: ReturnType<typeof schedulePreview>,
+  previous: EditInput | undefined,
+  consume: () => Effect.Effect<boolean>,
+) =>
+  Effect.gen(function* () {
+    if (!("edit" in result) || result.next.target?.key !== previous?.target?.key)
+      return yield* response.editReply({ payload: { content: stalePreview } });
+    const patch = yield* decodeCommandValue(
+      SheetConfigurationEditDraftInput,
+      {
+        workspaceId,
+        expectedDraftVersion: save.version,
+        edit: result.edit,
+      },
+      "edit",
+    );
+    if (!(yield* consume()))
+      return yield* response.editReply({ payload: { content: stalePreview } });
+    return yield* enqueueDraftEdit(
+      response,
+      workflow,
+      patch,
+      "Save to draft",
+      "Live is unchanged. Check /sheet status for pending changes and diagnostics.",
+    );
+  });
+
+const rememberPreview = (
+  server: EditServer,
+  state: OwnedSheetConfigurationState,
+  pending: boolean,
+  result: ReturnType<typeof schedulePreview>,
+  remember: RememberEdit,
+) =>
+  Effect.gen(function* () {
+    const { preview, next } = result;
+    const review =
+      "edit" in result
+        ? {
+            id: (yield* Ix.Interaction).id,
+            version: state.draftVersion,
+            revision: state.source.revisionId,
+          }
+        : undefined;
+    if (!(yield* remember(server, next, review)))
+      return "This prompt was cancelled, replaced or expired. Nothing was saved.";
+    return `${previewHeading(server, pending)}\n${preview}\n${review ? `Save to draft with /sheet edit save_to_draft:${review.id}.\n` : ""}Use /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.`.slice(
+      0,
+      2000,
+    );
+  });
+
+const isStalePreview = (save: ReviewedEdit | undefined, state: OwnedSheetConfigurationState) =>
+  save !== undefined &&
+  (save.version !== state.draftVersion || save.revision !== state.source.revisionId);
+
+const previewSource = (
+  live: SheetConfigurationState["configuration"],
+  configuration: SheetConfigurationState["configuration"],
+) => {
+  const draft = changedSections(live, configuration).length ? configuration : null;
+  return { draft, source: draft ?? live };
+};
+
 export const runSheetEdit = (
   target: Target,
   client: StatusClient,
-  workflow: SheetConfigurationAuthorizationClient,
+  workflow: SheetConfigurationAuthorizationClient &
+    Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationEditDraft">,
   describe: (
     workspace: string,
     spreadsheet: string,
   ) => Effect.Effect<Tabs, unknown, Ix.Interaction>,
   input: EditInput,
-  remember: (server: EditServer, next: EditInput) => Effect.Effect<boolean> = () =>
-    Effect.succeed(true),
+  remember: RememberEdit = () => Effect.succeed(true),
   previous?: EditInput,
+  save?: ReviewedEdit,
 ) =>
   runDeferredCommand(input, (_, response) =>
     Effect.gen(function* () {
@@ -2217,9 +2299,9 @@ export const runSheetEdit = (
         workflow,
         Option.some(server.id),
       );
+      if (isStalePreview(save, state)) return yield* reply(stalePreview);
       const { live } = yield* loadLiveStatus(client, workspaceId, state);
-      const draft = changedSections(live, state.configuration).length ? state.configuration : null;
-      const source = draft ?? live;
+      const { draft, source } = previewSource(live, state.configuration);
       if (!source)
         return yield* reply(
           `Start a new setup in [SheetWeb](${yield* editorUrl(workspaceId)}). Nothing was created.`,
@@ -2235,19 +2317,36 @@ export const runSheetEdit = (
         client.observeAuthorizationLoadWorkspaceCapabilities,
         workspaceId,
       );
-      const { preview, next } = schedulePreview(input, draft, live, tabs, liveTabs, previous);
-      if (!(yield* remember(server, next)))
-        return yield* reply("This prompt was cancelled, replaced or expired. Nothing was saved.");
-      return yield* reply(
-        `${previewHeading(server, draft !== null)}\n${preview}\nUse /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.`.slice(
-          0,
-          2000,
-        ),
-      );
+      const result = schedulePreview(input, draft, live, tabs, liveTabs, previous);
+      if (save)
+        return yield* saveSchedulePreview(
+          response,
+          workflow,
+          workspaceId,
+          save,
+          result,
+          previous,
+          () => remember(server, result.next),
+        );
+      return yield* reply(yield* rememberPreview(server, state, draft !== null, result, remember));
     }),
   );
 
-type EditPrompt = { choice: string | undefined; serverId: string; input: EditInput };
+type EditPrompt = {
+  choice: string | undefined;
+  serverId: string;
+  input: EditInput;
+  review?: ReviewedEdit | undefined;
+};
+const canResumePrompt = (
+  previous: EditPrompt | undefined,
+  choice: string | undefined,
+  saveId: string | undefined,
+) =>
+  previous !== undefined &&
+  choice === undefined &&
+  (saveId === undefined || previous.review?.id === saveId);
+
 const makePrompts = Effect.gen(function* () {
   const prompts = yield* Cache.make<string, { prompt: EditPrompt | undefined; owner: symbol }>({
     capacity: 2048,
@@ -2258,23 +2357,31 @@ const makePrompts = Effect.gen(function* () {
   const locked = (yield* Semaphore.make(1)).withPermits(1);
   const current = (key: string) =>
     Cache.getOption(prompts, key).pipe(Effect.map(Option.getOrUndefined));
-  return (key: string, resume: boolean, cancel: boolean, choice: string | undefined) =>
+  return (
+    key: string,
+    resume: boolean,
+    cancel: boolean,
+    choice: string | undefined,
+    saveId?: string,
+  ) =>
     locked(
       Effect.gen(function* () {
         const existing = resume ? yield* current(key) : undefined;
         const previous = existing?.prompt;
-        if (!cancel && resume && (!previous || choice !== undefined)) return;
+        if (!cancel && resume && !canResumePrompt(previous, choice, saveId)) return;
         const owner = Symbol();
         // Claim the existing slot under the lock without extending its lifetime.
         // Only a successful preview may renew the five-minute window.
         if (cancel) yield* Cache.invalidate(prompts, key);
         else if (existing) existing.owner = owner;
         else yield* Cache.set(prompts, key, { prompt: undefined, owner });
+        // Consume a confirmed preview under the same lock as cancellation and replacement.
         const remember = (prompt: EditPrompt) =>
           locked(
             Effect.gen(function* () {
               if ((yield* current(key))?.owner !== owner) return false;
-              yield* Cache.set(prompts, key, { prompt, owner });
+              if (saveId !== undefined) yield* Cache.invalidate(prompts, key);
+              else yield* Cache.set(prompts, key, { prompt, owner });
               return true;
             }),
           );
@@ -2291,6 +2398,19 @@ const promptKey = Effect.gen(function* () {
     ix.guild_id ?? ix.guild?.id,
   ]);
 });
+const requestEditPrompt = (
+  prompts: Effect.Success<typeof makePrompts>,
+  key: string,
+  choice: string | undefined,
+  input: EditInput,
+  resume: boolean,
+  saveId: string | undefined,
+) => {
+  if (saveId !== undefined && (resume || Object.values(input).some((v) => v !== undefined)))
+    return Effect.succeed(undefined);
+  return prompts(key, resume || saveId !== undefined, input.cancel === true, choice, saveId);
+};
+
 const continueEdit =
   (
     prompts: Effect.Success<typeof makePrompts>,
@@ -2298,20 +2418,30 @@ const continueEdit =
     run: (
       target: Target,
       input: EditInput,
-      remember: (server: EditServer, next: EditInput) => Effect.Effect<boolean>,
+      remember: RememberEdit,
       previous?: EditInput,
+      save?: ReviewedEdit,
     ) => ReturnType<typeof runSheetEdit>,
   ) =>
-  (choice: string | undefined, input: EditInput, resume: boolean) =>
+  (choice: string | undefined, input: EditInput, resume: boolean, saveId?: string) =>
     Effect.gen(function* () {
       const key = yield* promptKey;
-      const request = yield* prompts(key, resume, input.cancel === true, choice);
+      const saving = saveId !== undefined && !input.cancel;
+      const request = yield* requestEditPrompt(
+        prompts,
+        key,
+        choice,
+        input,
+        resume,
+        saving ? saveId : undefined,
+      );
       if (!request)
         return yield* runDeferredCommand(input, (_, r) =>
           r.editReply({
             payload: {
-              content:
-                "To resume, omit server and use your latest private prompt here within five minutes. Otherwise start a new /sheet edit.",
+              content: saving
+                ? "Use only the save_to_draft number from your latest private preview here within five minutes, or start a new /sheet edit."
+                : "To resume, omit server and use your latest private prompt here within five minutes. Otherwise start a new /sheet edit.",
             },
           }),
         );
@@ -2323,8 +2453,10 @@ const continueEdit =
       return yield* run(
         target,
         input,
-        (server, next) => remember({ choice: selected, serverId: server.id, input: next }),
+        (server, next, review) =>
+          remember({ choice: selected, serverId: server.id, input: next, review }),
         previous?.input,
+        saving ? previous?.review : undefined,
       );
     });
 
@@ -2362,16 +2494,17 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
           return result.value.tabs;
         }),
     );
-    const edit = continueEdit(yield* makePrompts, resolve, (target, input, remember, previous) =>
-      runSheetEdit(target, client, workflow, describe, input, remember, previous),
+    const edit = continueEdit(
+      yield* makePrompts,
+      resolve,
+      (target, input, remember, previous, save) =>
+        runSheetEdit(target, client, workflow, describe, input, remember, previous, save),
     );
     return yield* CommandHelper.makeSubCommand(
       (b) =>
         b
           .setName("edit")
-          .setDescription(
-            "Find and privately preview a schedule correction. Omit options for guidance.",
-          )
+          .setDescription("Privately preview a schedule correction or save it to the shared draft.")
           .addStringOption((o) =>
             o.setName("server").setDescription("Choose a server").setAutocomplete(true),
           )
@@ -2412,6 +2545,11 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
           .addStringOption((o) =>
             o.setName("range").setDescription("Proposed range, for example 'Day Two'!D3:F5"),
           )
+          .addStringOption((o) =>
+            o
+              .setName("save_to_draft")
+              .setDescription("Enter the number from your private preview without other options"),
+          )
           .addBooleanOption((o) => o.setName("cancel").setDescription("Cancel without saving")),
       (c) =>
         edit(
@@ -2429,6 +2567,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
             cancel: Option.getOrUndefined(c.optionValueOptional("cancel")),
           },
           Option.getOrElse(c.optionValueOptional("resume"), () => false),
+          Option.getOrUndefined(c.optionValueOptional("save_to_draft")),
         ),
     );
   });
