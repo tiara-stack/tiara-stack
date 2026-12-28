@@ -101,7 +101,16 @@ const candidate = {
   },
 };
 const roomPrefix = "A".repeat(55);
+const literalRoom = "A".repeat(28) + "…" + "A".repeat(22) + " East";
+const selectableRooms = [
+  "Room A",
+  "room a",
+  roomPrefix + " East",
+  roomPrefix + " West",
+  literalRoom,
+];
 type Mode =
+  | "selectable"
   | "collision-groups"
   | "middle-rooms"
   | "long-rooms"
@@ -261,6 +270,15 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
                       (kind === "middle-rooms" ? " " + roomPrefix : ""),
                   })),
                 })),
+                Match.when("selectable", () => ({
+                  ...live,
+                  schedules: selectableRooms.map((channel, index) => ({
+                    ...schedule,
+                    channel,
+                    entryId: "private-" + index,
+                    fillRange: { ...localRange, startRow: 8 + index },
+                  })),
+                })),
                 Match.when("collision-groups", () => ({
                   ...live,
                   schedules: ["East 1", "West 1", "East 2", "West 2"].map((key) => ({
@@ -343,6 +361,7 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
     },
   };
   return {
+    tabName: "Day Two",
     blockNextSubmission: false,
     metadata: { submissions: 0, observations: 0 },
     queued,
@@ -1021,145 +1040,216 @@ it.effect("narrows ambiguous schedules by tab and hours and opens a single live 
   }),
 );
 
-it.effect("polls pending North tabs once more and stops /sheet edit on revoked access", () =>
-  Effect.gen(function* () {
-    const h = yield* Harness;
-    const ref = {
-      invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174001"),
-      contractIdentity: SheetsDescribe.identity,
-      wireVersion: SheetsDescribe.wireVersion,
-    };
-    const started = yield* Deferred.make<void>();
-    const release = yield* Deferred.make<void>();
-    const command = yield* makeSheetCommand((choice) =>
-      Effect.succeed(choice === "north-choice" ? { id: north, name: "North" } : undefined),
-    ).pipe(
-      Effect.provideService(
-        HttpClient.HttpClient,
-        HttpClient.make(() => Effect.die("unexpected HTTP")),
-      ),
-      Effect.provide(
-        Layer.merge(
-          Layer.mock(SheetWorkflowHttpClient, {
-            ...h.workflow,
-            sheetsVerifyMetadata: {
-              enqueue: () => Effect.die("unexpected consent"),
-              get: () => Stream.never,
-              list: () => Stream.never,
-            },
-            checkinMessagesLoad: {
-              enqueue: () => Effect.die("unexpected"),
-              get: () => Stream.never,
-              list: () => Stream.never,
-            },
-            checkinMessagesSave: {
-              enqueue: () => Effect.die("unexpected"),
-              get: () => Stream.never,
-              list: () => Stream.never,
-            },
-            enqueueSheetsDescribe: (input) => {
-              h.metadata.submissions++;
-              expect(input.workspaceId).toBe(north);
-              if (h.blockNextSubmission) {
-                h.blockNextSubmission = false;
-                return Deferred.succeed(started, undefined).pipe(
-                  Effect.andThen(Deferred.await(release)),
-                  Effect.as(ref),
-                );
-              }
-              return Effect.succeed(ref);
-            },
-            observeSheetsDescribe: (reference) => {
-              expect(reference).toEqual(ref);
-              h.metadata.observations++;
-              if (h.metadata.observations === 1)
-                return Stream.make(
-                  Option.some({
-                    reference,
-                    result: { _tag: "Pending" as const, phase: "Queued" as const },
-                    submittedAt: new Date(),
-                    updatedAt: new Date(),
-                  }),
-                );
+const editCommandHarness = Effect.gen(function* () {
+  const h = yield* Harness;
+  const ref = {
+    invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174001"),
+    contractIdentity: SheetsDescribe.identity,
+    wireVersion: SheetsDescribe.wireVersion,
+  };
+  const started = yield* Deferred.make<void>();
+  const release = yield* Deferred.make<void>();
+  const command = yield* makeSheetCommand((choice) =>
+    Effect.succeed(choice === "north-choice" ? { id: north, name: "North" } : undefined),
+  ).pipe(
+    Effect.provideService(
+      HttpClient.HttpClient,
+      HttpClient.make(() => Effect.die("unexpected HTTP")),
+    ),
+    Effect.provide(
+      Layer.merge(
+        Layer.mock(SheetWorkflowHttpClient, {
+          ...h.workflow,
+          sheetsVerifyMetadata: {
+            enqueue: () => Effect.die("unexpected consent"),
+            get: () => Stream.never,
+            list: () => Stream.never,
+          },
+          checkinMessagesLoad: {
+            enqueue: () => Effect.die("unexpected"),
+            get: () => Stream.never,
+            list: () => Stream.never,
+          },
+          checkinMessagesSave: {
+            enqueue: () => Effect.die("unexpected"),
+            get: () => Stream.never,
+            list: () => Stream.never,
+          },
+          enqueueSheetsDescribe: (input) => {
+            h.metadata.submissions++;
+            expect(input.workspaceId).toBe(north);
+            if (h.blockNextSubmission) {
+              h.blockNextSubmission = false;
+              return Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.as(ref),
+              );
+            }
+            return Effect.succeed(ref);
+          },
+          observeSheetsDescribe: (reference) => {
+            expect(reference).toEqual(ref);
+            h.metadata.observations++;
+            if (h.metadata.observations === 1)
               return Stream.make(
                 Option.some({
-                  reference: ref,
-                  result: {
-                    _tag: "Success" as const,
-                    value: Schema.decodeUnknownSync(SheetsDescribe.success)({
-                      workspaceId: north,
-                      spreadsheetId: "live-sheet",
-                      metadataFetchedAtEpochMs: 1,
-                      tabs: [
-                        {
-                          sheetId: 0,
-                          title: "Day Two",
-                          hidden: false,
-                          sheetType: "GRID",
-                          rowCount: 100,
-                          columnCount: 20,
-                        },
-                      ],
-                    }),
-                    completedAt: new Date(),
-                  },
+                  reference,
+                  result: { _tag: "Pending" as const, phase: "Queued" as const },
                   submittedAt: new Date(),
                   updatedAt: new Date(),
                 }),
               );
-            },
-          }),
-          Layer.mock(SheetZeroClient, h.client),
-        ),
-      ),
-    );
-    const start = [
-      { type: Kind.String as const, name: "server", value: "north-choice" },
-      { type: Kind.String as const, name: "group", value: "schedules" },
-    ];
-    const resume = { type: Kind.Boolean as const, name: "resume", value: true };
-    const invoke = (
-      id: string,
-      options: Array<
-        | { type: Kind.String; name: string; value: string }
-        | { type: Kind.Boolean; name: string; value: boolean }
-        | { type: Kind.Integer; name: string; value: number }
-      >,
-      scope: "caller" | "channel" | "original" = "original",
-    ) =>
-      Effect.gen(function* () {
-        const interaction = {
-          ...h.interaction,
-          ...(scope === "caller" && h.interaction.user
-            ? { user: { ...h.interaction.user, id: "123456789012345671" } }
-            : {}),
-          ...(scope === "channel" ? { channel_id: "123456789012345672" } : {}),
-          id,
-          data: {
-            ...h.interaction.data,
-            options: [
-              {
-                type: Kind.Subcommand as const,
-                name: "edit",
-                options,
-              },
-            ],
+            return Stream.make(
+              Option.some({
+                reference: ref,
+                result: {
+                  _tag: "Success" as const,
+                  value: Schema.decodeUnknownSync(SheetsDescribe.success)({
+                    workspaceId: north,
+                    spreadsheetId: "live-sheet",
+                    metadataFetchedAtEpochMs: 1,
+                    tabs: [
+                      {
+                        sheetId: 0,
+                        title: h.tabName,
+                        hidden: false,
+                        sheetType: "GRID",
+                        rowCount: 100,
+                        columnCount: 20,
+                      },
+                    ],
+                  }),
+                  completedAt: new Date(),
+                },
+                submittedAt: new Date(),
+                updatedAt: new Date(),
+              }),
+            );
           },
-        };
-        const destination = yield* Harness;
-        yield* command
-          .handler(new CommandHelper(interaction))
-          .pipe(
-            Effect.provideService(Ix.Interaction, interaction),
-            Effect.provideService(InteractionResponse, destination.response),
-          );
-        yield* destination.response.awaitInitialResponse;
-        expect(destination.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
-        return JSON.stringify(destination.replies[1]);
-      }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))));
-    const opening = yield* invoke("123456789012345690", start).pipe(Effect.forkChild);
-    yield* TestClock.adjust("1 second");
-    const prompt = yield* Fiber.join(opening);
+        }),
+        Layer.mock(SheetZeroClient, h.client),
+      ),
+    ),
+  );
+  const start = [
+    { type: Kind.String as const, name: "server", value: "north-choice" },
+    { type: Kind.String as const, name: "group", value: "schedules" },
+  ];
+  const resume = { type: Kind.Boolean as const, name: "resume", value: true };
+  const invoke = (
+    id: string,
+    options: Array<
+      | { type: Kind.String; name: string; value: string }
+      | { type: Kind.Boolean; name: string; value: boolean }
+      | { type: Kind.Integer; name: string; value: number }
+    >,
+    scope: "caller" | "channel" | "original" = "original",
+  ) =>
+    Effect.gen(function* () {
+      const interaction = {
+        ...h.interaction,
+        ...(scope === "caller" && h.interaction.user
+          ? { user: { ...h.interaction.user, id: "123456789012345671" } }
+          : {}),
+        ...(scope === "channel" ? { channel_id: "123456789012345672" } : {}),
+        id,
+        data: {
+          ...h.interaction.data,
+          options: [
+            {
+              type: Kind.Subcommand as const,
+              name: "edit",
+              options,
+            },
+          ],
+        },
+      };
+      const destination = yield* Harness;
+      yield* command
+        .handler(new CommandHelper(interaction))
+        .pipe(
+          Effect.provideService(Ix.Interaction, interaction),
+          Effect.provideService(InteractionResponse, destination.response),
+        );
+      yield* destination.response.awaitInitialResponse;
+      expect(destination.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
+      return JSON.stringify(destination.replies[1]);
+    }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))));
+  const opening = yield* invoke("123456789012345690", start).pipe(Effect.forkChild);
+  yield* TestClock.adjust("1 second");
+  const prompt = yield* Fiber.join(opening);
+  return { prompt, invoke, resume, start, h, started, release };
+});
+
+it.effect("selects case variants and abbreviated names with identical day, tab and hours", () =>
+  Effect.gen(function* () {
+    const { prompt, invoke, resume, start, h } = yield* editCommandHarness;
+    for (const [index, name] of ["Room A", "room a", "East", "West", literalRoom].entries()) {
+      const listing = index === 0 ? prompt : yield* invoke(String(1000 + index), start);
+      expect(listing).toContain("choice:" + (index + 1));
+      const result = yield* invoke(String(2000 + index), [
+        resume,
+        { type: Kind.Integer, name: "choice", value: index + 1 },
+        { type: Kind.String, name: "field", value: "fill" },
+      ]);
+      expect(result).toContain(name);
+      expect(result).toContain("Pending: 'Day Two'!B" + (9 + index) + ":B");
+      expect(result).not.toContain("private-");
+    }
+    for (const [index, room] of selectableRooms.entries()) {
+      const result = yield* invoke(String(3000 + index), [
+        ...start,
+        { type: Kind.String, name: "room", value: room },
+        { type: Kind.String, name: "field", value: "fill" },
+      ]);
+      expect(result).toContain("Pending: 'Day Two'!B" + (9 + index) + ":B");
+    }
+    const ambiguous = yield* invoke("4000", [
+      ...start,
+      { type: Kind.String, name: "room", value: "ROOM A" },
+    ]);
+    expect(ambiguous).toContain("choice:1");
+    expect(ambiguous).not.toContain("Pending:");
+    expect(
+      yield* invoke("4001", [resume, { type: Kind.Integer, name: "choice", value: 99 }]),
+    ).toContain("unavailable");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("selectable", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect("only resumes choices displayed on the latest page and rejects stale tabs", () =>
+  Effect.gen(function* () {
+    const { prompt, invoke, resume, h } = yield* editCommandHarness;
+    expect(prompt).toContain("choice:5");
+    const page = yield* invoke("5001", [resume, { type: Kind.Integer, name: "page", value: 2 }]);
+    expect(page).toContain("choice:6");
+    expect(page).not.toContain("choice:1");
+    const pick = (value: number) => [
+      resume,
+      { type: Kind.Integer as const, name: "choice", value },
+    ];
+    expect(yield* invoke("5002", pick(1))).toContain("unavailable");
+    expect(yield* invoke("5003", pick(6))).toContain("Day 6");
+    h.tabName = "Renamed";
+    const stale = yield* invoke("5004", [
+      resume,
+      { type: Kind.String, name: "field", value: "fill" },
+    ]);
+    expect(stale).toContain("unavailable");
+    expect(stale).not.toContain("Pending:");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("paged", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect("polls pending North tabs once more and stops /sheet edit on revoked access", () =>
+  Effect.gen(function* () {
+    const { prompt, invoke, resume, start, h, started, release } = yield* editCommandHarness;
     expect(prompt).toContain("Room A · Day 2");
     expect(prompt).toContain("resume:true");
     expect(h.metadata).toEqual({ submissions: 1, observations: 2 });

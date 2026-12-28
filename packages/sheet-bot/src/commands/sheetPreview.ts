@@ -30,7 +30,10 @@ const paths = {
   note: "noteRange",
   visible: "visibleCell",
 } as const;
+export type EditChoices = ReadonlyMap<number, string>;
 export type EditInput = {
+  choice?: number | undefined;
+  choices?: EditChoices | undefined;
   group?: string | undefined;
   page?: number | undefined;
   room?: string | undefined;
@@ -61,18 +64,39 @@ const display = (
 
 export const normalizedRoom = (room: string | undefined) => room?.trim().toLowerCase();
 
-const findSchedules = (input: EditInput, source: WebSheetConfiguration | null, tabs: Tabs) => {
-  const group =
-    source?.schedules.filter(
-      (row) =>
-        (input.room === undefined || normalizedRoom(row.channel) === normalizedRoom(input.room)) &&
-        (input.day === undefined || row.day === input.day),
-    ) ?? [];
+// Bind each private choice to the schedule that was shown, even if rows are reordered.
+const choiceKey = (source: WebSheetConfiguration, row: SheetScheduleConfiguration, tabs: Tabs) =>
+  JSON.stringify([
+    source.spreadsheetId,
+    row.entryId,
+    row.channel,
+    row.day,
+    row.sheetId,
+    tabTitle(tabs, row),
+    row.hourRange,
+  ]);
+
+const matchingRooms = (rows: readonly SheetScheduleConfiguration[], room: string | undefined) => {
+  if (room === undefined) return rows;
+  const exact = rows.filter((row) => row.channel === room);
+  if (exact.length) return exact;
+  return rows.filter((row) => normalizedRoom(row.channel) === normalizedRoom(room));
+};
+
+const findSchedules = (input: EditInput, source: WebSheetConfiguration, tabs: Tabs) => {
+  const group = matchingRooms(source.schedules, input.room).filter(
+    (row) => input.day === undefined || row.day === input.day,
+  );
   const matches = group.filter(
     (row) =>
       (input.tab === undefined || tabTitle(tabs, row) === input.tab) &&
       (input.hours === undefined || display(tabs, row, "hourRange") === input.hours),
   );
+  if (input.choice !== undefined) {
+    const key = input.choices?.get(input.choice);
+    const selected = matches.filter((row) => choiceKey(source, row, tabs) === key);
+    return { matches: selected, needsSelection: false };
+  }
   return {
     matches,
     needsSelection: matches.length > 1 || (group.length > 1 && (!input.tab || !input.hours)),
@@ -135,7 +159,9 @@ const roomLabels = (rows: readonly SheetScheduleConfiguration[]) => {
     if (names.length < 2) continue;
     names.sort();
     const offset = distinctiveStart(names);
-    for (const name of names) labels.set(name, distinctLabel(name, offset));
+    for (const name of names) {
+      if (name !== key) labels.set(name, distinctLabel(name, offset));
+    }
   }
   return (channel: string) => labels.get(channel) ?? roomLabel(channel);
 };
@@ -144,15 +170,29 @@ const selectionPage = (
   matches: readonly SheetScheduleConfiguration[],
   input: EditInput,
   label: (row: SheetScheduleConfiguration) => string,
+  record: (number: number, row: SheetScheduleConfiguration) => void,
 ) => {
   const pageSize = 5;
   const pages = Math.ceil(matches.length / pageSize);
   const page = Math.min(input.page ?? 1, pages);
+  const start = (page - 1) * pageSize;
   return [
-    "Narrow by room or day, then enter both tab and hours (copy the full hours range).",
-    ...matches.slice((page - 1) * pageSize, page * pageSize).map(label),
+    "Use resume:true with the choice number below, or narrow by room, day and both tab and hours.",
+    ...matches.slice(start, page * pageSize).map((row, index) => {
+      const number = start + index + 1;
+      record(number, row);
+      return `choice:${number} · ${label(row)}`;
+    }),
     ...(pages > 1 ? [`Page ${page} of ${pages}. Choose another page with page.`] : []),
   ].join("\n");
+};
+
+const proposedRange = (input: EditInput, title: string, sheetId: number) => {
+  const range = input.range?.trim();
+  const parsed =
+    range && sheetTitleFromRange(range) === title ? parseSheetRange(range, sheetId) : undefined;
+  if (parsed) return "Proposed: " + formatSheetRangeOption(title, parsed);
+  return `${range ? "Invalid range. " : ""}Enter a tab-qualified range for ${title} in /sheet edit.`;
 };
 
 export const schedulePreview = (
@@ -161,19 +201,27 @@ export const schedulePreview = (
   live: WebSheetConfiguration | null,
   tabs: Tabs,
   liveTabs: Tabs,
+  choices: Map<number, string>,
 ) => {
   if (input.group !== undefined && input.group !== "schedules")
     return "Choose Schedules as the configuration group.";
   if (!Object.values(input).some(Boolean))
     return "Choose group:Schedules or enter a schedule room and day directly.";
-  const { matches, needsSelection } = findSchedules(input, draft ?? live, tabs);
+  const source = draft ?? live;
+  if (!source) return "No schedules available.";
+  const { matches, needsSelection } = findSchedules(input, source, tabs);
   const row = matches[0];
-  const labelForRoom = roomLabels((draft ?? live)?.schedules ?? []);
+  const labelForRoom = roomLabels(source.schedules);
   const label = (r: SheetScheduleConfiguration) =>
     `${labelForRoom(r.channel)} · Day ${r.day} · hours ${display(tabs, r, "hourRange")}`;
+  if (input.choice !== undefined && matches.length !== 1)
+    return "This choice is unavailable. Start a new /sheet edit.";
   if (!row)
     return "No match. Correct the room, day, tab or hours in /sheet edit. Nothing was created.";
-  if (needsSelection) return selectionPage(matches, input, label);
+  if (needsSelection)
+    return selectionPage(matches, input, label, (number, row) =>
+      choices.set(number, choiceKey(source, row, tabs)),
+    );
   const title = tabTitle(tabs, row);
   if (!title) return "Schedule tab unavailable. Check the spreadsheet and retry.";
   if (!Schema.is(fields)(input.field))
@@ -184,14 +232,7 @@ export const schedulePreview = (
     label(row) + " · " + input.field,
     "Live: " + display(liveTabs, current, path),
     "Pending: " + display(tabs, draft ? row : undefined, path),
+    proposedRange(input, title, row.sheetId),
   ];
-  const range = input.range?.trim();
-  const parsed =
-    range && sheetTitleFromRange(range) === title ? parseSheetRange(range, row.sheetId) : undefined;
-  lines.push(
-    parsed
-      ? "Proposed: " + formatSheetRangeOption(title, parsed)
-      : `${range ? "Invalid range. " : ""}Enter a tab-qualified range for ${title} in /sheet edit.`,
-  );
   return lines.join("\n");
 };
