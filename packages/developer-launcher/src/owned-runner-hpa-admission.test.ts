@@ -476,3 +476,24 @@ it.effect("does not list on admission drift and bounds a stalled list read", () 
     expect(calls).toEqual(paths);
   }),
 );
+
+it.effect("blocks a type-omitted HPA as present on the first nonempty page", () =>
+  Effect.gen(function* () {
+    const { metadata, spec } = autoscaler;
+    const item = Object.freeze({ metadata, spec });
+    const probe = check([page({ continue: "next" }), page({ continue: "more" }, [item])]);
+    expect(yield* probe.result).toBe("runner-autoscaler-present-before-scale");
+    expect(probe.calls).toHaveLength(5);
+    expect(item).not.toHaveProperty("kind");
+    for (const invalid of [
+      { ...item, kind: null },
+      { ...item, apiVersion: "autoscaling/v1" },
+      { ...item, kind: "" },
+      { metadata, spec: { scaleTargetRef: { name: "runner" } } },
+    ]) {
+      expect(yield* check([page({}, [invalid])]).result).toBe(
+        "runner-autoscaler-scope-ambiguous-before-scale",
+      );
+    }
+  }),
+);
