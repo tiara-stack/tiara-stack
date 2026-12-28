@@ -288,6 +288,9 @@ type GridRange = SheetScheduleConfiguration["hourRange"];
 const height = (range: GridRange, tab: Tabs[number]) =>
   (range.endRow === "sheet-end" ? tab.rowCount : range.endRow) - range.startRow;
 const requiredField = (name: Field) => !["monitor", "note", "screenshot"].includes(name);
+const emptyRectangle = (range: GridRange) =>
+  range.endColumn <= range.startColumn ||
+  (range.endRow !== "sheet-end" && range.endRow <= range.startRow);
 const outsideGrid = (range: GridRange, tab: Tabs[number]) =>
   range.startRow >= tab.rowCount ||
   (range.endRow !== "sheet-end" && range.endRow > tab.rowCount) ||
@@ -303,14 +306,20 @@ const dimensionError = (name: Field, rows: number, columns: number, expected: nu
     return `Expected ${expected} hour rows, got ${rows} ${name} rows.`;
   return undefined;
 };
+const rectangleError = (name: Field, range: GridRange, tab: Tabs[number]) => {
+  if (emptyRectangle(range)) return name + " must be a non-empty rectangle. Check both endpoints.";
+  if (outsideGrid(range, tab))
+    return `${name} is outside the ${tab.rowCount} × ${tab.columnCount} grid. Move it inside or expand the tab.`;
+  if (name === "visible" && range.endRow === "sheet-end")
+    return "Use explicit bounds for exactly one visible cell.";
+  return undefined;
+};
 const fieldError = (row: SheetScheduleConfiguration, tab: Tabs[number], name: Field) => {
   const range = row[paths[name]];
   if (!range) return requiredField(name) ? name + " is required. Enter its A1 range." : undefined;
   if (range === "auto") return undefined;
-  if (name === "visible" && range.endRow === "sheet-end")
-    return "Use explicit bounds for exactly one visible cell.";
-  if (outsideGrid(range, tab))
-    return `${name} is outside the ${tab.rowCount} × ${tab.columnCount} grid. Move it inside or expand the tab.`;
+  const error = rectangleError(name, range, tab);
+  if (error || name === "screenshot") return error;
   return dimensionError(
     name,
     height(range, tab),
@@ -319,8 +328,11 @@ const fieldError = (row: SheetScheduleConfiguration, tab: Tabs[number], name: Fi
   );
 };
 const dependencies = (field?: Field): readonly Field[] => {
-  if (!field || field === "hours") return fields.literals;
-  return field === "visible" ? [field] : [field, "hours"];
+  if (!field) return fields.literals;
+  // Visibility is a single cell and screenshot captures an independent rectangle.
+  const followsHours = (name: Field) => name !== "visible" && name !== "screenshot";
+  if (field === "hours") return fields.literals.filter(followsHours);
+  return followsHours(field) ? [field, "hours"] : [field];
 };
 const focusedCheck = (row: SheetScheduleConfiguration, tab: Tabs[number], field?: Field) => {
   const findings = dependencies(field).flatMap((name) => {

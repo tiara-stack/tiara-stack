@@ -115,6 +115,7 @@ const selectableRooms = [
   literalRoom,
 ];
 type Mode =
+  | "rectangles"
   | "grid-rooms"
   | "selectable"
   | "wide-visibility"
@@ -367,6 +368,23 @@ const makeHarness = (
                 Match.when("multiple", () => ({
                   ...live,
                   schedules: [schedule, { ...schedule, entryId: "second", sheetId: 1 }],
+                })),
+                Match.when("rectangles", () => ({
+                  ...live,
+                  schedules: [
+                    { endColumn: 1 },
+                    { startColumn: 3 },
+                    { endRow: 7 },
+                    { endRow: 6 },
+                    {},
+                  ].map((override, index) => ({
+                    ...schedule,
+                    entryId: "shape-" + index,
+                    day: index + 1,
+                    fillRange: { ...localRange, ...override },
+                    screenshotRange: { ...localRange, endRow: 10 },
+                    hourRange: index === 0 ? { ...localRange, endColumn: 1 } : localRange,
+                  })),
                 })),
                 Match.when("correction", () => ({
                   ...live,
@@ -1038,6 +1056,35 @@ const preview = (
     if (!manage) expect(h.reads).toEqual([]);
     return JSON.stringify(h.replies[1]);
   }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness(mode, manage, north))));
+it.effect("validates screenshot rectangles independently from hour rows", () =>
+  Effect.gen(function* () {
+    const shot = { room: "Room A", day: 1, field: "screenshot" };
+    expect(yield* preview(shot, "rectangles")).toContain("Focused check passed");
+    const proposed = (range: string) =>
+      preview({ ...shot, range: "'Day Two'!" + range }, "rectangles");
+    expect(yield* proposed("A1:F12")).toContain("Focused check passed");
+    const outside = yield* proposed("A1:F32");
+    expect(outside).toContain("screenshot is outside");
+    expect(outside).toContain("schedules%5B0%5D.screenshotRange&sheetEntry=entry%3Ashape-0");
+    expect(yield* preview({ room: "Room A", day: 5 }, "rectangles")).toContain(
+      "Focused check passed",
+    );
+  }),
+);
+it.effect("rejects empty and inverted stored rectangles and keeps open-ended fill ranges", () =>
+  Effect.gen(function* () {
+    const check = (day: number) => preview({ room: "Room A", day, field: "fill" }, "rectangles");
+    for (const day of [1, 2, 3, 4]) {
+      const reply = yield* check(day);
+      expect(reply).toContain("fill must be a non-empty rectangle");
+      expect(reply).not.toContain("Focused check passed");
+      expect(reply).toContain(
+        `schedules%5B${day - 1}%5D.fillRange&sheetEntry=entry%3Ashape-${day - 1}`,
+      );
+    }
+    expect(yield* check(5)).toContain("Focused check passed");
+  }),
+);
 it.effect("checks proposed fill against hours privately", () =>
   Effect.gen(function* () {
     const input = { room: "Room A", day: 2, field: "fill" };
