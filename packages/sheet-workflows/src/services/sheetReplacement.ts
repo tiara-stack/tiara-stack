@@ -171,7 +171,10 @@ const reviewSummary = (
   approved: number,
 ) => ({
   liveId: candidate.live?.spreadsheetId ?? null,
-  pendingId: candidate.pending?.spreadsheetId ?? null,
+  pendingId:
+    request.action === "preview"
+      ? (candidate.pending?.spreadsheetId ?? null)
+      : candidate.configuration.spreadsheetId,
   fingerprint: mappings.fingerprint,
   approved,
   total: mappings.ranges.length,

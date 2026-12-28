@@ -1,5 +1,5 @@
 import { useAtomSuspense } from "@effect/atom-react";
-import { Effect, Option, Schema } from "effect";
+import { Effect, Match, Option, Schema } from "effect";
 import {
   FetchHttpClient,
   HttpClient,
@@ -193,11 +193,17 @@ const consentActions = (
     return [{ action: "preview", label: "Verify with Google" }];
   }
   if (!preview.previewOnly) return [{ action: "stage", label: "Verify and stage draft" }];
-  const review = preview.review;
-  if (!review) return [];
-  if (!review.staged) return [{ action: "replace", label: "Stage replacement" }];
-  if (review.repair) return [];
-  return [{ action: "approve", label: "Approve " + review.path }];
+  return Match.value(preview.review).pipe(
+    Match.when(
+      { staged: false },
+      () => [{ action: "replace", label: "Stage replacement" }] as const,
+    ),
+    Match.when(
+      { staged: true, repair: false },
+      ({ path }) => [{ action: "approve", label: "Approve " + path }] as const,
+    ),
+    Match.orElse(() => []),
+  );
 };
 
 const reviewComplete = (info: typeof Preview.Type) =>

@@ -589,7 +589,12 @@ describe("trusted Sheet persistence policy", () => {
         expect(yield* database.rows("configWorkspaceSheet")).toMatchObject([
           { activeRevisionId: "history", draftVersion: 5 },
         ]);
-        expect(yield* Effect.isFailure(restore("history"))).toBe(true);
+        const replay = yield* Effect.exit(restore("history"));
+        expect(Option.getOrThrow(Exit.findErrorOption(replay))).toMatchObject({
+          _tag: "ZeroClientExecutorError",
+          causeTag: "ArgumentError",
+          code: "SHEET_CONFIGURATION_VERSION_CONFLICT",
+        });
         const audits = yield* database.rows("auditSheetConfiguration");
         expect(audits).toHaveLength(6);
         expect(audits.find((a) => a.invocationId === "restore-history")?.metadata).toStrictEqual({

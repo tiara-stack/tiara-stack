@@ -1382,6 +1382,18 @@ const reviewedReplacement = Effect.gen(function* () {
   return { sql, configuration, row, revision };
 });
 
+const expectReviewRejection = <A, E, R>(
+  program: Effect.Effect<A, E, R>,
+  code: "ConfigurationBindingChanged" | "RevisionNotActivated" = "ConfigurationBindingChanged",
+) =>
+  Effect.gen(function* () {
+    const exit = yield* Effect.exit(program);
+    expect(Exit.findErrorOption(exit)).toMatchObject({
+      _tag: "Some",
+      value: { _tag: "BusinessRuleRejected", code },
+    });
+  });
+
 it.effect("checks approvals and fresh mapping identity at both publication boundaries", () =>
   Effect.gen(function* () {
     const { sql, configuration, row, revision } = yield* reviewedReplacement;
@@ -1394,26 +1406,24 @@ it.effect("checks approvals and fresh mapping identity at both publication bound
           operations.saveRevision({ ...input, configuration: value }, attribution);
         const activate = () =>
           operations.activate({ ...input, expectedBaselineDigest: null }, attribution);
-        expect(yield* Effect.isFailure(save(configuration))).toBe(true);
+        yield* expectReviewRejection(save(configuration));
         yield* sql`UPDATE sheet_replacement_review SET approved=7`;
-        expect(
-          yield* Effect.isFailure(
-            save({
-              ...configuration,
-              users: {
-                ...configuration.users,
-                userIds: { ...configuration.users.userIds, startRow: 1 },
-              },
-            }),
-          ),
-        ).toBe(true);
+        yield* expectReviewRejection(
+          save({
+            ...configuration,
+            users: {
+              ...configuration.users,
+              userIds: { ...configuration.users.userIds, startRow: 1 },
+            },
+          }),
+        );
         expect(state.verifiedWrites).toEqual([]);
         yield* save(configuration);
         yield* sql`UPDATE sheet_replacement_review SET approved=1`;
-        expect(yield* Effect.isFailure(activate())).toBe(true);
+        yield* expectReviewRejection(activate());
         const resized = tabs.map((tab) => ({ ...tab, rowCount: tab.rowCount + 1 }));
         yield* sql`UPDATE sheet_replacement_review SET approved=7,fingerprint=${mappingFingerprint(configuration, resized)}`;
-        expect(yield* Effect.isFailure(activate())).toBe(true);
+        yield* expectReviewRejection(activate());
         expect(state.verifiedWrites).toHaveLength(1);
         yield* sql`UPDATE sheet_replacement_review SET fingerprint=${mappingFingerprint(configuration, tabs)}`;
         yield* activate();
@@ -1457,20 +1467,19 @@ it.effect("a staged schedule correction invalidates prior replacement approval",
           expect.objectContaining({ code: "Conflict", path: "spreadsheetId", severity: "error" }),
         );
         const current = { ...input, expectedDraftVersion: edited.draftVersion };
-        expect(
-          yield* Effect.isFailure(
-            operations.saveRevision(
-              { ...current, revisionId: "edited", configuration: edited.configuration },
-              attribution,
-            ),
+        yield* expectReviewRejection(
+          operations.saveRevision(
+            { ...current, revisionId: "edited", configuration: edited.configuration },
+            attribution,
           ),
-        ).toBe(true);
-        expect(
-          yield* Effect.isFailure(
-            operations.activate({ ...current, expectedBaselineDigest: null }, attribution),
-          ),
-        ).toBe(true);
-        expect(yield* Effect.isFailure(operations.rollback(current, attribution))).toBe(true);
+        );
+        yield* expectReviewRejection(
+          operations.activate({ ...current, expectedBaselineDigest: null }, attribution),
+        );
+        yield* expectReviewRejection(
+          operations.rollback(current, attribution),
+          "RevisionNotActivated",
+        );
         expect(state.currentRow().activeRevisionId).toBe("live");
         expect(state.verifiedWrites).toHaveLength(1);
       }),
@@ -1497,16 +1506,13 @@ it.effect("rejects rollback to a saved replacement after an in-bounds grid resiz
         };
         yield* operations.saveRevision({ ...input, configuration }, attribution);
         resized = true;
-        expect(
-          yield* Effect.isFailure(
-            operations.activate({ ...input, expectedBaselineDigest: null }, attribution),
-          ),
-        ).toBe(true);
-        const exit = yield* Effect.exit(operations.rollback(input, attribution));
-        expect(Exit.findErrorOption(exit)).toMatchObject({
-          _tag: "Some",
-          value: { code: "RevisionNotActivated" },
-        });
+        yield* expectReviewRejection(
+          operations.activate({ ...input, expectedBaselineDigest: null }, attribution),
+        );
+        yield* expectReviewRejection(
+          operations.rollback(input, attribution),
+          "RevisionNotActivated",
+        );
         expect(state.currentRow().activeRevisionId).toBe("live");
         expect(state.verifiedWrites).toHaveLength(1);
       }),

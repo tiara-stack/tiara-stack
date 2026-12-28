@@ -3,7 +3,7 @@ import { recoverDraftPreview } from "../services/draftPreview";
 import { connectFields, connectMetadata } from "../workflows/shared/connectMetadata";
 import { stageSheetConsent } from "../services/stageSheetConsent";
 import { createHash } from "node:crypto";
-import { Config, Effect, Option, Redacted, Schedule, Schema, Stream } from "effect";
+import { Config, Effect, Match, Option, Redacted, Schedule, Schema, Stream } from "effect";
 import { SqlClient } from "effect/unstable/sql";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
 import { OAuth2Client } from "google-auth-library";
@@ -190,12 +190,18 @@ const reviewWrite = Schema.is(
   }),
 );
 const claimMode = (request: typeof body.Type, previewOnly: boolean, recoverable: boolean) => {
-  const { action } = request;
-  if (action === "preview") return "preview";
-  if (action === "stage" && !previewOnly) return "stage";
-  if (action === "recover" && recoverable) return "preview";
-  if (previewOnly && reviewWrite(request)) return "preview";
-  return undefined;
+  return Match.value({
+    action: request.action,
+    previewOnly,
+    recoverable,
+    review: reviewWrite(request),
+  }).pipe(
+    Match.when({ action: "preview" }, () => "preview" as const),
+    Match.when({ action: "stage", previewOnly: false }, () => "stage" as const),
+    Match.when({ action: "recover", recoverable: true }, () => "preview" as const),
+    Match.when({ previewOnly: true, review: true }, () => "preview" as const),
+    Match.orElse(() => undefined),
+  );
 };
 const claimAction = (
   sql: SqlClient.SqlClient,

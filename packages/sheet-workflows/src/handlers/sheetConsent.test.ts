@@ -362,13 +362,13 @@ const routeFixture = Effect.gen(function* () {
       Effect.provide(auth),
       Effect.map((response) => HttpServerResponse.toWeb(response)),
     );
-  const submit = (action: string, review?: object) =>
+  const submit = (action: string, review?: object, link = ticket) =>
     Effect.gen(function* () {
-      const begin = yield* send("begin");
+      const begin = yield* send("begin", undefined, { ticket: link });
       const { state } = yield* Effect.tryPromise(() => begin.json()).pipe(
         Effect.flatMap(Schema.decodeUnknownEffect(Schema.Struct({ state: Schema.String }))),
       );
-      const response = yield* send(action, state, review);
+      const response = yield* send(action, state, { ...review, ticket: link });
       const body = yield* Effect.tryPromise(() => response.text());
       return { status: response.status, body };
     });
@@ -623,11 +623,33 @@ for (const failure of [...denials, "audit"] as const) {
   );
 }
 
+const decodeReview = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      review: Schema.Struct({
+        liveId: Schema.NullOr(Schema.String),
+        pendingId: Schema.NullOr(Schema.String),
+        approved: Schema.Int,
+        total: Schema.Int,
+        path: Schema.String,
+        staged: Schema.Boolean,
+        fingerprint: Schema.NonEmptyString,
+        repair: Schema.Boolean,
+        proposed: Schema.String,
+      }),
+    }),
+  ),
+);
+const readReview = (response: { status: number; body: string }) => {
+  expect(response.status).toBe(200);
+  return decodeReview(response.body).review;
+};
+
 it.effect("stages without approving, then requires each matching range and rejects replay", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const { sql, submit } = yield* replacementFixture("both");
-      const preview = JSON.parse((yield* submit("preview")).body).review;
+      const preview = readReview(yield* submit("preview"));
       expect(preview).toMatchObject({
         liveId: "original",
         pendingId: "pending",
@@ -635,12 +657,21 @@ it.effect("stages without approving, then requires each matching range and rejec
         total: 2,
         staged: false,
       });
-      const staged = JSON.parse((yield* submit("replace", preview)).body).review;
-      expect(staged).toMatchObject({ approved: 0, staged: true, path: "users.userIds" });
-      const first = JSON.parse((yield* submit("approve", staged)).body).review;
+      const staged = readReview(yield* submit("replace", preview));
+      expect(staged).toMatchObject({
+        pendingId: "sheet-a",
+        liveId: "original",
+        approved: 0,
+        staged: true,
+        path: "users.userIds",
+      });
+      const first = readReview(yield* submit("approve", staged));
       expect(first).toMatchObject({ approved: 1, total: 2, path: "users.userSheetNames" });
       expect((yield* submit("approve", staged)).status).toBe(403);
-      expect(JSON.parse((yield* submit("approve", first)).body).review.approved).toBe(2);
+      expect(readReview(yield* submit("approve", first))).toMatchObject({
+        approved: 2,
+        pendingId: "sheet-a",
+      });
       expect(
         yield* sql`SELECT active_revision_id,draft->>'spreadsheetId' AS file,draft->'event'->>'startTimeEpochMs' AS time FROM sheet_db_config_workspace_sheet`,
       ).toEqual([{ active_revision_id: "r1", file: "sheet-a", time: 456 }]);
@@ -657,14 +688,16 @@ it.effect(
     Effect.scoped(
       Effect.gen(function* () {
         const { sql, submit, changeTab, deny } = yield* replacementFixture("active");
-        const preview = JSON.parse((yield* submit("preview")).body).review;
-        const staged = JSON.parse((yield* submit("replace", preview)).body).review;
-        const first = JSON.parse((yield* submit("approve", staged)).body).review;
+        const preview = readReview(yield* submit("preview"));
+        expect(preview.pendingId).toBeNull();
+        const staged = readReview(yield* submit("replace", preview));
+        expect(staged.pendingId).toBe("sheet-a");
+        const first = readReview(yield* submit("approve", staged));
         changeTab(17);
         expect(yield* submit("approve", first)).toEqual({ status: 403, body: "" });
-        const changed = JSON.parse((yield* submit("preview")).body).review;
+        const changed = readReview(yield* submit("preview"));
         expect(changed).toMatchObject({ approved: 0, repair: true, staged: false });
-        const missing = JSON.parse((yield* submit("replace", changed)).body).review;
+        const missing = readReview(yield* submit("replace", changed));
         expect(yield* submit("approve", missing)).toEqual({ status: 403, body: "" });
         const before = yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`;
         deny("revoked");
@@ -682,16 +715,51 @@ it.effect("rolls back replacement staging and trust when the audit fails", () =>
     Effect.gen(function* () {
       const { sql, submit } = yield* replacementFixture("pending");
       const before = yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`;
-      const preview = JSON.parse((yield* submit("preview")).body).review;
+      const preview = readReview(yield* submit("preview"));
       yield* sql`CREATE TRIGGER reject_audit BEFORE INSERT ON sheet_db_audit_sheet_configuration BEGIN SELECT RAISE(ABORT,'injected failure'); END`;
       expect(yield* submit("replace", preview)).toEqual({ status: 403, body: "" });
       expect(yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`).toEqual(before);
       expect(yield* sql`SELECT * FROM sheet_replacement_review`).toEqual([]);
       yield* sql`DROP TRIGGER reject_audit`;
-      const staged = JSON.parse((yield* submit("replace", preview)).body).review;
+      const staged = readReview(yield* submit("replace", preview));
       expect(staged).toMatchObject({ liveId: null, approved: 0, staged: true });
       expect((yield* submit("stage")).status).toBe(403);
-      expect(JSON.parse((yield* submit("approve", staged)).body).review.approved).toBe(1);
+      expect(readReview(yield* submit("approve", staged)).approved).toBe(1);
+    }),
+  ).pipe(Effect.provide(routeLayers)),
+);
+
+it.effect("keeps the staged draft on cancellation and requires fresh approvals after repair", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { sql, submit, send } = yield* replacementFixture("both");
+      yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft=json_set(draft,'$.users.userSheetNames.sheetId',77)`;
+      const preview = readReview(yield* submit("preview"));
+      const staged = readReview(yield* submit("replace", preview));
+      const broken = readReview(yield* submit("approve", staged));
+      expect(broken).toMatchObject({ approved: 1, path: "users.userSheetNames", repair: true });
+      expect(yield* submit("approve", broken)).toEqual({ status: 403, body: "" });
+      const before = yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`;
+      expect((yield* send("cancel")).status).toBe(200);
+      expect((yield* send("begin")).status).toBe(403);
+      expect(yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`).toEqual(before);
+      // Simulate the editor saving the repaired tab ID and /sheet connect issuing a fresh ticket.
+      yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft=json_set(draft,'$.users.userSheetNames.sheetId',7),draft_version=draft_version+1`;
+      const link = crypto.randomUUID();
+      yield* sql`INSERT INTO sheet_connect_consent(ticket,discord_id,workspace_id,spreadsheet_id,draft_version,active_revision_id,expires_at)
+    SELECT ${link},'123456789012345678',workspace_id,draft->>'spreadsheetId',draft_version,active_revision_id,datetime('now','+5 minutes') FROM sheet_db_config_workspace_sheet`;
+      const resume = (action: string, review?: object) =>
+        submit(action, review, link).pipe(Effect.map(readReview));
+      const corrected = yield* resume("preview");
+      expect(corrected).toMatchObject({ approved: 0, staged: false, pendingId: "sheet-a" });
+      expect(corrected.fingerprint).not.toBe(broken.fingerprint);
+      const first = yield* resume("replace", corrected);
+      const second = yield* resume("approve", first);
+      expect(second).toMatchObject({ approved: 1, path: "users.userSheetNames", repair: false });
+      expect(yield* resume("approve", second)).toMatchObject({ approved: 2, total: 2, path: "" });
+      expect(
+        yield* sql`SELECT active_revision_id,draft->>'spreadsheetId' AS pending FROM sheet_db_config_workspace_sheet`,
+      ).toEqual([{ active_revision_id: "r1", pending: "sheet-a" }]);
     }),
   ).pipe(Effect.provide(routeLayers)),
 );
