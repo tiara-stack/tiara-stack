@@ -348,7 +348,8 @@ const focusedCheck = (row: SheetScheduleConfiguration, tab: Tabs[number], field?
   return { report: report + "\n" + workspaceCheck, repair: first?.name };
 };
 
-const rangePrompt = (field: Field) => (requiredField(field) ? field + " is required. " : "");
+const rangePrompt = (field: Field, range: string | undefined) =>
+  range?.trim() === "" && requiredField(field) ? field + " is required. " : "";
 const renderSchedule = (
   row: SheetScheduleConfiguration,
   label: string,
@@ -361,6 +362,7 @@ const renderSchedule = (
   const tab = tabs.find((t) => t.sheetId === row.sheetId);
   if (!tab)
     return {
+      missingTab: true,
       preview:
         label +
         "\nSchedule tab unavailable. Replace the missing tab binding in SheetWeb even if a new tab has the same title. " +
@@ -377,24 +379,20 @@ const renderSchedule = (
   const path = paths[input.field];
   const current = live?.schedules.find((r) => r.entryId === row.entryId);
   const proposal = proposedRange(input, title, row.sheetId);
-  const prompt = rangePrompt(input.field);
-  const invalidProposal = typeof proposal === "string" && input.range !== undefined;
+  const needsRange = typeof proposal === "string";
+  const invalidProposal = needsRange && input.range !== undefined;
   const { report, repair } = invalidProposal
     ? { report: workspaceCheck, repair: input.field }
-    : focusedCheck(
-        typeof proposal === "string" ? row : { ...row, [path]: proposal.parsed },
-        tab,
-        input.field,
-      );
+    : focusedCheck(needsRange ? row : { ...row, [path]: proposal.parsed }, tab, input.field);
   const lines = [
     label + " · " + input.field,
     "Live: " + display(liveTabs, current, path),
     "Pending: " + display(tabs, draft ? row : undefined, path),
-    typeof proposal === "string" ? prompt + proposal : "Proposed: " + proposal.a1,
+    needsRange ? rangePrompt(input.field, input.range) + proposal : "Proposed: " + proposal.a1,
     report,
   ];
   const preview = lines.join("\n");
-  if (typeof proposal === "string") return { preview, repair };
+  if (needsRange) return { preview, repair };
   return {
     preview,
     repair,

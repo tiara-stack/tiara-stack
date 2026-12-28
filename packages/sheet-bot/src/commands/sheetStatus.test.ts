@@ -1446,9 +1446,18 @@ it.effect("links private repairs to the selected schedule and ignores absent opt
     expect(a).toContain("Focused check passed");
     expect(a).toContain("Check workspace");
     expect(a).not.toContain("sheetField");
+    const valid = yield* invoke("7214", [resume, fillOption]);
+    expect(valid).toContain("Focused check passed");
+    expect(valid).not.toContain("fill is required");
+    expect(valid).toContain("Enter a tab-qualified range");
+    const blank = yield* invoke("7215", [resume, { ...proposal, value: "   " }]);
+    expect(blank).toContain("fill is required");
+    expect(blank).toContain("Room A · Day 2");
+    expect(blank).not.toContain("Focused check passed");
+    expect(blank).not.toContain("save_to_draft");
     const b = yield* invoke("7211", [resume, roomOption("Room B"), fillOption]);
     expect(b).toContain("Room B · Day 2");
-    expect(b).toContain("fill is required");
+    expect(b).not.toContain("fill is required");
     expect(b).toContain("Expected 93 hour rows, got 92 fill rows");
     const base = `https://example.org/dashboard/guilds/${north}/settings/sheet?sheetSection=schedules&sheetField=schedules%5B2%5D.`;
     expect(b).toContain(base + "fillRange&sheetEntry=entry%3Agrid-2");
@@ -1643,10 +1652,21 @@ it.effect("only resumes displayed choices and follows stable tab IDs", () =>
     h.tabId = 42;
     const replaced = yield* invoke("5007", [resume]);
     expect(replaced).toContain("Replace the missing tab");
+    expect(replaced).toContain(
+      `[Open schedule settings in SheetWeb](https://example.org/dashboard/guilds/${north}/settings/sheet?sheetSection=schedules)`,
+    );
+    expect(replaced).toContain("Day 6");
+    expect(replaced).not.toContain("sheetEntry");
+    expect(replaced).not.toContain("sheetField");
     expect(replaced).not.toContain("save_to_draft");
     expect(h.queued).toEqual([]);
   }).pipe(
     Effect.provide(Layer.sync(Harness, () => makeHarness("paged", true, north))),
+    Effect.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+      ),
+    ),
     Effect.provide(Unstorage.memoryLayer),
   ),
 );

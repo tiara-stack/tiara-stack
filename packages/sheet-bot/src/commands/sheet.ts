@@ -2257,11 +2257,13 @@ const saveSchedulePreview = (
     );
   });
 
-const previewGridLink = (workspaceId: string, result: ReturnType<typeof schedulePreview>) => {
-  if (!("grid" in result) || !result.grid) return Effect.succeed("");
-  const { field, entryId } = result.grid;
-  return editorUrl(workspaceId, "schedules", field, entryId).pipe(
-    Effect.map((url) => "\n[Select cells in SheetWeb](" + url + ")"),
+const previewRepairLink = (workspaceId: string, result: ReturnType<typeof schedulePreview>) => {
+  if (!("grid" in result)) return Effect.succeed("");
+  const { grid, missingTab } = result;
+  if (!grid && !missingTab) return Effect.succeed("");
+  const label = missingTab ? "Open schedule settings in SheetWeb" : "Select cells in SheetWeb";
+  return editorUrl(workspaceId, "schedules", grid?.field, grid?.entryId).pipe(
+    Effect.map((url) => "\n[" + label + "](" + url + ")"),
     Effect.catch(() => Effect.succeed("")),
   );
 };
@@ -2275,7 +2277,7 @@ const rememberPreview = (
 ) =>
   Effect.gen(function* () {
     const { preview, next } = result;
-    const link = yield* previewGridLink(server.id, result);
+    const link = yield* previewRepairLink(server.id, result);
     const review =
       "edit" in result
         ? {
