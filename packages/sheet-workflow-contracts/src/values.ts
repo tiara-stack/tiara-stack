@@ -147,6 +147,8 @@ export type SheetsDescribeInput = Schema.Schema.Type<typeof SheetsDescribeInput>
 export const RecoveredPreviewScope = Schema.Struct({
   // Older persisted runs lack this field. Readers must hide those previews.
   expiresAtEpochMs: Schema.optional(Schema.Int),
+  // Calculated on authorized observation, never reused from a stored result.
+  remainingMs: Schema.optional(NonNegativeInt),
   id: Schema.NonEmptyString,
   version: Schema.Int,
   revision: Schema.NonEmptyString,

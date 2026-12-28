@@ -77,12 +77,13 @@ export const guardSnapshotObservations = (handler: Handler) =>
         const grant = value.recoveredPreview;
         if (!grant)
           return (yield* consent.trusted(value)) || (yield* currentBinding(db.value, value));
-        const current = yield* consent.preview(
-          { ...value, version: grant.version },
-          grant.revision,
-          context.principal,
+        const grants = yield* currentPreviews(db.value, context.principal, [value.workspaceId]);
+        const current = previewFor(
+          grants,
+          { ...value, version: grant.version, revision: grant.revision },
+          true,
         );
-        return typeof current === "object" && current.id === grant.id;
+        return current && current.id === grant.id ? current : false;
       }).pipe(Effect.catchCause(() => Effect.succeed(false)));
     const visible = <T extends ObservedRun>(
       contract: AnyWorkflowContract,
@@ -133,18 +134,23 @@ export const guardSnapshotObservations = (handler: Handler) =>
     const guarded: Handler = {
       enqueue: handler.enqueue,
       get: (contract, context, id) =>
-        handler
-          .get(contract, context, id)
-          .pipe(
-            Effect.flatMap((run) =>
-              run === undefined
-                ? Effect.succeed(undefined)
-                : allowed(contract, context, run.result).pipe(
-                    Effect.filterOrFail(Boolean, denied),
-                    Effect.as(run),
-                  ),
-            ),
+        handler.get(contract, context, id).pipe(
+          Effect.flatMap((run) =>
+            run === undefined
+              ? Effect.succeed(undefined)
+              : allowed(contract, context, run.result).pipe(
+                  Effect.filterOrFail(Boolean, denied),
+                  Effect.map((permission) => {
+                    if (typeof permission !== "object" || run.result._tag !== "Success") return run;
+                    // Replace any stored lifetime with the fresh disclosure decision.
+                    const value = Object.assign({}, run.result.value, {
+                      recoveredPreview: permission,
+                    });
+                    return { ...run, result: { ...run.result, value } };
+                  }),
+                ),
           ),
+        ),
       list: (contract, context, filter) => {
         if (!protectedContract(contract)) return handler.list(contract, context, filter);
         return Effect.gen(function* () {

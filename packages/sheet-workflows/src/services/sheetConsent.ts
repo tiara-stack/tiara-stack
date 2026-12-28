@@ -35,14 +35,19 @@ export const currentPreviews = (
       sqlite: () => sql`unixepoch(c.expires_at) * 1000`,
       orElse: () => sql`floor(extract(epoch from c.expires_at) * 1000)::double precision`,
     });
+    const observed = sql.onDialectOrElse({
+      sqlite: () => sql`ceil(unixepoch('now','subsec') * 1000)`,
+      orElse: () => sql`ceil(extract(epoch from clock_timestamp()) * 1000)::double precision`,
+    });
     const rows = yield* sql<{
+      observed_ms: number;
       expires_at_ms: number;
       preview_id: string;
       workspace_id: string;
       spreadsheet_id: string;
       draft_version: number;
       active_revision_id: string;
-    }>`SELECT ${expiry} AS expires_at_ms,c.preview_id,c.workspace_id,c.spreadsheet_id,c.draft_version,c.active_revision_id FROM sheet_connect_consent c
+    }>`SELECT ${observed} AS observed_ms,${expiry} AS expires_at_ms,c.preview_id,c.workspace_id,c.spreadsheet_id,c.draft_version,c.active_revision_id FROM sheet_connect_consent c
  JOIN sheet_db_config_workspace_sheet s ON s.workspace_id=c.workspace_id
  JOIN sheet_db_config_workspace_sheet_revision r ON r.workspace_id=s.workspace_id AND r.revision_id=s.active_revision_id
  WHERE c.preview_id IS NOT NULL AND c.preview_user_id=${principal.userId} AND c.discord_id=${owner}
@@ -58,6 +63,7 @@ export const currentPreviews = (
 export const previewFor = (
   rows: Effect.Success<ReturnType<typeof currentPreviews>>,
   draft: ConsentRow & { revision: string },
+  disclosure = false,
 ) => {
   const row = rows.find((item) => item.workspace_id === draft.workspaceId);
   if (
@@ -68,10 +74,11 @@ export const previewFor = (
   )
     return false as const;
   const id = row.preview_id;
-  if (!id) return false as const;
+  if (!id || row.expires_at_ms <= row.observed_ms) return false as const;
   return {
     id,
     expiresAtEpochMs: row.expires_at_ms,
+    ...(disclosure ? { remainingMs: row.expires_at_ms - row.observed_ms } : {}),
     version: draft.version,
     revision: draft.revision,
   };

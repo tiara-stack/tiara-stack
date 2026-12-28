@@ -23,6 +23,28 @@ const spreadsheetIdField = (spreadsheetId: string | undefined) => {
   return normalized === undefined ? {} : { spreadsheetId: normalized };
 };
 
+type PreviewResult = { readonly recoveredPreview?: typeof RecoveredPreviewScope.Type | undefined };
+const lifetimes = new WeakMap<PreviewResult, () => number>();
+
+// Anchor before enqueue, not when a delayed or replayed result reaches React.
+// Browser monotonic time resists clock adjustments. Elapsed wall time also
+// counts system sleep on platforms where performance.now() pauses.
+const timedRead = <A extends PreviewResult, E, R>(read: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const start = performance.now();
+    const wall = Date.now();
+    const value = yield* read;
+    if (!value.recoveredPreview || lifetimes.has(value)) return value;
+    const budget = value.recoveredPreview.remainingMs ?? 0;
+    let remaining = budget;
+    lifetimes.set(value, () => {
+      const elapsed = Math.max(performance.now() - start, Date.now() - wall);
+      remaining = Math.min(remaining, budget - elapsed);
+      return remaining;
+    });
+    return value;
+  });
+
 const sheetDescriptionAtom = Atom.family(
   (input: {
     readonly workspaceId: string;
@@ -38,10 +60,8 @@ const sheetDescriptionAtom = Atom.family(
           ...spreadsheetIdField(input.spreadsheetId),
           readPolicy: input.readPolicy,
         });
-        return yield* runSheetWorkflow(
-          runtime.workflows.sheets.describe,
-          decoded,
-          SheetsDescribeSuccess,
+        return yield* timedRead(
+          runSheetWorkflow(runtime.workflows.sheets.describe, decoded, SheetsDescribeSuccess),
         );
       }),
     ).pipe(Atom.setIdleTTL(0)),
@@ -65,41 +85,47 @@ const makeSheetSnapshotAtom = (input: {
         ...spreadsheetIdField(input.spreadsheetId),
         readPolicy: input.readPolicy,
       });
-      return yield* runSheetWorkflow(
-        runtime.workflows.sheets.readSnapshot,
-        decoded,
-        SheetsReadSnapshotSuccess,
+      return yield* timedRead(
+        runSheetWorkflow(runtime.workflows.sheets.readSnapshot, decoded, SheetsReadSnapshotSuccess),
       );
     }),
   ).pipe(Atom.setIdleTTL(0));
 
 // Check during render as well as on wakeup: a response may arrive late and
 // browsers can defer timers while a tab is backgrounded.
-const usePreviewLifetime = <
-  A extends { readonly recoveredPreview?: typeof RecoveredPreviewScope.Type | undefined },
->(
+const expiredLifetime = () => 0;
+const usePreviewLifetime = <A extends PreviewResult>(
   result: AsyncResult.AsyncResult<A, unknown>,
 ) => {
-  const grant = AsyncResult.isSuccess(result) ? result.value.recoveredPreview : undefined;
-  const deadline = grant ? (grant.expiresAtEpochMs ?? 0) : undefined;
+  const remaining =
+    AsyncResult.isSuccess(result) && result.value.recoveredPreview
+      ? (lifetimes.get(result.value) ?? expiredLifetime)
+      : undefined;
   const subscribe = useCallback(
     (notify: () => void) => {
-      if (deadline === undefined || deadline <= Date.now()) return () => {};
-      const timer = window.setTimeout(notify, deadline - Date.now());
-      document.addEventListener("visibilitychange", notify);
-      window.addEventListener("pageshow", notify);
+      if (!remaining || remaining() <= 0) return () => {};
+      let timer: number;
+      const check = () => {
+        window.clearTimeout(timer);
+        const delay = remaining();
+        if (delay <= 0) notify();
+        else timer = window.setTimeout(check, Math.ceil(delay));
+      };
+      check();
+      document.addEventListener("visibilitychange", check);
+      window.addEventListener("pageshow", check);
       return () => {
         window.clearTimeout(timer);
-        document.removeEventListener("visibilitychange", notify);
-        window.removeEventListener("pageshow", notify);
+        document.removeEventListener("visibilitychange", check);
+        window.removeEventListener("pageshow", check);
       };
     },
-    [deadline],
+    [remaining],
   );
   const expired = useSyncExternalStore(
     subscribe,
-    () => deadline !== undefined && Date.now() >= deadline,
-    () => deadline !== undefined,
+    () => remaining !== undefined && remaining() <= 0,
+    () => remaining !== undefined,
   );
   return expired ? AsyncResult.fail<unknown, A>("Preview expired") : result;
 };

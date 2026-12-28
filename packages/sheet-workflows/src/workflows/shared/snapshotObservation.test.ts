@@ -90,7 +90,7 @@ const observe = (
       workspaceId: "w",
       spreadsheetId: "pending",
       metadataFetchedAtEpochMs: 1,
-      recoveredPreview: { id: "proof", version: 3, revision: "r1" },
+      recoveredPreview: { id: "proof", version: 3, revision: "r1", remainingMs: 999999 },
     };
     const row = {
       runId: invocationId,
@@ -129,9 +129,21 @@ const observe = (
       .list(contract, context, { limit: 10 })
       .pipe(Stream.runHead, Effect.provide(auth));
     if (change !== "before first observation") {
-      expect(yield* get).toMatchObject({
-        value: { value: { result: { _tag: "Success", value } } },
+      const observed = yield* get;
+      expect(observed).toMatchObject({
+        value: {
+          value: {
+            result: {
+              _tag: "Success",
+              value: {
+                ...value,
+                recoveredPreview: { ...value.recoveredPreview, remainingMs: expect.any(Number) },
+              },
+            },
+          },
+        },
       });
+      expect(observed).not.toMatchObject({ value: { value: { result: { value } } } });
       expect(Option.getOrThrow(yield* list)).toHaveLength(1 + history.length);
     }
     if (change === "revoked" || change === "before first observation") revoked = true;

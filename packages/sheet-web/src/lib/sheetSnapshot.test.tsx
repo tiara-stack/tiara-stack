@@ -75,7 +75,13 @@ const sample = (formattedValue: string, expiresAtEpochMs?: number) => ({
   recoveredPreview:
     expiresAtEpochMs === undefined
       ? undefined
-      : { id: "proof", version: 1, revision: "live", expiresAtEpochMs },
+      : {
+          id: "proof",
+          version: 1,
+          revision: "live",
+          remainingMs: expiresAtEpochMs - Date.now(),
+          expiresAtEpochMs,
+        },
 });
 it("expires only the recovered reader across concurrent identical mounts", async () => {
   vi.useFakeTimers();
@@ -97,9 +103,9 @@ it("expires only the recovered reader across concurrent identical mounts", async
 });
 it("rejects a snapshot completing after expiry", async () => {
   vi.useFakeTimers();
-  simulate.mockReturnValue(
-    Effect.succeed(sample("late", Date.now() + 100)).pipe(Effect.delay(200)),
-  );
+  const late = sample("late", Date.now() + 100);
+  vi.setSystemTime(Date.now() - 60000);
+  simulate.mockReturnValue(Effect.succeed(late).pipe(Effect.delay(200)));
   render(<Sample sheetId={3} />);
   await act(() => vi.advanceTimersByTimeAsync(300));
   expect(screen.queryByText("late")).toBeNull();
@@ -142,4 +148,32 @@ it("removes recovered tab names while metadata stays mounted", async () => {
   await act(() => vi.advanceTimersByTimeAsync(600));
   expect(screen.queryByText("private tab")).toBeNull();
   expect(screen.getByText("expired")).toBeTruthy();
+});
+
+it("limits a slow browser to server time remaining despite clock rollback", async () => {
+  vi.useFakeTimers();
+  const value = sample("sensitive", Date.now() + 500);
+  vi.setSystemTime(Date.now() - 60000);
+  simulate.mockReturnValue(Effect.succeed(value));
+  render(<Sample sheetId={3} />);
+  await act(() => vi.advanceTimersByTimeAsync(100));
+  expect(screen.getByText("sensitive")).toBeTruthy();
+  vi.setSystemTime(Date.now() - 20000);
+  await act(() => vi.advanceTimersByTimeAsync(400));
+  expect(screen.queryByText("sensitive")).toBeNull();
+});
+it("cannot revive expired cells by rolling back time after resume", async () => {
+  vi.useFakeTimers();
+  const start = Date.now();
+  simulate.mockReturnValue(Effect.succeed(sample("temporary", start + 500)));
+  render(<Sample sheetId={3} />);
+  await act(() => vi.advanceTimersByTimeAsync(100));
+  expect(screen.getByText("temporary")).toBeTruthy();
+  for (const time of [start + 1000, start - 1000]) {
+    vi.setSystemTime(time);
+    act(() => {
+      window.dispatchEvent(new Event("pageshow"));
+    });
+    expect(screen.queryByText("temporary")).toBeNull();
+  }
 });
