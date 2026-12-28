@@ -1,3 +1,4 @@
+import { ownedDatabaseObserver } from "./owned-workflow-postgres-observation";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import {
@@ -2181,5 +2182,241 @@ it.effect("holds expiry at writer admission and interruption after confirmation"
     expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
     expect(f.journal.oidBinding?.boundAt).toBe(12000);
     expect(f.writes).toHaveLength(1);
+  }),
+);
+
+const catalogPin = {
+  authorityId,
+  serverIdentity: expectedIdentity.serverIdentity,
+  controlRole: "allocator",
+  database,
+  databaseOid: "42",
+  apiOid: "101",
+  runnerOid: "102",
+  migrationOid: "103",
+  revision: "catalog-a",
+  validUntil: 21000,
+};
+const catalogRows = () =>
+  [
+    { rolname: expectedIdentity.apiRole, role_oid: "101" },
+    { rolname: expectedIdentity.runnerRole, role_oid: "102" },
+    { rolname: expectedIdentity.migrationRole, role_oid: "103" },
+  ].map((role) => ({
+    ...role,
+    control_database: "workflow_control",
+    control_role: "allocator",
+    database,
+    database_oid: "42",
+    owner_oid: "103",
+    database_marker: expectedIdentity.ownerMarker,
+    role_marker: expectedIdentity.ownerMarker,
+    allow_connections: true,
+    rolsuper: false,
+    rolcreatedb: false,
+    rolcreaterole: false,
+    rolreplication: false,
+    rolcanlogin: true,
+    rolinherit: false,
+    rolbypassrls: false,
+  }));
+type Observation = Parameters<typeof ownedDatabaseObserver>[2];
+const observedFixture = (
+  result: (call: number) => Effect.Effect<unknown, Error>,
+  authority: Observation["inspectAuthority"] = Effect.sync(() => ({ ...catalogPin })),
+) => {
+  const f = oidFixture();
+  const stats = { reads: 0, released: 0 };
+  const observeOwnedDatabase = ownedDatabaseObserver(config, plan, {
+    expected: catalogPin,
+    inspectAuthority: authority,
+    now: () => f.state.now,
+    read: ({ endpoint, statement, parameters }) =>
+      Effect.gen(function* () {
+        expect(endpoint).toBe(serverEndpoint);
+        expect(parameters).toEqual([
+          database,
+          expectedIdentity.apiRole,
+          expectedIdentity.runnerRole,
+          expectedIdentity.migrationRole,
+        ]);
+        expect(statement).toMatch(/^SELECT current_database\(\)/);
+        expect(statement).toContain("pg_catalog.pg_database d CROSS JOIN pg_catalog.pg_roles r");
+        expect(statement).toContain("d.datname = $1 AND r.rolname IN ($2, $3, $4)");
+        expect(statement).not.toContain(database);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            stats.released++;
+          }),
+        );
+        return yield* result(++stats.reads);
+      }),
+  });
+  return {
+    ...f,
+    stats,
+    observeOwnedDatabase,
+    run: () => f.bind({ observeOwnedDatabase }),
+    calls: () => f.boundCalls,
+  };
+};
+it.effect("uses scoped catalog evidence for initial OID binding and exact retry", () =>
+  Effect.gen(function* () {
+    const f = observedFixture(() => Effect.succeed(catalogRows().reverse()));
+    expect(yield* f.observeOwnedDatabase()).toEqual(f.ownership);
+    const first = yield* f.run();
+    f.state.now++;
+    const second = yield* f.run();
+    expect(first.receipt.databaseOid).toBe("42");
+    expect(second.receipt).toEqual(first.receipt);
+    expect(f.stats).toEqual({ reads: 9, released: 9 });
+    expect(f.writes).toHaveLength(2);
+    expect(f.calls()).toBe(2);
+  }),
+);
+const refuseRows = (rows: unknown) =>
+  Effect.gen(function* () {
+    const f = observedFixture(() => Effect.succeed(rows));
+    expect(yield* Effect.isFailure(f.run())).toBe(true);
+    expect(f.writes).toHaveLength(0);
+    expect(f.calls()).toBe(0);
+    expect(f.stats).toEqual({ reads: 1, released: 1 });
+  });
+it.effect("refuses partial, malformed or ambiguous catalog ownership before binding", () =>
+  Effect.gen(function* () {
+    const rows = catalogRows();
+    for (const bad of [null, [], rows.slice(1), [...rows, rows[0]], [rows[0], rows[0], rows[2]]])
+      yield* refuseRows(bad);
+    for (const patch of [
+      { control_database: "other" },
+      { control_role: "foreign" },
+      { database: "other" },
+      { database_oid: "43" },
+      { database_oid: "0" },
+      { database_oid: "4294967296" },
+      { owner_oid: "101" },
+      { database_marker: "foreign" },
+      { role_marker: "other" },
+      { allow_connections: false },
+      { rolname: "wrong" },
+      { role_oid: "104" },
+      { rolsuper: true },
+      { rolcreatedb: true },
+      { rolcreaterole: true },
+      { rolreplication: true },
+      { rolinherit: true },
+      { rolbypassrls: true },
+      { rolcanlogin: false },
+      { rolsuper: null },
+      { role_marker: undefined },
+    ])
+      yield* refuseRows(rows.map((row, i) => (i === 1 ? { ...row, ...patch } : row)));
+    for (const patch of [
+      { authorityId: "wrong" },
+      { serverIdentity: "other" },
+      { controlRole: "other" },
+      { validUntil: 12000 },
+      { revision: " " },
+      { migrationOid: "101" },
+      { databaseOid: "44" },
+    ]) {
+      const f = observedFixture(
+        () => Effect.succeed(rows),
+        Effect.succeed({ ...catalogPin, ...patch }),
+      );
+      expect(yield* Effect.isFailure(f.run())).toBe(true);
+      expect(f.stats.reads).toBe(0);
+      expect(f.writes).toHaveLength(0);
+    }
+  }),
+);
+it.effect("rejects ownership changes across grant, write and confirmation waits", () =>
+  Effect.gen(function* () {
+    for (const changedAt of [2, 3, 4]) {
+      for (const patch of [
+        { role_oid: "104" },
+        { database_oid: "43" },
+        { owner_oid: "101" },
+        { role_marker: "changed" },
+      ]) {
+        const f = observedFixture((call) =>
+          Effect.succeed(
+            catalogRows().map((row, i) =>
+              call === changedAt && i === 2 ? { ...row, ...patch } : row,
+            ),
+          ),
+        );
+        expect(yield* Effect.isFailure(f.run())).toBe(true);
+        expect(f.stats).toEqual({ reads: changedAt, released: changedAt });
+        expect(f.writes).toHaveLength(changedAt > 2 ? 1 : 0);
+        expect(f.calls()).toBe(changedAt === 4 ? 1 : 0);
+        expect(f.journal.oidBinding !== null).toBe(changedAt > 2);
+      }
+    }
+    let checks = 0;
+    const changed = observedFixture(
+      () => Effect.succeed(catalogRows()),
+      Effect.sync(() => ({ ...catalogPin, revision: ++checks === 1 ? "catalog-a" : "catalog-b" })),
+    );
+    expect(yield* Effect.isFailure(changed.run())).toBe(true);
+    expect(changed.writes).toHaveLength(0);
+    const expired = observedFixture(() =>
+      Effect.sync(() => {
+        expired.state.now = 21000;
+        return catalogRows();
+      }),
+    );
+    expect(yield* Effect.isFailure(expired.observeOwnedDatabase())).toBe(true);
+    expect(expired.stats.released).toBe(1);
+  }),
+);
+it.effect("bounds catalog waits and releases the reader on uncertainty and interruption", () =>
+  Effect.gen(function* () {
+    const f = observedFixture(() => Effect.never);
+    const fiber = yield* Effect.forkChild(f.run());
+    yield* TestClock.adjust(Duration.seconds(5));
+    expect((yield* Fiber.await(fiber))._tag).toBe("Failure");
+    expect(f.stats.released).toBe(1);
+    expect(f.writes).toHaveLength(0);
+    const interrupted = observedFixture(() => Effect.interrupt);
+    const exit = yield* Effect.exit(interrupted.run());
+    expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+    expect(interrupted.stats.released).toBe(1);
+    const failed = observedFixture(() => Effect.fail(new Error("synthetic-private")));
+    const error = yield* Effect.flip(failed.observeOwnedDatabase());
+    expect(JSON.stringify(error)).not.toContain("synthetic-private");
+    expect(failed.stats.released).toBe(1);
+  }),
+);
+
+it.effect("does not trust matching witness echoes over plan identity or validity", () =>
+  Effect.gen(function* () {
+    for (const patch of [
+      { authorityId: "other" },
+      { serverIdentity: "other" },
+      { database: "other" },
+      { apiOid: "102" },
+      { runnerOid: "0" },
+      { controlRole: expectedIdentity.apiRole },
+      { validUntil: 12000 },
+      { validUntil: NaN },
+      { revision: " " },
+    ]) {
+      const expected = { ...catalogPin, ...patch };
+      const observe = ownedDatabaseObserver(config, plan, {
+        expected,
+        inspectAuthority: Effect.succeed(expected),
+        read: () => Effect.die("unexpected catalog access"),
+        now: () => 12000,
+      });
+      expect(yield* Effect.isFailure(observe())).toBe(true);
+    }
+    const observe = ownedDatabaseObserver({ ...config, controlDatabase: "other" }, plan, {
+      expected: catalogPin,
+      inspectAuthority: Effect.succeed(catalogPin),
+      read: () => Effect.die("unexpected catalog access"),
+      now: () => 12000,
+    });
+    expect(yield* Effect.isFailure(observe())).toBe(true);
   }),
 );
