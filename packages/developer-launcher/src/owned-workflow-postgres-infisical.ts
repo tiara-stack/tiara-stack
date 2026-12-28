@@ -19,17 +19,19 @@ const InfisicalPathPrefix = "/tiara-stack/owned-workflow-postgres";
 const MaximumHostIdentityFileBytes = 8 * 1024;
 const OperatorHostIdentityDescriptorPath =
   "/etc/tiara-stack/owned-workflow-postgres-infisical-host-identity-v1.json";
-const SafePathSegment = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/));
+export const SafePathSegment = Schema.String.check(
+  Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+);
 
 /** Fixed development store declared by charts/tiara-stack/values-development.yaml. */
-const ownedWorkflowPostgresDevelopmentInfisicalStore = {
+export const ownedWorkflowPostgresDevelopmentInfisicalStore = {
   apiOrigin: InfisicalOrigin,
   projectId: InfisicalProjectId,
   environmentSlug: InfisicalEnvironment,
   secretPathPrefix: InfisicalPathPrefix,
 } as const;
 
-const OwnedWorkflowPostgresInfisicalStoreSchema = Schema.Struct({
+export const OwnedWorkflowPostgresInfisicalStoreSchema = Schema.Struct({
   apiOrigin: Schema.NonEmptyString,
   projectId: Schema.NonEmptyString,
   environmentSlug: Schema.NonEmptyString,
