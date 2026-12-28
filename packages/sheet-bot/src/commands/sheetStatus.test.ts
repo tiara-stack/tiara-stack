@@ -1791,6 +1791,9 @@ for (const [scenario, diagnostics, ready] of [
       expect(draft).toContain("tab IDs and grid bounds passed");
       expect(draft).toContain(ready ? "Readiness: ready" : "Readiness: blocked");
       expect(draft.includes("Re-save the draft")).toBe(!ready);
+      expect(draft.includes("Retry verification")).toBe(
+        scenario === "expanded grid" || scenario === "restored tab",
+      );
       expect(draft).not.toContain("private details");
       const active = yield* invoke("9601", [
         server,

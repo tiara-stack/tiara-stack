@@ -1281,8 +1281,19 @@ const checkReadiness = (
   diagnostics: SheetConfigurationState["diagnostics"],
 ) => {
   if (!freshChecksPassed) return "Readiness: blocked";
-  if (draft && sheetPublicationDiagnostics(diagnostics, true) === undefined)
-    return "Readiness: blocked\nStored diagnostics still block publication. Re-save the draft in SheetWeb, then run /sheet check again.";
+  if (draft && sheetPublicationDiagnostics(diagnostics, true) === undefined) {
+    const action = diagnostics.some(
+      ({ severity, code }) =>
+        severity === "error" && (code === "SheetMissing" || code === "SheetOutOfBounds"),
+    )
+      ? "Re-save the draft with Retry verification in SheetWeb"
+      : "Review the stored errors in SheetWeb. Re-save the draft after correcting them";
+    return (
+      "Readiness: blocked\nStored diagnostics still block publication. " +
+      action +
+      ", then run /sheet check again."
+    );
+  }
   return "Readiness: ready at check time";
 };
 

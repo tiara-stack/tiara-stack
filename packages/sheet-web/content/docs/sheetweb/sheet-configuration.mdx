@@ -90,9 +90,11 @@ Use **Save draft** as you work. Saving does not activate anything. When the draf
 Runners. Activation selects the existing immutable revision identified by
 `SheetConfigurationActivateInput.revisionId`, makes it active, and records who activated it.
 
-If Google Sheets verification fails, the draft stays saved. Check sharing or wait for service to
-recover, then choose **Retry verification**. This saves a new draft version and rechecks the
-unchanged mappings. You still need to review and activate the draft separately.
+If Google Sheets verification fails, the draft stays saved. Check sharing, restore the original
+missing tab, or expand the grid to fit the mapped ranges. A replacement tab with the same name
+has a different ID and needs remapping. Choose **Retry verification** to recheck unchanged
+mappings and save a new draft version. This also clears resolved binding errors after a successful
+`/sheet check`. Review and activate separately. Publication checks the bindings again.
 
 Errors stay attached to the draft and block revision creation or activation until you fix them.
 Warnings remain visible for review. If you leave with unsaved changes or an incomplete range edit,

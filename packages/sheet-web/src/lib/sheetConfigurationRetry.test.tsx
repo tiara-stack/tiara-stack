@@ -66,7 +66,20 @@ const providerError = {
 const retry = { name: "Retry verification" };
 const review = { name: "Review activation before making the draft live" };
 
-const setup = () => {
+const missingTab = {
+  ...providerError,
+  code: "SheetMissing",
+  path: "users.userIds",
+  message: "Missing tab",
+} as const;
+const smallGrid = {
+  ...providerError,
+  code: "SheetOutOfBounds",
+  path: "users.userIds",
+  message: "Range outside grid",
+} as const;
+
+const setup = (bindingError: SheetConfigurationState["diagnostics"][number] = providerError) => {
   let state: SheetConfigurationState = {
     workspaceId: "workspace-1",
     draftVersion: 3,
@@ -79,7 +92,7 @@ const setup = () => {
     diagnostics: [],
     updatedAtEpochMs: 1,
   };
-  let denied = true;
+  let bindingFailed = true;
   services.state.mockImplementation(() => state);
   services.save.mockImplementation(async (input) => {
     if (input.expectedDraftVersion !== state.draftVersion)
@@ -88,7 +101,7 @@ const setup = () => {
       ...state,
       configuration: input.configuration,
       draftVersion: state.draftVersion + 1,
-      diagnostics: denied ? [...input.diagnostics, providerError] : input.diagnostics,
+      diagnostics: bindingFailed ? [...input.diagnostics, bindingError] : input.diagnostics,
     };
     return state;
   });
@@ -105,7 +118,7 @@ const setup = () => {
     submit,
     view,
     recover: () => {
-      denied = false;
+      bindingFailed = false;
     },
     advanceVersion: (changes: Partial<SheetConfigurationState> = {}) => {
       state = { ...state, ...changes, draftVersion: state.draftVersion + 1 };
@@ -113,26 +126,38 @@ const setup = () => {
   };
 };
 
-it("rechecks the unchanged saved draft after denial without publishing", async () => {
-  const { submit, recover } = setup();
-  await submit("Save draft");
-  expect(screen.getByText(providerError.message)).toBeDefined();
-  expect(screen.getByRole("button", review).hasAttribute("disabled")).toBe(true);
-  await submit(retry.name);
-  expect(screen.getByText(providerError.message)).toBeDefined();
-  expect(screen.getByRole("button", review).hasAttribute("disabled")).toBe(true);
-  recover();
-  await submit(retry.name);
-  expect(screen.queryByText(providerError.message)).toBeNull();
-  expect(screen.queryByRole("button", retry)).toBeNull();
-  expect(screen.getByRole("button", review).hasAttribute("disabled")).toBe(false);
-  const inputs = services.save.mock.calls.map(([input]) => input);
-  expect(inputs.map((input) => input.expectedDraftVersion)).toEqual([3, 4, 5]);
-  for (const input of inputs) expect(input.configuration).toEqual(inputs[0]?.configuration);
-  expect(services.revision).not.toHaveBeenCalled();
-  expect(services.activate).not.toHaveBeenCalled();
-});
-
+for (const [bindingError, guidance] of [
+  [providerError, "Check Google Sheets sharing"],
+  [missingTab, "Restore the original tab"],
+  [smallGrid, "Expand the grid"],
+] as const) {
+  it(
+    "rechecks the unchanged draft after " + bindingError.code + " without publishing",
+    async () => {
+      const { submit, recover } = setup(bindingError);
+      await submit("Save draft");
+      expect(screen.getByText(bindingError.message)).toBeDefined();
+      expect(screen.getByText(new RegExp(guidance))).toBeDefined();
+      expect(screen.getByRole("button", review).hasAttribute("disabled")).toBe(true);
+      await submit(retry.name);
+      expect(screen.getByText(bindingError.message)).toBeDefined();
+      expect(screen.getByText(new RegExp(guidance))).toBeDefined();
+      expect(screen.getByRole("button", review).hasAttribute("disabled")).toBe(true);
+      recover();
+      await submit(retry.name);
+      expect(screen.queryByText(bindingError.message)).toBeNull();
+      expect(screen.queryByText(new RegExp(guidance))).toBeNull();
+      expect(screen.getByText(/Saved draft · review activation/)).toBeDefined();
+      expect(screen.queryByRole("button", retry)).toBeNull();
+      expect(screen.getByRole("button", review).hasAttribute("disabled")).toBe(false);
+      const inputs = services.save.mock.calls.map(([input]) => input);
+      expect(inputs.map((input) => input.expectedDraftVersion)).toEqual([3, 4, 5]);
+      for (const input of inputs) expect(input.configuration).toEqual(inputs[0]?.configuration);
+      expect(services.revision).not.toHaveBeenCalled();
+      expect(services.activate).not.toHaveBeenCalled();
+    },
+  );
+}
 it("keeps local errors blocking activation when provider verification recovers", async () => {
   const { submit, recover, view, advanceVersion } = setup();
   await submit("Save draft");
@@ -160,11 +185,13 @@ it("keeps local errors blocking activation when provider verification recovers",
   await submit(retry.name);
   expect(screen.queryByText(providerError.message)).toBeNull();
   expect(screen.getByText(/non-empty half-open rectangle/)).toBeDefined();
+  expect(screen.getByText(/Resolve the remaining configuration errors/)).toBeDefined();
+  expect(screen.queryByRole("button", retry)).toBeNull();
   expect(screen.getByRole("button", review).hasAttribute("disabled")).toBe(true);
 });
 
 it("preserves pending input and hides private controls on access loss", async () => {
-  const { submit, view } = setup();
+  const { submit, view } = setup(missingTab);
   await submit("Save draft");
   const input = screen.getByLabelText(/Event start \(UTC\)/);
   fireEvent.change(input, { target: { value: "" } });
@@ -174,12 +201,12 @@ it("preserves pending input and hides private controls on access loss", async ()
   services.manage.mockReturnValue(false);
   view.rerender(<Editor />);
   expect(screen.getByText(/Manage Server permission is required/)).toBeDefined();
-  expect(screen.queryByText(providerError.message)).toBeNull();
+  expect(screen.queryByText(missingTab.message)).toBeNull();
   expect(services.save).toHaveBeenCalledTimes(1);
 });
 
 it("keeps a stale retry blocked without overwriting a newer draft", async () => {
-  const { submit, advanceVersion } = setup();
+  const { submit, advanceVersion } = setup(smallGrid);
   await submit("Save draft");
   advanceVersion();
   fireEvent.click(screen.getByRole("button", retry));
