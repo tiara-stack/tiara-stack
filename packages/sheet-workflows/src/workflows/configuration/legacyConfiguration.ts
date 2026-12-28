@@ -566,7 +566,9 @@ const parseLegacyVisibility = (
   tab: SheetSnapshotTab,
   diagnostics: Array<SheetConfigurationDiagnostic>,
 ): SheetRangeCoordinates | undefined => {
-  const range = parseLocalLegacyRange(raw, path, [tab], diagnostics, tab.title);
+  // Incomplete legacy rows are skipped, but a supplied range must be valid.
+  const severity = Predicate.isUndefined(raw) ? "warning" : "error";
+  const range = parseLocalLegacyRange(raw, path, [tab], diagnostics, tab.title, severity);
   if (range === undefined) return undefined;
   const { startRow, startColumn, endRow, endColumn } = range;
   if (
