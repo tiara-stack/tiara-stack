@@ -359,6 +359,55 @@ it.effect("refuses drift on the independent final read and expiry at equality", 
   }).pipe(Effect.provide(db), Effect.provide(NodeServices.layer)),
 );
 
+const interceptRows = (
+  sql: SqlClient.SqlClient,
+  query: string,
+  patch: () => Record<string, unknown>,
+) =>
+  new Proxy(sql, {
+    apply(target, receiver, args) {
+      const stmt = Reflect.apply(target, receiver, args);
+      return stmt.compile()[0].includes(query)
+        ? stmt.pipe(
+            Effect.map((rows: readonly Record<string, unknown>[]) => {
+              const changes = patch();
+              return rows.map((row) => ({ ...row, ...changes }));
+            }),
+          )
+        : stmt;
+    },
+  });
+
+it.effect("rejects allocation owner rotation between individually valid observations", () =>
+  Effect.gen(function* () {
+    const { input, reserve } = yield* fixture;
+    yield* reserve();
+    const sql = yield* SqlClient.SqlClient;
+    const owner = "synthetic-replacement";
+    const replacement = { owner_token: owner, owner_digest: digest(owner) };
+    const observe = (replaceFrom: number) =>
+      Effect.gen(function* () {
+        let reads = 0;
+        const altered = interceptRows(sql, "FROM preview_allocation_ledger", () =>
+          ++reads >= replaceFrom ? replacement : {},
+        );
+        const result = yield* Effect.result(
+          prepare(input).pipe(Effect.provideService(SqlClient.SqlClient, altered)),
+        );
+        expect(reads).toBe(2);
+        return result;
+      });
+    const stable = yield* observe(1);
+    expect(stable._tag).toBe("Success");
+    const rotated = yield* observe(2);
+    expect(rotated._tag).toBe("Failure");
+    if (rotated._tag === "Failure")
+      expect(rotated.failure.reason).toBe("role-bundle-preflight-unproved");
+    const original = yield* prepare(input);
+    if (stable._tag === "Success") expect(original).toEqual(stable.success);
+  }).pipe(Effect.provide(db), Effect.provide(NodeServices.layer)),
+);
+
 it.effect("rejects inconsistent SQLite readbacks without changing ledger rows", () =>
   Effect.gen(function* () {
     const { input, reserve } = yield* fixture;
@@ -376,18 +425,7 @@ it.effect("rejects inconsistent SQLite readbacks without changing ledger rows", 
       ["FROM preview_profile_demand_plans", { owned_groups: '["other"]' }],
       ["FROM preview_profile_demand_plans", { resources: '["other"]' }],
     ] as const) {
-      const altered = new Proxy(sql, {
-        apply(target, receiver, args) {
-          const stmt = Reflect.apply(target, receiver, args);
-          return stmt.compile()[0].includes(query)
-            ? stmt.pipe(
-                Effect.map((rows: readonly Record<string, unknown>[]) =>
-                  rows.map((row) => ({ ...row, ...patch })),
-                ),
-              )
-            : stmt;
-        },
-      });
+      const altered = interceptRows(sql, query, () => patch);
       expect(
         yield* Effect.isFailure(
           prepare(input).pipe(Effect.provideService(SqlClient.SqlClient, altered)),
