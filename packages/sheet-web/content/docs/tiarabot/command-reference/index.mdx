@@ -57,6 +57,7 @@ commands work with the portable `tiarastack.sheet-configuration` JSON format use
 | Command              | Caller access | Required parameters    | Optional parameters                            |
 | -------------------- | ------------- | ---------------------- | ---------------------------------------------- |
 | `/sheet check`       | Manage server | None                   | `server`, `action`                             |
+| `/sheet connect`     | Manage server | `spreadsheet`          | `server`, `action`                             |
 | `/sheet export`      | Manage server | None                   | `server_id`                                    |
 | `/sheet import`      | Manage server | `file`, `confirm`      | `server_id`                                    |
 | `/sheet list`        | Manage server | None                   | `server_id`                                    |
@@ -68,6 +69,13 @@ commands work with the portable `tiarastack.sheet-configuration` JSON format use
 | `/sheet activate`    | Manage server | `revision_id`          | `server_id`                                    |
 | `/sheet rollback`    | Manage server | `revision_id`          | `server_id`                                    |
 | `/sheet discard`     | Manage server | None                   | `server_id`                                    |
+
+Run `/sheet connect` with a Google Sheets link or ID. Follow the private link and verify
+access with Google. For a replacement, compare the full file IDs before staging. Staging keeps
+other pending edits and leaves live unchanged. Approve each range separately, even if the
+tab and coordinates match. Repair missing ranges in SheetWeb from `/sheet status`. Resume
+with `/sheet connect` using the pending file ID. Draft edits restart review. After approval,
+check the draft, save a revision and activate it separately.
 
 Run `/sheet check` for a private report on the shared draft. If there is no draft, it checks
 the live revision. Choose **Check live** (`action:live`) to check the active revision while a

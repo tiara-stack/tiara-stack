@@ -188,3 +188,43 @@ it("explicitly re-verifies an existing replacement draft without offering stagin
   expect(screen.queryByText(/Verify and stage/)).toBeNull();
   expect(fetch).toHaveBeenCalledTimes(2);
 });
+
+it("compares stable IDs, stages with zero approvals and stops on a missing mapping", async () => {
+  const { fetch, callbacks } = setup();
+  const info = {
+    title: "Tournament",
+    spreadsheetId: "new-123456",
+    tabNames: ["Roster"],
+    verifiedAt: "now",
+    previewOnly: true,
+  };
+  const review = {
+    liveId: "old-123456",
+    pendingId: "pending",
+    fingerprint: "digest",
+    approved: 0,
+    total: 2,
+    staged: false,
+    path: "users.userIds",
+    liveRange: "tab 7!A1:A4",
+    proposed: "Roster!A1:A4",
+    repair: false,
+  };
+  fetch.mockResolvedValueOnce(Response.json({ ...begin, previewOnly: true }));
+  fireEvent.click(await load());
+  const respond = async (index: number, value: object) => {
+    fetch.mockResolvedValueOnce(Response.json({ ...info, review: { ...review, ...value } }));
+    await act(async () => callbacks[index]?.({ code: "simulated" }));
+  };
+  await respond(0, {});
+  await screen.findByText("Live ID · old-123456");
+  expect(screen.getByText("Replacement ID · new-123456")).toBeTruthy();
+  fireEvent.click(screen.getByText("Stage replacement"));
+  await respond(1, { staged: true });
+  await screen.findByText("0 of 2 approved");
+  fireEvent.click(screen.getByText("Approve users.userIds"));
+  await respond(2, { staged: true, approved: 1, path: "users.userSheetNames", repair: true });
+  await screen.findByText("1 of 2 approved");
+  expect(screen.queryByText(/^Approve /)).toBeNull();
+  expect(screen.getByText(/Repair this range/)).toBeTruthy();
+});

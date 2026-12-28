@@ -27,6 +27,7 @@ import migration0024 from "../effect-sql-migrations/0024_migration";
 import migration0025 from "../effect-sql-migrations/0025_migration";
 import migration0026 from "../effect-sql-migrations/0026_migration";
 import migration0027 from "../effect-sql-migrations/0027_sheet_consent";
+import migration0028 from "../effect-sql-migrations/0028_sheet_replacement";
 export {
   SheetDbMigrationArtifactManifestSchema,
   sheetDbMigrationArtifactDigestFromSources,
@@ -198,6 +199,12 @@ export const sheetDbMigrationArtifacts = [
     "sheet_consent",
     Effect.succeed(migration0027),
     "packages/sheet-db-schema/effect-sql-migrations/0027_sheet_consent.ts",
+  ],
+  [
+    28,
+    "sheet_replacement",
+    Effect.succeed(migration0028),
+    "packages/sheet-db-schema/effect-sql-migrations/0028_sheet_replacement.ts",
   ],
 ] as const satisfies ReadonlyArray<readonly [number, string, Effect.Effect<unknown>, string]>;
 

@@ -824,6 +824,22 @@ const statusWithoutDiff = ({ state, live, editor }: StatusContext) => {
   return ["No pending changes.", `[Import legacy settings in SheetWeb](${editor})`];
 };
 
+const replacementBlocker = (diagnostics: SheetConfigurationState["diagnostics"]) => {
+  const conflict = diagnostics.find(
+    (d) => d.code === "Conflict" && d.path === "spreadsheetId" && d.severity === "error",
+  );
+  if (!conflict) return undefined;
+  const progress = /^Replacement review: (\d+ of \d+) approved\./u.exec(conflict.message)?.[1];
+  return (
+    (progress
+      ? "Replacement review: " + progress + " approved. "
+      : "Replacement review required. ") + "Resume with /sheet connect using the pending file ID."
+  );
+};
+
+const draftErrorHint = (state: SheetConfigurationState) =>
+  replacementBlocker(state.diagnostics) ?? "Resolve draft errors before activation.";
+
 const pendingStatus = (context: StatusContext) => {
   const { state, live, editor } = context;
   const draft = state.configuration;
@@ -840,7 +856,7 @@ const pendingStatus = (context: StatusContext) => {
     `Resume in SheetWeb · [Review all changes](${editor})`,
   ];
   if (hasConfigurationErrors(state.diagnostics)) {
-    lines.push("Resolve draft errors before activation.");
+    lines.push(draftErrorHint(state));
     if (
       live === null &&
       !legacy &&
@@ -1199,7 +1215,7 @@ export const runSheetConnect = (
       return yield* reply(
         "[Continue privately in SheetWeb](" +
           url.href +
-          "). Other files are preview-only until mapping review is available. Sign in with this Discord account and grant one-time Google read access within five minutes. Nothing is staged until you confirm. Resume with /sheet status.",
+          "). To replace a file, compare IDs and review each range individually. Staging leaves live unchanged. Sign in with this Discord account and grant one-time Google read access within five minutes. Nothing is staged until you confirm. Resume with /sheet status.",
       );
     }),
   );
@@ -1283,6 +1299,8 @@ const checkInputsChanged = (
 
 // Both commands can request fresh verification. Only the workflow can attest to it.
 const publicationBlocker = (diagnostics: SheetConfigurationState["diagnostics"]) => {
+  const review = replacementBlocker(diagnostics);
+  if (review) return review;
   if (sheetPublicationDiagnostics(diagnostics, true) !== undefined) return undefined;
   if (
     diagnostics.some(
@@ -1446,7 +1464,7 @@ const makeConnectSubCommand = Effect.gen(function* () {
     (builder) =>
       builder
         .setName("connect")
-        .setDescription("Verify a spreadsheet privately or stage initial setup")
+        .setDescription("Verify a spreadsheet privately, start setup or review a replacement")
         .addStringOption((option) =>
           option
             .setName("spreadsheet")
@@ -2029,6 +2047,9 @@ export const runSheetActivation = (
     Effect.gen(function* () {
       const { workspaceId, state } = yield* loadCommandState(zeroClient, workflowClient, target);
       const revisionId = yield* requireString(revision, "revision_id");
+      const review = replacementBlocker(state.diagnostics);
+      if (state.source.kind === "owned" && review)
+        return yield* Effect.fail(new SheetCommandError({ message: review }));
       if (state.source.kind === "legacy") {
         if (
           !state.baselineDigest ||

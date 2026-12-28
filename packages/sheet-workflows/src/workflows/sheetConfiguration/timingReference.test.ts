@@ -1,3 +1,6 @@
+import { SqliteClient } from "@effect/sql-sqlite-node";
+import { SqlClient } from "effect/unstable/sql";
+import { mappingFingerprint } from "../../services/sheetReplacement";
 import { Context, Effect, Exit, Layer, Logger, Option, Schema } from "effect";
 import { describe, expect, it } from "@effect/vitest";
 import {
@@ -1335,3 +1338,123 @@ for (const pending of [false, true]) {
     },
   );
 }
+
+const reviewedReplacement = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const configuration = {
+    ...makeOwnedConfiguration(),
+    schedules: makeOwnedLegacyConfiguration().schedules,
+  };
+  const row = { ...makeSheetRow({ kind: "owned", revisionId: "live" }), draft: configuration };
+  const revision = {
+    workspaceId,
+    revisionId: "live",
+    spreadsheetId: "old",
+    configuration: { ...configuration, spreadsheetId: "old" },
+    createdBy: "user-1",
+    createdAt: 0,
+    updatedAt: 0,
+    deletedAt: null,
+  };
+  yield* sql`CREATE TABLE sheet_replacement_review(workspace_id text,spreadsheet_id text,active_revision_id text,draft_version integer,fingerprint text,approved integer,total integer)`;
+  yield* sql`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,deleted_at integer,source text,active_revision_id text,draft text)`;
+  yield* sql`INSERT INTO sheet_db_config_workspace_sheet VALUES (${workspaceId},NULL,${JSON.stringify(row.source)},'live',${JSON.stringify(configuration)})`;
+  yield* sql`INSERT INTO sheet_replacement_review VALUES (${workspaceId},${spreadsheetId},'live',${row.draftVersion},${mappingFingerprint(configuration, tabs)},6,7)`;
+  return { sql, configuration, row, revision };
+});
+
+it.effect("checks approvals and fresh mapping identity at both publication boundaries", () =>
+  Effect.gen(function* () {
+    const { sql, configuration, row, revision } = yield* reviewedReplacement;
+    yield* runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const state = yield* ScheduleTimeReferenceTestState;
+        const input = { workspaceId, revisionId: "next", expectedDraftVersion: row.draftVersion };
+        const save = (value: WebSheetConfiguration) =>
+          operations.saveRevision({ ...input, configuration: value }, attribution);
+        const activate = () =>
+          operations.activate({ ...input, expectedBaselineDigest: null }, attribution);
+        expect(yield* Effect.isFailure(save(configuration))).toBe(true);
+        yield* sql`UPDATE sheet_replacement_review SET approved=7`;
+        expect(
+          yield* Effect.isFailure(
+            save({
+              ...configuration,
+              users: {
+                ...configuration.users,
+                userIds: { ...configuration.users.userIds, startRow: 1 },
+              },
+            }),
+          ),
+        ).toBe(true);
+        expect(state.verifiedWrites).toEqual([]);
+        yield* save(configuration);
+        yield* sql`UPDATE sheet_replacement_review SET approved=1`;
+        expect(yield* Effect.isFailure(activate())).toBe(true);
+        const resized = tabs.map((tab) => ({ ...tab, rowCount: tab.rowCount + 1 }));
+        yield* sql`UPDATE sheet_replacement_review SET approved=7,fingerprint=${mappingFingerprint(configuration, resized)}`;
+        expect(yield* Effect.isFailure(activate())).toBe(true);
+        expect(state.verifiedWrites).toHaveLength(1);
+        yield* sql`UPDATE sheet_replacement_review SET fingerprint=${mappingFingerprint(configuration, tabs)}`;
+        yield* activate();
+        expect(state.verifiedWrites).toHaveLength(2);
+      }),
+      makePersistence({ row, revision }),
+      makeSnapshotProvider(),
+    );
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("a staged schedule correction invalidates prior replacement approval", () =>
+  Effect.gen(function* () {
+    const { sql, configuration, row, revision } = yield* reviewedReplacement;
+    yield* sql`UPDATE sheet_replacement_review SET approved=total`;
+    yield* runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const state = yield* ScheduleTimeReferenceTestState;
+        const input = {
+          workspaceId,
+          expectedDraftVersion: row.draftVersion,
+          revisionId: "reviewed",
+        };
+        yield* operations.saveRevision({ ...input, configuration }, attribution);
+        const edited = yield* operations.editDraft(
+          {
+            workspaceId,
+            expectedDraftVersion: row.draftVersion,
+            edit: {
+              kind: "setRange",
+              path: "schedules.fillRange",
+              entryId: "schedule-1",
+              a1: "Schedule!D3:D6",
+            },
+          },
+          attribution,
+        );
+        expect(edited.configuration.schedules[0]?.fillRange.startColumn).toBe(3);
+        expect(edited.diagnostics).toContainEqual(
+          expect.objectContaining({ code: "Conflict", path: "spreadsheetId", severity: "error" }),
+        );
+        const current = { ...input, expectedDraftVersion: edited.draftVersion };
+        expect(
+          yield* Effect.isFailure(
+            operations.saveRevision(
+              { ...current, revisionId: "edited", configuration: edited.configuration },
+              attribution,
+            ),
+          ),
+        ).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            operations.activate({ ...current, expectedBaselineDigest: null }, attribution),
+          ),
+        ).toBe(true);
+        expect(state.verifiedWrites).toHaveLength(1);
+      }),
+      makePersistence({ row, revision }),
+      makeSnapshotProvider(),
+    );
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);

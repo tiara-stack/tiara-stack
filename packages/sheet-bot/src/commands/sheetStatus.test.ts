@@ -991,7 +991,7 @@ it.effect(
         const result = yield* connect("preview", mode, true, "ok", "new-sheet");
         expect(result.reads).toEqual(["new-sheet"]);
         expect(result.reply).toContain("/dashboard/?connect=google#");
-        expect(result.reply).toContain("preview-only");
+        expect(result.reply).toContain("review each range");
         expect(result.reply).not.toMatch(/live-sheet|next-sheet|new-sheet/);
       }
     }),
@@ -2104,4 +2104,26 @@ it.effect("stops privately when access is lost during save", () =>
       expect(denied).not.toContain(detail);
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("reports private replacement progress without enqueuing activation", () =>
+  Effect.gen(function* () {
+    const h = makeHarness("pending", true, north, [
+      {
+        severity: "error",
+        code: "Conflict",
+        path: "spreadsheetId",
+        message: "Replacement review: 1 of 2 approved. Resume with /sheet connect.",
+      },
+    ]);
+    yield* runSheetActivation(Option.some(north), h.client, h.workflow, "candidate").pipe(
+      Effect.provideService(Ix.Interaction, h.interaction),
+      Effect.provideService(InteractionResponse, h.response),
+      Effect.provide(Unstorage.memoryLayer),
+    );
+    expect(h.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
+    expect(JSON.stringify(h.replies[1])).toContain("1 of 2 approved");
+    expect(JSON.stringify(h.replies[1])).toContain("/sheet connect");
+    expect(h.queued).toEqual([]);
+  }),
 );

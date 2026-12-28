@@ -87,13 +87,32 @@ export const previewFor = (
 export const consentStore = Effect.gen(function* () {
   const maybe = yield* Effect.serviceOption(SqlClient.SqlClient);
   const sql = Option.getOrUndefined(maybe);
-  const trusted = (candidate: Candidate) =>
+  const replacement = ({ workspaceId, spreadsheetId }: Candidate) => {
+    if (!sql) return Effect.succeed(undefined);
+    return sql<{ fingerprint: string; approved: number; total: number; draft_version: number }>`
+      SELECT a.fingerprint,a.approved,a.total,a.draft_version FROM sheet_replacement_review a
+      JOIN sheet_db_config_workspace_sheet s ON a.workspace_id=s.workspace_id
+      WHERE s.workspace_id=${workspaceId} AND s.deleted_at IS NULL AND s.source->>'kind'='owned'
+      AND a.spreadsheet_id=${spreadsheetId} AND s.draft->>'spreadsheetId'=a.spreadsheet_id
+      AND coalesce(a.active_revision_id,'')=coalesce(s.active_revision_id,'')
+      AND coalesce(s.source->>'revisionId','')=coalesce(s.active_revision_id,'')`.pipe(
+      Effect.map((rows) => rows[0]),
+      Effect.orElseSucceed(() => undefined),
+    );
+  };
+  const initial = (candidate: Candidate) =>
     sql
       ? verifiedDraftVersion(sql, candidate).pipe(
           Effect.map((version) => version !== undefined),
           Effect.orElseSucceed(() => false),
         )
       : Effect.succeed(false);
+  const trusted = (candidate: Candidate) =>
+    initial(candidate).pipe(
+      Effect.flatMap((ok) =>
+        ok ? Effect.succeed(true) : replacement(candidate).pipe(Effect.map((r) => r !== undefined)),
+      ),
+    );
   const prepare = (
     input: SheetsVerifyMetadataInput,
     principal: EffectivePrincipal,
@@ -127,9 +146,13 @@ export const consentStore = Effect.gen(function* () {
   ): Effect.Effect<boolean | typeof RecoveredPreviewScope.Type> => {
     if (revision === null) return trusted(candidate);
     if (!sql) return Effect.succeed(false);
-    return currentPreviews(sql, principal, [candidate.workspaceId]).pipe(
-      Effect.map((rows) => previewFor(rows, { ...candidate, revision })),
-    );
+    return Effect.gen(function* () {
+      if (yield* replacement(candidate)) return true;
+      return previewFor(yield* currentPreviews(sql, principal, [candidate.workspaceId]), {
+        ...candidate,
+        revision,
+      });
+    });
   };
-  return { trusted, prepare, preview };
+  return { trusted, initial, replacement, prepare, preview };
 });
