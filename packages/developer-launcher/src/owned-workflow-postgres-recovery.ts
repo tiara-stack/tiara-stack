@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { Effect, Redacted, Schema } from "effect";
 import {
@@ -43,7 +44,7 @@ const Snapshot = Schema.Struct({
   revision: Schema.Literal(1),
   digest: Schema.NonEmptyString,
   recordedAt: Schema.Int.check(Schema.isGreaterThan(0)),
-  preparation: Preparation,
+  preparation: Schema.NullOr(Preparation),
   oidBinding: Schema.Null,
 });
 type Dependencies = {
@@ -58,7 +59,8 @@ type Dependencies = {
     }) => Effect.Effect<unknown, Error>;
   };
 };
-const validTime = (snapshot: typeof Snapshot.Type, now: number) => {
+type Prepared = typeof Snapshot.Type & { readonly preparation: typeof Preparation.Type };
+const validTime = (snapshot: Prepared, now: number) => {
   const {
     preparedAt,
     binding: { issuedAt, expiresAt },
@@ -76,7 +78,7 @@ const validTime = (snapshot: typeof Snapshot.Type, now: number) => {
     expiresAt - issuedAt <= 86400000,
   ].every(Boolean);
 };
-const matchesPreparation = (snapshot: typeof Snapshot.Type, identity: Identity, issuer: string) => {
+const matchesPreparation = (snapshot: Prepared, identity: Identity, issuer: string) => {
   const p = snapshot.preparation;
   const {
     issuerId,
@@ -120,7 +122,10 @@ const readSnapshot = (
     const json = JSON.stringify(plan);
     if (JSON.stringify(snapshot.plan) !== json || snapshot.digest !== hash(json))
       return yield* Effect.fail(failure("plan-mismatch"));
-    if (!matchesPreparation(snapshot, identity, issuer))
+    if (
+      snapshot.preparation &&
+      !matchesPreparation({ ...snapshot, preparation: snapshot.preparation }, identity, issuer)
+    )
       return yield* Effect.fail(failure("preparation-mismatch"));
     return snapshot;
   });
@@ -151,17 +156,35 @@ const validUrls = (
   );
 };
 
-// inspect must return one coherent journal snapshot. The issuer must bind an
-// immutable role set to its ID. Sampling cannot exclude concurrent changes
-// after the last read or authorize any database operation.
-export const recoverUnboundOwnedDatabaseCredentials = (
-  configuration: Configuration,
-  submitted: typeof Plan.Type,
-  deps: Dependencies,
-): Effect.Effect<
-  { readonly credentials: (typeof Grant.Type)["credentials"]; readonly requiresOidBinding: true },
-  RecoveryError
-> =>
+type Reservation = typeof Snapshot.Type;
+type RecordPreparation = {
+  // Atomic journal contract: after acquiring write ownership, recheck the
+  // entire expected starting reservation, no OID, issuer and expiry using the
+  // journal clock. Enforce unique preparation and set IDs across attempts.
+  // Never overwrite a conflict. Exact retries return the original record.
+  readonly recordIfCurrent: (input: {
+    readonly expected: Reservation;
+    readonly candidate: typeof Preparation.Type;
+  }) => Effect.Effect<unknown, Error>;
+  readonly source: {
+    readonly issuerId: string;
+    readonly credentialsFor: (request: {
+      readonly stage: "provision";
+      readonly identity: Identity;
+      readonly credentialSetId?: string;
+    }) => Effect.Effect<unknown, Error>;
+  };
+} & Pick<Dependencies, "inspect" | "now">;
+type Output = {
+  readonly credentials: (typeof Grant.Type)["credentials"];
+  readonly requiresOidBinding: true;
+};
+const same = (a: unknown, b: unknown) => isDeepStrictEqual(a, b);
+const decodeGrant = (value: unknown) =>
+  Schema.decodeUnknownEffect(Grant)(value, { onExcessProperty: "error" }).pipe(
+    Effect.mapError(() => failure("grant-invalid")),
+  );
+const context = (configuration: Configuration, submitted: typeof Plan.Type, deps: Dependencies) =>
   Effect.gen(function* () {
     const config = { ...configuration };
     const source = deps.source;
@@ -175,10 +198,32 @@ export const recoverUnboundOwnedDatabaseCredentials = (
       Effect.mapError((e) => failure(e.reason)),
     );
     const read = () => readSnapshot(deps, plan, identity, issuer);
-    const current = (snapshot: typeof Snapshot.Type) =>
-      source === deps.source && issuer === source.issuerId && validTime(snapshot, deps.now());
-    const before = yield* read();
-    if (!current(before)) return yield* Effect.fail(failure("preparation-stale"));
+
+    const current = () => source === deps.source && issuer === source.issuerId;
+    const fresh = (snapshot: Prepared) => current() && validTime(snapshot, deps.now());
+    return { config, source, issuer, identity, read, current, fresh };
+  });
+const requirePrepared = (snapshot: Reservation) => {
+  const preparation = snapshot.preparation;
+  if (!preparation) return Effect.fail(failure("preparation-missing"));
+  return Effect.succeed({ ...snapshot, preparation });
+};
+
+// Coherent journal reads and immutable issuer sets are required. Sampling
+// cannot exclude ABA or changes after return. No database access is implied.
+export const recoverUnboundOwnedDatabaseCredentials = (
+  configuration: Configuration,
+  submitted: typeof Plan.Type,
+  deps: Dependencies,
+): Effect.Effect<Output, RecoveryError> =>
+  Effect.gen(function* () {
+    const { config, source, identity, read, fresh } = yield* context(
+      configuration,
+      submitted,
+      deps,
+    );
+    const before = yield* requirePrepared(yield* read());
+    if (!fresh(before)) return yield* Effect.fail(failure("preparation-stale"));
     const supplied = yield* source
       .credentialsFor({
         identity: { ...identity },
@@ -186,18 +231,100 @@ export const recoverUnboundOwnedDatabaseCredentials = (
         credentialSetId: before.preparation.binding.credentialSetId,
       })
       .pipe(Effect.mapError(() => failure("grant-unavailable")));
-    const grant = yield* Schema.decodeUnknownEffect(Grant)(supplied, {
-      onExcessProperty: "error",
-    }).pipe(Effect.mapError(() => failure("grant-invalid")));
-    if (
-      !current(before) ||
-      JSON.stringify(grant.binding) !== JSON.stringify(before.preparation.binding)
-    )
+    const grant = yield* decodeGrant(supplied);
+    if (!fresh(before) || !same(grant.binding, before.preparation.binding))
       return yield* Effect.fail(failure("grant-mismatch"));
     if (!validUrls(identity, config.serverEndpoint, grant.credentials))
       return yield* Effect.fail(failure("grant-target-mismatch"));
     const after = yield* read();
-    if (!current(after) || JSON.stringify(before) !== JSON.stringify(after))
+    if (!same(before, after) || !fresh(before))
       return yield* Effect.fail(failure("preparation-changed"));
+    return { credentials: grant.credentials, requiresOidBinding: true as const };
+  });
+const eligible = (reservation: Reservation, now: number) => {
+  if (
+    reservation.state !== "starting" ||
+    !Number.isSafeInteger(now) ||
+    now < reservation.recordedAt
+  )
+    return false;
+  const preparation = reservation.preparation;
+  return !preparation || validTime({ ...reservation, preparation }, now);
+};
+const persistCredentialPreparationBinding = (
+  deps: RecordPreparation,
+  expected: Reservation,
+  candidate: typeof Preparation.Type,
+) =>
+  Effect.gen(function* () {
+    // Keep caller evidence separate from anything the writer may mutate.
+    const reply = yield* deps
+      .recordIfCurrent(structuredClone({ expected, candidate }))
+      .pipe(Effect.mapError(() => failure("preparation-persist-failed")));
+    const saved = yield* Schema.decodeUnknownEffect(Preparation)(reply, {
+      onExcessProperty: "error",
+    }).pipe(Effect.mapError(() => failure("preparation-ack-invalid")));
+    if (!same(saved, candidate)) return yield* Effect.fail(failure("preparation-ack-mismatch"));
+  });
+const candidateFor = (
+  deps: RecordPreparation,
+  before: Reservation,
+  identity: Identity,
+  issuer: string,
+  config: Configuration,
+) =>
+  Effect.gen(function* () {
+    const supplied = yield* deps.source
+      .credentialsFor({
+        identity: { ...identity },
+        stage: "provision",
+        ...(before.preparation
+          ? { credentialSetId: before.preparation.binding.credentialSetId }
+          : {}),
+      })
+      .pipe(Effect.mapError(() => failure("grant-unavailable")));
+    const grant = yield* decodeGrant(supplied);
+    if (!validUrls(identity, config.serverEndpoint, grant.credentials))
+      return yield* Effect.fail(failure("grant-target-mismatch"));
+    const pin = {
+      binding: grant.binding,
+      planDigest: before.digest,
+      resourceBindingsDigest: hash(before.resourceBindings),
+    };
+    const candidate = {
+      schemaVersion: 1 as const,
+      ...pin,
+      preparationId: preparationId(pin),
+      preparedAt: before.preparation?.preparedAt ?? deps.now(),
+    };
+    const prepared = { ...before, preparation: candidate };
+    if (!matchesPreparation(prepared, identity, issuer) || !validTime(prepared, deps.now()))
+      return yield* Effect.fail(failure("grant-mismatch"));
+    if (before.preparation && !same(before.preparation, candidate))
+      return yield* Effect.fail(failure("preparation-conflict"));
+    return { prepared, grant };
+  });
+export const prepareAbsentProvisioningCredentials = (
+  configuration: Configuration,
+  submitted: typeof Plan.Type,
+  deps: RecordPreparation,
+): Effect.Effect<Output, RecoveryError> =>
+  Effect.gen(function* () {
+    const { config, identity, issuer, read, current, fresh } = yield* context(
+      configuration,
+      submitted,
+      deps,
+    );
+    const before = yield* read();
+    if (!current() || !eligible(before, deps.now()))
+      return yield* Effect.fail(failure("reservation-stale"));
+    const { prepared, grant } = yield* candidateFor(deps, before, identity, issuer, config);
+    const observed = yield* read();
+    if (!same(before, observed) || !fresh(prepared))
+      return yield* Effect.fail(failure("reservation-changed"));
+    yield* persistCredentialPreparationBinding(deps, before, prepared.preparation);
+    const after = yield* read();
+    if (!same(prepared, after) || !fresh(prepared))
+      return yield* Effect.fail(failure("preparation-unconfirmed"));
     return { credentials: grant.credentials, requiresOidBinding: true as const };
   });

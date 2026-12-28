@@ -1,5 +1,9 @@
+import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
-import { recoverUnboundOwnedDatabaseCredentials } from "./owned-workflow-postgres-recovery";
+import {
+  prepareAbsentProvisioningCredentials,
+  recoverUnboundOwnedDatabaseCredentials,
+} from "./owned-workflow-postgres-recovery";
 import {
   ownedWorkflowPostgresCredentialPreparationId,
   OwnedWorkflowPostgresCredentialGrantBindingSchema,
@@ -1715,5 +1719,179 @@ it.effect("accepts the skew boundary, rejects a late readback and never retries 
     expect(error.reason).toBe("reservation-unavailable");
     expect(JSON.stringify(error)).not.toContain("fixture-only");
     expect(f.state.calls).toBe(2);
+  }),
+);
+
+type Recording = Parameters<typeof prepareAbsentProvisioningCredentials>[2];
+type Write = Parameters<Recording["recordIfCurrent"]>[0];
+const recordingFixture = () => {
+  const f = recoveryFixture();
+  const journal = {
+    ...structuredClone(f.snapshot),
+    preparation: null as Write["candidate"] | null,
+    oidBinding: null as string | null,
+  };
+  const writes: Write[] = [];
+  const used = new Set<string>();
+  const deps: Recording = {
+    ...f.deps,
+    inspect: () => Effect.sync(() => structuredClone(journal)),
+    recordIfCurrent: (input) =>
+      Effect.suspend(() => {
+        writes.push(input);
+        const { expected, candidate } = input;
+        if (
+          !isDeepStrictEqual(expected, journal) ||
+          f.state.now >= candidate.binding.expiresAt ||
+          f.source.issuerId !== candidate.binding.issuerId
+        )
+          return Effect.fail(new Error("stale"));
+        if (!journal.preparation) {
+          if (used.has(candidate.binding.credentialSetId) || used.has(candidate.preparationId))
+            return Effect.fail(new Error("conflict"));
+          used.add(candidate.binding.credentialSetId);
+          used.add(candidate.preparationId);
+          journal.preparation = structuredClone(candidate);
+        }
+        return Effect.succeed(structuredClone(journal.preparation));
+      }),
+  };
+  const prepare = (patch: Partial<Recording> = {}) =>
+    prepareAbsentProvisioningCredentials(config, structuredClone(plan), { ...deps, ...patch });
+  return { ...f, journal, writes, used, prepare, recording: deps };
+};
+it.effect("records one exact non-secret preparation and reuses its original timestamp", () =>
+  Effect.gen(function* () {
+    const f = recordingFixture();
+    const first = yield* f.prepare();
+    expectRecoveredRoles(first.credentials);
+    expect(first.requiresOidBinding).toBe(true);
+    expect(f.journal.preparation).toEqual({ ...f.preparation, preparedAt: 12000 });
+    expect(f.journal.preparation?.preparationId).toBe(
+      "d01378b71e551a14b6e171579aef1971d566c2ceeca358ef4a8f10d298e283ca",
+    );
+    const saved = structuredClone(f.journal);
+    f.state.now++;
+    expectRecoveredRoles((yield* f.prepare()).credentials);
+    expect(f.journal).toEqual(saved);
+    expect(f.writes).toHaveLength(2);
+    expect(/passwordVerifier|connectionUrl|fixture-only|SCRAM/.test(JSON.stringify(f.writes))).toBe(
+      false,
+    );
+    expectRecoveredRoles(
+      (yield* recoverUnboundOwnedDatabaseCredentials(config, plan, f.recording)).credentials,
+    );
+    f.grant.binding = { ...f.grant.binding, credentialSetId: "other" };
+    expect(yield* Effect.flip(f.prepare())).toMatchObject({ reason: "preparation-conflict" });
+    expect(f.journal).toEqual(saved);
+    expect(f.writes).toHaveLength(2);
+  }),
+);
+const invalidatePreparation = (f: ReturnType<typeof recordingFixture>, fault: string) => {
+  if (fault === "oid") f.journal.oidBinding = "42";
+  if (fault === "attempt") f.journal.state = "ready";
+  if (fault === "expired") f.state.now = 20000;
+  if (fault === "role") f.grant.credentials.api = f.credentials.runner;
+  if (fault === "issuer") f.source.issuerId = "different";
+  if (fault === "plan") f.journal.digest = "a".repeat(64);
+  if (fault === "bound") f.grant.binding = { ...f.grant.binding, databaseOid: "42" };
+  if (fault === "store") f.grant.binding = { ...f.grant.binding, runStore: "other" };
+};
+it.effect("refuses ineligible first preparations before recording", () =>
+  Effect.gen(function* () {
+    for (const fault of ["oid", "attempt", "expired", "role", "issuer", "plan", "bound", "store"]) {
+      const f = recordingFixture();
+      invalidatePreparation(f, fault);
+      expect(yield* Effect.isFailure(f.prepare()), fault).toBe(true);
+      expect(f.writes).toHaveLength(0);
+    }
+  }),
+);
+it.effect("checks reservation after lookup and at conditional write", () =>
+  Effect.gen(function* () {
+    for (const phase of ["lookup", "record"])
+      for (const change of ["issuer", "plan", "attempt", "oid", "expiry", "set"]) {
+        const f = recordingFixture();
+        const mutate = Effect.sync(() => {
+          if (change === "issuer") f.source.issuerId = "other";
+          if (change === "plan") f.journal.digest = "changed";
+          if (change === "attempt") f.journal.state = "ready";
+          if (change === "oid") f.journal.oidBinding = "42";
+          if (change === "expiry") f.state.now = 20000;
+          if (change === "set") f.used.add("set-a");
+        });
+        const patch =
+          phase === "record"
+            ? {
+                recordIfCurrent: (input: Write) =>
+                  mutate.pipe(Effect.andThen(f.recording.recordIfCurrent(input))),
+              }
+            : { source: f.source };
+        const lookup = f.source.credentialsFor;
+        if (phase === "lookup")
+          f.source.credentialsFor = () => lookup().pipe(Effect.tap(() => mutate));
+        expect(yield* Effect.isFailure(f.prepare(patch)), phase + change).toBe(true);
+        expect(f.journal.preparation).toBeNull();
+        expect(f.writes.length).toBeLessThanOrEqual(1);
+      }
+  }),
+);
+it.effect("requires independent confirmation and never replays uncertain writes", () =>
+  Effect.gen(function* () {
+    for (const fault of [
+      "ack",
+      "missing",
+      "failed",
+      "expired",
+      "lost",
+      "interrupt",
+      "changed",
+      "issuer",
+    ]) {
+      const f = recordingFixture();
+      const recordIfCurrent: Recording["recordIfCurrent"] = (input) => {
+        if (fault === "missing") return Effect.succeed(input.candidate);
+        return f.recording.recordIfCurrent(input).pipe(
+          Effect.flatMap((): Effect.Effect<unknown, Error> => {
+            if (fault === "lost") return Effect.fail(new Error("fixture-only"));
+            if (fault === "interrupt") return Effect.interrupt;
+            if (fault === "expired") f.state.now = 20000;
+            if (fault === "issuer") f.source.issuerId = "changed";
+            if (fault === "changed") f.journal.oidBinding = "42";
+            if (fault === "ack") return Effect.succeed({ ...input.candidate, preparedAt: 1 });
+            return Effect.succeed(input.candidate);
+          }),
+        );
+      };
+      const inspect = (id: string) =>
+        fault === "failed" && f.writes.length
+          ? Effect.fail(new Error("fixture-only"))
+          : f.recording.inspect(id);
+      const exit = yield* Effect.exit(f.prepare({ recordIfCurrent, inspect }));
+      if (exit._tag !== "Failure") return yield* Effect.die("accepted " + fault);
+      expect(Cause.hasInterruptsOnly(exit.cause)).toBe(fault === "interrupt");
+      expect(Cause.pretty(exit.cause).includes("fixture-only")).toBe(false);
+      expect(f.state.calls).toBe(1);
+      if (fault !== "missing") {
+        expect(f.writes).toHaveLength(1);
+        expect(f.journal.preparation?.preparedAt).toBe(12000);
+      }
+    }
+  }),
+);
+
+it.effect("rejects matching but substituted acknowledgement and readback", () =>
+  Effect.gen(function* () {
+    const f = recordingFixture();
+    const result = yield* Effect.flip(
+      f.prepare({
+        recordIfCurrent: (input) => {
+          const replacement = { ...input.candidate, preparedAt: 11000 };
+          f.journal.preparation = replacement;
+          return Effect.succeed(replacement);
+        },
+      }),
+    );
+    expect(result.reason).toBe("preparation-ack-mismatch");
   }),
 );
