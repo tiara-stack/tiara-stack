@@ -38,6 +38,7 @@ export type EditInput = {
   group?: string | undefined;
   page?: number | undefined;
   room?: string | undefined;
+  exactRoom?: boolean | undefined;
   day?: number | undefined;
   field?: string | undefined;
   range?: string | undefined;
@@ -77,10 +78,13 @@ const choiceKey = (source: WebSheetConfiguration, row: SheetScheduleConfiguratio
     row.hourRange,
   ]);
 
-const matchingRooms = (rows: readonly SheetScheduleConfiguration[], room: string | undefined) => {
+const matchingRooms = (
+  rows: readonly SheetScheduleConfiguration[],
+  { room, exactRoom }: EditInput,
+) => {
   if (room === undefined) return rows;
   const exact = rows.filter((row) => row.channel === room);
-  if (exact.length) return exact;
+  if (exact.length || exactRoom) return exact;
   return rows.filter((row) => normalizedRoom(row.channel) === normalizedRoom(room));
 };
 
@@ -113,6 +117,16 @@ const selectionChanged = (previous: EditInput, input: EditInput, merged: EditInp
   return filtersChanged || merged.choice !== previous.choice;
 };
 
+// A numbered choice can resolve both dimensions without either being typed.
+// Keep inherited room names exact even across an unsuccessful correction.
+const correctedScope = (previous: EditInput, input: EditInput): EditInput => {
+  const { room, day } = previous.target ?? previous;
+  const exactRoom =
+    (input.room === undefined || input.room === room) &&
+    (previous.target !== undefined || previous.exactRoom === true);
+  return { group: previous.group, room, exactRoom, day, field: previous.field };
+};
+
 const mergeEditInput = (
   previous: EditInput | undefined,
   input: EditInput,
@@ -124,13 +138,7 @@ const mergeEditInput = (
     Object.entries(input).filter(([, value]) => value !== undefined),
   );
   if (changesScope(previous, input, source)) {
-    return {
-      group: previous.group,
-      room: previous.room,
-      day: previous.day,
-      field: previous.field,
-      ...supplied,
-    };
+    return { ...correctedScope(previous, input), ...supplied };
   }
   // Discard inherited proposals until the selected entry has been revalidated.
   const merged = { ...previous, ...supplied };
@@ -149,7 +157,7 @@ const findSchedules = (input: EditInput, source: WebSheetConfiguration, tabs: Ta
     );
     return { matches, needsSelection: false };
   }
-  const group = matchingRooms(source.schedules, input.room).filter(
+  const group = matchingRooms(source.schedules, input).filter(
     (row) => input.day === undefined || row.day === input.day,
   );
   const matches = group.filter(

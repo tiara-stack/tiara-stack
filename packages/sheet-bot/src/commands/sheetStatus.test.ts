@@ -110,6 +110,7 @@ const selectableRooms = [
   literalRoom,
 ];
 type Mode =
+  | "grid-rooms"
   | "selectable"
   | "collision-groups"
   | "middle-rooms"
@@ -269,6 +270,23 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
                       " " +
                       direction +
                       (kind === "middle-rooms" ? " " + roomPrefix : ""),
+                  })),
+                })),
+                Match.when("grid-rooms", () => ({
+                  ...live,
+                  schedules: (
+                    [
+                      ["Room A", 2],
+                      ["Room A", 3],
+                      ["Room B", 2],
+                      ["Room B", 3],
+                      ["Room C", 4],
+                    ] as const
+                  ).map(([channel, day], index) => ({
+                    ...schedule,
+                    channel,
+                    day,
+                    entryId: "grid-" + index,
                   })),
                 })),
                 Match.when("selectable", () => ({
@@ -1228,6 +1246,62 @@ const fillOption = { type: Kind.String as const, name: "field", value: "fill" };
 const proposal = { type: Kind.String as const, name: "range", value: "'Day Two'!D3:F5" };
 const roomOption = (value: string) => ({ type: Kind.String as const, name: "room", value });
 const selectableLayer = Layer.sync(Harness, () => makeHarness("selectable", true, north));
+
+const dayOption = (value: number) => ({ type: Kind.Integer as const, name: "day", value });
+const firstChoice = { type: Kind.Integer as const, name: "choice", value: 1 };
+
+it.effect("keeps the other resolved dimension when correcting a numbered selection", () =>
+  Effect.gen(function* () {
+    const { invoke, start, resume, h } = yield* editCommandHarness;
+    const cases = [
+      [dayOption(3), "Room A · Day 3"],
+      [roomOption("Room B"), "Room B · Day 2"],
+      [dayOption(4), "No match"],
+      [roomOption("Room C"), "No match"],
+    ] as const;
+    for (const [index, [change, expected]] of cases.entries()) {
+      const id = String(8000 + index);
+      yield* invoke(id + "0", start);
+      const original = yield* invoke(id + "1", [resume, firstChoice, fillOption, proposal]);
+      expect(original).toContain("Room A · Day 2");
+      expect(original).toContain("Proposed:");
+      const changed = yield* invoke(id + "2", [resume, change]);
+      expect(changed).toContain(expected);
+      expect(changed).not.toContain("choice:");
+      expect(changed).not.toContain("Proposed:");
+    }
+    yield* invoke("8100", start);
+    yield* invoke("8101", [resume, firstChoice, fillOption, proposal]);
+    const override = yield* invoke("8102", [
+      resume,
+      dayOption(4),
+      roomOption("Room C"),
+      { ...proposal, value: "'Day Two'!G3:H5" },
+    ]);
+    expect(override).toContain("Room C · Day 4");
+    expect(override).toContain("Proposed: 'Day Two'!G3:H5");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("grid-rooms", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect("does not substitute a case variant on a day-only correction", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    yield* invoke("8200", [resume, firstChoice, fillOption, proposal]);
+    h.removed.add("Room A");
+    expect(yield* invoke("8201", [resume, dayOption(3)])).toContain("No match");
+    expect(yield* invoke("8202", [resume, dayOption(2)])).toContain("No match");
+    yield* invoke("8203", [resume, dayOption(3)]);
+    expect(yield* invoke("8204", [resume, dayOption(2), roomOption("Room A")])).toContain(
+      "No match",
+    );
+    expect(yield* invoke("8205", [resume, roomOption("room a")])).toContain("room a · Day 2");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
+);
 
 it.effect("never falls back to another case variant after the selected schedule disappears", () =>
   Effect.gen(function* () {
