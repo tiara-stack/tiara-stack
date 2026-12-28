@@ -235,7 +235,7 @@ function readJsonPrimitive(text: string, cursor: JsonCursor) {
   cursor.index += number[0].length;
 }
 
-const parseJsonWithoutDuplicateKeys = (text: string): unknown => {
+export const parseJsonWithoutDuplicateKeys = (text: string): unknown => {
   const cursor = { index: 0 };
   readJsonValue(text, cursor);
   skipJsonWhitespace(text, cursor);

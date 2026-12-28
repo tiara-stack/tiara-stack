@@ -1,8 +1,10 @@
+import { provisionBundleSource } from "./owned-workflow-role-bundle";
+import { prepareAbsentProvisioningCredentials as provision } from "./owned-workflow-postgres-recovery";
 import { makePreviewSessionController } from "./preview-sessions";
 import { NodeServices } from "@effect/platform-node";
 import { createHash } from "node:crypto";
 import { expect, it } from "@effect/vitest";
-import { Cause, Effect, Schema } from "effect";
+import { Cause, Effect, Schema, Redacted } from "effect";
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { SqlClient } from "effect/unstable/sql";
 import { OwnedPreviewRuntimeBindingsSchema } from "sheet-workflow-contracts";
@@ -588,5 +590,216 @@ it.effect("does not let journal evidence override a stopped or expired local ses
     );
     yield* sessions.stop(session.id, ownerIdentity);
     expect(yield* Effect.isFailure(prepare(request))).toBe(true);
+  }).pipe(Effect.provide(db), Effect.provide(NodeServices.layer)),
+);
+
+const syntheticRole = (role: string) => ({
+  connectionUrl: serverEndpoint
+    .replace("://", "://" + role + ":fixture-only@")
+    .replace("/workflow_control", "/" + database + "?sslmode=verify-full"),
+  passwordVerifier:
+    "SCRAM-SHA-256$4096:" + Buffer.from(role).toString("base64") + "$c3RvcmVk:c2VydmVy",
+});
+const roles = {
+  api: syntheticRole(expectedIdentity.apiRole),
+  runner: syntheticRole(expectedIdentity.runnerRole),
+  migration: syntheticRole(expectedIdentity.migrationRole),
+};
+const sourceSet = "94bd78d893bc07df44f651d06d5a93a3b849d7f34bdd2a5c96167f9888aeac7c";
+const payload = {
+  schemaVersion: 1,
+  binding: { ...binding, credentialSetId: sourceSet },
+  credentials: roles,
+};
+const secret = {
+  secretKey: "ROLE_CREDENTIAL_SET",
+  type: "shared",
+  workspace: trusted.store.projectId,
+  environment: "dev",
+  id: "synthetic-id",
+  version: 7,
+  secretPath:
+    "/tiara-stack/owned-workflow-postgres/workflow-postgres-authority-test/execution-resource-test/attempt-workflow-postgres-test",
+  secretValue: JSON.stringify(payload),
+};
+const reply = (patch: Record<string, unknown> = {}) =>
+  Effect.succeed(Redacted.make(JSON.stringify({ secret: { ...secret, ...patch } })));
+type Recording = Parameters<typeof provision>[2];
+type Candidate = Parameters<Recording["recordIfCurrent"]>[0]["candidate"];
+const bundleFixture = Effect.gen(function* () {
+  const { input, reserve } = yield* fixture;
+  yield* reserve();
+  const sql = yield* SqlClient.SqlClient;
+  const state = { now: 12000, writes: 0, pin: null as Candidate | null };
+  const now = () => state.now;
+  const inspect = prepare({
+    ...input,
+    now,
+    inspectJournal: () => Effect.sync(() => ({ ...journal, preparation: state.pin })),
+  }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+  const source = (read: Effect.Effect<Redacted.Redacted<string>, Error>) =>
+    provisionBundleSource(trusted.issuerId, inspect, read, now);
+  const run = (read: Effect.Effect<Redacted.Redacted<string>, Error>) =>
+    provision(config, plan, {
+      now,
+      source: source(read),
+      inspect: () =>
+        Effect.sync(() => ({
+          attempt,
+          state: "starting",
+          resourceBindings: serialized,
+          plan: stored,
+          revision: 1,
+          digest: planDigest,
+          recordedAt: 9000,
+          preparation: state.pin,
+          oidBinding: null,
+        })),
+      recordIfCurrent: ({ candidate }) =>
+        Effect.sync(() => {
+          state.writes++;
+          state.pin ??= structuredClone(candidate);
+          return structuredClone(state.pin);
+        }),
+    });
+  return { state, source, run, inspect };
+});
+it.effect("records the version pin and accepts only exact unbound retries", () =>
+  Effect.gen(function* () {
+    const { state, run, source, inspect } = yield* bundleFixture;
+    const first = yield* run(reply());
+    expect(first.requiresOidBinding).toBe(true);
+    for (const role of ["api", "runner", "migration"] as const) {
+      for (const field of ["connectionUrl", "passwordVerifier"] as const)
+        expect(Redacted.value(first.credentials[role][field]) === roles[role][field]).toBe(true);
+    }
+    expect(JSON.stringify(first)).not.toContain("fixture-only");
+    const expected =
+      "infisical-v1:" +
+      digest(
+        JSON.stringify([
+          trusted.issuerId,
+          trusted.store.projectId,
+          "dev",
+          secret.secretPath,
+          "synthetic-id",
+          7,
+          sourceSet,
+        ]),
+      );
+    const { identity } = yield* inspect;
+    const retry = { stage: "provision", identity } as const;
+    expect(yield* Effect.isFailure(source(reply()).credentialsFor(retry))).toBe(true);
+    expect(
+      yield* Effect.isFailure(
+        source(reply()).credentialsFor({ ...retry, credentialSetId: "other" }),
+      ),
+    ).toBe(true);
+    expect(state.pin?.binding.credentialSetId).toBe(expected);
+    expect(yield* Effect.isFailure(run(reply({ version: 8 })))).toBe(true);
+    expect(yield* Effect.isFailure(run(reply({ id: "different" })))).toBe(true);
+    expect(state.writes).toBe(1);
+    yield* run(reply());
+    expect(state.writes).toBe(2);
+  }).pipe(Effect.provide(db), Effect.provide(NodeServices.layer)),
+);
+
+it.effect("denies malformed or misbound responses before recording", () =>
+  Effect.gen(function* () {
+    const { state, run } = yield* bundleFixture;
+    for (const patch of [
+      { workspace: "other" },
+      { environment: "other" },
+      { secretKey: "other" },
+      { type: "personal" },
+      { type: undefined },
+      { secretPath: "/wrong" },
+      { id: " " },
+      { version: 0 },
+      { version: 1.5 },
+      { secretValue: "{" },
+      { secretValue: secret.secretValue.replace("{", '{"schemaVersion":1,') },
+      { secretValue: JSON.stringify({ ...payload, credentials: { ...roles, runner: roles.api } }) },
+    ]) {
+      expect(yield* Effect.isFailure(run(reply(patch))), Object.keys(patch)[0]).toBe(true);
+    }
+    for (const patch of [
+      { issuerId: "other" },
+      { credentialSetId: "other" },
+      { authorityId: "other" },
+      { attemptId: "other" },
+      { sessionId: "other" },
+      { generation: 5 },
+      { serverIdentity: "sha256:" + "1".repeat(64) },
+      { providerResourceId: "other" },
+      { resource: "other" },
+      { apiRole: "other" },
+      { database: "other" },
+      { ownerMarker: "other" },
+      { databaseOid: "1" },
+      { issuedAt: 13001 },
+      { issuedAt: 0 },
+      { expiresAt: 12000 },
+      { expiresAt: 86410001 },
+      { expiresAt: 10000 },
+    ]) {
+      const secretValue = JSON.stringify({ ...payload, binding: { ...payload.binding, ...patch } });
+      expect(yield* Effect.isFailure(run(reply({ secretValue }))), Object.keys(patch)[0]).toBe(
+        true,
+      );
+    }
+    expect(state.writes).toBe(0);
+  }).pipe(Effect.provide(db), Effect.provide(NodeServices.layer)),
+);
+
+it.effect("rechecks eligibility after a delayed response and preserves interruption", () =>
+  Effect.gen(function* () {
+    const { source, state, inspect } = yield* bundleFixture;
+    const { identity } = yield* inspect;
+    const request = { stage: "provision", identity } as const;
+    for (const patch of [
+      { stage: "runtime" },
+      { databaseOid: "1" },
+      { credentialSetId: "not-pinned" },
+      { identity: { ...identity, attemptId: "other" } },
+    ]) {
+      expect(
+        yield* Effect.isFailure(source(reply()).credentialsFor(Object.assign({}, request, patch))),
+      ).toBe(true);
+    }
+    const failure = yield* Effect.flip(
+      source(Effect.fail(new Error("fixture-only"))).credentialsFor(request),
+    );
+    expect(JSON.stringify(failure)).not.toContain("fixture-only");
+    const exit = yield* Effect.exit(source(Effect.interrupt).credentialsFor(request));
+    expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+    const duplicate = JSON.stringify({ secret }).replace("{", '{"secret":null,');
+    const malformed = yield* Effect.flip(
+      source(Effect.succeed(Redacted.make(duplicate))).credentialsFor(request),
+    );
+    expect(JSON.stringify(malformed)).not.toContain("fixture-only");
+    const extended = JSON.stringify({
+      ...payload,
+      binding: { ...payload.binding, expiresAt: 40000 },
+    });
+    const late = reply({ secretValue: extended }).pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          state.now = 30000;
+        }),
+      ),
+    );
+    expect(yield* Effect.isFailure(source(late).credentialsFor(request))).toBe(true);
+    for (const time of [20000, 30000, NaN]) {
+      state.now = 12000;
+      const delayed = reply().pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            state.now = time;
+          }),
+        ),
+      );
+      expect(yield* Effect.isFailure(source(delayed).credentialsFor(request))).toBe(true);
+    }
   }).pipe(Effect.provide(db), Effect.provide(NodeServices.layer)),
 );
