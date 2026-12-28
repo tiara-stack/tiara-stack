@@ -144,7 +144,15 @@ const observe = (
         },
       });
       expect(observed).not.toMatchObject({ value: { value: { result: { value } } } });
-      expect(Option.getOrThrow(yield* list)).toHaveLength(1 + history.length);
+      const listed = Option.getOrThrow(yield* list);
+      expect(listed).toHaveLength(1 + history.length);
+      expect(listed[0]).toMatchObject({
+        result: { value: { recoveredPreview: { id: "proof", remainingMs: expect.any(Number) } } },
+      });
+      expect(listed[0]).not.toMatchObject({
+        result: { value: { recoveredPreview: { remainingMs: 999999 } } },
+      });
+      expect(row.result.recoveredPreview.remainingMs).toBe(999999);
     }
     if (change === "revoked" || change === "before first observation") revoked = true;
     yield* changeGrant(change);

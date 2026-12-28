@@ -26,6 +26,15 @@ const scope = Schema.Struct({
   recoveredPreview: Schema.optional(RecoveredPreviewScope),
 });
 type ObservedRun = { readonly result: { readonly _tag: string; readonly value?: unknown } };
+// Never mutate persisted runs or replay the lifetime from a previous disclosure.
+const withCurrentPreview = <T extends ObservedRun>(
+  run: T,
+  recoveredPreview: typeof RecoveredPreviewScope.Type,
+) => {
+  const value = Object.assign({}, run.result.value, { recoveredPreview });
+  return { ...run, result: { ...run.result, value } };
+};
+
 const decodeScopes = <T extends ObservedRun>(runs: readonly T[]) => {
   const scopes = new Map<T, typeof scope.Type>();
   for (const run of runs) {
@@ -117,18 +126,22 @@ export const guardSnapshotObservations = (handler: Handler) =>
         // Finish all asynchronous checks before selecting any rows for this response.
         const managed = yield* Effect.filter(initial, manages);
         const grants = yield* currentPreviews(db.value, context.principal, managed);
-        return runs.filter((run) => {
+        return runs.flatMap((run) => {
           const value = scopes.get(run);
-          if (!value) return unrestricted(run);
-          if (!managed.includes(value.workspaceId)) return false;
+          if (!value) return unrestricted(run) ? [run] : [];
+          if (!managed.includes(value.workspaceId)) return [];
           const grant = value.recoveredPreview;
-          if (!grant) return trusted.has(run);
-          const current = previewFor(grants, {
-            ...value,
-            version: grant.version,
-            revision: grant.revision,
-          });
-          return current && current.id === grant.id;
+          if (!grant) return trusted.has(run) ? [run] : [];
+          const current = previewFor(
+            grants,
+            {
+              ...value,
+              version: grant.version,
+              revision: grant.revision,
+            },
+            true,
+          );
+          return current && current.id === grant.id ? [withCurrentPreview(run, current)] : [];
         });
       });
     const guarded: Handler = {
@@ -142,11 +155,7 @@ export const guardSnapshotObservations = (handler: Handler) =>
                   Effect.filterOrFail(Boolean, denied),
                   Effect.map((permission) => {
                     if (typeof permission !== "object" || run.result._tag !== "Success") return run;
-                    // Replace any stored lifetime with the fresh disclosure decision.
-                    const value = Object.assign({}, run.result.value, {
-                      recoveredPreview: permission,
-                    });
-                    return { ...run, result: { ...run.result, value } };
+                    return withCurrentPreview(run, permission);
                   }),
                 ),
           ),
