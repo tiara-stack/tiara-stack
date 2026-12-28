@@ -2,7 +2,18 @@ import { NodeFileSystem, NodePath } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { createHash, randomUUID } from "node:crypto";
 import { join, relative } from "node:path";
-import { Cause, Deferred, Duration, Effect, Exit, Fiber, FileSystem, Layer, Stream } from "effect";
+import {
+  Cause,
+  Clock,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  FileSystem,
+  Layer,
+  Stream,
+} from "effect";
 import { TestClock as TestClockService } from "effect/testing";
 import { ChildProcessSpawner } from "effect/unstable/process";
 import { HttpIncomingMessage, HttpRouter, HttpServerRequest } from "effect/unstable/http";
@@ -710,6 +721,399 @@ describe("runner staged-source supervisor", () => {
       expect(retry.failure).toBeNull();
       expect(retry.activeRevision).toBe("r-timeout");
       expect(prepareCalls).toBe(2);
+    }).pipe(
+      Effect.provide(environment),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          yield* fileSystem.remove(workspaceRoot, { recursive: true, force: true });
+        }).pipe(
+          Effect.provide(environment),
+          Effect.catch(() => Effect.void),
+        ),
+      ),
+    );
+  });
+
+  it.live("bounds storage estimates and releases the activation permit", () => {
+    const workspaceRoot = join("/tmp", `runner-source-estimate-timeout-${randomUUID()}`);
+    let announceEstimateStarted!: () => void;
+    const estimateStarted = new Promise<void>((resolve) => {
+      announceEstimateStarted = resolve;
+    });
+    const lateEstimate = Deferred.makeUnsafe<number>();
+    let estimateCalls = 0;
+    let lateEstimateCompleted = false;
+    let prepareCalls = 0;
+    let authorityCalls = 0;
+    const runtime: RunnerSourceRuntimeApi = {
+      ...runtimeStorageDefaults,
+      estimatePreparedSnapshotBytes: () =>
+        Effect.gen(function* () {
+          estimateCalls += 1;
+          if (estimateCalls === 1) {
+            announceEstimateStarted();
+            const bytes = yield* Deferred.await(lateEstimate);
+            lateEstimateCompleted = true;
+            return bytes;
+          }
+          return 1_000;
+        }),
+      prepareSnapshot: () =>
+        Effect.sync(() => {
+          prepareCalls += 1;
+        }),
+      restart: () => Effect.void,
+      verifyReadiness: () => Effect.succeed(true),
+    };
+    const environment = supervisorEnvironment(workspaceRoot, runtime, undefined, () =>
+      Effect.sync(() => {
+        authorityCalls += 1;
+      }),
+    ).pipe(Layer.provideMerge(TestClockService.layer()));
+
+    return Effect.gen(function* () {
+      const supervisor = yield* RunnerSourceSupervisor;
+      const stalled = yield* supervisor
+        .activate({ identity: sourceIdentity, snapshot: snapshot("r-estimate-timeout") })
+        .pipe(Effect.forkScoped);
+      yield* Effect.promise(() => estimateStarted);
+      const later = yield* supervisor
+        .activate({ identity: sourceIdentity, snapshot: snapshot("r-estimate-after-timeout") })
+        .pipe(Effect.forkScoped);
+
+      yield* TestClockService.adjust(stagedSourceActivationTimeouts.preparation);
+      yield* Effect.yieldNow;
+      expect(stalled.pollUnsafe()).not.toBeUndefined();
+      const timedOut = yield* Fiber.join(stalled);
+      const activated = yield* Fiber.join(later);
+      yield* Deferred.succeed(lateEstimate, 4_096);
+      yield* Effect.yieldNow;
+
+      expect(timedOut.failure).toBe("staged-storage-capacity-exceeded");
+      expect(activated.failure).toBeNull();
+      expect(activated.activeRevision).toBe("r-estimate-after-timeout");
+      expect(estimateCalls).toBe(2);
+      expect(lateEstimateCompleted).toBe(false);
+      expect(prepareCalls).toBe(1);
+      expect(authorityCalls).toBe(2);
+    }).pipe(
+      Effect.provide(environment),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          yield* fileSystem.remove(workspaceRoot, { recursive: true, force: true });
+        }).pipe(
+          Effect.provide(environment),
+          Effect.catch(() => Effect.void),
+        ),
+      ),
+    );
+  });
+
+  it.live("bounds revision reclamation checks without pruning on a late proof", () => {
+    const workspaceRoot = join("/tmp", `runner-source-reclaim-timeout-${randomUUID()}`);
+    let announceReclamationStarted!: () => void;
+    const reclamationStarted = new Promise<void>((resolve) => {
+      announceReclamationStarted = resolve;
+    });
+    const lateReclamationProof = Deferred.makeUnsafe<boolean>();
+    let reclamationCalls = 0;
+    let lateReclamationCompleted = false;
+    const runtime: RunnerSourceRuntimeApi = {
+      ...runtimeStorageDefaults,
+      isRevisionSafelyReclaimable: () =>
+        Effect.gen(function* () {
+          reclamationCalls += 1;
+          if (reclamationCalls === 1) {
+            announceReclamationStarted();
+            const isSafe = yield* Deferred.await(lateReclamationProof);
+            lateReclamationCompleted = true;
+            return isSafe;
+          }
+          return true;
+        }),
+      prepareSnapshot: () => Effect.void,
+      restart: () => Effect.void,
+      verifyReadiness: () => Effect.succeed(true),
+    };
+    const environment = supervisorEnvironment(workspaceRoot, runtime, 10_192).pipe(
+      Layer.provideMerge(TestClockService.layer()),
+    );
+
+    return Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const supervisor = yield* RunnerSourceSupervisor;
+      const first = snapshot("r-reclaim-first");
+      const current = snapshot("r-reclaim-current");
+      const requested = snapshot("r-reclaim-requested");
+      expect(
+        (yield* supervisor.activate({ identity: sourceIdentity, snapshot: first })).failure,
+      ).toBeNull();
+      expect(
+        (yield* supervisor.activate({ identity: sourceIdentity, snapshot: current })).failure,
+      ).toBeNull();
+
+      const stalled = yield* supervisor
+        .activate({ identity: sourceIdentity, snapshot: requested })
+        .pipe(Effect.forkScoped);
+      yield* Effect.promise(() => reclamationStarted);
+      yield* TestClockService.adjust(stagedSourceActivationTimeouts.preparation);
+      yield* Effect.yieldNow;
+      expect(stalled.pollUnsafe()).not.toBeUndefined();
+      const timedOut = yield* Fiber.join(stalled);
+
+      expect(timedOut.failure).toBe("staged-storage-capacity-exceeded");
+      expect(yield* fileSystem.exists(revisionRoot(workspaceRoot, first))).toBe(true);
+      expect(yield* fileSystem.exists(revisionRoot(workspaceRoot, current))).toBe(true);
+      expect(yield* fileSystem.exists(revisionRoot(workspaceRoot, requested))).toBe(false);
+
+      yield* Deferred.succeed(lateReclamationProof, true);
+      yield* Effect.yieldNow;
+      expect(lateReclamationCompleted).toBe(false);
+      expect(yield* fileSystem.exists(revisionRoot(workspaceRoot, first))).toBe(true);
+
+      const retry = yield* supervisor.activate({ identity: sourceIdentity, snapshot: requested });
+      expect(retry.failure).toBeNull();
+      expect(retry.activeRevision).toBe("r-reclaim-requested");
+      expect(reclamationCalls).toBe(2);
+      expect(lateReclamationCompleted).toBe(false);
+      expect(yield* fileSystem.exists(revisionRoot(workspaceRoot, first))).toBe(false);
+      expect(yield* fileSystem.exists(revisionRoot(workspaceRoot, current))).toBe(true);
+      expect(yield* fileSystem.exists(revisionRoot(workspaceRoot, requested))).toBe(true);
+    }).pipe(
+      Effect.provide(environment),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          yield* fileSystem.remove(workspaceRoot, { recursive: true, force: true });
+        }).pipe(
+          Effect.provide(environment),
+          Effect.catch(() => Effect.void),
+        ),
+      ),
+    );
+  });
+
+  it.live("bounds sequential reclamation checks under one activation deadline", () => {
+    const workspaceRoot = join("/tmp", `runner-source-reclaim-scan-timeout-${randomUUID()}`);
+    let announceFirstCheckStarted!: () => void;
+    const firstCheckStarted = new Promise<void>((resolve) => {
+      announceFirstCheckStarted = resolve;
+    });
+    let announceSecondCheckStarted!: () => void;
+    const secondCheckStarted = new Promise<void>((resolve) => {
+      announceSecondCheckStarted = resolve;
+    });
+    let reclamationCalls = 0;
+    const runtime: RunnerSourceRuntimeApi = {
+      // The first attempt needs both older revisions. A positive first proof must
+      // not cause deletion while the second observation is still outstanding.
+      estimatePreparedSnapshotBytes: (candidate) =>
+        Effect.succeed(
+          candidate.revision === "r-reclaim-scan-requested" && reclamationCalls === 0
+            ? 2_000
+            : 1_000,
+        ),
+      isRevisionSafelyReclaimable: () =>
+        Effect.gen(function* () {
+          reclamationCalls += 1;
+          if (reclamationCalls === 1) announceFirstCheckStarted();
+          if (reclamationCalls === 2) announceSecondCheckStarted();
+          if (reclamationCalls <= 2) {
+            yield* Effect.sleep(Duration.seconds(70));
+          }
+          return true;
+        }),
+      prepareSnapshot: () => Effect.void,
+      restart: () => Effect.void,
+      verifyReadiness: () => Effect.succeed(true),
+    };
+    const environment = supervisorEnvironment(workspaceRoot, runtime, 15_288).pipe(
+      Layer.provideMerge(TestClockService.layer()),
+    );
+
+    return Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const supervisor = yield* RunnerSourceSupervisor;
+      const first = snapshot("r-reclaim-scan-first");
+      const second = snapshot("r-reclaim-scan-second");
+      const current = snapshot("r-reclaim-scan-current");
+      const requested = snapshot("r-reclaim-scan-requested");
+      for (const candidate of [first, second, current]) {
+        expect(
+          (yield* supervisor.activate({ identity: sourceIdentity, snapshot: candidate })).failure,
+        ).toBeNull();
+      }
+
+      const stalled = yield* supervisor
+        .activate({ identity: sourceIdentity, snapshot: requested })
+        .pipe(Effect.forkScoped);
+      yield* Effect.promise(() => firstCheckStarted);
+      yield* TestClockService.adjust(Duration.seconds(70));
+      yield* Effect.promise(() => secondCheckStarted);
+      // The first read has used 70 seconds; the second gets only the remainder of the shared
+      // preparation budget, rather than another full per-revision timeout.
+      yield* TestClockService.adjust(Duration.seconds(50));
+      yield* Effect.yieldNow;
+      expect(stalled.pollUnsafe()).not.toBeUndefined();
+      const timedOut = yield* Fiber.join(stalled);
+
+      expect(timedOut.failure).toBe("staged-storage-capacity-exceeded");
+      expect(reclamationCalls).toBe(2);
+      for (const candidate of [first, second, current])
+        expect(yield* fileSystem.exists(revisionRoot(workspaceRoot, candidate))).toBe(true);
+      expect(yield* fileSystem.exists(revisionRoot(workspaceRoot, requested))).toBe(false);
+
+      const retry = yield* supervisor.activate({ identity: sourceIdentity, snapshot: requested });
+      expect(retry.failure).toBeNull();
+      expect(retry.activeRevision).toBe("r-reclaim-scan-requested");
+      expect(reclamationCalls).toBe(3);
+      const retainedOlderRevisions = yield* Effect.forEach([first, second], (candidate) =>
+        fileSystem.exists(revisionRoot(workspaceRoot, candidate)),
+      );
+      expect(retainedOlderRevisions.filter(Boolean)).toHaveLength(1);
+      expect(retainedOlderRevisions.filter((exists) => !exists)).toHaveLength(1);
+      expect(yield* fileSystem.exists(revisionRoot(workspaceRoot, current))).toBe(true);
+      expect(yield* fileSystem.exists(revisionRoot(workspaceRoot, requested))).toBe(true);
+    }).pipe(
+      Effect.provide(environment),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          yield* fileSystem.remove(workspaceRoot, { recursive: true, force: true });
+        }).pipe(
+          Effect.provide(environment),
+          Effect.catch(() => Effect.void),
+        ),
+      ),
+    );
+  });
+
+  it.live("shares the preparation deadline across storage checks and snapshot preparation", () => {
+    const workspaceRoot = join("/tmp", `runner-source-shared-preparation-budget-${randomUUID()}`);
+    let slowPreparation = false;
+    let announceEstimateStarted!: () => void;
+    const estimateStarted = new Promise<void>((resolve) => {
+      announceEstimateStarted = resolve;
+    });
+    let announceReclamationStarted!: () => void;
+    const reclamationStarted = new Promise<void>((resolve) => {
+      announceReclamationStarted = resolve;
+    });
+    let announceSnapshotPreparationStarted!: () => void;
+    const snapshotPreparationStarted = new Promise<void>((resolve) => {
+      announceSnapshotPreparationStarted = resolve;
+    });
+    let estimateCalls = 0;
+    let reclamationCalls = 0;
+    let preparationCalls = 0;
+    let preparationInterrupted = false;
+    let preparationInterruptedAtNanos = 0n;
+    let preparationCompleted = false;
+    const runtime: RunnerSourceRuntimeApi = {
+      ...runtimeStorageDefaults,
+      estimatePreparedSnapshotBytes: () =>
+        Effect.gen(function* () {
+          estimateCalls += 1;
+          if (slowPreparation) {
+            announceEstimateStarted();
+            yield* Effect.sleep(Duration.seconds(50));
+          }
+          return 1_000;
+        }),
+      isRevisionSafelyReclaimable: () =>
+        Effect.gen(function* () {
+          reclamationCalls += 1;
+          if (slowPreparation) {
+            announceReclamationStarted();
+            yield* Effect.sleep(Duration.seconds(40));
+          }
+          return true;
+        }),
+      prepareSnapshot: () =>
+        Effect.gen(function* () {
+          preparationCalls += 1;
+          if (slowPreparation) {
+            announceSnapshotPreparationStarted();
+            yield* Effect.sleep(Duration.seconds(40)).pipe(
+              Effect.onInterrupt(() =>
+                Effect.flatMap(Clock.currentTimeNanos, (interruptedAt) =>
+                  Effect.sync(() => {
+                    preparationInterrupted = true;
+                    preparationInterruptedAtNanos = interruptedAt;
+                  }),
+                ),
+              ),
+            );
+          }
+          preparationCompleted = true;
+        }),
+      restart: () => Effect.void,
+      verifyReadiness: () => Effect.succeed(true),
+    };
+    const environment = supervisorEnvironment(workspaceRoot, runtime, 10_192).pipe(
+      Layer.provideMerge(TestClockService.layer()),
+    );
+
+    return Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const supervisor = yield* RunnerSourceSupervisor;
+      const first = snapshot("r-shared-budget-first");
+      const current = snapshot("r-shared-budget-current");
+      const requested = snapshot("r-shared-budget-requested");
+      expect(
+        (yield* supervisor.activate({ identity: sourceIdentity, snapshot: first })).failure,
+      ).toBeNull();
+      expect(
+        (yield* supervisor.activate({ identity: sourceIdentity, snapshot: current })).failure,
+      ).toBeNull();
+
+      preparationCompleted = false;
+      slowPreparation = true;
+      const stalled = yield* supervisor
+        .activate({ identity: sourceIdentity, snapshot: requested })
+        .pipe(Effect.forkScoped);
+      yield* Effect.promise(() => estimateStarted);
+      yield* TestClockService.adjust(Duration.seconds(50));
+      yield* Effect.promise(() => reclamationStarted);
+      yield* TestClockService.adjust(Duration.seconds(40));
+      yield* Effect.promise(() => snapshotPreparationStarted);
+      // Estimate (50s) and reclamation planning (40s) have completed, leaving 30s of the shared
+      // preparation allowance for the 40s snapshot-preparation callback.
+      yield* TestClockService.adjust(Duration.seconds(30));
+      yield* Effect.yieldNow;
+      if (stalled.pollUnsafe() === undefined) {
+        // Let cancellation cleanup finish without changing the recorded interruption instant.
+        yield* TestClockService.adjust(Duration.seconds(10));
+      }
+      const timedOut = yield* Fiber.join(stalled);
+
+      expect(timedOut.failure).toBe("snapshot-preparation-timeout");
+      expect(preparationInterrupted).toBe(true);
+      expect(preparationInterruptedAtNanos).toBe(120_000_000_000n);
+      expect(preparationCompleted).toBe(false);
+      expect(estimateCalls).toBe(3);
+      expect(reclamationCalls).toBe(1);
+      expect(yield* fileSystem.exists(revisionRoot(workspaceRoot, first))).toBe(false);
+      expect(yield* fileSystem.exists(revisionRoot(workspaceRoot, current))).toBe(true);
+      expect(yield* fileSystem.exists(revisionRoot(workspaceRoot, requested))).toBe(false);
+      expect(
+        yield* fileSystem.readLink(join(workspaceRoot, "active", identityKey, "current")),
+      ).toBe(
+        relative(join(workspaceRoot, "active", identityKey), revisionRoot(workspaceRoot, current)),
+      );
+      const stageParent = join(workspaceRoot, "staged", identityKey);
+      const remainingStageEntries = yield* fileSystem.readDirectory(stageParent);
+      expect(remainingStageEntries.some((name) => name.startsWith(".staging-"))).toBe(false);
+
+      slowPreparation = false;
+      const retry = yield* supervisor.activate({ identity: sourceIdentity, snapshot: requested });
+      expect(retry.failure).toBeNull();
+      expect(retry.activeRevision).toBe("r-shared-budget-requested");
+      expect(preparationCalls).toBe(4);
+      expect(yield* fileSystem.exists(revisionRoot(workspaceRoot, current))).toBe(true);
+      expect(yield* fileSystem.exists(revisionRoot(workspaceRoot, requested))).toBe(true);
     }).pipe(
       Effect.provide(environment),
       Effect.ensuring(
