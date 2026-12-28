@@ -238,6 +238,7 @@ type ConfigWorkspaceSheetRevisionRow = OptionValue<
 
 type ScheduleTimeReferenceTestStateShape = {
   readonly persistence: TrustedSheetPersistenceShape;
+  readonly draftWriteVersions: readonly number[];
   readonly currentRow: () => ConfigWorkspaceSheetRow;
   readonly establishCalls: () => number;
   readonly bumpDraftVersion: () => void;
@@ -255,6 +256,7 @@ const makePersistence = (options: {
   const stateLayer = Layer.sync(ScheduleTimeReferenceTestState, () => {
     const base = makeTrustedSheetPersistenceMock();
     let row = options.row;
+    const draftWriteVersions: number[] = [];
     let establishCalls = 0;
     const bumpDraftVersion = () => {
       row = { ...row, draftVersion: row.draftVersion + 1 };
@@ -281,6 +283,16 @@ const makePersistence = (options: {
       ...base,
       sheetConfiguration: {
         ...base.sheetConfiguration,
+        upsertSheetConfigurationDraft: ({
+          workspaceId,
+          expectedDraftVersion,
+          draft,
+          diagnostics,
+        }) =>
+          Effect.sync(() => {
+            draftWriteVersions.push(expectedDraftVersion);
+            row = { ...row, workspaceId, draft, diagnostics, draftVersion: row.draftVersion + 1 };
+          }),
         getSheetConfiguration: () => Effect.succeed(Option.some(row)),
         getSheetConfigurationRevisionById: () =>
           Effect.succeed(
@@ -291,6 +303,7 @@ const makePersistence = (options: {
     };
     return {
       persistence,
+      draftWriteVersions,
       currentRow: () => row,
       establishCalls: () => establishCalls,
       bumpDraftVersion,
@@ -861,6 +874,13 @@ it.effect("retains a trusted draft on provider denial but refuses publication", 
       );
       expect(saved.draftVersion).toBe(row.draftVersion + 1);
       expect(saved.diagnostics).toMatchObject([{ code: "ProviderRejected", severity: "error" }]);
+      const state = yield* ScheduleTimeReferenceTestState;
+      expect(state.draftWriteVersions).toEqual([row.draftVersion]);
+      const stored = state.currentRow();
+      expect(stored.workspaceId).toBe(workspaceId);
+      expect(stored.draft).toEqual(configuration);
+      expect(stored.diagnostics).toEqual(saved.diagnostics);
+      expect(stored.draftVersion).toBe(saved.draftVersion);
       expect(
         yield* Effect.isFailure(
           operations.saveRevision(
