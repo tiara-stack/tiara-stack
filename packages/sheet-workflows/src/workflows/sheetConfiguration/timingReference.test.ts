@@ -72,7 +72,11 @@ const settingsCell = (row: number, column: number, formattedValue: string) => ({
   formattedValue,
 });
 
-const legacySettingsCells = (eventStartEpochMs = chapterReferenceInstant, hourRange = "A1:A4") => [
+const legacySettingsCells = (
+  eventStartEpochMs = chapterReferenceInstant,
+  hourRange = "A1:A4",
+  visibility = "E1:E1",
+) => [
   settingsCell(0, 0, "User IDs"),
   settingsCell(0, 1, "Users!A1:A4"),
   settingsCell(1, 0, "User Sheet Names"),
@@ -88,7 +92,7 @@ const legacySettingsCells = (eventStartEpochMs = chapterReferenceInstant, hourRa
   settingsCell(0, 23, "B1:B4"),
   settingsCell(0, 24, "C1:C4"),
   settingsCell(0, 25, "D1:D4"),
-  settingsCell(0, 28, "E1:E1"),
+  settingsCell(0, 28, visibility),
 ];
 
 const scheduleCells = (hours: ReadonlyArray<number | null>) =>
@@ -99,6 +103,7 @@ const scheduleCells = (hours: ReadonlyArray<number | null>) =>
 const makeSnapshotProvider = (
   hours: ReadonlyArray<number | null> | (() => ReadonlyArray<number | null>) = [49, 50, 82, 193],
   onRead?: (sheetId: number, window: SheetSnapshotWindow) => void,
+  visibility?: () => string,
 ): SheetSnapshotProviderService["Service"] => {
   const currentHours = typeof hours === "function" ? hours : () => hours;
   return {
@@ -122,6 +127,7 @@ const makeSnapshotProvider = (
             ? legacySettingsCells(
                 chapterReferenceInstant,
                 `A1:A${Math.max(4, currentHours().length)}`,
+                visibility?.(),
               )
             : scheduleCells(currentHours()).filter(
                 ({ row }) => row >= window.startRow && row < window.startRow + window.rowCount,
@@ -334,7 +340,7 @@ const runWith = <A>(
 describe("Sheet Configuration timing reference lifecycle", () => {
   it.effect("previews and applies the captured hour-49 legacy mapping", () => {
     const persistenceLayer = makePersistence({ row: makeSheetRow(legacySource) });
-    const snapshot = makeSnapshotProvider();
+    const snapshot = makeSnapshotProvider(undefined, undefined, () => "E1:E4");
     return runWith(
       Effect.gen(function* () {
         const state = yield* ScheduleTimeReferenceTestState;
@@ -383,6 +389,73 @@ describe("Sheet Configuration timing reference lifecycle", () => {
       }),
       persistenceLayer,
       snapshot,
+    );
+  });
+
+  it.effect("imports only E1 from legacy E1:E4 but checks the original range on activation", () => {
+    let visibility = "E1:E4";
+    const revision = {
+      workspaceId,
+      revisionId: "candidate",
+      spreadsheetId,
+      configuration: makeOwnedLegacyConfiguration(),
+      createdBy: "user-1",
+      createdAt: 0,
+      updatedAt: 0,
+      deletedAt: null,
+    };
+    return runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const preview = yield* operations.previewScheduleTimeReference(
+          { workspaceId },
+          attribution,
+        );
+        expect(preview.status).toBe("ready");
+        yield* operations.applyScheduleTimeReference(
+          {
+            workspaceId,
+            expectedDraftVersion: preview.draftVersion,
+            expectedBaselineDigest: preview.baselineDigest,
+            reference: preview.proposedReference!,
+          },
+          attribution,
+        );
+        const imported = yield* operations.importLegacy(
+          { workspaceId, attemptId: "import-visibility" },
+          attribution,
+        );
+        expect(imported.status).toBe("succeeded");
+        expect(imported.configuration?.schedules[0]?.visibleCell).toEqual({
+          startRow: 0,
+          endRow: 1,
+          startColumn: 4,
+          endColumn: 5,
+        });
+        expect(imported.diagnostics).toContainEqual(
+          expect.objectContaining({ path: "schedules[0].visibleCell", severity: "warning" }),
+        );
+        const activate = () =>
+          operations.activate(
+            {
+              workspaceId,
+              revisionId: revision.revisionId,
+              expectedDraftVersion: imported.draftVersion,
+              expectedBaselineDigest: imported.baselineDigest,
+            },
+            attribution,
+          );
+        visibility = "E1:E3";
+        const changed = yield* Effect.exit(activate());
+        expect(Exit.findErrorOption(changed)).toMatchObject({
+          _tag: "Some",
+          value: { _tag: "BusinessRuleRejected", code: "LegacySourceChanged" },
+        });
+        visibility = "E1:E4";
+        expect((yield* activate()).activeRevisionId).toBe(revision.revisionId);
+      }),
+      makePersistence({ row: makeSheetRow(legacySource), revision }),
+      makeSnapshotProvider(undefined, undefined, () => visibility),
     );
   });
 
@@ -908,7 +981,7 @@ it.effect("retains a trusted draft on provider denial but refuses publication", 
 
 for (const [shape, endRow, endColumn] of [
   ["single", 1, 5],
-  ["tall", 2, 5],
+  ["tall", 4, 5],
   ["wide", 1, 6],
   ["open", "sheet-end", 5],
 ] as const) {

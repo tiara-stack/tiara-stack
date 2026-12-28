@@ -558,6 +558,43 @@ const parseTeams = (
   );
 };
 
+// Legacy schedules read the first cell. Check the entire original rectangle before
+// narrowing it for web configuration, leaving the source rows intact for the digest.
+const parseLegacyVisibility = (
+  raw: string | undefined,
+  path: string,
+  tab: SheetSnapshotTab,
+  diagnostics: Array<SheetConfigurationDiagnostic>,
+): SheetRangeCoordinates | undefined => {
+  const range = parseLocalLegacyRange(raw, path, [tab], diagnostics, tab.title);
+  if (range === undefined) return undefined;
+  const { startRow, startColumn, endRow, endColumn } = range;
+  if (
+    startRow >= tab.rowCount ||
+    (endRow !== "sheet-end" && endRow > tab.rowCount) ||
+    endColumn > tab.columnCount
+  ) {
+    diagnostics.push(
+      diagnostic(
+        "SheetOutOfBounds",
+        path,
+        "The legacy visibility range exceeds the schedule tab bounds.",
+      ),
+    );
+    return undefined;
+  }
+  if (endRow === startRow + 1 && endColumn === startColumn + 1) return range;
+  diagnostics.push(
+    diagnostic(
+      "InvalidRange",
+      path,
+      "Legacy schedule visibility uses only the first cell of this range.",
+      "warning",
+    ),
+  );
+  return { startRow, startColumn, endRow: startRow + 1, endColumn: startColumn + 1 };
+};
+
 const parseSchedules = (
   rows: ReadonlyArray<ReadonlyArray<unknown>>,
   tabs: ReadonlyArray<SheetSnapshotTab>,
@@ -683,13 +720,11 @@ const parseSchedules = (
         sheet,
         "warning",
       );
-      const visibleCell = parseLocalLegacyRange(
+      const visibleCell = parseLegacyVisibility(
         text(row[12]),
         `${path}.visibleCell`,
-        tabs,
+        sheetTab,
         diagnostics,
-        sheet,
-        "warning",
       );
       if (
         hourRange === undefined ||
