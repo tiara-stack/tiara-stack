@@ -470,14 +470,17 @@ describe("trusted Sheet persistence policy", () => {
           ]);
           expect(yield* database.rows("configWorkspaceSheetRevision")).toEqual(revisions);
           const audit = yield* database.rows("auditSheetConfiguration");
-          expect(audit).toMatchObject([
-            {
-              operation: "saveDraft",
-              invocationId: "schedule-save",
-              metadata: { draftVersion: 5, diagnosticCount: 0 },
-            },
-          ]);
-          expect(JSON.stringify(audit)).not.toContain("private-");
+          expect(audit).toHaveLength(1);
+          expect(audit[0]).toMatchObject({
+            operation: "saveDraft",
+            invocationId: "schedule-save",
+            reason: null,
+          });
+          const metadata = audit[0]?.metadata;
+          expect(metadata).toStrictEqual({ draftVersion: 5, diagnosticCount: 0 });
+          expect(JSON.stringify(audit)).not.toMatch(
+            /private-|G1:G4|startRow|endRow|startColumn|endColumn/,
+          );
         }),
     );
 
