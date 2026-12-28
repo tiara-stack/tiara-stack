@@ -14,6 +14,7 @@ import {
   migrateLegacySource,
   migrateLegacySourceBinding,
   SheetConfigurationAuditOutcome,
+  sheetPublicationDiagnostics,
   SheetConfigurationImportAttemptStatus,
   SheetConfigurationSource,
   ScheduleTimeReferenceMetadata,
@@ -22,6 +23,7 @@ import {
   scheduleTimeReferenceMetadataForEventIfAnchored,
   scheduleTimeReferenceMetadataForSource,
   validateDecodedWebSheetConfiguration,
+  validateStoredSheetConfigurationRevision,
 } from "sheet-domain";
 import { zeroTableAccess } from "../accessors";
 import { activeRecord } from "../timestamps";
@@ -165,7 +167,28 @@ const writeAudit = async (options: {
   );
 };
 
-const diagnosticsAreEmpty = (value: unknown): boolean => Array.isArray(value) && value.length === 0;
+const isWorkflowPersistence = Schema.is(
+  Schema.Struct({
+    trustedWorkflowPersistence: Schema.Literal(true),
+    visibilityKey: Schema.Literal("service:sheet-workflows"),
+    principalId: Schema.Literal("sheet-workflows"),
+  }),
+);
+
+// The caller also checks the stored version and candidate equality in this transaction.
+// Only a fresh check by the trusted workflow may supersede a prior provider failure.
+const publicationDiagnostics = (
+  value: unknown,
+  ctx: unknown,
+  args: {
+    readonly expectedDraftVersion: number;
+    readonly verifiedDraftVersion?: number | undefined;
+  },
+) => {
+  const verified =
+    args.verifiedDraftVersion === args.expectedDraftVersion && isWorkflowPersistence(ctx);
+  return sheetPublicationDiagnostics(value, verified);
+};
 
 type SheetConfigurationSourceValue = typeof SheetConfigurationSource.Type;
 
@@ -597,6 +620,7 @@ export const makeSheetConfigurationGroup = <
       visibility: "service",
       request: Schema.Struct({
         workspaceId: WorkspaceId,
+        verifiedDraftVersion: Schema.optional(Schema.Int),
         expectedDraftVersion: Schema.Int,
         revisionId: RevisionId,
         createdAtEpochMs: Schema.Int,
@@ -628,7 +652,14 @@ export const makeSheetConfigurationGroup = <
         } catch {
           throw makeArgumentError("The Sheet Configuration is not valid");
         }
-        if (!diagnosticsAreEmpty(workspace.diagnostics)) {
+        if (
+          validateDecodedWebSheetConfiguration(configuration).some(
+            ({ severity }) => severity === "error",
+          )
+        ) {
+          throw makeArgumentError("The Sheet Configuration is not valid");
+        }
+        if (publicationDiagnostics(workspace.diagnostics, ctx, args) === undefined) {
           throw makeArgumentError("Resolve Sheet Configuration diagnostics before saving");
         }
         if (workspace.draft === null) {
@@ -722,6 +753,7 @@ export const makeSheetConfigurationGroup = <
       request: Schema.Struct({
         workspaceId: WorkspaceId,
         revisionId: RevisionId,
+        verifiedDraftVersion: Schema.optional(Schema.Int),
         expectedDraftVersion: Schema.Int,
         expectedBaselineDigest: Schema.NullOr(Schema.String),
         ...auditRequestFields,
@@ -780,6 +812,13 @@ export const makeSheetConfigurationGroup = <
             "The current Sheet Configuration activation candidate is not valid",
           );
         }
+        if (
+          validateStoredSheetConfigurationRevision(candidate).some(
+            ({ severity }) => severity === "error",
+          )
+        ) {
+          throw makeArgumentError("The Sheet Configuration activation revision is not valid");
+        }
         const scheduleTimeReference = scheduleTimeReferenceMetadataForEventFromSource(
           draft.event,
           scheduleTimeReferenceMetadataForSource(source),
@@ -813,7 +852,8 @@ export const makeSheetConfigurationGroup = <
             "Establish the active legacy Sheet Configuration timing reference before activating",
           );
         }
-        if (!diagnosticsAreEmpty(active.diagnostics)) {
+        const diagnostics = publicationDiagnostics(active.diagnostics, ctx, args);
+        if (diagnostics === undefined) {
           throw makeArgumentError("Resolve Sheet Configuration diagnostics before activating");
         }
         await tx.mutate.configWorkspaceSheet.upsert(
@@ -830,7 +870,7 @@ export const makeSheetConfigurationGroup = <
               baseRevisionId: args.revisionId,
               baselineDigest: null,
               draft,
-              diagnostics: active.diagnostics,
+              diagnostics,
               activeRevisionId: args.revisionId,
               updatedBy: null,
               deletedAt: null,
@@ -943,7 +983,7 @@ export const makeSheetConfigurationGroup = <
           throw makeArgumentError("The Sheet Configuration rollback revision is not valid");
         }
         if (
-          validateDecodedWebSheetConfiguration(revisionConfiguration).some(
+          validateStoredSheetConfigurationRevision(revisionConfiguration).some(
             ({ severity }) => severity === "error",
           )
         ) {

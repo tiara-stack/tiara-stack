@@ -1,4 +1,4 @@
-import { Effect, Match, Predicate, Schema } from "effect";
+import { Effect, Match, Option, Predicate, Schema } from "effect";
 import { ScheduleTimeReferenceMetadata } from "./scheduleTime";
 
 /** The current persisted representation of the web-native Sheet Configuration. */
@@ -319,6 +319,12 @@ export const SheetConfigurationRevision = Schema.Struct({
 });
 export type SheetConfigurationRevision = Schema.Schema.Type<typeof SheetConfigurationRevision>;
 
+// These exact messages also identify diagnostics persisted before publication retries.
+export const legacyVisibilityWarningMessage =
+  "Legacy schedule visibility uses only the first cell of this range.";
+export const unverifiedSheetBindingsMessage =
+  "Sheet bindings are unverified. Check sharing and retry before publication.";
+
 export const SheetConfigurationDiagnosticCode = Schema.Literals([
   "InvalidSchema",
   "InvalidRange",
@@ -347,6 +353,42 @@ export const SheetConfigurationDiagnostic = Schema.Struct({
   severity: Schema.Literals(["error", "warning"]),
 });
 export type SheetConfigurationDiagnostic = Schema.Schema.Type<typeof SheetConfigurationDiagnostic>;
+
+export const decodeSheetDiagnostics = Schema.decodeUnknownOption(
+  Schema.Array(SheetConfigurationDiagnostic),
+  {
+    onExcessProperty: "error",
+  },
+);
+
+const isLegacyVisibilityWarning = Schema.is(
+  Schema.Struct({
+    severity: Schema.Literal("warning"),
+    code: Schema.Literal("InvalidRange"),
+    path: Schema.String.check(Schema.isPattern(/^schedules\[(?:0|[1-9]\d*)\]\.visibleCell$/u)),
+    message: Schema.Literal(legacyVisibilityWarningMessage),
+  }),
+);
+
+const isUnverifiedBinding = Schema.is(
+  Schema.Struct({
+    severity: Schema.Literal("error"),
+    code: Schema.Literal("ProviderRejected"),
+    path: Schema.Literal("spreadsheetId"),
+    message: Schema.Literal(unverifiedSheetBindingsMessage),
+  }),
+);
+
+// Return the diagnostics that may survive publication, or undefined if any block it.
+// Persistence must independently establish trusted verification for the same checkpoint.
+export const sheetPublicationDiagnostics = (value: unknown, verified: boolean) => {
+  const decoded = decodeSheetDiagnostics(value);
+  if (Option.isNone(decoded)) return undefined;
+  const retained = verified
+    ? decoded.value.filter((diagnostic) => !isUnverifiedBinding(diagnostic))
+    : decoded.value;
+  return retained.every(isLegacyVisibilityWarning) ? retained : undefined;
+};
 
 export const SheetConfigurationDraft = Schema.Struct({
   workspaceId: Identifier,
@@ -380,19 +422,33 @@ const diagnostic = (
   message: string,
 ): SheetConfigurationDiagnostic => ({ code, path, message, severity: "error" });
 
+type VisibilityPolicy = "single-cell" | "stored-first-cell";
+
 const rangeDiagnostics = (
   path: string,
   range: SheetRange,
-): ReadonlyArray<SheetConfigurationDiagnostic> =>
-  isValidRange(range) && isWithinSheetRowBounds(range)
-    ? []
-    : [
-        diagnostic(
-          "InvalidRange",
-          path,
-          "The range must be a non-empty half-open rectangle within the supported sheet bounds.",
-        ),
-      ];
+  visibility: VisibilityPolicy,
+): ReadonlyArray<SheetConfigurationDiagnostic> => {
+  if (!isValidRange(range) || !isWithinSheetRowBounds(range)) {
+    return [
+      diagnostic(
+        "InvalidRange",
+        path,
+        "The range must be a non-empty half-open rectangle within the supported sheet bounds.",
+      ),
+    ];
+  }
+  if (
+    visibility === "single-cell" &&
+    path.endsWith(".visibleCell") &&
+    (range.endRow !== range.startRow + 1 || range.endColumn !== range.startColumn + 1)
+  ) {
+    return [
+      diagnostic("InvalidRange", path, "Schedule visibility must reference exactly one cell."),
+    ];
+  }
+  return [];
+};
 
 /** Returns every persisted range as a tab-qualified range for provider validation. */
 export const sheetConfigurationRanges = (configuration: WebSheetConfiguration) => {
@@ -455,11 +511,12 @@ export const sheetConfigurationRanges = (configuration: WebSheetConfiguration) =
 };
 
 /** Validates cross-field configuration rules after schema decoding has completed. */
-export const validateDecodedWebSheetConfiguration = (
+const configurationDiagnostics = (
   configuration: WebSheetConfiguration,
+  visibility: VisibilityPolicy,
 ): ReadonlyArray<SheetConfigurationDiagnostic> => {
   const diagnostics = sheetConfigurationRanges(configuration).flatMap(([path, range]) =>
-    rangeDiagnostics(path, range),
+    rangeDiagnostics(path, range, visibility),
   );
   configuration.runners.forEach((runner, runnerIndex) => {
     runner.hours.forEach((interval, intervalIndex) => {
@@ -539,6 +596,14 @@ export const validateDecodedWebSheetConfiguration = (
   });
   return diagnostics;
 };
+
+export const validateDecodedWebSheetConfiguration = (configuration: WebSheetConfiguration) =>
+  configurationDiagnostics(configuration, "single-cell");
+
+// Older immutable revisions stored rectangles whose first cell controls visibility.
+// Keep the original coordinates for fresh binding checks and history comparisons.
+export const validateStoredSheetConfigurationRevision = (configuration: WebSheetConfiguration) =>
+  configurationDiagnostics(configuration, "stored-first-cell");
 
 /** Returns structured diagnostics without throwing on untrusted draft or import data. */
 export const validateWebSheetConfiguration = (
@@ -701,3 +766,41 @@ export const sourceForLegacySettings = (
   kind: "legacy",
   binding: { status: "unresolved", expectedTitle },
 });
+
+export const configurationBindingDiagnostics = (
+  configuration: typeof WebSheetConfiguration.Type,
+  tabs: ReadonlyArray<{
+    readonly sheetId: number;
+    readonly title: string;
+    readonly rowCount: number;
+    readonly columnCount: number;
+  }>,
+): ReadonlyArray<typeof SheetConfigurationDiagnostic.Type> => {
+  const tabsById = new Map(tabs.map((tab) => [tab.sheetId, tab] as const));
+  const diagnostics: Array<typeof SheetConfigurationDiagnostic.Type> = [];
+  for (const [path, range] of sheetConfigurationRanges(configuration)) {
+    const tab = tabsById.get(range.sheetId);
+    if (tab === undefined) {
+      diagnostics.push({
+        code: "SheetMissing",
+        path,
+        message: `The configured sheet tab ${range.sheetId} is missing or was recreated.`,
+        severity: "error",
+      });
+      continue;
+    }
+    const endRowOutOfBounds = range.endRow !== "sheet-end" && range.endRow > tab.rowCount;
+    const rowStartOutOfBounds = range.startRow >= tab.rowCount;
+    const columnOutOfBounds =
+      range.startColumn >= tab.columnCount || range.endColumn > tab.columnCount;
+    if (rowStartOutOfBounds || endRowOutOfBounds || columnOutOfBounds) {
+      diagnostics.push({
+        code: "SheetOutOfBounds",
+        path,
+        message: `The configured range is outside the current bounds of ${tab.title}.`,
+        severity: "error",
+      });
+    }
+  }
+  return diagnostics;
+};

@@ -1,7 +1,7 @@
 import { TestClock } from "effect/testing";
 import { CommandHelper } from "dfx/Interactions/commandHelper";
 import { SheetZeroClient, SheetWorkflowHttpClient } from "../services";
-import { SheetsDescribe } from "sheet-workflow-contracts";
+import { SheetsDescribe, type SheetsDescribeInput } from "sheet-workflow-contracts";
 import { expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
 import type { APIChatInputApplicationCommandInteraction } from "dfx/types";
@@ -42,6 +42,7 @@ import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import {
   runSheetConnect,
   runSheetEdit,
+  runSheetCheck,
   makeSheetCommand,
   runSheetImport,
   runSheetActivation,
@@ -73,7 +74,7 @@ const schedule = {
   fillRange: localRange,
   overfillRange: localRange,
   standbyRange: localRange,
-  visibleCell: localRange,
+  visibleCell: { ...localRange, endRow: 8 },
 };
 const live = {
   schemaVersion: 1,
@@ -91,6 +92,10 @@ const live = {
   schedules: [schedule],
   runners: [],
   event: { startTimeEpochMs: 0 },
+};
+const historical = {
+  ...live,
+  schedules: [{ ...schedule, visibleCell: { ...localRange, endColumn: 4 } }],
 };
 const candidate = {
   ...live,
@@ -112,26 +117,57 @@ const selectableRooms = [
 type Mode =
   | "grid-rooms"
   | "selectable"
+  | "wide-visibility"
+  | "tall-visibility"
   | "collision-groups"
   | "middle-rooms"
   | "long-rooms"
   | "paged"
   | "multiple"
+  | "historical"
+  | "historical-only"
   | "live-only"
   | "correction"
   | "candidate"
   | "initial"
   | "pending"
+  | "unverified"
+  | "mixed-errors"
   | "invalid"
   | "active"
   | "needs-review"
   | "changed"
   | "legacy"
   | "empty";
-const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) => {
+const draftDiagnostics = (mode: Mode, incomplete: boolean) => {
+  const diagnostics = [];
+  if (incomplete || mode === "mixed-errors") {
+    diagnostics.push({
+      severity: "error",
+      code: "InvalidRange",
+      path: "users.userIds",
+      message: "private details",
+    });
+  }
+  if (mode === "unverified" || mode === "mixed-errors") {
+    diagnostics.push({
+      severity: "error",
+      code: "ProviderRejected",
+      path: "spreadsheetId",
+      message: "Sheet bindings are unverified. Check sharing and retry before publication.",
+    });
+  }
+  return diagnostics;
+};
+const makeHarness = (
+  mode: Mode,
+  manage: boolean,
+  capabilityWorkspace: string,
+  storedDiagnostics?: ReadonlyArray<Record<string, string>>,
+) => {
   const removed = new Set<string>();
   const incomplete = mode === "invalid" || mode === "initial";
-  const revisionId = mode === "initial" ? null : "r1";
+  let revisionId = mode === "initial" ? null : "r1";
   const done = Deferred.makeUnsafe<void>();
   const replies: unknown[] = [];
   const interaction: APIChatInputApplicationCommandInteraction = {
@@ -241,25 +277,34 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
           ? Option.none()
           : Option.some({
               ...row,
-              source: { kind: "owned", revisionId },
+              source: {
+                kind: "owned",
+                revisionId,
+                scheduleTimeReference: candidate.event.scheduleTimeReference,
+              },
               activeRevisionId: revisionId,
               draftVersion: 4,
               baseRevisionId: revisionId,
               baselineDigest: null,
               legacyBinding: null,
               updatedBy: null,
-              diagnostics: incomplete
-                ? [
-                    {
-                      severity: "error",
-                      code: "InvalidRange",
-                      path: "users.userIds",
-                      message: "private details",
-                    },
-                  ]
-                : [],
+              diagnostics: storedDiagnostics ?? draftDiagnostics(mode, incomplete),
               draft: Match.value(mode).pipe(
-                Match.when("live-only", () => null),
+                Match.whenOr("wide-visibility", "tall-visibility", (kind) => ({
+                  ...live,
+                  schedules: [
+                    {
+                      ...schedule,
+                      visibleCell: {
+                        ...schedule.visibleCell,
+                        endColumn: kind === "wide-visibility" ? 3 : 2,
+                        endRow: kind === "tall-visibility" ? 9 : 8,
+                      },
+                    },
+                  ],
+                })),
+                Match.when("historical", () => historical),
+                Match.whenOr("live-only", "historical-only", () => null),
                 Match.whenOr("long-rooms", "middle-rooms", (kind) => ({
                   ...live,
                   schedules: ["East", "West"].map((direction) => ({
@@ -325,6 +370,11 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
                   ...live,
                   schedules: [{ ...schedule, fillRange: { ...localRange, startRow: 8 } }],
                 })),
+                Match.when("invalid", () => ({
+                  ...live,
+                  spreadsheetId: "next-sheet",
+                  users: { ...live.users, userIds: { ...range, endColumn: 1 } },
+                })),
                 Match.when("active", () => live),
                 Match.orElse(() => ({ ...live, spreadsheetId: "next-sheet" })),
               ),
@@ -350,7 +400,11 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
           ...row,
           revisionId: "r1",
           spreadsheetId: live.spreadsheetId,
-          configuration: mode === "candidate" ? candidate : live,
+          configuration: Match.value(mode).pipe(
+            Match.when("candidate", () => candidate),
+            Match.whenOr("historical", "historical-only", () => historical),
+            Match.orElse(() => live),
+          ),
           createdBy: "user",
         },
       ]);
@@ -384,6 +438,7 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
   return {
     removed,
     tabName: "Day Two",
+    columnCount: 20,
     blockNextSubmission: false,
     metadata: { submissions: 0, observations: 0 },
     queued,
@@ -393,6 +448,9 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
     interaction,
     reads,
     replies,
+    activate: () => {
+      revisionId = "r2";
+    },
     revoke: () => {
       manage = false;
     },
@@ -1062,7 +1120,8 @@ it.effect("narrows ambiguous schedules by tab and hours and opens a single live 
   }),
 );
 
-const editCommandHarness = Effect.gen(function* () {
+const sheetCommandHarness = Effect.fnUntraced(function* (subcommand: "edit" | "check" | "save") {
+  const requests: SheetsDescribeInput[] = [];
   const h = yield* Harness;
   const ref = {
     invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174001"),
@@ -1082,6 +1141,13 @@ const editCommandHarness = Effect.gen(function* () {
       Layer.merge(
         Layer.mock(SheetWorkflowHttpClient, {
           ...h.workflow,
+          enqueueSheetConfigurationSaveRevision: (input) => {
+            h.queued.push(input);
+            return Effect.succeed({
+              ...ref,
+              contractIdentity: "sheetConfiguration.saveRevision" as const,
+            });
+          },
           sheetsVerifyMetadata: {
             enqueue: () => Effect.die("unexpected consent"),
             get: () => Stream.never,
@@ -1098,6 +1164,7 @@ const editCommandHarness = Effect.gen(function* () {
             list: () => Stream.never,
           },
           enqueueSheetsDescribe: (input) => {
+            requests.push(input);
             h.metadata.submissions++;
             expect(input.workspaceId).toBe(north);
             if (h.blockNextSubmission) {
@@ -1112,7 +1179,7 @@ const editCommandHarness = Effect.gen(function* () {
           observeSheetsDescribe: (reference) => {
             expect(reference).toEqual(ref);
             h.metadata.observations++;
-            if (h.metadata.observations === 1)
+            if (subcommand === "edit" && h.metadata.observations === 1)
               return Stream.make(
                 Option.some({
                   reference,
@@ -1128,7 +1195,8 @@ const editCommandHarness = Effect.gen(function* () {
                   _tag: "Success" as const,
                   value: Schema.decodeUnknownSync(SheetsDescribe.success)({
                     workspaceId: north,
-                    spreadsheetId: "live-sheet",
+                    spreadsheetId:
+                      subcommand === "edit" ? "live-sheet" : requests.at(-1)?.spreadsheetId,
                     metadataFetchedAtEpochMs: 1,
                     tabs: [
                       {
@@ -1137,7 +1205,7 @@ const editCommandHarness = Effect.gen(function* () {
                         hidden: false,
                         sheetType: "GRID",
                         rowCount: 100,
-                        columnCount: 20,
+                        columnCount: h.columnCount,
                       },
                     ],
                   }),
@@ -1180,7 +1248,7 @@ const editCommandHarness = Effect.gen(function* () {
           options: [
             {
               type: Kind.Subcommand as const,
-              name: "edit",
+              name: subcommand,
               options,
             },
           ],
@@ -1197,6 +1265,11 @@ const editCommandHarness = Effect.gen(function* () {
       expect(destination.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
       return JSON.stringify(destination.replies[1]);
     }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))));
+  return { invoke, resume, start, h, started, release, requests };
+});
+
+const editCommandHarness = Effect.gen(function* () {
+  const { invoke, resume, start, h, started, release } = yield* sheetCommandHarness("edit");
   const opening = yield* invoke("123456789012345690", start).pipe(Effect.forkChild);
   yield* TestClock.adjust("1 second");
   const prompt = yield* Fiber.join(opening);
@@ -1540,3 +1613,410 @@ it.effect("polls pending North tabs once more and stops /sheet edit on revoked a
     Effect.provide(Unstorage.memoryLayer),
   ),
 );
+
+const checkSheet = (mode: Mode, provider = "ok", liveOnly = false) =>
+  Effect.gen(function* () {
+    const h = makeHarness(mode, provider !== "forbidden", north);
+    const requests: unknown[] = [];
+    const reference = {
+      invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174001"),
+      contractIdentity: SheetsDescribe.identity,
+      wireVersion: SheetsDescribe.wireVersion,
+    } as const;
+    let file = "";
+    let changed = false;
+    const updated = makeHarness("active", true, north);
+    yield* runSheetCheck(
+      Option.some(north),
+      liveOnly,
+      {
+        ...h.client,
+        getSheetConfiguration: (id) => (changed ? updated : h).client.getSheetConfiguration(id),
+        observeAuthorizationLoadWorkspaceCapabilities: (...args) =>
+          Stream.suspend(() => {
+            if (requests.length > 0) {
+              if (provider === "edit-during-auth") changed = true;
+              if (provider === "activate-during-auth") h.activate();
+              if (provider === "revoke-during-auth") h.revoke();
+            }
+            return h.client.observeAuthorizationLoadWorkspaceCapabilities(...args);
+          }),
+      },
+      {
+        ...h.workflow,
+        enqueueSheetsDescribe: (input) => {
+          requests.push(input);
+          file = input.spreadsheetId ?? "";
+          return Effect.succeed(reference);
+        },
+        observeSheetsDescribe: () => {
+          if (provider === "revoked") h.revoke();
+          changed = provider === "changed";
+          if (provider === "denied" || provider === "access-lost") {
+            const error = Schema.decodeUnknownSync(SheetsDescribe.declaredFailure)(
+              provider === "denied"
+                ? {
+                    _tag: "ExternalOperationRejected",
+                    operation: "describe",
+                    code: "AccessDenied",
+                    message: "private details",
+                  }
+                : { _tag: "AuthorizationRevoked", policy: "workspace.manage" },
+            );
+            const now = new Date();
+            return Stream.make(
+              Option.some({
+                reference,
+                result: {
+                  _tag: "Failure" as const,
+                  failure: { _tag: "Declared" as const, error },
+                  completedAt: now,
+                },
+                submittedAt: now,
+                updatedAt: now,
+              }),
+            );
+          }
+          if (provider === "outage")
+            return Stream.fail(
+              new WorkflowTransportUnavailable({
+                operation: "Observe",
+                message: "private details",
+                retryable: true,
+              }),
+            );
+          const now = new Date();
+          const value = Schema.decodeUnknownSync(SheetsDescribe.success)({
+            workspaceId: north,
+            spreadsheetId: file,
+            metadataFetchedAtEpochMs: now.getTime(),
+            tabs: [
+              {
+                sheetId: provider === "recreated" ? 1 : 0,
+                title: "private details",
+                hidden: false,
+                sheetType: "GRID",
+                rowCount: provider === "small" ? 7 : 100,
+                columnCount: 20,
+              },
+            ],
+          });
+          return Stream.make(
+            Option.some({
+              reference,
+              result: { _tag: "Success" as const, value, completedAt: now },
+              submittedAt: now,
+              updatedAt: now,
+            }),
+          );
+        },
+      },
+    ).pipe(
+      Effect.provideService(Ix.Interaction, h.interaction),
+      Effect.provideService(InteractionResponse, h.response),
+      Effect.provide(Unstorage.memoryLayer),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+        ),
+      ),
+    );
+    expect(h.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
+    expect(h.replies).toHaveLength(2);
+    expect(h.queued).toEqual([]);
+    const reply = JSON.stringify(h.replies[1]);
+    expect(reply).not.toContain("private details");
+    return { reply, requests, reads: h.reads };
+  });
+
+it.effect("dispatches /sheet check privately for the shared draft and explicit live action", () =>
+  Effect.gen(function* () {
+    const { invoke, requests, h } = yield* sheetCommandHarness("check");
+    const server = { type: Kind.String as const, name: "server", value: north };
+    const draft = yield* invoke("9500", [server]);
+    expect(draft).toContain("File next-sheet · Draft v4");
+    expect(draft).toContain("Readiness: ready");
+    const active = yield* invoke("9501", [
+      server,
+      { type: Kind.String, name: "action", value: "live" },
+    ]);
+    expect(active).toContain("File live-sheet · Live revision r1");
+    expect(active).toContain("Readiness: ready");
+    expect(requests).toEqual([
+      { workspaceId: north, spreadsheetId: "next-sheet", readPolicy: "fresh" },
+      { workspaceId: north, spreadsheetId: "live-sheet", readPolicy: "fresh" },
+    ]);
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("pending", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+const visibilityWarning = {
+  severity: "warning",
+  code: "InvalidRange",
+  path: "schedules[0].visibleCell",
+  message: "Legacy schedule visibility uses only the first cell of this range.",
+};
+const recoveredProvider = draftDiagnostics("unverified", false);
+const storedBindingError = (code: string) => ({
+  severity: "error",
+  code,
+  path: "users.userIds",
+  message: "private details",
+});
+for (const [scenario, diagnostics, ready] of [
+  ["expanded grid", [storedBindingError("SheetOutOfBounds")], false],
+  ["restored tab", [storedBindingError("SheetMissing")], false],
+  ["mixed errors", draftDiagnostics("mixed-errors", false), false],
+  [
+    "dropped row",
+    [visibilityWarning, { ...visibilityWarning, code: "DuplicateScheduleIdentity" }],
+    false,
+  ],
+  ["unexpected property", [{ ...visibilityWarning, extra: "private details" }], false],
+  ["malformed diagnostic", [{ code: "InvalidRange" }], false],
+  ["provider recovery", recoveredProvider, true],
+  ["compatibility warning", [visibilityWarning], true],
+  ["both exceptions", [...recoveredProvider, visibilityWarning], true],
+] as const) {
+  it.effect("checks stored draft diagnostics independently of live after " + scenario, () =>
+    Effect.gen(function* () {
+      const { invoke, requests, h } = yield* sheetCommandHarness("check");
+      const server = { type: Kind.String as const, name: "server", value: north };
+      const draft = yield* invoke("9600", [server]);
+      expect(draft).toContain("Draft v4");
+      expect(draft).toContain("Provider: verified fresh read access");
+      expect(draft).toContain("tab IDs and grid bounds passed");
+      expect(draft).toContain(ready ? "Readiness: ready" : "Readiness: blocked");
+      expect(draft.includes("Re-save the draft")).toBe(!ready);
+      expect(draft.includes("Retry verification")).toBe(
+        scenario === "expanded grid" || scenario === "restored tab",
+      );
+      expect(draft).not.toContain("private details");
+      const active = yield* invoke("9601", [
+        server,
+        { type: Kind.String, name: "action", value: "live" },
+      ]);
+      expect(active).toContain("Live revision r1");
+      expect(active).toContain("Readiness: ready");
+      expect(active).not.toContain("Re-save");
+      expect(requests.map(({ spreadsheetId }) => spreadsheetId)).toEqual([
+        "next-sheet",
+        "live-sheet",
+      ]);
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("pending", true, north, diagnostics))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+it.effect("checks the shared draft privately, with explicit live and no-draft fallback", () =>
+  Effect.gen(function* () {
+    for (const [mode, liveOnly, file, label] of [
+      ["pending", false, "next-sheet", "Draft v4"],
+      ["pending", true, "live-sheet", "Live revision r1"],
+      ["live-only", false, "live-sheet", "Live revision r1"],
+    ] as const) {
+      const { reply, requests } = yield* checkSheet(mode, "ok", liveOnly);
+      expect(requests).toEqual([{ workspaceId: north, spreadsheetId: file, readPolicy: "fresh" }]);
+      for (const part of [
+        north,
+        file,
+        label,
+        "Configuration: passed",
+        "Provider: verified",
+        "Readiness: ready",
+        "UTC",
+        "write access",
+      ])
+        expect(reply).toContain(part);
+    }
+  }),
+);
+it.effect("keeps local findings on outage and blocks stale or invalid bindings", () =>
+  Effect.gen(function* () {
+    const denied = yield* checkSheet("invalid", "denied");
+    expect(denied.reply).toContain("users.userIds");
+    expect(denied.reply).toContain("sharing");
+    const { reply } = yield* checkSheet("invalid", "outage");
+    for (const part of ["users.userIds", "unverified", "retry", "sharing", "blocked"])
+      expect(reply).toContain(part);
+    for (const [provider, finding] of [
+      ["small", "SheetOutOfBounds"],
+      ["recreated", "SheetMissing"],
+      ["changed", "stale"],
+    ] as const) {
+      const result = yield* checkSheet("pending", provider);
+      expect(result.reply).toContain(finding);
+      expect(result.reply).toContain("blocked");
+    }
+  }),
+);
+for (const [change, liveOnly] of [
+  ["edit-during-auth", false],
+  ["activate-during-auth", true],
+] as const) {
+  it.effect("marks results stale on " + change, () =>
+    Effect.gen(function* () {
+      const { reply, requests } = yield* checkSheet("pending", change, liveOnly);
+      expect(requests).toHaveLength(1);
+      expect(reply).toContain("Provider: verified");
+      expect(reply).toContain("Results are stale");
+      expect(reply).toContain("Readiness: blocked");
+      expect(reply).not.toContain("Readiness: ready");
+    }),
+  );
+}
+
+it.effect("stops checks for legacy sources and lost management access", () =>
+  Effect.gen(function* () {
+    for (const provider of ["forbidden", "revoked", "revoke-during-auth", "access-lost"]) {
+      const result = yield* checkSheet("pending", provider);
+      expect(result.reply).toContain("aren't allowed");
+      expect(result.reply).not.toContain("next-sheet");
+      expect(result.reply).not.toContain(north);
+      expect(result.reply).not.toContain("Readiness:");
+      expect(result.reads).toEqual(provider === "forbidden" ? [] : [north]);
+      expect(result.requests).toHaveLength(provider === "forbidden" ? 0 : 1);
+    }
+    const legacy = yield* checkSheet("legacy");
+    expect(legacy.requests).toEqual([]);
+    expect(legacy.reply).toContain("Legacy settings");
+  }),
+);
+
+it.effect("blocks in-bounds visibility ranges spanning multiple rows or columns", () =>
+  Effect.gen(function* () {
+    for (const mode of ["wide-visibility", "tall-visibility"] as const) {
+      const { reply } = yield* checkSheet(mode);
+      expect(reply).toContain("schedules[0].visibleCell (InvalidRange)");
+      expect(reply).toContain("tab IDs and grid bounds passed");
+      expect(reply).toContain("Readiness: blocked");
+    }
+  }),
+);
+
+for (const mode of ["historical", "historical-only"] as const) {
+  it.effect(
+    "checks stored visibility with " +
+      (mode === "historical" ? "explicit live selection" : "no draft"),
+    () =>
+      Effect.gen(function* () {
+        const { invoke, requests, h } = yield* sheetCommandHarness("check");
+        const server = { type: Kind.String as const, name: "server", value: north };
+        const options = [server];
+        if (mode === "historical") {
+          const draft = yield* invoke("9600", options);
+          expect(draft).toContain("Draft v4");
+          expect(draft).toContain("schedules[0].visibleCell (InvalidRange)");
+          expect(draft).toContain("Readiness: blocked");
+          options.push({ type: Kind.String, name: "action", value: "live" });
+        }
+        const active = yield* invoke("9601", options);
+        expect(active).toContain("Live revision r1");
+        expect(active).toContain("Configuration: passed");
+        expect(active).toContain("Readiness: ready");
+        h.columnCount = 3;
+        const shrunk = yield* invoke("9602", options);
+        expect(shrunk).toContain("schedules[0].visibleCell (SheetOutOfBounds)");
+        expect(shrunk).toContain("Readiness: blocked");
+        expect(requests).toEqual(
+          Array(mode === "historical" ? 3 : 2).fill({
+            workspaceId: north,
+            spreadsheetId: "live-sheet",
+            readPolicy: "fresh",
+          }),
+        );
+        expect(h.queued).toEqual([]);
+      }).pipe(
+        Effect.provide(Layer.sync(Harness, () => makeHarness(mode, true, north))),
+        Effect.provide(Unstorage.memoryLayer),
+      ),
+  );
+}
+
+for (const [mode, explicit] of [
+  ["live-only", false],
+  ["pending", true],
+  ["empty", false],
+  ["initial", true],
+] as const) {
+  it.effect("distinguishes unavailable and absent live revisions for " + mode, () =>
+    Effect.gen(function* () {
+      const { invoke, requests, h } = yield* sheetCommandHarness("check");
+      const missingRow = mode === "live-only" || mode === "pending";
+      if (missingRow) h.activate();
+      const server = { type: Kind.String as const, name: "server", value: north };
+      const reply = yield* invoke(
+        "9801",
+        explicit ? [server, { type: Kind.String, name: "action", value: "live" }] : [server],
+      );
+      expect(reply).toContain(
+        missingRow ? "live revision is unavailable. Try again" : "No live configuration",
+      );
+      expect(reply).not.toContain(missingRow ? "No live configuration" : "unavailable");
+      expect(requests).toEqual([]);
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness(mode, true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+for (const [scenario, diagnostics, expected] of [
+  ["unverified", recoveredProvider, "revision save"],
+  ["compatible warning", [visibilityWarning], "revision save"],
+  ["both exceptions", [...recoveredProvider, visibilityWarning], "revision save"],
+  ["mixed errors", draftDiagnostics("mixed-errors", false), "Resolve configuration errors"],
+  ["missing tab", [storedBindingError("SheetMissing")], "Retry verification"],
+  [
+    "grid bounds",
+    [storedBindingError("SheetOutOfBounds"), ...recoveredProvider],
+    "Retry verification",
+  ],
+  [
+    "dropped row",
+    [{ ...visibilityWarning, code: "DuplicateScheduleIdentity" }],
+    "Resolve configuration errors",
+  ],
+  [
+    "wrong provider path",
+    [{ ...recoveredProvider[0]!, path: "users.userIds" }],
+    "Resolve configuration errors",
+  ],
+  [
+    "malformed warning",
+    [{ ...visibilityWarning, extra: "private details" }],
+    "Resolve configuration errors",
+  ],
+] as const) {
+  it.effect("dispatches /sheet save with " + scenario + " diagnostics", () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("save");
+      const reply = yield* invoke("9701", [{ type: Kind.String, name: "server_id", value: north }]);
+      expect(reply).toContain(expected);
+      expect(reply).not.toContain("private details");
+      if (expected === "revision save") {
+        expect(h.queued).toMatchObject([
+          {
+            workspaceId: north,
+            expectedDraftVersion: 4,
+            configuration: { spreadsheetId: "next-sheet" },
+          },
+        ]);
+        expect(h.queued[0]).not.toHaveProperty("verifiedDraftVersion");
+      } else {
+        expect(reply).toContain("SheetWeb");
+        expect(h.queued).toEqual([]);
+      }
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("pending", true, north, diagnostics))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}

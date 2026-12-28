@@ -69,7 +69,7 @@ const rows = {
       "F2:F",
       "G2:G",
       "H2:H",
-      "I2:I",
+      "I2:I2",
       null,
     ],
   ],
@@ -143,6 +143,84 @@ describe("legacy Sheet Configuration migration", () => {
         },
       ],
     });
+  });
+
+  it.each([undefined, null, "", "   "])(
+    "skips only the legacy schedule with missing visibility (%s)",
+    (visibility) => {
+      const [first] = rows.schedules;
+      const incomplete = ["incomplete", ...first.slice(1, 12)];
+      const skipped = visibility === undefined ? incomplete : [...incomplete, visibility, null];
+      const last = ["last", ...first.slice(1, 12), "I2:I4", null];
+      const source = { ...rows, schedules: [first, skipped, last] };
+      const result = parseLegacyConfiguration({
+        spreadsheetId: "spreadsheet-1",
+        tabs,
+        rows: source,
+      });
+
+      expect(result.configuration?.schedules).toMatchObject([
+        { channel: "main" },
+        { channel: "last", visibleCell: { startRow: 1, endRow: 2, startColumn: 8, endColumn: 9 } },
+      ]);
+      expect(result.diagnostics).toContainEqual(
+        expect.objectContaining({
+          code: "InvalidSchema",
+          path: "schedules[1].visibleCell",
+          severity: "warning",
+        }),
+      );
+      expect(result.baselineDigest).toBe(legacyConfigurationDigest(source));
+    },
+  );
+
+  it.each(["I2:I", "I2:K5", "I2:K2"])(
+    "imports the first visibility cell of %s without changing the source digest",
+    (visibility) => {
+      const source = {
+        ...rows,
+        schedules: [rows.schedules[0].map((value, index) => (index === 12 ? visibility : value))],
+      };
+      const result = parseLegacyConfiguration({
+        spreadsheetId: "spreadsheet-1",
+        tabs,
+        rows: source,
+      });
+      expect(result.configuration?.schedules[0]?.visibleCell).toEqual({
+        startRow: 1,
+        endRow: 2,
+        startColumn: 8,
+        endColumn: 9,
+      });
+      expect(result.diagnostics).toMatchObject([
+        { path: "schedules[0].visibleCell", severity: "warning" },
+      ]);
+      expect(result.baselineDigest).toBe(legacyConfigurationDigest(source));
+      expect(result.baselineDigest).not.toBe(legacyConfigurationDigest(rows));
+    },
+  );
+
+  it.each([
+    ["I2:I1", "InvalidRange"],
+    ["I2:I101", "SheetOutOfBounds"],
+    ["I2:U2", "SheetOutOfBounds"],
+    ["I101:I", "SheetOutOfBounds"],
+  ])("rejects invalid legacy visibility %s before narrowing", (visibility, code) => {
+    const result = parseLegacyConfiguration({
+      spreadsheetId: "spreadsheet-1",
+      tabs,
+      rows: {
+        ...rows,
+        schedules: [
+          rows.schedules[0],
+          ["invalid", ...rows.schedules[0].slice(1, 12), visibility, null],
+        ],
+      },
+    });
+    expect(result.configuration).toBeNull();
+    expect(result.diagnostics).toContainEqual(
+      expect.objectContaining({ path: "schedules[1].visibleCell", severity: "error", code }),
+    );
   });
 
   it("keeps the value-only import digest stable and emits review diagnostics", () => {

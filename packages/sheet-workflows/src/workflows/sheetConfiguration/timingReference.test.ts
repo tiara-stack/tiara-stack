@@ -1,4 +1,4 @@
-import { Context, Effect, Exit, Layer, Option, Schema } from "effect";
+import { Context, Effect, Exit, Layer, Logger, Option, Schema } from "effect";
 import { describe, expect, it } from "@effect/vitest";
 import {
   SheetConfigurationSource,
@@ -15,7 +15,10 @@ import {
   sheetConfigurationWorkflowOperationsLayer,
   type Attribution,
 } from "./operations";
-import { SheetSnapshotProvider } from "../readOnly/sheetSnapshotProvider";
+import {
+  SheetSnapshotProvider,
+  SheetSnapshotProviderError,
+} from "../readOnly/sheetSnapshotProvider";
 import {
   TrustedSheetPersistence,
   type TrustedSheetPersistenceShape,
@@ -69,7 +72,11 @@ const settingsCell = (row: number, column: number, formattedValue: string) => ({
   formattedValue,
 });
 
-const legacySettingsCells = (eventStartEpochMs = chapterReferenceInstant, hourRange = "A1:A4") => [
+const legacySettingsCells = (
+  eventStartEpochMs = chapterReferenceInstant,
+  hourRange = "A1:A4",
+  visibility = "E1:E1",
+) => [
   settingsCell(0, 0, "User IDs"),
   settingsCell(0, 1, "Users!A1:A4"),
   settingsCell(1, 0, "User Sheet Names"),
@@ -85,7 +92,7 @@ const legacySettingsCells = (eventStartEpochMs = chapterReferenceInstant, hourRa
   settingsCell(0, 23, "B1:B4"),
   settingsCell(0, 24, "C1:C4"),
   settingsCell(0, 25, "D1:D4"),
-  settingsCell(0, 28, "E1:E4"),
+  settingsCell(0, 28, visibility),
 ];
 
 const scheduleCells = (hours: ReadonlyArray<number | null>) =>
@@ -96,6 +103,7 @@ const scheduleCells = (hours: ReadonlyArray<number | null>) =>
 const makeSnapshotProvider = (
   hours: ReadonlyArray<number | null> | (() => ReadonlyArray<number | null>) = [49, 50, 82, 193],
   onRead?: (sheetId: number, window: SheetSnapshotWindow) => void,
+  visibility?: () => string,
 ): SheetSnapshotProviderService["Service"] => {
   const currentHours = typeof hours === "function" ? hours : () => hours;
   return {
@@ -119,6 +127,7 @@ const makeSnapshotProvider = (
             ? legacySettingsCells(
                 chapterReferenceInstant,
                 `A1:A${Math.max(4, currentHours().length)}`,
+                visibility?.(),
               )
             : scheduleCells(currentHours()).filter(
                 ({ row }) => row >= window.startRow && row < window.startRow + window.rowCount,
@@ -235,6 +244,8 @@ type ConfigWorkspaceSheetRevisionRow = OptionValue<
 
 type ScheduleTimeReferenceTestStateShape = {
   readonly persistence: TrustedSheetPersistenceShape;
+  readonly verifiedWrites: readonly unknown[];
+  readonly draftWriteVersions: readonly number[];
   readonly currentRow: () => ConfigWorkspaceSheetRow;
   readonly establishCalls: () => number;
   readonly bumpDraftVersion: () => void;
@@ -252,6 +263,9 @@ const makePersistence = (options: {
   const stateLayer = Layer.sync(ScheduleTimeReferenceTestState, () => {
     const base = makeTrustedSheetPersistenceMock();
     let row = options.row;
+    const draftWriteVersions: number[] = [];
+    const verifiedWrites: unknown[] = [];
+    let savedRevision: ConfigWorkspaceSheetRevisionRow | undefined;
     let establishCalls = 0;
     const bumpDraftVersion = () => {
       row = { ...row, draftVersion: row.draftVersion + 1 };
@@ -278,16 +292,56 @@ const makePersistence = (options: {
       ...base,
       sheetConfiguration: {
         ...base.sheetConfiguration,
+        saveSheetConfigurationRevision: (args) =>
+          Effect.sync(() => {
+            verifiedWrites.push({ operation: "saveRevision", ...args });
+            savedRevision = {
+              workspaceId: args.workspaceId,
+              revisionId: args.revisionId,
+              configuration: args.configuration,
+              spreadsheetId,
+              createdAt: args.createdAtEpochMs,
+              updatedAt: args.createdAtEpochMs,
+              createdBy: args.createdBy,
+              deletedAt: null,
+            };
+          }),
+        activateSheetConfigurationRevision: (args) =>
+          Effect.sync(() => {
+            verifiedWrites.push({ operation: "activate", ...args });
+          }),
+        upsertSheetConfigurationDraft: ({
+          workspaceId,
+          expectedDraftVersion,
+          baselineDigest,
+          draft,
+          diagnostics,
+        }) =>
+          Effect.sync(() => {
+            draftWriteVersions.push(expectedDraftVersion);
+            row = {
+              ...row,
+              workspaceId,
+              baselineDigest,
+              draft,
+              diagnostics,
+              draftVersion: row.draftVersion + 1,
+            };
+          }),
         getSheetConfiguration: () => Effect.succeed(Option.some(row)),
-        getSheetConfigurationRevisionById: () =>
+        getSheetConfigurationRevisionById: ({ revisionId }) =>
           Effect.succeed(
-            options.revision === undefined ? Option.none() : Option.some(options.revision),
+            Option.fromUndefinedOr(
+              savedRevision?.revisionId === revisionId ? savedRevision : options.revision,
+            ),
           ),
         establishSheetConfigurationScheduleTimeReference: establish,
       },
     };
     return {
       persistence,
+      draftWriteVersions,
+      verifiedWrites,
       currentRow: () => row,
       establishCalls: () => establishCalls,
       bumpDraftVersion,
@@ -318,7 +372,7 @@ const runWith = <A>(
 describe("Sheet Configuration timing reference lifecycle", () => {
   it.effect("previews and applies the captured hour-49 legacy mapping", () => {
     const persistenceLayer = makePersistence({ row: makeSheetRow(legacySource) });
-    const snapshot = makeSnapshotProvider();
+    const snapshot = makeSnapshotProvider(undefined, undefined, () => "E1:E4");
     return runWith(
       Effect.gen(function* () {
         const state = yield* ScheduleTimeReferenceTestState;
@@ -367,6 +421,73 @@ describe("Sheet Configuration timing reference lifecycle", () => {
       }),
       persistenceLayer,
       snapshot,
+    );
+  });
+
+  it.effect("imports only E1 from legacy E1:E4 but checks the original range on activation", () => {
+    let visibility = "E1:E4";
+    const revisionId = "candidate";
+    return runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const preview = yield* operations.previewScheduleTimeReference(
+          { workspaceId },
+          attribution,
+        );
+        expect(preview.status).toBe("ready");
+        yield* operations.applyScheduleTimeReference(
+          {
+            workspaceId,
+            expectedDraftVersion: preview.draftVersion,
+            expectedBaselineDigest: preview.baselineDigest,
+            reference: preview.proposedReference!,
+          },
+          attribution,
+        );
+        const imported = yield* operations.importLegacy(
+          { workspaceId, attemptId: "import-visibility" },
+          attribution,
+        );
+        expect(imported.status).toBe("succeeded");
+        expect(imported.configuration?.schedules[0]?.visibleCell).toEqual({
+          startRow: 0,
+          endRow: 1,
+          startColumn: 4,
+          endColumn: 5,
+        });
+        expect(imported.diagnostics).toContainEqual(
+          expect.objectContaining({ path: "schedules[0].visibleCell", severity: "warning" }),
+        );
+        yield* operations.saveRevision(
+          {
+            workspaceId,
+            expectedDraftVersion: imported.draftVersion,
+            configuration: imported.configuration!,
+            revisionId,
+          },
+          attribution,
+        );
+        const activate = () =>
+          operations.activate(
+            {
+              workspaceId,
+              revisionId,
+              expectedDraftVersion: imported.draftVersion,
+              expectedBaselineDigest: imported.baselineDigest,
+            },
+            attribution,
+          );
+        visibility = "E1:E3";
+        const changed = yield* Effect.exit(activate());
+        expect(Exit.findErrorOption(changed)).toMatchObject({
+          _tag: "Some",
+          value: { _tag: "BusinessRuleRejected", code: "LegacySourceChanged" },
+        });
+        visibility = "E1:E4";
+        expect((yield* activate()).activeRevisionId).toBe(revisionId);
+      }),
+      makePersistence({ row: makeSheetRow(legacySource) }),
+      makeSnapshotProvider(undefined, undefined, () => visibility),
     );
   });
 
@@ -825,3 +946,332 @@ it.effect(
     );
   },
 );
+
+it.effect("publishes the same draft only after provider recovery", () => {
+  const configuration = makeOwnedConfiguration();
+  const source = { kind: "owned" as const, revisionId: "live" };
+  const row = makeSheetRow(source);
+  const revision = {
+    workspaceId,
+    revisionId: "live",
+    spreadsheetId,
+    configuration,
+    createdBy: "user-1",
+    createdAt: 0,
+    updatedAt: 0,
+    deletedAt: null,
+  };
+  const logs: unknown[] = [];
+  const logger = Logger.make((options) => {
+    logs.push(Logger.formatStructured.log(options));
+  });
+  const reads: string[] = [];
+  let denied = true;
+  const snapshot = makeSnapshotProvider();
+  return runWith(
+    Effect.gen(function* () {
+      const operations = yield* SheetConfigurationWorkflowOperations;
+      const input = { workspaceId, expectedDraftVersion: row.draftVersion, configuration };
+      const saved = yield* operations.saveDraft(
+        {
+          ...input,
+          source,
+          legacyBinding: null,
+          baseRevisionId: "live",
+          baselineDigest: null,
+          diagnostics: [],
+        },
+        attribution,
+      );
+      expect(logs).toMatchObject([
+        {
+          annotations: {
+            operation: "sheetConfiguration.saveDraft",
+            providerFailure: "AccessDenied",
+          },
+        },
+      ]);
+      for (const sensitive of [spreadsheetId, workspaceId, "private token"])
+        expect(JSON.stringify(logs)).not.toContain(sensitive);
+      expect(saved.draftVersion).toBe(row.draftVersion + 1);
+      expect(saved.diagnostics).toMatchObject([{ code: "ProviderRejected", severity: "error" }]);
+      const state = yield* ScheduleTimeReferenceTestState;
+      expect(state.draftWriteVersions).toEqual([row.draftVersion]);
+      const stored = state.currentRow();
+      expect(stored.workspaceId).toBe(workspaceId);
+      expect(stored.draft).toEqual(configuration);
+      expect(stored.diagnostics).toEqual(saved.diagnostics);
+      expect(stored.draftVersion).toBe(saved.draftVersion);
+      const exit = yield* Effect.exit(
+        operations.saveRevision(
+          { ...input, expectedDraftVersion: saved.draftVersion, revisionId: "next" },
+          attribution,
+        ),
+      );
+      expect(Exit.findErrorOption(exit)).toMatchObject({
+        _tag: "Some",
+        value: { _tag: "ExternalOperationRejected", code: "AccessDenied" },
+      });
+      const activate = (revisionId: string) =>
+        operations.activate(
+          {
+            workspaceId,
+            revisionId,
+            expectedDraftVersion: saved.draftVersion,
+            expectedBaselineDigest: null,
+          },
+          attribution,
+        );
+      const deniedActivation = yield* Effect.exit(activate("live"));
+      expect(Exit.findErrorOption(deniedActivation)).toMatchObject({
+        _tag: "Some",
+        value: { _tag: "ExternalOperationRejected", code: "AccessDenied" },
+      });
+      expect(state.verifiedWrites).toEqual([]);
+      denied = false;
+      yield* operations.saveRevision(
+        { ...input, expectedDraftVersion: saved.draftVersion, revisionId: "next" },
+        attribution,
+      );
+      yield* activate("next");
+      const verified = {
+        revisionId: "next",
+        expectedDraftVersion: saved.draftVersion,
+        verifiedDraftVersion: saved.draftVersion,
+      };
+      expect(state.verifiedWrites).toMatchObject([
+        { operation: "saveRevision", ...verified },
+        { operation: "activate", ...verified },
+      ]);
+      expect(state.draftWriteVersions).toEqual([row.draftVersion]);
+      expect(reads).toEqual(Array(5).fill("fresh"));
+    }),
+    makePersistence({ row, revision }),
+    {
+      ...snapshot,
+      describe: (id, policy) => {
+        reads.push(policy);
+        if (!denied) return snapshot.describe(id, policy);
+        return Effect.fail(
+          new SheetSnapshotProviderError({
+            operation: "describe",
+            code: "AccessDenied",
+            cause: new Error("private token " + spreadsheetId),
+          }),
+        );
+      },
+    },
+  ).pipe(Effect.provide(Logger.layer([logger])));
+});
+
+for (const [shape, endRow, endColumn] of [
+  ["single", 1, 5],
+  ["tall", 4, 5],
+  ["wide", 1, 6],
+  ["open", "sheet-end", 5],
+] as const) {
+  it.effect("checks " + shape + " schedule visibility on draft save and publication", () => {
+    const configuration = {
+      ...makeOwnedConfiguration(),
+      schedules: makeOwnedLegacyConfiguration().schedules.map((schedule) => ({
+        ...schedule,
+        visibleCell: { ...schedule.visibleCell, endRow, endColumn },
+      })),
+    };
+    const source = { kind: "owned" as const, revisionId: "live" };
+    const row = makeSheetRow(source);
+    const revision = {
+      workspaceId,
+      revisionId: "stored",
+      spreadsheetId,
+      configuration,
+      createdBy: "user-1",
+      createdAt: 0,
+      updatedAt: 0,
+      deletedAt: null,
+    };
+    return runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const saved = yield* operations.saveDraft(
+          {
+            workspaceId,
+            configuration,
+            expectedDraftVersion: row.draftVersion,
+            source,
+            legacyBinding: null,
+            baseRevisionId: "live",
+            baselineDigest: null,
+            diagnostics: [],
+          },
+          attribution,
+        );
+        expect(saved.draftVersion).toBe(row.draftVersion + 1);
+        expect(saved.configuration?.schedules).toEqual(configuration.schedules);
+        const input = {
+          workspaceId,
+          expectedDraftVersion: saved.draftVersion,
+          revisionId: "stored",
+        };
+        const save = operations.saveRevision(
+          { ...input, revisionId: "new", configuration },
+          attribution,
+        );
+        if (shape === "single") {
+          expect(saved.diagnostics).toEqual([]);
+          expect((yield* save).revision.configuration.schedules).toEqual(configuration.schedules);
+          return;
+        }
+        expect(saved.diagnostics).toMatchObject([
+          { path: "schedules[0].visibleCell", code: "InvalidRange", severity: "error" },
+        ]);
+        const invalid = {
+          _tag: "Some",
+          value: { _tag: "InvalidRequest", code: "InvalidConfiguration" },
+        };
+        expect(Exit.findErrorOption(yield* Effect.exit(save))).toMatchObject(invalid);
+      }),
+      makePersistence({ row, revision }),
+      makeSnapshotProvider(),
+    );
+  });
+}
+
+for (const operation of ["activate", "rollback"] as const) {
+  for (const [shape, endRow, endColumn, expected] of [
+    ["rectangle", 4, 7, "ok"],
+    ["open", "sheet-end", 7, "ok"],
+    ["empty", 0, 7, "InvalidConfiguration"],
+    ["too tall", 201, 7, "ConfigurationBindingChanged"],
+    ["too wide", "sheet-end", 11, "ConfigurationBindingChanged"],
+    ["invalid runner", "sheet-end", 7, "InvalidConfiguration"],
+    ["denied", "sheet-end", 7, "AccessDenied"],
+  ] as const) {
+    it.effect(operation + " checks the original stored visibility range: " + shape, () => {
+      const configuration = {
+        ...makeOwnedConfiguration(),
+        schedules: makeOwnedLegacyConfiguration().schedules.map((schedule) => ({
+          ...schedule,
+          visibleCell: { ...schedule.visibleCell, endRow, endColumn },
+        })),
+        runners:
+          shape === "invalid runner"
+            ? [{ entryId: "runner", name: "Runner", hours: [{ start: 4, end: 2 }] }]
+            : [],
+      };
+      const row = { ...makeSheetRow({ kind: "owned", revisionId: "live" }), draft: configuration };
+      const revision = {
+        workspaceId,
+        revisionId: "stored",
+        spreadsheetId,
+        configuration,
+        createdBy: "user-1",
+        createdAt: 0,
+        updatedAt: 0,
+        deletedAt: null,
+      };
+      const snapshot = makeSnapshotProvider();
+      const reads: string[] = [];
+      const original = structuredClone(configuration);
+      return runWith(
+        Effect.gen(function* () {
+          const operations = yield* SheetConfigurationWorkflowOperations;
+          const input = {
+            workspaceId,
+            expectedDraftVersion: row.draftVersion,
+            revisionId: revision.revisionId,
+          };
+          const restore =
+            operation === "activate"
+              ? operations.activate({ ...input, expectedBaselineDigest: null }, attribution)
+              : operations.rollback(input, attribution);
+          if (expected === "ok") {
+            const result = yield* restore;
+            expect(result.activeRevisionId).toBe(revision.revisionId);
+            expect(result.draftVersion).toBe(row.draftVersion + 1);
+          } else {
+            const exit = yield* Effect.exit(restore);
+            expect(Exit.findErrorOption(exit)).toMatchObject({
+              _tag: "Some",
+              value: { code: expected },
+            });
+          }
+          expect(reads).toEqual(expected === "InvalidConfiguration" ? [] : ["fresh"]);
+          expect(revision.configuration).toEqual(original);
+        }),
+        makePersistence({ row, revision }),
+        {
+          ...snapshot,
+          describe: (id, policy) => {
+            reads.push(policy);
+            return shape === "denied"
+              ? Effect.fail(
+                  new SheetSnapshotProviderError({ operation: "describe", code: "AccessDenied" }),
+                )
+              : snapshot.describe(id, policy);
+          },
+        },
+      );
+    });
+  }
+}
+
+for (const endRow of [20, "sheet-end"] as const) {
+  it.effect(`inserts a single visibility cell for a user range ending at ${endRow}`, () => {
+    const coordinates = { startRow: 7, startColumn: 3, endRow, endColumn: 6 };
+    const original = makeOwnedConfiguration();
+    const configuration = {
+      ...original,
+      users: { ...original.users, userIds: { sheetId: 2, ...coordinates } },
+    };
+    const row = makeSheetRow({ kind: "owned", revisionId: "live" });
+    const revision = {
+      workspaceId,
+      revisionId: "live",
+      spreadsheetId,
+      configuration,
+      createdBy: "user-1",
+      createdAt: 0,
+      updatedAt: 0,
+      deletedAt: null,
+    };
+    return runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const draft = yield* operations.editDraft(
+          {
+            workspaceId,
+            expectedDraftVersion: row.draftVersion,
+            edit: { kind: "addEntry", collection: "schedules", entryId: "inserted", position: 0 },
+          },
+          attribution,
+        );
+        expect(draft.configuration.schedules).toMatchObject([
+          {
+            entryId: "inserted",
+            sheetId: 2,
+            hourRange: coordinates,
+            fillRange: coordinates,
+            overfillRange: coordinates,
+            standbyRange: coordinates,
+            visibleCell: { startRow: 7, endRow: 8, startColumn: 3, endColumn: 4 },
+          },
+        ]);
+        expect(draft.configuration.users).toEqual(configuration.users);
+        expect(draft.diagnostics).toEqual([]);
+        const saved = yield* operations.saveRevision(
+          {
+            workspaceId,
+            expectedDraftVersion: draft.draftVersion,
+            revisionId: "next",
+            configuration: draft.configuration,
+          },
+          attribution,
+        );
+        expect(saved.revision.configuration.schedules).toEqual(draft.configuration.schedules);
+      }),
+      makePersistence({ row, revision }),
+      makeSnapshotProvider(),
+    );
+  });
+}

@@ -1121,6 +1121,50 @@ function ConfigurationStudio({ workspaceId }: { readonly workspaceId: typeof Wor
   );
 }
 
+const retryVerificationLabel = "Retry verification";
+
+const bindingRetryGuidance = (diagnostics: ReadonlyArray<ConfigurationDiagnostic>) => {
+  const errors = diagnostics.filter(({ severity }) => severity === "error");
+  if (errors.some(({ code }) => code === "ProviderRejected"))
+    return "Check Google Sheets sharing or wait for service recovery, then retry verification.";
+  if (errors.some(({ code }) => code === "SheetMissing"))
+    return "Restore the original tab and retry verification, or remap the missing tab.";
+  if (errors.some(({ code }) => code === "SheetOutOfBounds"))
+    return "Expand the grid and retry verification, or adjust the mapped range.";
+  return undefined;
+};
+
+const savedDraftGuidance = (diagnostics: ReadonlyArray<ConfigurationDiagnostic>) => {
+  const retry = bindingRetryGuidance(diagnostics);
+  if (retry) return retry;
+  if (diagnostics.some(({ severity }) => severity === "error"))
+    return "Resolve the remaining configuration errors before activation.";
+  return undefined;
+};
+
+const draftSaveControls = (
+  state: SheetConfigurationState,
+  editing: Configuration | null,
+  dirty: boolean,
+  hasPendingEditorState: boolean,
+  actionStatus: Status,
+  busy: string | undefined,
+) => {
+  if (hasPendingEditorState) return { saveLabel: undefined, status: actionStatus };
+  if (dirty) return { saveLabel: "Save draft", status: actionStatus };
+  // Only the displayed checkpoint can be re-saved through the versioned workflow.
+  if (state.configuration === null || !Equal.equals(editing, state.configuration))
+    return { saveLabel: undefined, status: actionStatus };
+  const retry = bindingRetryGuidance(state.diagnostics);
+  // A new draft version remounts the editor. Keep unresolved checks visible without moving focus.
+  const guidance = savedDraftGuidance(state.diagnostics);
+  const status: Status =
+    actionStatus.kind === "idle" && guidance && !busy
+      ? { kind: "error", message: guidance }
+      : actionStatus;
+  return { saveLabel: retry ? retryVerificationLabel : undefined, status };
+};
+
 // The loaded studio intentionally owns the draft lifecycle and its optimistic action statuses.
 // fallow-ignore-next-line complexity
 function StudioLoaded({
@@ -1159,7 +1203,7 @@ function StudioLoaded({
   const [pendingRangeState, setPendingRangeState] =
     useState<PendingRangeState>(cleanPendingRangeState);
   const [pendingInputErrors, setPendingInputErrors] = useState<Record<string, string>>({});
-  const [status, setStatus] = useState<Status>({ kind: "idle" });
+  const [actionStatus, setStatus] = useState<Status>({ kind: "idle" });
   const [busy, setBusy] = useState<string>();
   const [transferPreview, setTransferPreview] = useState<ConfigurationTransferPreview>();
   const [activationReviewOpen, setActivationReviewOpen] = useState(false);
@@ -1221,7 +1265,14 @@ function StudioLoaded({
   const hasPendingInputError = pendingInputError !== undefined;
   const hasPendingEditorState = hasPendingRangeEdit || hasPendingInputError;
   const hasUnsavedEditorState = dirty || hasPendingEditorState;
-  const showSaveDraftAction = dirty && !hasPendingEditorState;
+  const { saveLabel, status } = draftSaveControls(
+    state,
+    editing,
+    dirty,
+    hasPendingEditorState,
+    actionStatus,
+    busy,
+  );
   const showReviewActivationAction =
     !dirty && !hasPendingEditorState && hasDraft && editing !== null && !draftIsActive;
   const showUndoAction = rangeUndoStack.length > 0 && !hasPendingEditorState;
@@ -1256,8 +1307,8 @@ function StudioLoaded({
   }, [workspaceId]);
 
   useEffect(() => {
-    if (status.kind !== "idle") statusRef.current?.focus();
-  }, [status]);
+    if (actionStatus.kind !== "idle") statusRef.current?.focus();
+  }, [actionStatus]);
 
   useEffect(() => {
     if (activationReceipt === undefined || typeof window === "undefined") return;
@@ -1402,12 +1453,12 @@ function StudioLoaded({
   useEffect(() => {
     if (
       !hasPendingRangeEdit &&
-      status.kind === "error" &&
-      status.message === pendingRangeErrorMessage
+      actionStatus.kind === "error" &&
+      actionStatus.message === pendingRangeErrorMessage
     ) {
       setStatus({ kind: "idle" });
     }
-  }, [hasPendingRangeEdit, status]);
+  }, [hasPendingRangeEdit, actionStatus]);
 
   useEffect(() => {
     if (!dirty && !Equal.equals(saved, initialConfiguration)) {
@@ -1627,11 +1678,19 @@ function StudioLoaded({
     return persistConfigurationDraft(editing);
   };
 
-  const saveDraftAction = () =>
+  const saveDraftAction = (label: string) =>
     void runAction(
-      "Save draft",
-      async () => (await persistDraft()).draftVersion,
-      (result) => `Draft v${String(result)} saved.`,
+      label,
+      async () => {
+        const draft = await persistDraft();
+        const guidance = savedDraftGuidance(draft.diagnostics);
+        const saved = `Draft v${draft.draftVersion} saved.`;
+        if (guidance) return `${saved} ${guidance}`;
+        if (label === retryVerificationLabel)
+          return `${saved} Verification passed. Review activation separately.`;
+        return saved;
+      },
+      String,
     );
 
   const importAction = () =>
@@ -1890,7 +1949,10 @@ function StudioLoaded({
           onConfirm={reviewAndActivate}
         />
       ) : (
-        <div className="grid min-h-[calc(100vh-18rem)] min-w-0 grid-cols-1 lg:grid-cols-[14rem_minmax(0,1fr)]">
+        <div
+          inert={busy === retryVerificationLabel}
+          className="grid min-h-[calc(100vh-18rem)] min-w-0 grid-cols-1 lg:grid-cols-[14rem_minmax(0,1fr)]"
+        >
           <aside
             className="border-b border-[#33ccbb]/15 bg-[#0a1210] p-3 lg:border-b-0 lg:border-r sm:p-4"
             aria-label="Sheet mapping sections"
@@ -2058,7 +2120,7 @@ function StudioLoaded({
               </>
             )}
           </div>
-          {showUndoAction || showSaveDraftAction || showReviewActivationAction ? (
+          {showUndoAction || saveLabel !== undefined || showReviewActivationAction ? (
             <div className="flex w-full shrink-0 justify-end gap-2 sm:w-auto">
               {showUndoAction ? (
                 <details className="relative">
@@ -2086,20 +2148,23 @@ function StudioLoaded({
                   </div>
                 </details>
               ) : null}
-              {showSaveDraftAction ? (
+              {saveLabel !== undefined ? (
                 <button
                   type="button"
                   className={`${primaryButton} min-h-11 min-w-0 flex-1 px-3 text-[10px] sm:min-h-0 sm:flex-none sm:px-4 sm:text-xs`}
-                  aria-label="Save draft"
-                  disabled={busy !== undefined}
-                  onClick={saveDraftAction}
+                  aria-label={saveLabel}
+                  disabled={
+                    busy !== undefined ||
+                    (saveLabel === retryVerificationLabel && configurationUnavailable)
+                  }
+                  onClick={() => saveDraftAction(saveLabel)}
                 >
-                  {busy === "Save draft" ? (
+                  {busy === saveLabel ? (
                     <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" />
                   ) : (
                     <Save className="h-4 w-4" />
                   )}
-                  SAVE DRAFT
+                  {saveLabel.toUpperCase()}
                 </button>
               ) : null}
               {showReviewActivationAction ? (

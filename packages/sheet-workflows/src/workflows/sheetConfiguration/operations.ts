@@ -30,7 +30,7 @@ import {
   sheetRangeCoordinatesFrom,
   sheetTitleFromRange,
   sourceForLegacySettings,
-  sheetConfigurationRanges,
+  configurationBindingDiagnostics,
   scheduleTimeReferenceMetadataFrom,
   scheduleTimeReferenceFromMetadata,
   scheduleTimeReferenceMetadataForSource,
@@ -39,6 +39,8 @@ import {
   scheduleTimeReferenceMetadataForConfiguration,
   scheduleHourInterval,
   ScheduleTimeReferenceMetadata,
+  unverifiedSheetBindingsMessage,
+  validateStoredSheetConfigurationRevision,
   validateWebSheetConfiguration,
 } from "sheet-domain";
 import { scheduleTimeReferenceFromLegacy } from "sheet-domain/compatibility";
@@ -69,6 +71,7 @@ import {
 import { SheetDataProvider } from "@/services/sheetDataProvider";
 import {
   SheetSnapshotProvider,
+  SheetSnapshotProviderCode,
   SheetSnapshotProviderError,
 } from "../readOnly/sheetSnapshotProvider";
 import {
@@ -313,46 +316,31 @@ const settingsTab = (
       })()
     : tabs.find((tab) => tab.sheetId === boundSheetId);
 
-const configurationBindingDiagnostics = (
-  configuration: typeof WebSheetConfiguration.Type,
-  tabs: ReadonlyArray<SheetSnapshotTab>,
-): ReadonlyArray<typeof SheetConfigurationDiagnostic.Type> => {
-  const tabsById = new Map(tabs.map((tab) => [tab.sheetId, tab] as const));
-  const diagnostics: Array<typeof SheetConfigurationDiagnostic.Type> = [];
-  for (const [path, range] of sheetConfigurationRanges(configuration)) {
-    const tab = tabsById.get(range.sheetId);
-    if (tab === undefined) {
-      diagnostics.push({
-        code: "SheetMissing",
-        path,
-        message: `The configured sheet tab ${range.sheetId} is missing or was recreated.`,
-        severity: "error",
-      });
-      continue;
-    }
-    const endRowOutOfBounds = range.endRow !== "sheet-end" && range.endRow > tab.rowCount;
-    const rowStartOutOfBounds = range.startRow >= tab.rowCount;
-    const columnOutOfBounds =
-      range.startColumn >= tab.columnCount || range.endColumn > tab.columnCount;
-    if (rowStartOutOfBounds || endRowOutOfBounds || columnOutOfBounds) {
-      diagnostics.push({
-        code: "SheetOutOfBounds",
-        path,
-        message: `The configured range is outside the current bounds of ${tab.title}.`,
-        severity: "error",
-      });
-    }
-  }
-  return diagnostics;
-};
-
-const validateConfigurationBindings = (options: {
+const readConfigurationBindings = (options: {
   readonly configuration: typeof WebSheetConfiguration.Type;
   readonly snapshotProvider: SheetSnapshotProvider["Service"];
-}): LifecycleResult<ReadonlyArray<typeof SheetConfigurationDiagnostic.Type>> =>
-  options.snapshotProvider.describe(options.configuration.spreadsheetId, "fresh").pipe(
-    Effect.mapError(mapSnapshotError),
-    Effect.map(({ tabs }) => configurationBindingDiagnostics(options.configuration, tabs)),
+}) =>
+  options.snapshotProvider
+    .describe(options.configuration.spreadsheetId, "fresh")
+    .pipe(Effect.map(({ tabs }) => configurationBindingDiagnostics(options.configuration, tabs)));
+
+const validateConfigurationBindings = (options: Parameters<typeof readConfigurationBindings>[0]) =>
+  readConfigurationBindings(options).pipe(Effect.mapError(mapSnapshotError));
+
+const unverifiedDraftBindings = (error: SheetSnapshotProviderError) =>
+  Effect.logWarning("Draft binding verification failed").pipe(
+    Effect.annotateLogs({
+      operation: "sheetConfiguration.saveDraft",
+      providerFailure: Schema.is(SheetSnapshotProviderCode)(error.code) ? error.code : "Unknown",
+    }),
+    Effect.as([
+      {
+        severity: "error" as const,
+        code: "ProviderRejected" as const,
+        path: "spreadsheetId",
+        message: unverifiedSheetBindingsMessage,
+      },
+    ]),
   );
 
 const currentSource = (
@@ -561,6 +549,21 @@ const scheduleHoursFromSnapshot = (
 const hasBlockingDiagnostics = (
   diagnostics: ReadonlyArray<typeof SheetConfigurationDiagnostic.Type>,
 ): boolean => diagnostics.some(({ severity }) => severity === "error");
+
+// Stored revisions can predate the current field constraints.
+const requireValidStoredRevision = Effect.fn("configuration.requireValidStoredRevision")(function* (
+  configuration: Configuration,
+) {
+  const diagnostics = validateStoredSheetConfigurationRevision(configuration);
+  if (hasBlockingDiagnostics(diagnostics)) {
+    return yield* Effect.fail(
+      interactiveInvalidRequest(
+        "InvalidConfiguration",
+        "Resolve Sheet Configuration errors before publishing a revision.",
+      ),
+    );
+  }
+});
 
 type ScheduleTimeReferenceObservation = {
   readonly source: typeof SheetConfigurationSource.Type;
@@ -1279,7 +1282,11 @@ const applyDraftEdit = (options: {
           fillRange: { ...coordinates },
           overfillRange: { ...coordinates },
           standbyRange: { ...coordinates },
-          visibleCell: { ...coordinates },
+          visibleCell: {
+            ...coordinates,
+            endRow: coordinates.startRow + 1,
+            endColumn: coordinates.startColumn + 1,
+          },
         };
         return {
           ...configuration,
@@ -1717,10 +1724,9 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
         const bindingDiagnostics =
           configuration === null
             ? []
-            : yield* validateConfigurationBindings({
-                configuration,
-                snapshotProvider,
-              });
+            : yield* readConfigurationBindings({ configuration, snapshotProvider }).pipe(
+                Effect.catch(unverifiedDraftBindings),
+              );
         const validation = [...semanticDiagnostics, ...bindingDiagnostics];
         yield* configurationPersistence
           .upsertSheetConfigurationDraft({
@@ -1950,6 +1956,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
         yield* configurationPersistence
           .saveSheetConfigurationRevision({
             workspaceId: input.workspaceId,
+            verifiedDraftVersion: input.expectedDraftVersion,
             expectedDraftVersion: input.expectedDraftVersion,
             revisionId: input.revisionId,
             createdAtEpochMs,
@@ -2030,6 +2037,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
         ).pipe(
           Effect.mapError((error) => operationError("sheetConfiguration.decodeRevision", error)),
         );
+        yield* requireValidStoredRevision(candidateConfiguration);
         const bindingDiagnostics = yield* validateConfigurationBindings({
           configuration: candidateConfiguration,
           snapshotProvider,
@@ -2059,6 +2067,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           .activateSheetConfigurationRevision({
             workspaceId: input.workspaceId,
             revisionId: input.revisionId,
+            verifiedDraftVersion: input.expectedDraftVersion,
             expectedDraftVersion: input.expectedDraftVersion,
             expectedBaselineDigest: input.expectedBaselineDigest,
             ...attributionFields(attribution),
@@ -2182,6 +2191,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
         ).pipe(
           Effect.mapError((error) => operationError("sheetConfiguration.decodeRevision", error)),
         );
+        yield* requireValidStoredRevision(configuration);
         const bindingDiagnostics = yield* validateConfigurationBindings({
           configuration,
           snapshotProvider,

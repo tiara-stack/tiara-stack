@@ -174,7 +174,7 @@ describe("web-native Sheet Configuration values", () => {
             fillRange: localRange(),
             overfillRange: localRange(),
             standbyRange: localRange(),
-            visibleCell: localRange(),
+            visibleCell: localRange({ endRow: 8, endColumn: 2 }),
           },
           {
             entryId: "schedule-2",
@@ -187,7 +187,7 @@ describe("web-native Sheet Configuration values", () => {
             fillRange: localRange(),
             overfillRange: localRange(),
             standbyRange: localRange(),
-            visibleCell: localRange(),
+            visibleCell: localRange({ endRow: 8, endColumn: 2 }),
           },
         ],
       } satisfies typeof WebSheetConfiguration.Type;
@@ -217,7 +217,7 @@ describe("web-native Sheet Configuration values", () => {
             fillRange: localRange(),
             overfillRange: localRange(),
             standbyRange: localRange(),
-            visibleCell: localRange(),
+            visibleCell: localRange({ endRow: 8, endColumn: 2 }),
           },
         ],
       });
