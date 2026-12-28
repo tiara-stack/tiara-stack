@@ -252,3 +252,68 @@ it.effect("bounds page count and each read and preserves interruption", () =>
       ).toBe(true);
   }),
 );
+
+it.effect("inherits omitted list item types across pages without changing the wire data", () =>
+  Effect.gen(function* () {
+    const sets = [rs("b"), rs("a")];
+    const pods = [pod("y", "a"), pod("x", "b")];
+    const autoscalers = [hpa("other", "foreign"), hpa("match", "runner")];
+    const typed = yield* observe([page(0, sets), page(1, pods), page(2, autoscalers)]);
+    for (const explicit of [{}, { kind: true }, { apiVersion: true }]) {
+      const pages = [sets, pods, autoscalers].flatMap((items, index) => {
+        const [first, second] = items;
+        const { kind, apiVersion, ...fields } = second!;
+        const item = Object.freeze({
+          ...fields,
+          ...(explicit.kind ? { kind } : {}),
+          ...(explicit.apiVersion ? { apiVersion } : {}),
+        });
+        return [page(index, [first], { continue: "next" }), page(index, [item])];
+      });
+      const original = structuredClone(pages);
+      expect(yield* observe(pages)).toEqual(typed);
+      expect(pages).toEqual(original);
+    }
+    expect(typed).toMatchObject({
+      completeEnumeration: true,
+      matchingHpaCount: 1,
+      namespaceHpaCount: 2,
+    });
+  }),
+);
+it.effect("never repairs contradictory item types or missing nested ownership", () =>
+  Effect.gen(function* () {
+    const set = rs("a");
+    const items = [set, pod("p", "a"), hpa("h", "runner")];
+    for (const [index, item] of items.entries()) {
+      const pages = items.map((entry, i) => page(i, [entry]));
+      for (const value of [null, "", "wrong", undefined]) {
+        for (const field of ["kind", "apiVersion"]) {
+          pages[index] = page(index, [{ ...item, [field]: value }]);
+          expect(yield* Effect.isFailure(observe(pages))).toBe(true);
+        }
+      }
+      for (const value of [null, [], 42, {}]) {
+        pages[index] = page(index, [value]);
+        expect(yield* Effect.isFailure(observe(pages))).toBe(true);
+      }
+      for (const field of ["kind", "apiVersion"]) {
+        pages[index] = { ...page(index, [item]), [field]: "wrong" };
+        expect(yield* Effect.isFailure(observe(pages))).toBe(true);
+      }
+    }
+    const incomplete = {
+      metadata: {
+        ...set.metadata,
+        ownerReferences: [{ name: "runner", uid: "dep", controller: true }],
+      },
+      spec: set.spec,
+      status: set.status,
+    };
+    expect(yield* Effect.isFailure(observe([page(0, [incomplete]), page(1), page(2)]))).toBe(true);
+    const missingTarget = { metadata: meta("h"), spec: { scaleTargetRef: { name: "runner" } } };
+    expect(yield* Effect.isFailure(observe([page(0), page(1), page(2, [missingTarget])]))).toBe(
+      true,
+    );
+  }),
+);

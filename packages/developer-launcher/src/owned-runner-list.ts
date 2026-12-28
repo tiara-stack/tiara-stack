@@ -118,5 +118,12 @@ const decodePage = (body: unknown, api: string, kind: ListKind, version: string 
     const rv = decoded.metadata.resourceVersion;
     if (!rv.trim() || (version !== undefined && version !== rv)) return yield* invalid("snapshot");
     if (decoded.items.length > 500) return yield* invalid("page-size");
-    return decoded;
+    // Typed Kubernetes lists may omit TypeMeta on individual items. Apply
+    // route defaults only after validating the envelope. Explicit fields win.
+    const items = decoded.items.map((item) =>
+      typeof item === "object" && item !== null && !Array.isArray(item)
+        ? { apiVersion: api, kind, ...item }
+        : item,
+    );
+    return { metadata: decoded.metadata, items };
   });
