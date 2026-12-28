@@ -1,3 +1,4 @@
+import { runnerHealthRoutes } from "./runner/sourceHttp";
 import { NodeFileSystem, NodeHttpServer } from "@effect/platform-node";
 import { HttpRouter, HttpServer, HttpServerResponse } from "effect/unstable/http";
 import { Effect, Layer, Option } from "effect";
@@ -116,23 +117,7 @@ export const httpLayer = HttpRouter.serve(
   Layer.provide(httpServerLayer),
 );
 
-const runnerHealthRoutesLayer = HttpRouter.add(
-  "GET",
-  "/live",
-  HttpServerResponse.empty({ status: 200 }),
-).pipe(
-  Layer.merge(
-    HttpRouter.add(
-      "GET",
-      "/ready",
-      isCurrentClusterRunnerReady.pipe(
-        Effect.map((ready) => HttpServerResponse.empty({ status: ready ? 200 : 503 })),
-      ),
-    ),
-  ),
-  Layer.provideMerge(HttpRouter.layer),
-);
-
+const runnerHealthRoutesLayer = runnerHealthRoutes(isCurrentClusterRunnerReady);
 export const runnerHealthLayer = HttpRouter.serve(runnerHealthRoutesLayer).pipe(
   Layer.provide(postgresSqlLayer),
   HttpServer.withLogAddress,
