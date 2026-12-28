@@ -1320,12 +1320,12 @@ export const runSheetCheck = (
       );
       if (metadata === "revoked")
         return yield* reply("Access lost. You aren't allowed to check this configuration.");
-      const current = yield* loadConfigurationState(client, workspaceId);
       yield* requireSheetConfigurationManageAccess(
         workflow,
         client.observeAuthorizationLoadWorkspaceCapabilities,
         workspaceId,
       );
+      const current = yield* loadConfigurationState(client, workspaceId);
       const stale = checkInputsChanged(state, current, liveOnly);
       const bindings = metadata
         ? configurationBindingDiagnostics(configuration, metadata.tabs)

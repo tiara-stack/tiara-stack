@@ -134,7 +134,7 @@ type Mode =
 const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) => {
   const removed = new Set<string>();
   const incomplete = mode === "invalid" || mode === "initial";
-  const revisionId = mode === "initial" ? null : "r1";
+  let revisionId = mode === "initial" ? null : "r1";
   const done = Deferred.makeUnsafe<void>();
   const replies: unknown[] = [];
   const interaction: APIChatInputApplicationCommandInteraction = {
@@ -418,6 +418,9 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
     interaction,
     reads,
     replies,
+    activate: () => {
+      revisionId = "r2";
+    },
     revoke: () => {
       manage = false;
     },
@@ -1584,6 +1587,15 @@ const checkSheet = (mode: Mode, provider = "ok", liveOnly = false) =>
       {
         ...h.client,
         getSheetConfiguration: (id) => (changed ? updated : h).client.getSheetConfiguration(id),
+        observeAuthorizationLoadWorkspaceCapabilities: (...args) =>
+          Stream.suspend(() => {
+            if (requests.length > 0) {
+              if (provider === "edit-during-auth") changed = true;
+              if (provider === "activate-during-auth") h.activate();
+              if (provider === "revoke-during-auth") h.revoke();
+            }
+            return h.client.observeAuthorizationLoadWorkspaceCapabilities(...args);
+          }),
       },
       {
         ...h.workflow,
@@ -1669,7 +1681,7 @@ const checkSheet = (mode: Mode, provider = "ok", liveOnly = false) =>
     expect(h.queued).toEqual([]);
     const reply = JSON.stringify(h.replies[1]);
     expect(reply).not.toContain("private details");
-    return { reply, requests };
+    return { reply, requests, reads: h.reads };
   });
 
 it.effect("checks the shared draft privately, with explicit live and no-draft fallback", () =>
@@ -1714,12 +1726,31 @@ it.effect("keeps local findings on outage and blocks stale or invalid bindings",
     }
   }),
 );
+for (const [change, liveOnly] of [
+  ["edit-during-auth", false],
+  ["activate-during-auth", true],
+] as const) {
+  it.effect("marks results stale on " + change, () =>
+    Effect.gen(function* () {
+      const { reply, requests } = yield* checkSheet("pending", change, liveOnly);
+      expect(requests).toHaveLength(1);
+      expect(reply).toContain("Provider: verified");
+      expect(reply).toContain("Results are stale");
+      expect(reply).toContain("Readiness: blocked");
+      expect(reply).not.toContain("Readiness: ready");
+    }),
+  );
+}
+
 it.effect("stops checks for legacy sources and lost management access", () =>
   Effect.gen(function* () {
-    for (const provider of ["forbidden", "revoked", "access-lost"]) {
+    for (const provider of ["forbidden", "revoked", "revoke-during-auth", "access-lost"]) {
       const result = yield* checkSheet("pending", provider);
       expect(result.reply).toContain("aren't allowed");
       expect(result.reply).not.toContain("next-sheet");
+      expect(result.reply).not.toContain(north);
+      expect(result.reply).not.toContain("Readiness:");
+      expect(result.reads).toEqual(provider === "forbidden" ? [] : [north]);
       expect(result.requests).toHaveLength(provider === "forbidden" ? 0 : 1);
     }
     const legacy = yield* checkSheet("legacy");
