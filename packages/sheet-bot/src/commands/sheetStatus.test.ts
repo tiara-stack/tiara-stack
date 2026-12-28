@@ -1250,6 +1250,54 @@ const selectableLayer = Layer.sync(Harness, () => makeHarness("selectable", true
 const dayOption = (value: number) => ({ type: Kind.Integer as const, name: "day", value });
 const firstChoice = { type: Kind.Integer as const, name: "choice", value: 1 };
 
+const secondChoice = { ...firstChoice, value: 2 };
+
+it.effect("validates explicit choice filters against the displayed entry", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    const room = roomOption("Room A");
+    const day = dayOption(2);
+    const tab = { type: Kind.String as const, name: "tab", value: "Day Two" };
+    const hours = { type: Kind.String as const, name: "hours", value: "'Day Two'!B8:B" };
+    for (const [index, filters] of [[room], [day], [room, day, tab, hours]].entries()) {
+      const selected = yield* invoke("910" + index, [resume, firstChoice, fillOption, ...filters]);
+      expect(selected).toContain("Pending: 'Day Two'!B9:B");
+    }
+    for (const [index, filter] of [
+      roomOption("room a"),
+      dayOption(3),
+      { ...tab, value: "Other" },
+      { ...hours, value: "'Day Two'!C1:C" },
+      { type: Kind.Integer as const, name: "page", value: 2 },
+    ].entries()) {
+      const rejected = yield* invoke("911" + index, [resume, firstChoice, filter, proposal]);
+      expect(rejected).toContain("unavailable");
+      expect(rejected).not.toContain("Pending:");
+    }
+    const other = yield* invoke("9120", [resume, secondChoice, fillOption]);
+    expect(other).toContain("Pending: 'Day Two'!B10:B");
+    expect(other).not.toContain("Proposed:");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("allows a different displayed choice after the selected entry disappears", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    expect(yield* invoke("9200", [resume, firstChoice, fillOption, proposal])).toContain(
+      "Proposed:",
+    );
+    h.removed.add("Room A");
+    expect(yield* invoke("9201", [resume])).toContain("unavailable");
+    expect(yield* invoke("9202", [resume, firstChoice])).toContain("unavailable");
+    const selected = yield* invoke("9203", [resume, secondChoice]);
+    expect(selected).toContain("Pending: 'Day Two'!B10:B");
+    expect(selected).not.toContain("Proposed:");
+    expect(yield* invoke("9204", [resume, firstChoice])).toContain("unavailable");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
 it.effect("keeps the other resolved dimension when correcting a numbered selection", () =>
   Effect.gen(function* () {
     const { invoke, start, resume, h } = yield* editCommandHarness;

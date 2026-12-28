@@ -127,6 +127,16 @@ const correctedScope = (previous: EditInput, input: EditInput): EditInput => {
   return { group: previous.group, room, exactRoom, day, field: previous.field };
 };
 
+// A displayed number identifies its own entry independently of the last target.
+// Reapply only filters supplied with this choice. The saved key binds the rest.
+const explicitChoice = (previous: EditInput, input: EditInput): EditInput => ({
+  ...input,
+  group: input.group ?? previous.group,
+  field: input.field ?? previous.field,
+  choices: previous.choices,
+  range: input.range ?? (previous.target ? undefined : previous.range),
+});
+
 const mergeEditInput = (
   previous: EditInput | undefined,
   input: EditInput,
@@ -134,6 +144,7 @@ const mergeEditInput = (
   tabs: Tabs,
 ): EditInput => {
   if (!previous) return { ...input };
+  if (input.choice !== undefined) return explicitChoice(previous, input);
   const supplied = Object.fromEntries(
     Object.entries(input).filter(([, value]) => value !== undefined),
   );
@@ -147,6 +158,8 @@ const mergeEditInput = (
     merged.target = undefined;
   return merged;
 };
+
+const pageSize = 5;
 
 const findSchedules = (input: EditInput, source: WebSheetConfiguration, tabs: Tabs) => {
   // A resume must still refer to the exact entry shown, even when a case-insensitive
@@ -166,6 +179,8 @@ const findSchedules = (input: EditInput, source: WebSheetConfiguration, tabs: Ta
       (input.hours === undefined || display(tabs, row, "hourRange") === input.hours),
   );
   if (input.choice !== undefined) {
+    if (input.page !== undefined && input.page !== Math.ceil(input.choice / pageSize))
+      return { matches: [], needsSelection: false };
     const key = input.choices?.get(input.choice);
     const selected = matches.filter((row) => choiceKey(source, row, tabs) === key);
     return { matches: selected, needsSelection: false };
@@ -245,7 +260,6 @@ const selectionPage = (
   label: (row: SheetScheduleConfiguration) => string,
   record: (number: number, row: SheetScheduleConfiguration) => void,
 ) => {
-  const pageSize = 5;
   const pages = Math.ceil(matches.length / pageSize);
   const page = Math.min(input.page ?? 1, pages);
   const start = (page - 1) * pageSize;
@@ -311,7 +325,10 @@ export const schedulePreview = (
   const { matches, needsSelection } = findSchedules(input, source, tabs);
   const row = matches[0];
   if ((input.target || input.choice !== undefined) && matches.length !== 1)
-    return prompt("This choice is unavailable. Start a new /sheet edit.");
+    return {
+      preview: "This choice is unavailable. Start a new /sheet edit.",
+      next: previous ?? input,
+    };
 
   if (!row)
     return prompt(
