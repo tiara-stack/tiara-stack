@@ -12,7 +12,7 @@ import { preferenceCommandLayer } from "./commands/preference";
 import { roomOrderCommandLayer } from "./commands/roomOrder";
 import { scheduleCommandLayer } from "./commands/schedule";
 import { requestsCommandLayer } from "./commands/requests";
-import { sheetCommandLayer } from "./commands/sheet";
+import { sheetCommandLayer } from "./commands/sheetLayer";
 import { screenshotCommandLayer } from "./commands/screenshot";
 import { serverCommandLayer } from "./commands/server";
 import { slotCommandLayer } from "./commands/slot";

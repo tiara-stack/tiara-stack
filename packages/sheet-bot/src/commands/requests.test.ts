@@ -484,7 +484,7 @@ it.effect("recovers /sheet set after a lost acknowledgement without submitting a
       get: () => Stream.never,
       list: () => Stream.never,
     };
-    const command = yield* makeSheetCommand.pipe(
+    const command = yield* makeSheetCommand(() => Effect.succeed(undefined)).pipe(
       Effect.provideService(
         HttpClient.HttpClient,
         HttpClient.make(() => Effect.die("Unexpected HTTP request")),

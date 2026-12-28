@@ -1,3 +1,7 @@
+import { TestClock } from "effect/testing";
+import { CommandHelper } from "dfx/Interactions/commandHelper";
+import { SheetZeroClient, SheetWorkflowHttpClient } from "../services";
+import { SheetsDescribe } from "sheet-workflow-contracts";
 import { expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
 import type { APIChatInputApplicationCommandInteraction } from "dfx/types";
@@ -7,12 +11,24 @@ import {
 } from "dfx-discord-utils/utils";
 import {
   ApplicationCommandType,
+  ApplicationCommandOptionType as Kind,
   ChannelType,
   InteractionType,
   Locale,
   MessageFlags,
 } from "discord-api-types/v10";
-import { ConfigProvider, Context, Deferred, Effect, Layer, Option, Schema, Stream } from "effect";
+import {
+  ConfigProvider,
+  Context,
+  Deferred,
+  Effect,
+  Fiber,
+  Layer,
+  Match,
+  Option,
+  Schema,
+  Stream,
+} from "effect";
 import {
   SheetsVerifyMetadata,
   AuthorizationLoadWorkspaceCapabilities as Access,
@@ -25,6 +41,8 @@ import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import {
   runSheetConnect,
+  runSheetEdit,
+  makeSheetCommand,
   runSheetImport,
   runSheetActivation,
   runSheetRange,
@@ -46,8 +64,8 @@ const team = {
 };
 const schedule = {
   entryId: "schedule",
-  channel: "main",
-  day: 1,
+  channel: "Room A",
+  day: 2,
   sheetId: 0,
   hourRange: localRange,
   breakRange: "auto",
@@ -82,7 +100,25 @@ const candidate = {
     scheduleTimeReference: { kind: "event-start", instantEpochMs: 0, hour: 1 },
   },
 };
+const roomPrefix = "A".repeat(55);
+const literalRoom = "A".repeat(28) + "…" + "A".repeat(22) + " East";
+const selectableRooms = [
+  "Room A",
+  "room a",
+  roomPrefix + " East",
+  roomPrefix + " West",
+  literalRoom,
+];
 type Mode =
+  | "grid-rooms"
+  | "selectable"
+  | "collision-groups"
+  | "middle-rooms"
+  | "long-rooms"
+  | "paged"
+  | "multiple"
+  | "live-only"
+  | "correction"
   | "candidate"
   | "initial"
   | "pending"
@@ -93,6 +129,7 @@ type Mode =
   | "legacy"
   | "empty";
 const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) => {
+  const removed = new Set<string>();
   const incomplete = mode === "invalid" || mode === "initial";
   const revisionId = mode === "initial" ? null : "r1";
   const done = Deferred.makeUnsafe<void>();
@@ -221,7 +258,76 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
                     },
                   ]
                 : [],
-              draft: mode !== "active" ? { ...live, spreadsheetId: "next-sheet" } : live,
+              draft: Match.value(mode).pipe(
+                Match.when("live-only", () => null),
+                Match.whenOr("long-rooms", "middle-rooms", (kind) => ({
+                  ...live,
+                  schedules: ["East", "West"].map((direction) => ({
+                    ...schedule,
+                    entryId: direction,
+                    channel:
+                      roomPrefix +
+                      " " +
+                      direction +
+                      (kind === "middle-rooms" ? " " + roomPrefix : ""),
+                  })),
+                })),
+                Match.when("grid-rooms", () => ({
+                  ...live,
+                  schedules: (
+                    [
+                      ["Room A", 2],
+                      ["Room A", 3],
+                      ["Room B", 2],
+                      ["Room B", 3],
+                      ["Room C", 4],
+                    ] as const
+                  ).map(([channel, day], index) => ({
+                    ...schedule,
+                    channel,
+                    day,
+                    entryId: "grid-" + index,
+                  })),
+                })),
+                Match.when("selectable", () => ({
+                  ...live,
+                  schedules: selectableRooms
+                    .map((channel, index) => ({
+                      ...schedule,
+                      channel,
+                      entryId: "private-" + index,
+                      fillRange: { ...localRange, startRow: 8 + index },
+                    }))
+                    .filter((row) => !removed.has(row.channel)),
+                })),
+                Match.when("collision-groups", () => ({
+                  ...live,
+                  schedules: ["East 1", "West 1", "East 2", "West 2"].map((key) => ({
+                    ...schedule,
+                    entryId: key.replace(" ", "-"),
+                    channel: roomPrefix + " " + key.slice(0, 4) + " " + roomPrefix + key.slice(-1),
+                  })),
+                })),
+                Match.when("paged", () => ({
+                  ...live,
+                  schedules: Array.from({ length: 6 }, (_, index) => ({
+                    ...schedule,
+                    channel: "A".repeat(2100),
+                    entryId: String(index),
+                    day: index + 1,
+                  })),
+                })),
+                Match.when("multiple", () => ({
+                  ...live,
+                  schedules: [schedule, { ...schedule, entryId: "second", sheetId: 1 }],
+                })),
+                Match.when("correction", () => ({
+                  ...live,
+                  schedules: [{ ...schedule, fillRange: { ...localRange, startRow: 8 } }],
+                })),
+                Match.when("active", () => live),
+                Match.orElse(() => ({ ...live, spreadsheetId: "next-sheet" })),
+              ),
             }),
       );
     },
@@ -276,6 +382,10 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
     },
   };
   return {
+    removed,
+    tabName: "Day Two",
+    blockNextSubmission: false,
+    metadata: { submissions: 0, observations: 0 },
     queued,
     client,
     workflow,
@@ -823,4 +933,610 @@ it.effect(
         expect(result.reply).not.toMatch(/live-sheet|next-sheet|new-sheet/);
       }
     }),
+);
+
+const preview = (
+  input: Parameters<typeof runSheetEdit>[4],
+  mode: Mode = "pending",
+  manage = true,
+  revokeDuringRead = false,
+) =>
+  Effect.gen(function* () {
+    const h = yield* Harness;
+    const before = JSON.stringify(live);
+    yield* runSheetEdit(
+      Effect.succeed({ id: north, name: "North" }),
+      h.client,
+      h.workflow,
+      (workspace) => {
+        expect(workspace).toBe(north);
+        if (revokeDuringRead) h.revoke();
+        return Effect.succeed([
+          { sheetId: 0, title: "Day Two" },
+          { sheetId: 1, title: "Evening" },
+        ]);
+      },
+      input,
+    ).pipe(
+      Effect.provideService(Ix.Interaction, h.interaction),
+      Effect.provideService(InteractionResponse, h.response),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+        ),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    );
+    expect(h.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
+    expect(h.replies).toHaveLength(2);
+    expect(h.queued).toEqual([]);
+    expect(JSON.stringify(live)).toBe(before);
+    if (!manage) expect(h.reads).toEqual([]);
+    return JSON.stringify(h.replies[1]);
+  }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness(mode, manage, north))));
+it.effect("privately previews a schedule from South and checks access again on retry", () =>
+  Effect.gen(function* () {
+    const input = { room: "Room A", day: 2, field: "fill" as const, range: "'Day Two'!D3:F5" };
+    const result = yield* preview(input, "correction");
+    for (const label of [
+      "North",
+      "Live: 'Day Two'!B8:B",
+      "Pending: 'Day Two'!B9:B",
+      "Proposed: 'Day Two'!D3:F5",
+    ])
+      expect(result).toContain(label);
+    expect(yield* preview({ ...input, range: "Wrong!A1:B2" })).toContain("Invalid range");
+    expect(yield* preview({ ...input, room: "unknown" })).toContain("No match");
+    expect(yield* preview({ cancel: true })).toContain("Cancelled");
+    expect(yield* preview({}, "empty")).toContain("setup");
+    expect(yield* preview(input, "legacy")).toContain("read-only");
+    const denied = yield* preview(input, "pending", false);
+    expect(denied).toContain("allowed");
+    expect(denied).not.toContain("Day Two");
+    const revoked = yield* preview(input, "correction", true, true);
+    expect(revoked).toContain("allowed");
+    expect(revoked).not.toContain("Room A");
+  }),
+);
+
+it.effect("guides schedule group selection and shows remaining results on the next page", () =>
+  Effect.gen(function* () {
+    expect(yield* preview({}, "paged")).toContain("group:Schedules");
+    const first = yield* preview({ group: "schedules" }, "paged");
+    expect(first).toContain("Page 1 of 2");
+    expect(first).toContain("Day 5 · hours 'Day Two'!B8:B");
+    expect(first).toContain("resume:true");
+    expect(first).not.toContain("Day 6");
+    expect(yield* preview({ group: "schedules", page: 2 }, "paged")).toContain("Day 6");
+  }),
+);
+
+it.effect("distinguishes long room names with identical days, tabs and hours", () =>
+  Effect.gen(function* () {
+    const choices = yield* preview({ day: 2 }, "long-rooms");
+    expect(choices).toContain(" East · Day 2");
+    expect(choices).toContain(" West · Day 2");
+    const selected = yield* preview({ room: roomPrefix + " East", day: 2 }, "long-rooms");
+    expect(selected).toContain("Choose a field");
+    expect(selected).not.toContain(" West");
+  }),
+);
+
+it.effect("shows differences hidden by identical room prefixes and suffixes", () =>
+  Effect.gen(function* () {
+    const choices = yield* preview({ day: 2 }, "middle-rooms");
+    expect(choices).toContain("East");
+    expect(choices).toContain("West");
+    expect(choices).not.toContain(roomPrefix);
+  }),
+);
+
+it.effect("keeps room labels unique across groups with identical middle fragments", () =>
+  Effect.gen(function* () {
+    const choices = yield* preview({ day: 2 }, "collision-groups");
+    const rows = choices.split("\\n").filter((line) => line.includes(" · Day 2 · hours"));
+    expect(rows).toHaveLength(4);
+    expect(new Set(rows).size).toBe(4);
+  }),
+);
+
+it.effect("narrows ambiguous schedules by tab and hours and opens a single live match", () =>
+  Effect.gen(function* () {
+    const choices = yield* preview({ room: "Room A", day: 2 }, "multiple");
+    expect(choices).toContain("'Day Two'!B8:B");
+    expect(choices).toContain("Evening!B8:B");
+    expect(choices).not.toContain("Proposed");
+    expect(yield* preview({ tab: "Evening", field: "fill" }, "multiple")).toContain(
+      "both tab and hours",
+    );
+    expect(yield* preview({ hours: "Evening!B8:B", field: "fill" }, "multiple")).toContain(
+      "both tab and hours",
+    );
+    const selection = yield* preview({ tab: "Evening", hours: "Evening!B8:B" }, "multiple");
+    expect(selection).toContain("Choose a field");
+    expect(selection).not.toContain("Day Two");
+    const single = yield* preview({ field: "fill" }, "live-only");
+    expect(single).toContain("Room A · Day 2");
+    expect(single).toContain("Pending: none");
+    expect(single).toContain("tab-qualified");
+  }),
+);
+
+const editCommandHarness = Effect.gen(function* () {
+  const h = yield* Harness;
+  const ref = {
+    invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174001"),
+    contractIdentity: SheetsDescribe.identity,
+    wireVersion: SheetsDescribe.wireVersion,
+  };
+  const started = yield* Deferred.make<void>();
+  const release = yield* Deferred.make<void>();
+  const command = yield* makeSheetCommand((choice) =>
+    Effect.succeed(choice === "north-choice" ? { id: north, name: "North" } : undefined),
+  ).pipe(
+    Effect.provideService(
+      HttpClient.HttpClient,
+      HttpClient.make(() => Effect.die("unexpected HTTP")),
+    ),
+    Effect.provide(
+      Layer.merge(
+        Layer.mock(SheetWorkflowHttpClient, {
+          ...h.workflow,
+          sheetsVerifyMetadata: {
+            enqueue: () => Effect.die("unexpected consent"),
+            get: () => Stream.never,
+            list: () => Stream.never,
+          },
+          checkinMessagesLoad: {
+            enqueue: () => Effect.die("unexpected"),
+            get: () => Stream.never,
+            list: () => Stream.never,
+          },
+          checkinMessagesSave: {
+            enqueue: () => Effect.die("unexpected"),
+            get: () => Stream.never,
+            list: () => Stream.never,
+          },
+          enqueueSheetsDescribe: (input) => {
+            h.metadata.submissions++;
+            expect(input.workspaceId).toBe(north);
+            if (h.blockNextSubmission) {
+              h.blockNextSubmission = false;
+              return Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.as(ref),
+              );
+            }
+            return Effect.succeed(ref);
+          },
+          observeSheetsDescribe: (reference) => {
+            expect(reference).toEqual(ref);
+            h.metadata.observations++;
+            if (h.metadata.observations === 1)
+              return Stream.make(
+                Option.some({
+                  reference,
+                  result: { _tag: "Pending" as const, phase: "Queued" as const },
+                  submittedAt: new Date(),
+                  updatedAt: new Date(),
+                }),
+              );
+            return Stream.make(
+              Option.some({
+                reference: ref,
+                result: {
+                  _tag: "Success" as const,
+                  value: Schema.decodeUnknownSync(SheetsDescribe.success)({
+                    workspaceId: north,
+                    spreadsheetId: "live-sheet",
+                    metadataFetchedAtEpochMs: 1,
+                    tabs: [
+                      {
+                        sheetId: 0,
+                        title: h.tabName,
+                        hidden: false,
+                        sheetType: "GRID",
+                        rowCount: 100,
+                        columnCount: 20,
+                      },
+                    ],
+                  }),
+                  completedAt: new Date(),
+                },
+                submittedAt: new Date(),
+                updatedAt: new Date(),
+              }),
+            );
+          },
+        }),
+        Layer.mock(SheetZeroClient, h.client),
+      ),
+    ),
+  );
+  const start = [
+    { type: Kind.String as const, name: "server", value: "north-choice" },
+    { type: Kind.String as const, name: "group", value: "schedules" },
+  ];
+  const resume = { type: Kind.Boolean as const, name: "resume", value: true };
+  const invoke = (
+    id: string,
+    options: Array<
+      | { type: Kind.String; name: string; value: string }
+      | { type: Kind.Boolean; name: string; value: boolean }
+      | { type: Kind.Integer; name: string; value: number }
+    >,
+    scope: "caller" | "channel" | "original" = "original",
+  ) =>
+    Effect.gen(function* () {
+      const interaction = {
+        ...h.interaction,
+        ...(scope === "caller" && h.interaction.user
+          ? { user: { ...h.interaction.user, id: "123456789012345671" } }
+          : {}),
+        ...(scope === "channel" ? { channel_id: "123456789012345672" } : {}),
+        id,
+        data: {
+          ...h.interaction.data,
+          options: [
+            {
+              type: Kind.Subcommand as const,
+              name: "edit",
+              options,
+            },
+          ],
+        },
+      };
+      const destination = yield* Harness;
+      yield* command
+        .handler(new CommandHelper(interaction))
+        .pipe(
+          Effect.provideService(Ix.Interaction, interaction),
+          Effect.provideService(InteractionResponse, destination.response),
+        );
+      yield* destination.response.awaitInitialResponse;
+      expect(destination.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
+      return JSON.stringify(destination.replies[1]);
+    }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))));
+  const opening = yield* invoke("123456789012345690", start).pipe(Effect.forkChild);
+  yield* TestClock.adjust("1 second");
+  const prompt = yield* Fiber.join(opening);
+  return { prompt, invoke, resume, start, h, started, release };
+});
+
+it.effect("selects case variants and abbreviated names with identical day, tab and hours", () =>
+  Effect.gen(function* () {
+    const { prompt, invoke, resume, start, h } = yield* editCommandHarness;
+    for (const [index, name] of ["Room A", "room a", "East", "West", literalRoom].entries()) {
+      const listing = index === 0 ? prompt : yield* invoke(String(1000 + index), start);
+      expect(listing).toContain("choice:" + (index + 1));
+      const result = yield* invoke(String(2000 + index), [
+        resume,
+        { type: Kind.Integer, name: "choice", value: index + 1 },
+        { type: Kind.String, name: "field", value: "fill" },
+      ]);
+      expect(result).toContain(name);
+      expect(result).toContain("Pending: 'Day Two'!B" + (9 + index) + ":B");
+      expect(result).not.toContain("private-");
+    }
+    for (const [index, room] of selectableRooms.entries()) {
+      const result = yield* invoke(String(3000 + index), [
+        ...start,
+        { type: Kind.String, name: "room", value: room },
+        { type: Kind.String, name: "field", value: "fill" },
+      ]);
+      expect(result).toContain("Pending: 'Day Two'!B" + (9 + index) + ":B");
+    }
+    const ambiguous = yield* invoke("4000", [
+      ...start,
+      { type: Kind.String, name: "room", value: "ROOM A" },
+    ]);
+    expect(ambiguous).toContain("choice:1");
+    expect(ambiguous).not.toContain("Pending:");
+    expect(
+      yield* invoke("4001", [resume, { type: Kind.Integer, name: "choice", value: 99 }]),
+    ).toContain("unavailable");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("selectable", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+const fillOption = { type: Kind.String as const, name: "field", value: "fill" };
+const proposal = { type: Kind.String as const, name: "range", value: "'Day Two'!D3:F5" };
+const roomOption = (value: string) => ({ type: Kind.String as const, name: "room", value });
+const selectableLayer = Layer.sync(Harness, () => makeHarness("selectable", true, north));
+
+const dayOption = (value: number) => ({ type: Kind.Integer as const, name: "day", value });
+const firstChoice = { type: Kind.Integer as const, name: "choice", value: 1 };
+
+const secondChoice = { ...firstChoice, value: 2 };
+
+it.effect("validates explicit choice filters against the displayed entry", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    const room = roomOption("Room A");
+    const day = dayOption(2);
+    const tab = { type: Kind.String as const, name: "tab", value: "Day Two" };
+    const hours = { type: Kind.String as const, name: "hours", value: "'Day Two'!B8:B" };
+    for (const [index, filters] of [[room], [day], [room, day, tab, hours]].entries()) {
+      const selected = yield* invoke("910" + index, [resume, firstChoice, fillOption, ...filters]);
+      expect(selected).toContain("Pending: 'Day Two'!B9:B");
+    }
+    for (const [index, filter] of [
+      roomOption("room a"),
+      dayOption(3),
+      { ...tab, value: "Other" },
+      { ...hours, value: "'Day Two'!C1:C" },
+      { type: Kind.Integer as const, name: "page", value: 2 },
+    ].entries()) {
+      const rejected = yield* invoke("911" + index, [resume, firstChoice, filter, proposal]);
+      expect(rejected).toContain("unavailable");
+      expect(rejected).not.toContain("Pending:");
+    }
+    const other = yield* invoke("9120", [resume, secondChoice, fillOption]);
+    expect(other).toContain("Pending: 'Day Two'!B10:B");
+    expect(other).not.toContain("Proposed:");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("allows a different displayed choice after the selected entry disappears", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    expect(yield* invoke("9200", [resume, firstChoice, fillOption, proposal])).toContain(
+      "Proposed:",
+    );
+    h.removed.add("Room A");
+    expect(yield* invoke("9201", [resume])).toContain("unavailable");
+    expect(yield* invoke("9202", [resume, firstChoice])).toContain("unavailable");
+    const selected = yield* invoke("9203", [resume, secondChoice]);
+    expect(selected).toContain("Pending: 'Day Two'!B10:B");
+    expect(selected).not.toContain("Proposed:");
+    expect(yield* invoke("9204", [resume, firstChoice])).toContain("unavailable");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("keeps the other resolved dimension when correcting a numbered selection", () =>
+  Effect.gen(function* () {
+    const { invoke, start, resume, h } = yield* editCommandHarness;
+    const cases = [
+      [dayOption(3), "Room A · Day 3"],
+      [roomOption("Room B"), "Room B · Day 2"],
+      [dayOption(4), "No match"],
+      [roomOption("Room C"), "No match"],
+    ] as const;
+    for (const [index, [change, expected]] of cases.entries()) {
+      const id = String(8000 + index);
+      yield* invoke(id + "0", start);
+      const original = yield* invoke(id + "1", [resume, firstChoice, fillOption, proposal]);
+      expect(original).toContain("Room A · Day 2");
+      expect(original).toContain("Proposed:");
+      const changed = yield* invoke(id + "2", [resume, change]);
+      expect(changed).toContain(expected);
+      expect(changed).not.toContain("choice:");
+      expect(changed).not.toContain("Proposed:");
+    }
+    yield* invoke("8100", start);
+    yield* invoke("8101", [resume, firstChoice, fillOption, proposal]);
+    const override = yield* invoke("8102", [
+      resume,
+      dayOption(4),
+      roomOption("Room C"),
+      { ...proposal, value: "'Day Two'!G3:H5" },
+    ]);
+    expect(override).toContain("Room C · Day 4");
+    expect(override).toContain("Proposed: 'Day Two'!G3:H5");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("grid-rooms", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect("does not substitute a case variant on a day-only correction", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    yield* invoke("8200", [resume, firstChoice, fillOption, proposal]);
+    h.removed.add("Room A");
+    expect(yield* invoke("8201", [resume, dayOption(3)])).toContain("No match");
+    expect(yield* invoke("8202", [resume, dayOption(2)])).toContain("No match");
+    yield* invoke("8203", [resume, dayOption(3)]);
+    expect(yield* invoke("8204", [resume, dayOption(2), roomOption("Room A")])).toContain(
+      "No match",
+    );
+    expect(yield* invoke("8205", [resume, roomOption("room a")])).toContain("room a · Day 2");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("never falls back to another case variant after the selected schedule disappears", () =>
+  Effect.gen(function* () {
+    const { invoke, start, resume, h } = yield* editCommandHarness;
+    expect(yield* invoke("6001", [...start, roomOption("Room A"), fillOption, proposal])).toContain(
+      "Proposed:",
+    );
+    h.removed.add("Room A");
+    for (const id of ["6002", "6003"]) {
+      const stale = yield* invoke(id, [resume]);
+      expect(stale).toContain("unavailable");
+      expect(stale).not.toMatch(/Pending:|Proposed:|room a · Day/);
+    }
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("keeps proposals only for the same resolved schedule or an explicit new range", () =>
+  Effect.gen(function* () {
+    const { invoke, start, resume, h } = yield* editCommandHarness;
+    const pick = (value: number) => ({ type: Kind.Integer as const, name: "choice", value });
+    for (const [index, [first, second]] of (
+      [
+        [roomOption("Room A"), roomOption("room a")],
+        [pick(1), pick(2)],
+      ] as const
+    ).entries()) {
+      const id = String(7000 + index);
+      yield* invoke(id + "0", start);
+      expect(yield* invoke(id + "1", [resume, first, fillOption, proposal])).toContain("Proposed:");
+      expect(yield* invoke(id + "2", [resume, first])).toContain("Proposed:");
+      const changed = yield* invoke(id + "3", [resume, second]);
+      expect(changed).toContain("Pending: 'Day Two'!B10:B");
+      expect(changed).not.toContain("Proposed:");
+      expect(yield* invoke(id + "4", [resume])).not.toContain("Proposed:");
+      expect(
+        yield* invoke(id + "5", [resume, first, { ...proposal, value: "'Day Two'!G3:H5" }]),
+      ).toContain("Proposed: 'Day Two'!G3:H5");
+    }
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const mode of ["implicit", "numbered"] as const) {
+  it.effect(`isolates proposals by field on ${mode} resumes`, () =>
+    Effect.gen(function* () {
+      const { invoke, start, resume, h } = yield* editCommandHarness;
+      const target = mode === "implicit" ? roomOption("Room A") : firstChoice;
+      const follow = mode === "implicit" ? [resume] : [resume, firstChoice];
+      const hours = { ...fillOption, value: "hours" };
+      const replacement = { ...proposal, value: "'Day Two'!G3:H5" };
+      const initial = yield* invoke("9300", [resume, target, fillOption, proposal]);
+      expect(initial).toContain("Proposed: 'Day Two'!D3:F5");
+      expect(yield* invoke("9301", follow)).toContain("Proposed: 'Day Two'!D3:F5");
+      expect(yield* invoke("9302", [...follow, fillOption])).toContain("Proposed: 'Day Two'!D3:F5");
+      const changed = yield* invoke("9303", [...follow, hours]);
+      expect(changed).toContain(" · hours\\nLive:");
+      expect(changed).toContain("Enter a tab-qualified range");
+      expect(changed).not.toContain("Proposed:");
+      expect(yield* invoke("9304", follow)).not.toContain("Proposed:");
+      expect(yield* invoke("9305", [...follow, proposal])).toContain("Proposed: 'Day Two'!D3:F5");
+      expect(yield* invoke("9306", [...follow, fillOption, replacement])).toContain(
+        "Proposed: 'Day Two'!G3:H5",
+      );
+      yield* invoke("9307", start);
+      expect(yield* invoke("9308", [resume, target, proposal])).toContain("Choose a field");
+      expect(yield* invoke("9309", [...follow, hours])).not.toContain("Proposed:");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("does not inherit a range from an unresolved schedule list", () =>
+  Effect.gen(function* () {
+    const { invoke, start, resume, h } = yield* editCommandHarness;
+    expect(yield* invoke("9400", [...start, fillOption, proposal])).toContain("choice:1");
+    expect(yield* invoke("9401", [resume, firstChoice])).not.toContain("Proposed:");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("only resumes choices displayed on the latest page and rejects stale tabs", () =>
+  Effect.gen(function* () {
+    const { prompt, invoke, resume, h } = yield* editCommandHarness;
+    expect(prompt).toContain("choice:5");
+    const page = yield* invoke("5001", [resume, { type: Kind.Integer, name: "page", value: 2 }]);
+    expect(page).toContain("choice:6");
+    expect(page).not.toContain("choice:1");
+    const pick = (value: number) => [
+      resume,
+      { type: Kind.Integer as const, name: "choice", value },
+    ];
+    expect(yield* invoke("5002", pick(1))).toContain("unavailable");
+    expect(yield* invoke("5003", pick(6))).toContain("Day 6");
+    h.tabName = "Renamed";
+    const stale = yield* invoke("5004", [
+      resume,
+      { type: Kind.String, name: "field", value: "fill" },
+    ]);
+    expect(stale).toContain("unavailable");
+    expect(stale).not.toContain("Pending:");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("paged", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect("polls pending North tabs once more and stops /sheet edit on revoked access", () =>
+  Effect.gen(function* () {
+    const { prompt, invoke, resume, start, h, started, release } = yield* editCommandHarness;
+    expect(prompt).toContain("Room A · Day 2");
+    expect(prompt).toContain("resume:true");
+    expect(h.metadata).toEqual({ submissions: 1, observations: 2 });
+    for (const scope of ["caller", "channel"] as const) {
+      const unavailable = yield* invoke("123456789012345701", [resume], scope);
+      expect(unavailable).toContain("start a new");
+      expect(unavailable).not.toContain("North");
+      expect(
+        yield* invoke(
+          "123456789012345702",
+          [{ type: Kind.Boolean, name: "cancel", value: true }],
+          scope,
+        ),
+      ).toContain("Cancelled");
+    }
+    // Abandoning the prompt has no persistence effect.
+    expect(h.queued).toEqual([]);
+    const selected = yield* invoke("123456789012345691", [
+      resume,
+      { type: Kind.String, name: "room", value: "Room A" },
+      { type: Kind.Integer, name: "day", value: 2 },
+      { type: Kind.String, name: "field", value: "fill" },
+    ]);
+    expect(selected).toContain("Pending: 'Day Two'!B9:B");
+    const proposed = yield* invoke("123456789012345692", [
+      resume,
+      { type: Kind.String, name: "range", value: "'Day Two'!D3:F5" },
+    ]);
+    expect(proposed).toContain("Proposed: 'Day Two'!D3:F5");
+    const same = yield* invoke("123456789012345704", [
+      resume,
+      { type: Kind.String, name: "room", value: "  room a  " },
+    ]);
+    expect(same).toContain("Proposed: 'Day Two'!D3:F5");
+    expect(
+      yield* invoke("123456789012345693", [
+        resume,
+        { type: Kind.String, name: "range", value: "Wrong!A1" },
+      ]),
+    ).toContain("Invalid range");
+    expect(
+      yield* invoke("123456789012345694", [
+        resume,
+        { type: Kind.String, name: "room", value: "unknown" },
+        { type: Kind.String, name: "tab", value: "Old" },
+        { type: Kind.String, name: "hours", value: "Old!C1:C" },
+      ]),
+    ).toContain("No match");
+    const corrected = yield* invoke("123456789012345703", [
+      resume,
+      { type: Kind.String, name: "room", value: "Room A" },
+    ]);
+    expect(corrected).toContain("Pending: 'Day Two'!B9:B");
+    expect(corrected).not.toContain("Invalid range");
+    h.blockNextSubmission = true;
+    const pending = yield* invoke("123456789012345699", [resume]).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    expect(
+      yield* invoke("123456789012345695", [{ type: Kind.Boolean, name: "cancel", value: true }]),
+    ).toContain("Cancelled");
+    yield* Deferred.succeed(release, undefined);
+    expect(yield* Fiber.join(pending)).toContain("cancelled, replaced or expired");
+    expect(yield* invoke("123456789012345696", [resume])).toContain("start a new");
+    yield* invoke("123456789012345697", start);
+    yield* TestClock.adjust("4 minutes");
+    h.revoke();
+    const denied = yield* invoke("123456789012345698", [resume]);
+    expect(denied).toContain("allowed");
+    expect(denied).not.toContain("North");
+    yield* TestClock.adjust("1 minute");
+    expect(yield* invoke("123456789012345700", [resume])).toContain("start a new");
+    expect(h.metadata).toEqual({ submissions: 9, observations: 10 });
+    expect(h.reads).toEqual(Array.from({ length: 18 }, () => north));
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
 );

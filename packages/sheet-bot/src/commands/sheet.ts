@@ -1,5 +1,6 @@
 import { Unstorage } from "dfx-discord-utils/discord/cache";
-import { prefixedUnstorageLayer } from "../discord/cache";
+import { Ix } from "dfx";
+import { fields, schedulePreview, type Tabs, type EditInput } from "./sheetPreview";
 import { enqueueWithReceipt, type RequestRecord } from "../utils/requestReceipt";
 import {
   ApplicationIntegrationType,
@@ -13,17 +14,18 @@ import {
   type CommandInteractionResponseContext,
 } from "dfx-discord-utils/utils";
 import {
+  Cache,
   Cause,
   Data,
   Duration,
   Effect,
   Equal,
-  Layer,
   Match,
   Option,
   Predicate,
   Random,
   Schedule,
+  Semaphore,
   Schema,
   Stream,
 } from "effect";
@@ -71,7 +73,7 @@ import {
   serverOption,
 } from "../utils/commandHelpers";
 import { config } from "../config";
-import { registerGlobalCommandLayer } from "../utils/registerGlobalCommandLayer";
+
 import { terminalRunFromSubscription } from "../utils/workflowObservation";
 
 class SheetCommandError extends Data.TaggedError("SheetCommandError")<{
@@ -1920,72 +1922,319 @@ const makeDiscardSubCommand = Effect.gen(function* () {
   );
 });
 
-export const makeSheetCommand = Effect.gen(function* () {
-  const storage = yield* Unstorage;
-  const connectSubCommand = yield* makeConnectSubCommand;
-  const statusSubCommand = yield* makeStatusSubCommand;
-  const listSubCommand = yield* makeListSubCommand;
-  const exportSubCommand = yield* makeExportSubCommand;
-  const importSubCommand = yield* makeImportSubCommand;
-  const setSubCommand = yield* makeSetSubCommand;
-  const scalarEditSubCommand = yield* makeScalarEditSubCommand;
-  const rangeEditSubCommand = yield* makeRangeEditSubCommand;
-  const entryEditSubCommand = yield* makeEntryEditSubCommand;
-  const saveSubCommand = yield* makeSaveSubCommand;
-  const activateSubCommand = yield* makeActivateSubCommand;
-  const rollbackSubCommand = yield* makeRollbackSubCommand;
-  const discardSubCommand = yield* makeDiscardSubCommand;
+type EditServer = { id: string; name: string };
+type Target = Effect.Effect<EditServer | undefined, unknown, Ix.Interaction>;
 
-  return yield* CommandHelper.makeCommand(
-    (builder) =>
-      builder
-        .setName("sheet")
-        .setDescription("Manage the web-native Sheet Configuration")
-        .setIntegrationTypes(
-          ApplicationIntegrationType.GuildInstall,
-          ApplicationIntegrationType.UserInstall,
-        )
-        .setContexts(
-          InteractionContextType.BotDM,
-          InteractionContextType.Guild,
-          InteractionContextType.PrivateChannel,
-        )
-        .addSubcommand(() => connectSubCommand.data)
-        .addSubcommand(() => statusSubCommand.data)
-        .addSubcommand(() => listSubCommand.data)
-        .addSubcommand(() => exportSubCommand.data)
-        .addSubcommand(() => importSubCommand.data)
-        .addSubcommand(() => setSubCommand.data)
-        .addSubcommand(() => scalarEditSubCommand.data)
-        .addSubcommand(() => rangeEditSubCommand.data)
-        .addSubcommand(() => entryEditSubCommand.data)
-        .addSubcommand(() => saveSubCommand.data)
-        .addSubcommand(() => activateSubCommand.data)
-        .addSubcommand(() => rollbackSubCommand.data)
-        .addSubcommand(() => discardSubCommand.data),
-    (command) =>
-      command
-        .subCommands({
-          connect: connectSubCommand.handler,
-          status: statusSubCommand.handler,
-          list: listSubCommand.handler,
-          export: exportSubCommand.handler,
-          import: importSubCommand.handler,
-          set: setSubCommand.handler,
-          edit_scalar: scalarEditSubCommand.handler,
-          edit_range: rangeEditSubCommand.handler,
-          edit_entry: entryEditSubCommand.handler,
-          save: saveSubCommand.handler,
-          activate: activateSubCommand.handler,
-          rollback: rollbackSubCommand.handler,
-          discard: discardSubCommand.handler,
-        })
-        .pipe(Effect.provideService(Unstorage, storage)),
+const previewHeading = (server: EditServer, pending: boolean) => {
+  const name = server.name === server.id ? "Current server" : server.name;
+  return `${name} · ${pending ? "Shared draft" : "Live"} · Preview only. Nothing was saved.`;
+};
+
+export const runSheetEdit = (
+  target: Target,
+  client: StatusClient,
+  workflow: SheetConfigurationAuthorizationClient,
+  describe: (
+    workspace: string,
+    spreadsheet: string,
+  ) => Effect.Effect<Tabs, unknown, Ix.Interaction>,
+  input: EditInput,
+  remember: (server: EditServer, next: EditInput) => Effect.Effect<boolean> = () =>
+    Effect.succeed(true),
+  previous?: EditInput,
+) =>
+  runDeferredCommand(input, (_, response) =>
+    Effect.gen(function* () {
+      const reply = (content: string) =>
+        response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
+      if (input.cancel) return yield* reply("Cancelled. Nothing was saved.");
+      const server = yield* target;
+      if (!server) return yield* reply("Choose an accessible server in /sheet edit.");
+      const { workspaceId, state } = yield* loadOwnedCommandState(
+        client,
+        workflow,
+        Option.some(server.id),
+      );
+      const { live } = yield* loadLiveStatus(client, workspaceId, state);
+      const draft = changedSections(live, state.configuration).length ? state.configuration : null;
+      const source = draft ?? live;
+      if (!source)
+        return yield* reply(
+          `Start a new setup in [SheetWeb](${yield* editorUrl(workspaceId)}). Nothing was created.`,
+        );
+      const tabs = yield* describe(workspaceId, source.spreadsheetId);
+      const liveTabs =
+        live && live.spreadsheetId !== source.spreadsheetId
+          ? yield* describe(workspaceId, live.spreadsheetId)
+          : tabs;
+      // Metadata reads can outlive a permission change.
+      yield* requireSheetConfigurationManageAccess(
+        workflow,
+        client.observeAuthorizationLoadWorkspaceCapabilities,
+        workspaceId,
+      );
+      const { preview, next } = schedulePreview(input, draft, live, tabs, liveTabs, previous);
+      if (!(yield* remember(server, next)))
+        return yield* reply("This prompt was cancelled, replaced or expired. Nothing was saved.");
+      return yield* reply(
+        `${previewHeading(server, draft !== null)}\n${preview}\nUse /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.`.slice(
+          0,
+          2000,
+        ),
+      );
+    }),
   );
+
+type EditPrompt = { choice: string | undefined; serverId: string; input: EditInput };
+const makePrompts = Effect.gen(function* () {
+  const prompts = yield* Cache.make<string, { prompt: EditPrompt | undefined; owner: symbol }>({
+    capacity: 2048,
+    timeToLive: "5 minutes",
+    lookup: () => Effect.die("Unknown prompt"),
+  });
+  // Serialize only ownership changes. Metadata reads must never block cancellation.
+  const locked = (yield* Semaphore.make(1)).withPermits(1);
+  const current = (key: string) =>
+    Cache.getOption(prompts, key).pipe(Effect.map(Option.getOrUndefined));
+  return (key: string, resume: boolean, cancel: boolean, choice: string | undefined) =>
+    locked(
+      Effect.gen(function* () {
+        const existing = resume ? yield* current(key) : undefined;
+        const previous = existing?.prompt;
+        if (!cancel && resume && (!previous || choice !== undefined)) return;
+        const owner = Symbol();
+        // Claim the existing slot under the lock without extending its lifetime.
+        // Only a successful preview may renew the five-minute window.
+        if (cancel) yield* Cache.invalidate(prompts, key);
+        else if (existing) existing.owner = owner;
+        else yield* Cache.set(prompts, key, { prompt: undefined, owner });
+        const remember = (prompt: EditPrompt) =>
+          locked(
+            Effect.gen(function* () {
+              if ((yield* current(key))?.owner !== owner) return false;
+              yield* Cache.set(prompts, key, { prompt, owner });
+              return true;
+            }),
+          );
+        return { previous, remember };
+      }),
+    );
 });
 
-export const sheetCommandLayer = registerGlobalCommandLayer(makeSheetCommand).pipe(
-  Layer.provide(
-    Layer.mergeAll(SheetWorkflowHttpClient.layer, SheetZeroClient.layer, prefixedUnstorageLayer),
-  ),
-);
+const promptKey = Effect.gen(function* () {
+  const ix = yield* Ix.Interaction;
+  return JSON.stringify([
+    (yield* Interaction.user()).id,
+    ix.channel_id,
+    ix.guild_id ?? ix.guild?.id,
+  ]);
+});
+const continueEdit =
+  (
+    prompts: Effect.Success<typeof makePrompts>,
+    resolve: (value: string | undefined) => Target,
+    run: (
+      target: Target,
+      input: EditInput,
+      remember: (server: EditServer, next: EditInput) => Effect.Effect<boolean>,
+      previous?: EditInput,
+    ) => ReturnType<typeof runSheetEdit>,
+  ) =>
+  (choice: string | undefined, input: EditInput, resume: boolean) =>
+    Effect.gen(function* () {
+      const key = yield* promptKey;
+      const request = yield* prompts(key, resume, input.cancel === true, choice);
+      if (!request)
+        return yield* runDeferredCommand(input, (_, r) =>
+          r.editReply({
+            payload: {
+              content:
+                "To resume, omit server and use your latest private prompt here within five minutes. Otherwise start a new /sheet edit.",
+            },
+          }),
+        );
+      const { previous, remember } = request;
+      const selected = previous?.choice ?? choice;
+      const target = resolve(selected).pipe(
+        Effect.map((server) => (previous && previous.serverId !== server?.id ? undefined : server)),
+      );
+      return yield* run(
+        target,
+        input,
+        (server, next) => remember({ choice: selected, serverId: server.id, input: next }),
+        previous?.input,
+      );
+    });
+
+const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
+  Effect.gen(function* () {
+    const client = yield* SheetZeroClient;
+    const workflow = yield* SheetWorkflowHttpClient;
+    const describe = SheetWorkflowHttpRequestContext.asInteractionUser(
+      (workspace: string, spreadsheet: string) =>
+        Effect.gen(function* () {
+          const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(workspace);
+          const spreadsheetId = yield* Schema.decodeUnknownEffect(SpreadsheetId)(spreadsheet);
+          const ref = yield* workflow.enqueueSheetsDescribe({
+            workspaceId,
+            spreadsheetId,
+            readPolicy: "fresh",
+          });
+          const { result } = yield* terminalRunFromSubscription(
+            () =>
+              Stream.suspend(() => workflow.observeSheetsDescribe(ref)).pipe(
+                Stream.repeat(Schedule.spaced("500 millis")),
+              ),
+            workflowObservationTimeout,
+          );
+          if (
+            result._tag !== "Success" ||
+            result.value.workspaceId !== workspaceId ||
+            result.value.spreadsheetId !== spreadsheetId
+          )
+            return yield* Effect.fail(
+              new SheetCommandError({
+                message: "Could not verify schedule tabs. Retry /sheet edit.",
+              }),
+            );
+          return result.value.tabs;
+        }),
+    );
+    const edit = continueEdit(yield* makePrompts, resolve, (target, input, remember, previous) =>
+      runSheetEdit(target, client, workflow, describe, input, remember, previous),
+    );
+    return yield* CommandHelper.makeSubCommand(
+      (b) =>
+        b
+          .setName("edit")
+          .setDescription(
+            "Find and privately preview a schedule correction. Omit options for guidance.",
+          )
+          .addStringOption((o) =>
+            o.setName("server").setDescription("Choose a server").setAutocomplete(true),
+          )
+          .addStringOption((o) =>
+            o
+              .setName("group")
+              .setDescription("Configuration group to inspect")
+              .addChoices({ name: "Schedules", value: "schedules" }),
+          )
+          .addBooleanOption((o) =>
+            o
+              .setName("resume")
+              .setDescription("Continue your latest private schedule prompt in this channel"),
+          )
+          .addIntegerOption((o) =>
+            o.setName("page").setMinValue(1).setDescription("Page of matching schedules"),
+          )
+          .addIntegerOption((o) =>
+            o
+              .setName("choice")
+              .setMinValue(1)
+              .setDescription(
+                "Schedule number from your latest private list. Use with resume:true",
+              ),
+          )
+          .addStringOption((o) => o.setName("room").setDescription("Schedule room name"))
+          .addIntegerOption((o) => o.setName("day").setDescription("Event day").setMinValue(1))
+          .addStringOption((o) => o.setName("tab").setDescription("Schedule tab name"))
+          .addStringOption((o) =>
+            o.setName("hours").setDescription("Full hours range shown in the selection"),
+          )
+          .addStringOption((o) =>
+            o
+              .setName("field")
+              .setDescription("Schedule field")
+              .addChoices(...fields.literals.map((value) => ({ name: value, value }))),
+          )
+          .addStringOption((o) =>
+            o.setName("range").setDescription("Proposed range, for example 'Day Two'!D3:F5"),
+          )
+          .addBooleanOption((o) => o.setName("cancel").setDescription("Cancel without saving")),
+      (c) =>
+        edit(
+          Option.getOrUndefined(c.optionValueOptional("server")),
+          {
+            group: Option.getOrUndefined(c.optionValueOptional("group")),
+            choice: Option.getOrUndefined(c.optionValueOptional("choice")),
+            page: Option.getOrUndefined(c.optionValueOptional("page")),
+            room: Option.getOrUndefined(c.optionValueOptional("room")),
+            day: Option.getOrUndefined(c.optionValueOptional("day")),
+            tab: Option.getOrUndefined(c.optionValueOptional("tab")),
+            hours: Option.getOrUndefined(c.optionValueOptional("hours")),
+            field: Option.getOrUndefined(c.optionValueOptional("field")),
+            range: Option.getOrUndefined(c.optionValueOptional("range")),
+            cancel: Option.getOrUndefined(c.optionValueOptional("cancel")),
+          },
+          Option.getOrElse(c.optionValueOptional("resume"), () => false),
+        ),
+    );
+  });
+
+export const makeSheetCommand = (resolve: (value: string | undefined) => Target) =>
+  Effect.gen(function* () {
+    const connectSubCommand = yield* makeConnectSubCommand;
+    const edit = yield* makeEditSubCommand(resolve);
+    const storage = yield* Unstorage;
+    const statusSubCommand = yield* makeStatusSubCommand;
+    const listSubCommand = yield* makeListSubCommand;
+    const exportSubCommand = yield* makeExportSubCommand;
+    const importSubCommand = yield* makeImportSubCommand;
+    const setSubCommand = yield* makeSetSubCommand;
+    const scalarEditSubCommand = yield* makeScalarEditSubCommand;
+    const rangeEditSubCommand = yield* makeRangeEditSubCommand;
+    const entryEditSubCommand = yield* makeEntryEditSubCommand;
+    const saveSubCommand = yield* makeSaveSubCommand;
+    const activateSubCommand = yield* makeActivateSubCommand;
+    const rollbackSubCommand = yield* makeRollbackSubCommand;
+    const discardSubCommand = yield* makeDiscardSubCommand;
+
+    return yield* CommandHelper.makeCommand(
+      (builder) =>
+        builder
+          .setName("sheet")
+          .setDescription("Manage the web-native Sheet Configuration")
+          .setIntegrationTypes(
+            ApplicationIntegrationType.GuildInstall,
+            ApplicationIntegrationType.UserInstall,
+          )
+          .setContexts(
+            InteractionContextType.BotDM,
+            InteractionContextType.Guild,
+            InteractionContextType.PrivateChannel,
+          )
+          .addSubcommand(() => connectSubCommand.data)
+          .addSubcommand(() => edit.data)
+          .addSubcommand(() => statusSubCommand.data)
+          .addSubcommand(() => listSubCommand.data)
+          .addSubcommand(() => exportSubCommand.data)
+          .addSubcommand(() => importSubCommand.data)
+          .addSubcommand(() => setSubCommand.data)
+          .addSubcommand(() => scalarEditSubCommand.data)
+          .addSubcommand(() => rangeEditSubCommand.data)
+          .addSubcommand(() => entryEditSubCommand.data)
+          .addSubcommand(() => saveSubCommand.data)
+          .addSubcommand(() => activateSubCommand.data)
+          .addSubcommand(() => rollbackSubCommand.data)
+          .addSubcommand(() => discardSubCommand.data),
+      (command) =>
+        command
+          .subCommands({
+            connect: connectSubCommand.handler,
+            edit: edit.handler,
+            status: statusSubCommand.handler,
+            list: listSubCommand.handler,
+            export: exportSubCommand.handler,
+            import: importSubCommand.handler,
+            set: setSubCommand.handler,
+            edit_scalar: scalarEditSubCommand.handler,
+            edit_range: rangeEditSubCommand.handler,
+            edit_entry: entryEditSubCommand.handler,
+            save: saveSubCommand.handler,
+            activate: activateSubCommand.handler,
+            rollback: rollbackSubCommand.handler,
+            discard: discardSubCommand.handler,
+          })
+          .pipe(Effect.provideService(Unstorage, storage)),
+    );
+  });
