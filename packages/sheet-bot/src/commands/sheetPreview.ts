@@ -134,7 +134,6 @@ const explicitChoice = (previous: EditInput, input: EditInput): EditInput => ({
   group: input.group ?? previous.group,
   field: input.field ?? previous.field,
   choices: previous.choices,
-  range: input.range ?? (previous.target ? undefined : previous.range),
 });
 
 const mergeEditInput = (
@@ -151,9 +150,8 @@ const mergeEditInput = (
   if (changesScope(previous, input, source)) {
     return { ...correctedScope(previous, input), ...supplied };
   }
-  // Discard inherited proposals until the selected entry has been revalidated.
-  const merged = { ...previous, ...supplied };
-  if (previous.target) merged.range = input.range;
+  // Only restore a prior proposal after resolving both the entry and its field.
+  const merged = { ...previous, ...supplied, range: input.range };
   if (selectionChanged(previous, input, merged) && canReleaseTarget(previous, source, tabs))
     merged.target = undefined;
   return merged;
@@ -347,7 +345,13 @@ export const schedulePreview = (
     );
   }
   const key = choiceKey(source, row, tabs);
-  if (previous?.target?.key === key) input.range = supplied.range ?? previous.range;
+  if (
+    previous?.target?.key === key &&
+    input.field !== undefined &&
+    input.field === previous.field
+  ) {
+    input.range = supplied.range ?? previous.range;
+  }
   input.target = { key, room: row.channel, day: row.day };
   if (input.choice === undefined) input.choices = undefined;
   return prompt(renderSchedule(row, label(row), input, draft, live, tabs, liveTabs));

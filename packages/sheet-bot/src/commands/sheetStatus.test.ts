@@ -1393,6 +1393,44 @@ it.effect("keeps proposals only for the same resolved schedule or an explicit ne
   }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
 );
 
+for (const mode of ["implicit", "numbered"] as const) {
+  it.effect(`isolates proposals by field on ${mode} resumes`, () =>
+    Effect.gen(function* () {
+      const { invoke, start, resume, h } = yield* editCommandHarness;
+      const target = mode === "implicit" ? roomOption("Room A") : firstChoice;
+      const follow = mode === "implicit" ? [resume] : [resume, firstChoice];
+      const hours = { ...fillOption, value: "hours" };
+      const replacement = { ...proposal, value: "'Day Two'!G3:H5" };
+      const initial = yield* invoke("9300", [resume, target, fillOption, proposal]);
+      expect(initial).toContain("Proposed: 'Day Two'!D3:F5");
+      expect(yield* invoke("9301", follow)).toContain("Proposed: 'Day Two'!D3:F5");
+      expect(yield* invoke("9302", [...follow, fillOption])).toContain("Proposed: 'Day Two'!D3:F5");
+      const changed = yield* invoke("9303", [...follow, hours]);
+      expect(changed).toContain(" · hours\\nLive:");
+      expect(changed).toContain("Enter a tab-qualified range");
+      expect(changed).not.toContain("Proposed:");
+      expect(yield* invoke("9304", follow)).not.toContain("Proposed:");
+      expect(yield* invoke("9305", [...follow, proposal])).toContain("Proposed: 'Day Two'!D3:F5");
+      expect(yield* invoke("9306", [...follow, fillOption, replacement])).toContain(
+        "Proposed: 'Day Two'!G3:H5",
+      );
+      yield* invoke("9307", start);
+      expect(yield* invoke("9308", [resume, target, proposal])).toContain("Choose a field");
+      expect(yield* invoke("9309", [...follow, hours])).not.toContain("Proposed:");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("does not inherit a range from an unresolved schedule list", () =>
+  Effect.gen(function* () {
+    const { invoke, start, resume, h } = yield* editCommandHarness;
+    expect(yield* invoke("9400", [...start, fillOption, proposal])).toContain("choice:1");
+    expect(yield* invoke("9401", [resume, firstChoice])).not.toContain("Proposed:");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
 it.effect("only resumes choices displayed on the latest page and rejects stale tabs", () =>
   Effect.gen(function* () {
     const { prompt, invoke, resume, h } = yield* editCommandHarness;
