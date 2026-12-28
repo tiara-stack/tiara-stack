@@ -42,6 +42,7 @@ import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import {
   runSheetConnect,
   runSheetEdit,
+  runSheetCheck,
   makeSheetCommand,
   runSheetImport,
   runSheetActivation,
@@ -241,7 +242,11 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
           ? Option.none()
           : Option.some({
               ...row,
-              source: { kind: "owned", revisionId },
+              source: {
+                kind: "owned",
+                revisionId,
+                scheduleTimeReference: candidate.event.scheduleTimeReference,
+              },
               activeRevisionId: revisionId,
               draftVersion: 4,
               baseRevisionId: revisionId,
@@ -324,6 +329,11 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
                 Match.when("correction", () => ({
                   ...live,
                   schedules: [{ ...schedule, fillRange: { ...localRange, startRow: 8 } }],
+                })),
+                Match.when("invalid", () => ({
+                  ...live,
+                  spreadsheetId: "next-sheet",
+                  users: { ...live.users, userIds: { ...range, endColumn: 1 } },
                 })),
                 Match.when("active", () => live),
                 Match.orElse(() => ({ ...live, spreadsheetId: "next-sheet" })),
@@ -1539,4 +1549,166 @@ it.effect("polls pending North tabs once more and stops /sheet edit on revoked a
     Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))),
     Effect.provide(Unstorage.memoryLayer),
   ),
+);
+
+const checkSheet = (mode: Mode, provider = "ok", liveOnly = false) =>
+  Effect.gen(function* () {
+    const h = makeHarness(mode, provider !== "forbidden", north);
+    const requests: unknown[] = [];
+    const reference = {
+      invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174001"),
+      contractIdentity: SheetsDescribe.identity,
+      wireVersion: SheetsDescribe.wireVersion,
+    } as const;
+    let file = "";
+    let changed = false;
+    const updated = makeHarness("active", true, north);
+    yield* runSheetCheck(
+      Option.some(north),
+      liveOnly,
+      {
+        ...h.client,
+        getSheetConfiguration: (id) => (changed ? updated : h).client.getSheetConfiguration(id),
+      },
+      {
+        ...h.workflow,
+        enqueueSheetsDescribe: (input) => {
+          requests.push(input);
+          file = input.spreadsheetId ?? "";
+          return Effect.succeed(reference);
+        },
+        observeSheetsDescribe: () => {
+          if (provider === "revoked") h.revoke();
+          changed = provider === "changed";
+          if (provider === "denied" || provider === "access-lost") {
+            const error = Schema.decodeUnknownSync(SheetsDescribe.declaredFailure)(
+              provider === "denied"
+                ? {
+                    _tag: "ExternalOperationRejected",
+                    operation: "describe",
+                    code: "AccessDenied",
+                    message: "private details",
+                  }
+                : { _tag: "AuthorizationRevoked", policy: "workspace.manage" },
+            );
+            const now = new Date();
+            return Stream.make(
+              Option.some({
+                reference,
+                result: {
+                  _tag: "Failure" as const,
+                  failure: { _tag: "Declared" as const, error },
+                  completedAt: now,
+                },
+                submittedAt: now,
+                updatedAt: now,
+              }),
+            );
+          }
+          if (provider === "outage")
+            return Stream.fail(
+              new WorkflowTransportUnavailable({
+                operation: "Observe",
+                message: "private details",
+                retryable: true,
+              }),
+            );
+          const now = new Date();
+          const value = Schema.decodeUnknownSync(SheetsDescribe.success)({
+            workspaceId: north,
+            spreadsheetId: file,
+            metadataFetchedAtEpochMs: now.getTime(),
+            tabs: [
+              {
+                sheetId: provider === "recreated" ? 1 : 0,
+                title: "private details",
+                hidden: false,
+                sheetType: "GRID",
+                rowCount: provider === "small" ? 7 : 100,
+                columnCount: 20,
+              },
+            ],
+          });
+          return Stream.make(
+            Option.some({
+              reference,
+              result: { _tag: "Success" as const, value, completedAt: now },
+              submittedAt: now,
+              updatedAt: now,
+            }),
+          );
+        },
+      },
+    ).pipe(
+      Effect.provideService(Ix.Interaction, h.interaction),
+      Effect.provideService(InteractionResponse, h.response),
+      Effect.provide(Unstorage.memoryLayer),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+        ),
+      ),
+    );
+    expect(h.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
+    expect(h.replies).toHaveLength(2);
+    expect(h.queued).toEqual([]);
+    const reply = JSON.stringify(h.replies[1]);
+    expect(reply).not.toContain("private details");
+    return { reply, requests };
+  });
+
+it.effect("checks the shared draft privately, with explicit live and no-draft fallback", () =>
+  Effect.gen(function* () {
+    for (const [mode, liveOnly, file, label] of [
+      ["pending", false, "next-sheet", "Draft v4"],
+      ["pending", true, "live-sheet", "Live revision r1"],
+      ["live-only", false, "live-sheet", "Live revision r1"],
+    ] as const) {
+      const { reply, requests } = yield* checkSheet(mode, "ok", liveOnly);
+      expect(requests).toEqual([{ workspaceId: north, spreadsheetId: file, readPolicy: "fresh" }]);
+      for (const part of [
+        north,
+        file,
+        label,
+        "Configuration: passed",
+        "Provider: verified",
+        "Readiness: ready",
+        "UTC",
+        "write access",
+      ])
+        expect(reply).toContain(part);
+    }
+  }),
+);
+it.effect("keeps local findings on outage and blocks stale or invalid bindings", () =>
+  Effect.gen(function* () {
+    const denied = yield* checkSheet("invalid", "denied");
+    expect(denied.reply).toContain("users.userIds");
+    expect(denied.reply).toContain("sharing");
+    const { reply } = yield* checkSheet("invalid", "outage");
+    for (const part of ["users.userIds", "unverified", "retry", "sharing", "blocked"])
+      expect(reply).toContain(part);
+    for (const [provider, finding] of [
+      ["small", "SheetOutOfBounds"],
+      ["recreated", "SheetMissing"],
+      ["changed", "stale"],
+    ] as const) {
+      const result = yield* checkSheet("pending", provider);
+      expect(result.reply).toContain(finding);
+      expect(result.reply).toContain("blocked");
+    }
+  }),
+);
+it.effect("stops checks for legacy sources and lost management access", () =>
+  Effect.gen(function* () {
+    for (const provider of ["forbidden", "revoked", "access-lost"]) {
+      const result = yield* checkSheet("pending", provider);
+      expect(result.reply).toContain("aren't allowed");
+      expect(result.reply).not.toContain("next-sheet");
+      expect(result.requests).toHaveLength(provider === "forbidden" ? 0 : 1);
+    }
+    const legacy = yield* checkSheet("legacy");
+    expect(legacy.requests).toEqual([]);
+    expect(legacy.reply).toContain("Legacy settings");
+  }),
 );

@@ -701,3 +701,41 @@ export const sourceForLegacySettings = (
   kind: "legacy",
   binding: { status: "unresolved", expectedTitle },
 });
+
+export const configurationBindingDiagnostics = (
+  configuration: typeof WebSheetConfiguration.Type,
+  tabs: ReadonlyArray<{
+    readonly sheetId: number;
+    readonly title: string;
+    readonly rowCount: number;
+    readonly columnCount: number;
+  }>,
+): ReadonlyArray<typeof SheetConfigurationDiagnostic.Type> => {
+  const tabsById = new Map(tabs.map((tab) => [tab.sheetId, tab] as const));
+  const diagnostics: Array<typeof SheetConfigurationDiagnostic.Type> = [];
+  for (const [path, range] of sheetConfigurationRanges(configuration)) {
+    const tab = tabsById.get(range.sheetId);
+    if (tab === undefined) {
+      diagnostics.push({
+        code: "SheetMissing",
+        path,
+        message: `The configured sheet tab ${range.sheetId} is missing or was recreated.`,
+        severity: "error",
+      });
+      continue;
+    }
+    const endRowOutOfBounds = range.endRow !== "sheet-end" && range.endRow > tab.rowCount;
+    const rowStartOutOfBounds = range.startRow >= tab.rowCount;
+    const columnOutOfBounds =
+      range.startColumn >= tab.columnCount || range.endColumn > tab.columnCount;
+    if (rowStartOutOfBounds || endRowOutOfBounds || columnOutOfBounds) {
+      diagnostics.push({
+        code: "SheetOutOfBounds",
+        path,
+        message: `The configured range is outside the current bounds of ${tab.title}.`,
+        severity: "error",
+      });
+    }
+  }
+  return diagnostics;
+};

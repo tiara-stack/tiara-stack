@@ -16,6 +16,7 @@ import {
 import {
   Cache,
   Cause,
+  Clock,
   Data,
   Duration,
   Effect,
@@ -45,6 +46,8 @@ import {
   formatSheetConfigurationSummary,
   serializeSheetConfigurationFile,
   sheetConfigurationRanges,
+  configurationBindingDiagnostics,
+  validateDecodedWebSheetConfiguration,
   SheetConfigurationDiagnostic,
   SheetConfigurationSource,
   WebSheetConfiguration,
@@ -1175,6 +1178,203 @@ export const runSheetConnect = (
     }),
   );
 
+type CheckWorkflow = SheetConfigurationAuthorizationClient &
+  Pick<SheetWorkflowHttpClientShape, "enqueueSheetsDescribe" | "observeSheetsDescribe">;
+
+const describeForCheck = SheetWorkflowHttpRequestContext.asInteractionUser(
+  (reader: CheckWorkflow, workspaceId: typeof WorkspaceId.Type, file: string) =>
+    Effect.gen(function* () {
+      const spreadsheetId = yield* decodeCommandValue(SpreadsheetId, file, "spreadsheet ID");
+      const reference = yield* reader.enqueueSheetsDescribe({
+        workspaceId,
+        spreadsheetId,
+        readPolicy: "fresh",
+      });
+      const run = yield* terminalRunFromSubscription(() =>
+        Stream.suspend(() => reader.observeSheetsDescribe(reference)).pipe(
+          Stream.repeat(Schedule.spaced("500 millis")),
+        ),
+      );
+      if (run.reference.invocationId !== reference.invocationId) return undefined;
+      if (
+        run.result._tag === "Failure" &&
+        run.result.failure._tag === "Declared" &&
+        run.result.failure.error._tag === "AuthorizationRevoked"
+      )
+        return "revoked" as const;
+      if (run.result._tag !== "Success") return undefined;
+      const result = run.result.value;
+      return result.workspaceId === workspaceId &&
+        result.spreadsheetId === file &&
+        !result.recoveredPreview
+        ? result
+        : undefined;
+    }),
+);
+
+const checkFindings = (diagnostics: ReadonlyArray<typeof SheetConfigurationDiagnostic.Type>) =>
+  diagnostics
+    .slice(0, 4)
+    .map(({ path, code }) => path + " (" + code + ")")
+    .join(", ") + (diagnostics.length > 4 ? " and " + (diagnostics.length - 4) + " more" : "");
+
+const localCheckDiagnostics = (
+  configuration: typeof WebSheetConfiguration.Type,
+  source: OwnedSheetConfigurationState["source"],
+) => {
+  const local = [...validateDecodedWebSheetConfiguration(configuration)];
+  if (
+    !scheduleTimeReferenceMetadataForEventFromSource(
+      configuration.event,
+      scheduleTimeReferenceMetadataForSource(source),
+    )
+  ) {
+    local.push({
+      path: "event.scheduleTimeReference",
+      code: "ScheduleTimeReferenceUnresolved",
+      severity: "error",
+      message: "Establish a schedule time reference.",
+    });
+  }
+  return local;
+};
+
+const checkInputsChanged = (
+  state: SheetConfigurationState,
+  current: SheetConfigurationState,
+  liveOnly: boolean,
+) =>
+  !Equal.equals(state.source, current.source) ||
+  state.activeRevisionId !== current.activeRevisionId ||
+  (!liveOnly &&
+    (state.draftVersion !== current.draftVersion ||
+      !Equal.equals(state.configuration, current.configuration)));
+
+const formatCheckReport = ({
+  workspaceId,
+  file,
+  state,
+  local,
+  bindings,
+  verified,
+  ready,
+  time,
+  stale,
+  draft,
+}: {
+  readonly workspaceId: string;
+  readonly file: string;
+  readonly state: OwnedSheetConfigurationState;
+  readonly local: SheetConfigurationState["diagnostics"];
+  readonly bindings: SheetConfigurationState["diagnostics"];
+  readonly verified: boolean;
+  readonly ready: boolean;
+  readonly time: number;
+  readonly stale: boolean;
+  readonly draft: boolean;
+}) => {
+  const label = draft
+    ? "Draft v" + state.draftVersion
+    : "Live revision " + statusId(state.source.revisionId ?? "");
+  const provider = verified
+    ? "verified fresh read access · " +
+      (bindings.length ? checkFindings(bindings) : "tab IDs and grid bounds passed")
+    : "unverified · check Google Sheets sharing and retry /sheet check.";
+  return [
+    "Workspace " + workspaceId + " · File " + statusId(file) + " · " + label,
+    "Full configuration check · " + new Date(time).toISOString() + " UTC",
+    "Configuration: " + (local.length ? checkFindings(local) : "passed"),
+    "Provider: " + provider,
+    "Readiness: " + (ready ? "ready at check time" : "blocked"),
+    stale ? "Inputs changed. Results are stale. Run /sheet check again." : "",
+    "Does not verify assignment contents, write access or future availability.",
+    draft ? "Check live with /sheet check action:live." : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+};
+
+export const runSheetCheck = (
+  server: Option.Option<string>,
+  liveOnly: boolean,
+  client: StatusClient,
+  workflow: CheckWorkflow,
+) =>
+  runDeferredCommand(server, (target, response) =>
+    Effect.gen(function* () {
+      const { workspaceId, state } = yield* loadOwnedCommandState(client, workflow, target);
+      const draft = !liveOnly && state.configuration !== null;
+      const revision = state.source.revisionId;
+      const configuration = draft
+        ? state.configuration
+        : yield* loadActiveConfiguration(client, workspaceId, revision);
+      const reply = (content: string) =>
+        response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
+      if (!configuration)
+        return yield* reply("No live configuration to check. Use /sheet status to review setup.");
+      const local = localCheckDiagnostics(configuration, state.source);
+      const file = configuration.spreadsheetId;
+      const metadata = yield* describeForCheck(workflow, workspaceId, file).pipe(
+        Effect.timeout("20 seconds"),
+        Effect.catch(() => Effect.succeed(undefined)),
+      );
+      if (metadata === "revoked")
+        return yield* reply("Access lost. You aren't allowed to check this configuration.");
+      const current = yield* loadConfigurationState(client, workspaceId);
+      yield* requireSheetConfigurationManageAccess(
+        workflow,
+        client.observeAuthorizationLoadWorkspaceCapabilities,
+        workspaceId,
+      );
+      const stale = checkInputsChanged(state, current, liveOnly);
+      const bindings = metadata
+        ? configurationBindingDiagnostics(configuration, metadata.tabs)
+        : [];
+      const ready =
+        !stale && metadata !== undefined && !hasConfigurationErrors([...local, ...bindings]);
+      const time = yield* Clock.currentTimeMillis;
+      return yield* reply(
+        formatCheckReport({
+          workspaceId,
+          file,
+          state,
+          local,
+          bindings,
+          verified: metadata !== undefined,
+          ready,
+          time,
+          stale,
+          draft,
+        }),
+      );
+    }),
+  );
+
+const makeCheckSubCommand = Effect.gen(function* () {
+  const client = yield* SheetZeroClient;
+  const workflow = yield* SheetWorkflowHttpClient;
+  return yield* CommandHelper.makeSubCommand(
+    (builder) =>
+      builder
+        .setName("check")
+        .setDescription("Check the shared draft or, when absent, the live configuration")
+        .addStringOption((option) =>
+          option
+            .setName("action")
+            .setDescription("Choose the source to check")
+            .addChoices({ name: "Check live", value: "live" }),
+        )
+        .addStringOption(serverOption),
+    (command) =>
+      runSheetCheck(
+        command.optionValueOptional("server"),
+        Option.contains(command.optionValueOptional("action"), "live"),
+        client,
+        workflow,
+      ),
+  );
+});
+
 const makeConnectSubCommand = Effect.gen(function* () {
   const client = yield* SheetZeroClient;
   const workflow = yield* SheetWorkflowHttpClient;
@@ -1728,7 +1928,17 @@ const makeSaveSubCommand = Effect.gen(function* () {
               new SheetCommandError({ message: "There is no editable draft to save." }),
             );
           }
-          if (hasConfigurationErrors(state.diagnostics)) {
+          // The revision workflow always checks provider bindings again, even after an outage.
+          if (
+            hasConfigurationErrors(
+              state.diagnostics.filter(
+                ({ code }) =>
+                  code !== "ProviderRejected" &&
+                  code !== "SheetMissing" &&
+                  code !== "SheetOutOfBounds",
+              ),
+            )
+          ) {
             return yield* Effect.fail(
               new SheetCommandError({ message: "Resolve configuration errors before saving." }),
             );
@@ -2173,6 +2383,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
 
 export const makeSheetCommand = (resolve: (value: string | undefined) => Target) =>
   Effect.gen(function* () {
+    const checkSubCommand = yield* makeCheckSubCommand;
     const connectSubCommand = yield* makeConnectSubCommand;
     const edit = yield* makeEditSubCommand(resolve);
     const storage = yield* Unstorage;
@@ -2203,6 +2414,7 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
             InteractionContextType.Guild,
             InteractionContextType.PrivateChannel,
           )
+          .addSubcommand(() => checkSubCommand.data)
           .addSubcommand(() => connectSubCommand.data)
           .addSubcommand(() => edit.data)
           .addSubcommand(() => statusSubCommand.data)
@@ -2220,6 +2432,7 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
       (command) =>
         command
           .subCommands({
+            check: checkSubCommand.handler,
             connect: connectSubCommand.handler,
             edit: edit.handler,
             status: statusSubCommand.handler,

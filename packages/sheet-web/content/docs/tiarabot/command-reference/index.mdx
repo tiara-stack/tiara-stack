@@ -56,6 +56,7 @@ commands work with the portable `tiarastack.sheet-configuration` JSON format use
 
 | Command              | Caller access | Required parameters    | Optional parameters                            |
 | -------------------- | ------------- | ---------------------- | ---------------------------------------------- |
+| `/sheet check`       | Manage server | None                   | `server`, `action`                             |
 | `/sheet export`      | Manage server | None                   | `server_id`                                    |
 | `/sheet import`      | Manage server | `file`, `confirm`      | `server_id`                                    |
 | `/sheet list`        | Manage server | None                   | `server_id`                                    |
@@ -67,6 +68,13 @@ commands work with the portable `tiarastack.sheet-configuration` JSON format use
 | `/sheet activate`    | Manage server | `revision_id`          | `server_id`                                    |
 | `/sheet rollback`    | Manage server | `revision_id`          | `server_id`                                    |
 | `/sheet discard`     | Manage server | None                   | `server_id`                                    |
+
+Run `/sheet check` for a private report on the shared draft. If there is no draft, it checks
+the live revision. Choose **Check live** (`action:live`) to check the active revision while a
+draft exists. The report separates configuration errors from fresh Google Sheets read access,
+tab IDs, and grid bounds. It cannot confirm assignment contents, write access, or future availability.
+If verification fails, check sharing and retry. You can keep editing a trusted draft, but publication
+requires fresh verification. Use SheetWeb for legacy settings.
 
 Run `/sheet import` with `confirm:false` first. TiaraBot checks the attachment and shows a preview
 without writing. Run it again with `confirm:true` to replace the saved draft. The active source

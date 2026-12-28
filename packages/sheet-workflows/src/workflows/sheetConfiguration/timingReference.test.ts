@@ -15,7 +15,10 @@ import {
   sheetConfigurationWorkflowOperationsLayer,
   type Attribution,
 } from "./operations";
-import { SheetSnapshotProvider } from "../readOnly/sheetSnapshotProvider";
+import {
+  SheetSnapshotProvider,
+  SheetSnapshotProviderError,
+} from "../readOnly/sheetSnapshotProvider";
 import {
   TrustedSheetPersistence,
   type TrustedSheetPersistenceShape,
@@ -825,3 +828,58 @@ it.effect(
     );
   },
 );
+
+it.effect("retains a trusted draft on provider denial but refuses publication", () => {
+  const configuration = makeOwnedConfiguration();
+  const source = { kind: "owned" as const, revisionId: "live" };
+  const row = makeSheetRow(source);
+  const revision = {
+    workspaceId,
+    revisionId: "live",
+    spreadsheetId,
+    configuration,
+    createdBy: "user-1",
+    createdAt: 0,
+    updatedAt: 0,
+    deletedAt: null,
+  };
+  const reads: string[] = [];
+  return runWith(
+    Effect.gen(function* () {
+      const operations = yield* SheetConfigurationWorkflowOperations;
+      const input = { workspaceId, expectedDraftVersion: row.draftVersion, configuration };
+      const saved = yield* operations.saveDraft(
+        {
+          ...input,
+          source,
+          legacyBinding: null,
+          baseRevisionId: "live",
+          baselineDigest: null,
+          diagnostics: [],
+        },
+        attribution,
+      );
+      expect(saved.draftVersion).toBe(row.draftVersion + 1);
+      expect(saved.diagnostics).toMatchObject([{ code: "ProviderRejected", severity: "error" }]);
+      expect(
+        yield* Effect.isFailure(
+          operations.saveRevision(
+            { ...input, expectedDraftVersion: saved.draftVersion, revisionId: "next" },
+            attribution,
+          ),
+        ),
+      ).toBe(true);
+      expect(reads).toEqual(["fresh", "fresh"]);
+    }),
+    makePersistence({ row, revision }),
+    {
+      ...makeSnapshotProvider(),
+      describe: (_, policy) => {
+        reads.push(policy);
+        return Effect.fail(
+          new SheetSnapshotProviderError({ operation: "describe", code: "AccessDenied" }),
+        );
+      },
+    },
+  );
+});
