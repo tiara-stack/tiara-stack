@@ -39,6 +39,7 @@ import {
   scheduleTimeReferenceMetadataForConfiguration,
   scheduleHourInterval,
   ScheduleTimeReferenceMetadata,
+  unverifiedSheetBindingsMessage,
   validateStoredSheetConfigurationRevision,
   validateWebSheetConfiguration,
 } from "sheet-domain";
@@ -1714,8 +1715,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
                       severity: "error" as const,
                       code: "ProviderRejected" as const,
                       path: "spreadsheetId",
-                      message:
-                        "Sheet bindings are unverified. Check sharing and retry before publication.",
+                      message: unverifiedSheetBindingsMessage,
                     },
                   ]),
                 ),
@@ -1949,6 +1949,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
         yield* configurationPersistence
           .saveSheetConfigurationRevision({
             workspaceId: input.workspaceId,
+            verifiedDraftVersion: input.expectedDraftVersion,
             expectedDraftVersion: input.expectedDraftVersion,
             revisionId: input.revisionId,
             createdAtEpochMs,
@@ -2059,6 +2060,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           .activateSheetConfigurationRevision({
             workspaceId: input.workspaceId,
             revisionId: input.revisionId,
+            verifiedDraftVersion: input.expectedDraftVersion,
             expectedDraftVersion: input.expectedDraftVersion,
             expectedBaselineDigest: input.expectedBaselineDigest,
             ...attributionFields(attribution),

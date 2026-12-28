@@ -319,6 +319,12 @@ export const SheetConfigurationRevision = Schema.Struct({
 });
 export type SheetConfigurationRevision = Schema.Schema.Type<typeof SheetConfigurationRevision>;
 
+// These exact messages also identify diagnostics persisted before publication retries.
+export const legacyVisibilityWarningMessage =
+  "Legacy schedule visibility uses only the first cell of this range.";
+export const unverifiedSheetBindingsMessage =
+  "Sheet bindings are unverified. Check sharing and retry before publication.";
+
 export const SheetConfigurationDiagnosticCode = Schema.Literals([
   "InvalidSchema",
   "InvalidRange",

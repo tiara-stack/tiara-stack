@@ -1,4 +1,4 @@
-import { Match, Predicate, Schema } from "effect";
+import { Match, Option, Predicate, Schema } from "effect";
 import type {
   DefaultSchema as RocicorpSchema,
   ReadonlyJSONValue as ZeroReadonlyJSONValue,
@@ -14,6 +14,9 @@ import {
   migrateLegacySource,
   migrateLegacySourceBinding,
   SheetConfigurationAuditOutcome,
+  SheetConfigurationDiagnostic,
+  legacyVisibilityWarningMessage,
+  unverifiedSheetBindingsMessage,
   SheetConfigurationImportAttemptStatus,
   SheetConfigurationSource,
   ScheduleTimeReferenceMetadata,
@@ -166,7 +169,55 @@ const writeAudit = async (options: {
   );
 };
 
-const diagnosticsAreEmpty = (value: unknown): boolean => Array.isArray(value) && value.length === 0;
+const decodeDiagnostics = Schema.decodeUnknownOption(Schema.Array(SheetConfigurationDiagnostic), {
+  onExcessProperty: "error",
+});
+
+const isLegacyVisibilityWarning = Schema.is(
+  Schema.Struct({
+    severity: Schema.Literal("warning"),
+    code: Schema.Literal("InvalidRange"),
+    path: Schema.String.check(Schema.isPattern(/^schedules\[(?:0|[1-9]\d*)\]\.visibleCell$/u)),
+    message: Schema.Literal(legacyVisibilityWarningMessage),
+  }),
+);
+
+const isUnverifiedBinding = Schema.is(
+  Schema.Struct({
+    severity: Schema.Literal("error"),
+    code: Schema.Literal("ProviderRejected"),
+    path: Schema.Literal("spreadsheetId"),
+    message: Schema.Literal(unverifiedSheetBindingsMessage),
+  }),
+);
+
+const isWorkflowPersistence = Schema.is(
+  Schema.Struct({
+    trustedWorkflowPersistence: Schema.Literal(true),
+    visibilityKey: Schema.Literal("service:sheet-workflows"),
+    principalId: Schema.Literal("sheet-workflows"),
+  }),
+);
+
+// The caller also checks the stored version and candidate equality in this transaction.
+// Only a fresh check by the trusted workflow may supersede a prior provider failure.
+const publicationDiagnostics = (
+  value: unknown,
+  ctx: unknown,
+  args: {
+    readonly expectedDraftVersion: number;
+    readonly verifiedDraftVersion?: number | undefined;
+  },
+) => {
+  const decoded = decodeDiagnostics(value);
+  if (Option.isNone(decoded)) return undefined;
+  const verified =
+    args.verifiedDraftVersion === args.expectedDraftVersion && isWorkflowPersistence(ctx);
+  const retained = verified
+    ? decoded.value.filter((diagnostic) => !isUnverifiedBinding(diagnostic))
+    : decoded.value;
+  return retained.every(isLegacyVisibilityWarning) ? retained : undefined;
+};
 
 type SheetConfigurationSourceValue = typeof SheetConfigurationSource.Type;
 
@@ -598,6 +649,7 @@ export const makeSheetConfigurationGroup = <
       visibility: "service",
       request: Schema.Struct({
         workspaceId: WorkspaceId,
+        verifiedDraftVersion: Schema.optional(Schema.Int),
         expectedDraftVersion: Schema.Int,
         revisionId: RevisionId,
         createdAtEpochMs: Schema.Int,
@@ -636,7 +688,7 @@ export const makeSheetConfigurationGroup = <
         ) {
           throw makeArgumentError("The Sheet Configuration is not valid");
         }
-        if (!diagnosticsAreEmpty(workspace.diagnostics)) {
+        if (publicationDiagnostics(workspace.diagnostics, ctx, args) === undefined) {
           throw makeArgumentError("Resolve Sheet Configuration diagnostics before saving");
         }
         if (workspace.draft === null) {
@@ -730,6 +782,7 @@ export const makeSheetConfigurationGroup = <
       request: Schema.Struct({
         workspaceId: WorkspaceId,
         revisionId: RevisionId,
+        verifiedDraftVersion: Schema.optional(Schema.Int),
         expectedDraftVersion: Schema.Int,
         expectedBaselineDigest: Schema.NullOr(Schema.String),
         ...auditRequestFields,
@@ -828,7 +881,8 @@ export const makeSheetConfigurationGroup = <
             "Establish the active legacy Sheet Configuration timing reference before activating",
           );
         }
-        if (!diagnosticsAreEmpty(active.diagnostics)) {
+        const diagnostics = publicationDiagnostics(active.diagnostics, ctx, args);
+        if (diagnostics === undefined) {
           throw makeArgumentError("Resolve Sheet Configuration diagnostics before activating");
         }
         await tx.mutate.configWorkspaceSheet.upsert(
@@ -845,7 +899,7 @@ export const makeSheetConfigurationGroup = <
               baseRevisionId: args.revisionId,
               baselineDigest: null,
               draft,
-              diagnostics: active.diagnostics,
+              diagnostics,
               activeRevisionId: args.revisionId,
               updatedBy: null,
               deletedAt: null,

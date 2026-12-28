@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { Predicate } from "effect";
 import {
+  legacyVisibilityWarningMessage,
   normalizeRunnerIntervals,
   parseSheetRange,
   sheetRangeCoordinatesFrom,
@@ -586,14 +587,7 @@ const parseLegacyVisibility = (
     return undefined;
   }
   if (endRow === startRow + 1 && endColumn === startColumn + 1) return range;
-  diagnostics.push(
-    diagnostic(
-      "InvalidRange",
-      path,
-      "Legacy schedule visibility uses only the first cell of this range.",
-      "warning",
-    ),
-  );
+  diagnostics.push(diagnostic("InvalidRange", path, legacyVisibilityWarningMessage, "warning"));
   return { startRow, startColumn, endRow: startRow + 1, endColumn: startColumn + 1 };
 };
 

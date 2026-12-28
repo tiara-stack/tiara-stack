@@ -3,7 +3,12 @@ import { makePostgresTrustedSheetPersistenceLayer } from "sheet-zero-server/pers
 import type { WorkflowZeroContext } from "sheet-zero-server/authorization";
 import { config } from "@/config";
 
-const workflowPersistenceContext: WorkflowZeroContext = {
+// Only the in-process PostgreSQL executor receives this marker. OAuth dispatch
+// builds its own context and cannot grant this authority from mutation arguments.
+const workflowPersistenceContext: WorkflowZeroContext & {
+  readonly trustedWorkflowPersistence: true;
+} = {
+  trustedWorkflowPersistence: true,
   principalId: "sheet-workflows",
   visibilityKey: "service:sheet-workflows",
   ownerKey: "service:sheet-workflows",

@@ -131,12 +131,34 @@ type Mode =
   | "candidate"
   | "initial"
   | "pending"
+  | "unverified"
+  | "mixed-errors"
   | "invalid"
   | "active"
   | "needs-review"
   | "changed"
   | "legacy"
   | "empty";
+const draftDiagnostics = (mode: Mode, incomplete: boolean) => {
+  const diagnostics = [];
+  if (incomplete || mode === "mixed-errors") {
+    diagnostics.push({
+      severity: "error",
+      code: "InvalidRange",
+      path: "users.userIds",
+      message: "private details",
+    });
+  }
+  if (mode === "unverified" || mode === "mixed-errors") {
+    diagnostics.push({
+      severity: "error",
+      code: "ProviderRejected",
+      path: "spreadsheetId",
+      message: "Sheet bindings are unverified. Check sharing and retry before publication.",
+    });
+  }
+  return diagnostics;
+};
 const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) => {
   const removed = new Set<string>();
   const incomplete = mode === "invalid" || mode === "initial";
@@ -261,16 +283,7 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
               baselineDigest: null,
               legacyBinding: null,
               updatedBy: null,
-              diagnostics: incomplete
-                ? [
-                    {
-                      severity: "error",
-                      code: "InvalidRange",
-                      path: "users.userIds",
-                      message: "private details",
-                    },
-                  ]
-                : [],
+              diagnostics: draftDiagnostics(mode, incomplete),
               draft: Match.value(mode).pipe(
                 Match.whenOr("wide-visibility", "tall-visibility", (kind) => ({
                   ...live,
@@ -1102,7 +1115,7 @@ it.effect("narrows ambiguous schedules by tab and hours and opens a single live 
   }),
 );
 
-const sheetCommandHarness = Effect.fnUntraced(function* (subcommand: "edit" | "check") {
+const sheetCommandHarness = Effect.fnUntraced(function* (subcommand: "edit" | "check" | "save") {
   const requests: SheetsDescribeInput[] = [];
   const h = yield* Harness;
   const ref = {
@@ -1123,6 +1136,13 @@ const sheetCommandHarness = Effect.fnUntraced(function* (subcommand: "edit" | "c
       Layer.merge(
         Layer.mock(SheetWorkflowHttpClient, {
           ...h.workflow,
+          enqueueSheetConfigurationSaveRevision: (input) => {
+            h.queued.push(input);
+            return Effect.succeed({
+              ...ref,
+              contractIdentity: "sheetConfiguration.saveRevision" as const,
+            });
+          },
           sheetsVerifyMetadata: {
             enqueue: () => Effect.die("unexpected consent"),
             get: () => Stream.never,
@@ -1850,5 +1870,31 @@ for (const mode of ["historical", "historical-only"] as const) {
         Effect.provide(Layer.sync(Harness, () => makeHarness(mode, true, north))),
         Effect.provide(Unstorage.memoryLayer),
       ),
+  );
+}
+
+for (const mode of ["unverified", "mixed-errors"] as const) {
+  it.effect("dispatches /sheet save with " + mode + " diagnostics", () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("save");
+      const reply = yield* invoke("9701", [{ type: Kind.String, name: "server_id", value: north }]);
+      if (mode === "unverified") {
+        expect(reply).toContain("revision save");
+        expect(h.queued).toMatchObject([
+          {
+            workspaceId: north,
+            expectedDraftVersion: 4,
+            configuration: { spreadsheetId: "next-sheet" },
+          },
+        ]);
+        expect(h.queued[0]).not.toHaveProperty("verifiedDraftVersion");
+      } else {
+        expect(reply).toContain("Resolve configuration errors");
+        expect(h.queued).toEqual([]);
+      }
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness(mode, true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
   );
 }

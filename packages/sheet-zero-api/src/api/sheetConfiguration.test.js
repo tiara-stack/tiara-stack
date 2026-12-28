@@ -1,3 +1,4 @@
+import { Schema } from "effect";
 import { expect, it } from "@effect/vitest";
 import { makeSheetConfigurationGroup } from "./sheetConfiguration";
 import { defaultSuccessSchemas } from "./successSchemas";
@@ -71,7 +72,7 @@ const fixture = (endRow) => {
       },
     },
   };
-  return { tx, writes, audits, revision, configuration };
+  return { tx, writes, audits, revision, configuration, current, reads };
 };
 
 for (const operation of ["activateSheetConfigurationRevision", "rollbackSheetConfiguration"]) {
@@ -124,4 +125,128 @@ it("does not re-save a historical visibility rectangle as a new revision", async
   ).rejects.toThrow(/not valid/);
   expect(writes).toEqual([]);
   expect(audits).toEqual([]);
+});
+
+const warning = {
+  severity: "warning",
+  code: "InvalidRange",
+  path: "schedules[0].visibleCell",
+  message: "Legacy schedule visibility uses only the first cell of this range.",
+};
+const rejected = {
+  severity: "error",
+  code: "ProviderRejected",
+  path: "spreadsheetId",
+  message: "Sheet bindings are unverified. Check sharing and retry before publication.",
+};
+const workflow = {
+  principalId: "sheet-workflows",
+  visibilityKey: "service:sheet-workflows",
+  ownerKey: "service:sheet-workflows",
+  trustedWorkflowPersistence: true,
+};
+
+const publication = (operation, diagnostics, context = workflow, version = 4) => {
+  const { tx, current, revision, configuration, reads, writes, audits } = fixture(20);
+  current.diagnostics = diagnostics;
+  if (diagnostics?.includes(warning)) {
+    current.baselineDigest = "legacy-snapshot";
+    current.source = {
+      kind: "legacy",
+      binding: {
+        status: "bound",
+        expectedTitle: "Settings",
+        sheetId: 1,
+        spreadsheetId: configuration.spreadsheetId,
+        layoutVersion: "legacy-settings-layout-v1",
+        scheduleTimeReference: configuration.event.scheduleTimeReference,
+      },
+    };
+  }
+  configuration.schedules[0].visibleCell = { startRow: 7, endRow: 8, startColumn: 2, endColumn: 3 };
+  revision.configuration = structuredClone(configuration);
+  const save = operation === "saveRevision";
+  if (save) reads[1] = undefined;
+  tx.mutate.configWorkspaceSheetRevision = {
+    upsert: async (value) => {
+      writes.push(value);
+    },
+  };
+  const endpoint = save
+    ? endpoints.saveSheetConfigurationRevision
+    : endpoints.activateSheetConfigurationRevision;
+  const input = {
+    ...args,
+    expectedBaselineDigest: current.baselineDigest,
+    ...(version === null ? {} : { verifiedDraftVersion: version }),
+    configuration,
+    createdBy: "manager",
+    createdAtEpochMs: 1,
+  };
+  return {
+    current,
+    writes,
+    audits,
+    run: () =>
+      endpoint.mutator({
+        tx,
+        ctx: context,
+        args: Schema.decodeUnknownSync(endpoint.request)(input),
+      }),
+  };
+};
+
+for (const operation of ["saveRevision", "activate"]) {
+  it(`${operation} accepts only the lossless visibility warning and verified provider recovery`, async () => {
+    for (const diagnostics of [[warning], [rejected], [warning, rejected]]) {
+      const { run, writes, audits } = publication(operation, diagnostics);
+      await run();
+      expect(writes).toHaveLength(1);
+      if (operation === "activate")
+        expect(writes[0].diagnostics).toEqual(diagnostics.filter((d) => d === warning));
+      expect(audits).toHaveLength(1);
+      expect(audits[0].operation).toBe(operation);
+      expect(JSON.stringify(audits)).not.toContain("private-file");
+    }
+  });
+  it(`${operation} cannot reuse verification for a different checkpoint or mapping`, async () => {
+    const stale = publication(operation, [rejected]);
+    stale.current.draftVersion++;
+    await expect(stale.run()).rejects.toThrow(/changed in another session/);
+    const mismatch = publication(operation, [rejected]);
+    mismatch.current.draft = { ...mismatch.current.draft, spreadsheetId: "another-file" };
+    await expect(mismatch.run()).rejects.toThrow(/current Sheet Configuration/);
+    for (const attempt of [stale, mismatch]) {
+      expect(attempt.writes).toEqual([]);
+      expect(attempt.audits).toEqual([]);
+    }
+  });
+  it(`${operation} fails closed on mixed, malformed and unverified diagnostics`, async () => {
+    for (const attempt of [
+      publication(operation, [rejected], ctx),
+      publication(operation, [rejected], { ...workflow, trustedWorkflowPersistence: false }),
+      publication(operation, [rejected], workflow, null),
+      publication(operation, [rejected], workflow, 3),
+      publication(operation, [rejected, { ...warning, severity: "error" }]),
+      publication(operation, [warning, { ...warning, code: "DuplicateScheduleIdentity" }]),
+      publication(operation, [{ ...warning, message: "Dropped schedule" }]),
+      publication(operation, [{ ...warning, path: "schedules[0].fillRange" }]),
+      publication(operation, [{ ...rejected, path: "users.userIds" }]),
+      publication(operation, [{ ...rejected, extra: true }]),
+      publication(operation, [null]),
+      publication(operation, null),
+    ]) {
+      await expect(attempt.run()).rejects.toThrow(/diagnostics/);
+      expect(attempt.writes).toEqual([]);
+      expect(attempt.audits).toEqual([]);
+    }
+  });
+}
+
+it("keeps activation bound to the imported baseline even with a compatibility warning", async () => {
+  const attempt = publication("activate", [warning], workflow, null);
+  attempt.current.baselineDigest = "changed";
+  await expect(attempt.run()).rejects.toThrow(/changed since it was imported/);
+  expect(attempt.writes).toEqual([]);
+  expect(attempt.audits).toEqual([]);
 });

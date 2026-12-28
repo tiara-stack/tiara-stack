@@ -244,6 +244,7 @@ type ConfigWorkspaceSheetRevisionRow = OptionValue<
 
 type ScheduleTimeReferenceTestStateShape = {
   readonly persistence: TrustedSheetPersistenceShape;
+  readonly verifiedWrites: readonly unknown[];
   readonly draftWriteVersions: readonly number[];
   readonly currentRow: () => ConfigWorkspaceSheetRow;
   readonly establishCalls: () => number;
@@ -263,6 +264,8 @@ const makePersistence = (options: {
     const base = makeTrustedSheetPersistenceMock();
     let row = options.row;
     const draftWriteVersions: number[] = [];
+    const verifiedWrites: unknown[] = [];
+    let savedRevision: ConfigWorkspaceSheetRevisionRow | undefined;
     let establishCalls = 0;
     const bumpDraftVersion = () => {
       row = { ...row, draftVersion: row.draftVersion + 1 };
@@ -289,20 +292,48 @@ const makePersistence = (options: {
       ...base,
       sheetConfiguration: {
         ...base.sheetConfiguration,
+        saveSheetConfigurationRevision: (args) =>
+          Effect.sync(() => {
+            verifiedWrites.push({ operation: "saveRevision", ...args });
+            savedRevision = {
+              workspaceId: args.workspaceId,
+              revisionId: args.revisionId,
+              configuration: args.configuration,
+              spreadsheetId,
+              createdAt: args.createdAtEpochMs,
+              updatedAt: args.createdAtEpochMs,
+              createdBy: args.createdBy,
+              deletedAt: null,
+            };
+          }),
+        activateSheetConfigurationRevision: (args) =>
+          Effect.sync(() => {
+            verifiedWrites.push({ operation: "activate", ...args });
+          }),
         upsertSheetConfigurationDraft: ({
           workspaceId,
           expectedDraftVersion,
+          baselineDigest,
           draft,
           diagnostics,
         }) =>
           Effect.sync(() => {
             draftWriteVersions.push(expectedDraftVersion);
-            row = { ...row, workspaceId, draft, diagnostics, draftVersion: row.draftVersion + 1 };
+            row = {
+              ...row,
+              workspaceId,
+              baselineDigest,
+              draft,
+              diagnostics,
+              draftVersion: row.draftVersion + 1,
+            };
           }),
         getSheetConfiguration: () => Effect.succeed(Option.some(row)),
-        getSheetConfigurationRevisionById: () =>
+        getSheetConfigurationRevisionById: ({ revisionId }) =>
           Effect.succeed(
-            options.revision === undefined ? Option.none() : Option.some(options.revision),
+            Option.fromUndefinedOr(
+              savedRevision?.revisionId === revisionId ? savedRevision : options.revision,
+            ),
           ),
         establishSheetConfigurationScheduleTimeReference: establish,
       },
@@ -310,6 +341,7 @@ const makePersistence = (options: {
     return {
       persistence,
       draftWriteVersions,
+      verifiedWrites,
       currentRow: () => row,
       establishCalls: () => establishCalls,
       bumpDraftVersion,
@@ -394,16 +426,7 @@ describe("Sheet Configuration timing reference lifecycle", () => {
 
   it.effect("imports only E1 from legacy E1:E4 but checks the original range on activation", () => {
     let visibility = "E1:E4";
-    const revision = {
-      workspaceId,
-      revisionId: "candidate",
-      spreadsheetId,
-      configuration: makeOwnedLegacyConfiguration(),
-      createdBy: "user-1",
-      createdAt: 0,
-      updatedAt: 0,
-      deletedAt: null,
-    };
+    const revisionId = "candidate";
     return runWith(
       Effect.gen(function* () {
         const operations = yield* SheetConfigurationWorkflowOperations;
@@ -435,11 +458,20 @@ describe("Sheet Configuration timing reference lifecycle", () => {
         expect(imported.diagnostics).toContainEqual(
           expect.objectContaining({ path: "schedules[0].visibleCell", severity: "warning" }),
         );
+        yield* operations.saveRevision(
+          {
+            workspaceId,
+            expectedDraftVersion: imported.draftVersion,
+            configuration: imported.configuration!,
+            revisionId,
+          },
+          attribution,
+        );
         const activate = () =>
           operations.activate(
             {
               workspaceId,
-              revisionId: revision.revisionId,
+              revisionId,
               expectedDraftVersion: imported.draftVersion,
               expectedBaselineDigest: imported.baselineDigest,
             },
@@ -452,9 +484,9 @@ describe("Sheet Configuration timing reference lifecycle", () => {
           value: { _tag: "BusinessRuleRejected", code: "LegacySourceChanged" },
         });
         visibility = "E1:E4";
-        expect((yield* activate()).activeRevisionId).toBe(revision.revisionId);
+        expect((yield* activate()).activeRevisionId).toBe(revisionId);
       }),
-      makePersistence({ row: makeSheetRow(legacySource), revision }),
+      makePersistence({ row: makeSheetRow(legacySource) }),
       makeSnapshotProvider(undefined, undefined, () => visibility),
     );
   });
@@ -915,7 +947,7 @@ it.effect(
   },
 );
 
-it.effect("retains a trusted draft on provider denial but refuses publication", () => {
+it.effect("publishes the same draft only after provider recovery", () => {
   const configuration = makeOwnedConfiguration();
   const source = { kind: "owned" as const, revisionId: "live" };
   const row = makeSheetRow(source);
@@ -930,6 +962,8 @@ it.effect("retains a trusted draft on provider denial but refuses publication", 
     deletedAt: null,
   };
   const reads: string[] = [];
+  let denied = true;
+  const snapshot = makeSnapshotProvider();
   return runWith(
     Effect.gen(function* () {
       const operations = yield* SheetConfigurationWorkflowOperations;
@@ -964,13 +998,46 @@ it.effect("retains a trusted draft on provider denial but refuses publication", 
         _tag: "Some",
         value: { _tag: "ExternalOperationRejected", code: "AccessDenied" },
       });
-      expect(reads).toEqual(["fresh", "fresh"]);
+      const activate = (revisionId: string) =>
+        operations.activate(
+          {
+            workspaceId,
+            revisionId,
+            expectedDraftVersion: saved.draftVersion,
+            expectedBaselineDigest: null,
+          },
+          attribution,
+        );
+      const deniedActivation = yield* Effect.exit(activate("live"));
+      expect(Exit.findErrorOption(deniedActivation)).toMatchObject({
+        _tag: "Some",
+        value: { _tag: "ExternalOperationRejected", code: "AccessDenied" },
+      });
+      expect(state.verifiedWrites).toEqual([]);
+      denied = false;
+      yield* operations.saveRevision(
+        { ...input, expectedDraftVersion: saved.draftVersion, revisionId: "next" },
+        attribution,
+      );
+      yield* activate("next");
+      const verified = {
+        revisionId: "next",
+        expectedDraftVersion: saved.draftVersion,
+        verifiedDraftVersion: saved.draftVersion,
+      };
+      expect(state.verifiedWrites).toMatchObject([
+        { operation: "saveRevision", ...verified },
+        { operation: "activate", ...verified },
+      ]);
+      expect(state.draftWriteVersions).toEqual([row.draftVersion]);
+      expect(reads).toEqual(Array(5).fill("fresh"));
     }),
     makePersistence({ row, revision }),
     {
-      ...makeSnapshotProvider(),
-      describe: (_, policy) => {
+      ...snapshot,
+      describe: (id, policy) => {
         reads.push(policy);
+        if (!denied) return snapshot.describe(id, policy);
         return Effect.fail(
           new SheetSnapshotProviderError({ operation: "describe", code: "AccessDenied" }),
         );
