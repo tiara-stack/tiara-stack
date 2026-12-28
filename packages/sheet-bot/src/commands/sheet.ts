@@ -47,6 +47,8 @@ import {
   serializeSheetConfigurationFile,
   sheetConfigurationRanges,
   configurationBindingDiagnostics,
+  decodeSheetDiagnostics,
+  sheetPublicationDiagnostics,
   validateDecodedWebSheetConfiguration,
   validateStoredSheetConfigurationRevision,
   SheetConfigurationDiagnostic,
@@ -136,6 +138,7 @@ const decodeStored = <A>(schema: Schema.Decoder<A, never>, value: unknown, label
 const loadConfigurationState = Effect.fn("sheet.loadConfigurationState")(function* (
   client: Pick<typeof SheetZeroClient.Service, "getSheetConfiguration" | "getWorkspaceConfig">,
   workspaceId: string,
+  mode: "command" | "check" = "command",
 ) {
   const row = yield* client.getSheetConfiguration(workspaceId);
   if (Option.isNone(row)) {
@@ -158,11 +161,25 @@ const loadConfigurationState = Effect.fn("sheet.loadConfigurationState")(functio
     row.value.draft === null
       ? null
       : yield* decodeStored(WebSheetConfiguration, row.value.draft, "configuration draft");
-  const diagnostics = yield* decodeStored(
-    Schema.Array(SheetConfigurationDiagnostic),
-    row.value.diagnostics,
-    "configuration diagnostics",
-  );
+  // A corrupt draft diagnostic must block readiness without preventing a live check.
+  const diagnostics =
+    mode === "check"
+      ? Option.getOrElse(
+          decodeSheetDiagnostics(row.value.diagnostics),
+          (): SheetConfigurationState["diagnostics"] => [
+            {
+              severity: "error",
+              code: "InvalidSchema",
+              path: "diagnostics",
+              message: "Invalid stored diagnostics.",
+            },
+          ],
+        )
+      : yield* decodeStored(
+          Schema.Array(SheetConfigurationDiagnostic),
+          row.value.diagnostics,
+          "configuration diagnostics",
+        );
 
   return {
     legacySpreadsheetId: undefined,
@@ -610,6 +627,7 @@ const loadCommandState = (
   client: SheetConfigurationZeroClient,
   workflowClient: SheetConfigurationAuthorizationClient,
   serverId: Option.Option<string>,
+  mode: "command" | "check" = "command",
 ) =>
   Effect.gen(function* () {
     const workspaceId = yield* resolveWorkspace(serverId);
@@ -618,7 +636,7 @@ const loadCommandState = (
       client.observeAuthorizationLoadWorkspaceCapabilities,
       workspaceId,
     );
-    const state = yield* loadConfigurationState(client, workspaceId);
+    const state = yield* loadConfigurationState(client, workspaceId, mode);
     return { workspaceId, state };
   });
 
@@ -626,9 +644,10 @@ const loadOwnedCommandState = (
   client: SheetConfigurationZeroClient,
   workflowClient: SheetConfigurationAuthorizationClient,
   serverId: Option.Option<string>,
+  mode: "command" | "check" = "command",
 ) =>
   Effect.gen(function* () {
-    const { workspaceId, state } = yield* loadCommandState(client, workflowClient, serverId);
+    const { workspaceId, state } = yield* loadCommandState(client, workflowClient, serverId, mode);
     if (state.source.kind === "legacy") {
       return yield* legacyHandoff(workspaceId, state);
     }
@@ -1253,7 +1272,19 @@ const checkInputsChanged = (
   state.activeRevisionId !== current.activeRevisionId ||
   (!liveOnly &&
     (state.draftVersion !== current.draftVersion ||
-      !Equal.equals(state.configuration, current.configuration)));
+      !Equal.equals(state.configuration, current.configuration) ||
+      !Equal.equals(state.diagnostics, current.diagnostics)));
+
+const checkReadiness = (
+  freshChecksPassed: boolean,
+  draft: boolean,
+  diagnostics: SheetConfigurationState["diagnostics"],
+) => {
+  if (!freshChecksPassed) return "Readiness: blocked";
+  if (draft && sheetPublicationDiagnostics(diagnostics, true) === undefined)
+    return "Readiness: blocked\nStored diagnostics still block publication. Re-save the draft in SheetWeb, then run /sheet check again.";
+  return "Readiness: ready at check time";
+};
 
 const formatCheckReport = ({
   workspaceId,
@@ -1262,7 +1293,7 @@ const formatCheckReport = ({
   local,
   bindings,
   verified,
-  ready,
+  freshChecksPassed,
   time,
   stale,
   draft,
@@ -1273,7 +1304,7 @@ const formatCheckReport = ({
   readonly local: SheetConfigurationState["diagnostics"];
   readonly bindings: SheetConfigurationState["diagnostics"];
   readonly verified: boolean;
-  readonly ready: boolean;
+  readonly freshChecksPassed: boolean;
   readonly time: number;
   readonly stale: boolean;
   readonly draft: boolean;
@@ -1290,7 +1321,7 @@ const formatCheckReport = ({
     "Full configuration check · " + new Date(time).toISOString() + " UTC",
     "Configuration: " + (local.length ? checkFindings(local) : "passed"),
     "Provider: " + provider,
-    "Readiness: " + (ready ? "ready at check time" : "blocked"),
+    checkReadiness(freshChecksPassed, draft, state.diagnostics),
     stale ? "Inputs changed. Results are stale. Run /sheet check again." : "",
     "Does not verify assignment contents, write access or future availability.",
     draft ? "Check live with /sheet check action:live." : "",
@@ -1307,7 +1338,12 @@ export const runSheetCheck = (
 ) =>
   runDeferredCommand(server, (target, response) =>
     Effect.gen(function* () {
-      const { workspaceId, state } = yield* loadOwnedCommandState(client, workflow, target);
+      const { workspaceId, state } = yield* loadOwnedCommandState(
+        client,
+        workflow,
+        target,
+        "check",
+      );
       const draft = !liveOnly && state.configuration !== null;
       const revision = state.source.revisionId;
       const configuration = draft
@@ -1330,12 +1366,12 @@ export const runSheetCheck = (
         client.observeAuthorizationLoadWorkspaceCapabilities,
         workspaceId,
       );
-      const current = yield* loadConfigurationState(client, workspaceId);
+      const current = yield* loadConfigurationState(client, workspaceId, "check");
       const stale = checkInputsChanged(state, current, liveOnly);
       const bindings = metadata
         ? configurationBindingDiagnostics(configuration, metadata.tabs)
         : [];
-      const ready =
+      const freshChecksPassed =
         !stale && metadata !== undefined && !hasConfigurationErrors([...local, ...bindings]);
       const time = yield* Clock.currentTimeMillis;
       return yield* reply(
@@ -1346,7 +1382,7 @@ export const runSheetCheck = (
           local,
           bindings,
           verified: metadata !== undefined,
-          ready,
+          freshChecksPassed,
           time,
           stale,
           draft,

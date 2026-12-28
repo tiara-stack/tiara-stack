@@ -159,7 +159,12 @@ const draftDiagnostics = (mode: Mode, incomplete: boolean) => {
   }
   return diagnostics;
 };
-const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) => {
+const makeHarness = (
+  mode: Mode,
+  manage: boolean,
+  capabilityWorkspace: string,
+  storedDiagnostics?: ReadonlyArray<Record<string, string>>,
+) => {
   const removed = new Set<string>();
   const incomplete = mode === "invalid" || mode === "initial";
   let revisionId = mode === "initial" ? null : "r1";
@@ -283,7 +288,7 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
               baselineDigest: null,
               legacyBinding: null,
               updatedBy: null,
-              diagnostics: draftDiagnostics(mode, incomplete),
+              diagnostics: storedDiagnostics ?? draftDiagnostics(mode, incomplete),
               draft: Match.value(mode).pipe(
                 Match.whenOr("wide-visibility", "tall-visibility", (kind) => ({
                   ...live,
@@ -1747,6 +1752,64 @@ it.effect("dispatches /sheet check privately for the shared draft and explicit l
     Effect.provide(Unstorage.memoryLayer),
   ),
 );
+
+const visibilityWarning = {
+  severity: "warning",
+  code: "InvalidRange",
+  path: "schedules[0].visibleCell",
+  message: "Legacy schedule visibility uses only the first cell of this range.",
+};
+const recoveredProvider = draftDiagnostics("unverified", false);
+const storedBindingError = (code: string) => ({
+  severity: "error",
+  code,
+  path: "users.userIds",
+  message: "private details",
+});
+for (const [scenario, diagnostics, ready] of [
+  ["expanded grid", [storedBindingError("SheetOutOfBounds")], false],
+  ["restored tab", [storedBindingError("SheetMissing")], false],
+  ["mixed errors", draftDiagnostics("mixed-errors", false), false],
+  [
+    "dropped row",
+    [visibilityWarning, { ...visibilityWarning, code: "DuplicateScheduleIdentity" }],
+    false,
+  ],
+  ["unexpected property", [{ ...visibilityWarning, extra: "private details" }], false],
+  ["malformed diagnostic", [{ code: "InvalidRange" }], false],
+  ["provider recovery", recoveredProvider, true],
+  ["compatibility warning", [visibilityWarning], true],
+  ["both exceptions", [...recoveredProvider, visibilityWarning], true],
+] as const) {
+  it.effect("checks stored draft diagnostics independently of live after " + scenario, () =>
+    Effect.gen(function* () {
+      const { invoke, requests, h } = yield* sheetCommandHarness("check");
+      const server = { type: Kind.String as const, name: "server", value: north };
+      const draft = yield* invoke("9600", [server]);
+      expect(draft).toContain("Draft v4");
+      expect(draft).toContain("Provider: verified fresh read access");
+      expect(draft).toContain("tab IDs and grid bounds passed");
+      expect(draft).toContain(ready ? "Readiness: ready" : "Readiness: blocked");
+      expect(draft.includes("Re-save the draft")).toBe(!ready);
+      expect(draft).not.toContain("private details");
+      const active = yield* invoke("9601", [
+        server,
+        { type: Kind.String, name: "action", value: "live" },
+      ]);
+      expect(active).toContain("Live revision r1");
+      expect(active).toContain("Readiness: ready");
+      expect(active).not.toContain("Re-save");
+      expect(requests.map(({ spreadsheetId }) => spreadsheetId)).toEqual([
+        "next-sheet",
+        "live-sheet",
+      ]);
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("pending", true, north, diagnostics))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
 
 it.effect("checks the shared draft privately, with explicit live and no-draft fallback", () =>
   Effect.gen(function* () {

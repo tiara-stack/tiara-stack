@@ -1,4 +1,4 @@
-import { Effect, Match, Predicate, Schema } from "effect";
+import { Effect, Match, Option, Predicate, Schema } from "effect";
 import { ScheduleTimeReferenceMetadata } from "./scheduleTime";
 
 /** The current persisted representation of the web-native Sheet Configuration. */
@@ -353,6 +353,42 @@ export const SheetConfigurationDiagnostic = Schema.Struct({
   severity: Schema.Literals(["error", "warning"]),
 });
 export type SheetConfigurationDiagnostic = Schema.Schema.Type<typeof SheetConfigurationDiagnostic>;
+
+export const decodeSheetDiagnostics = Schema.decodeUnknownOption(
+  Schema.Array(SheetConfigurationDiagnostic),
+  {
+    onExcessProperty: "error",
+  },
+);
+
+const isLegacyVisibilityWarning = Schema.is(
+  Schema.Struct({
+    severity: Schema.Literal("warning"),
+    code: Schema.Literal("InvalidRange"),
+    path: Schema.String.check(Schema.isPattern(/^schedules\[(?:0|[1-9]\d*)\]\.visibleCell$/u)),
+    message: Schema.Literal(legacyVisibilityWarningMessage),
+  }),
+);
+
+const isUnverifiedBinding = Schema.is(
+  Schema.Struct({
+    severity: Schema.Literal("error"),
+    code: Schema.Literal("ProviderRejected"),
+    path: Schema.Literal("spreadsheetId"),
+    message: Schema.Literal(unverifiedSheetBindingsMessage),
+  }),
+);
+
+// Return the diagnostics that may survive publication, or undefined if any block it.
+// Persistence must independently establish trusted verification for the same checkpoint.
+export const sheetPublicationDiagnostics = (value: unknown, verified: boolean) => {
+  const decoded = decodeSheetDiagnostics(value);
+  if (Option.isNone(decoded)) return undefined;
+  const retained = verified
+    ? decoded.value.filter((diagnostic) => !isUnverifiedBinding(diagnostic))
+    : decoded.value;
+  return retained.every(isLegacyVisibilityWarning) ? retained : undefined;
+};
 
 export const SheetConfigurationDraft = Schema.Struct({
   workspaceId: Identifier,
