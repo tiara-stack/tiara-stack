@@ -309,6 +309,11 @@ const makePersistence = (options: {
               deletedAt: null,
             };
           }),
+        rollbackSheetConfiguration: (args) =>
+          Effect.sync(() => {
+            verifiedWrites.push({ operation: "rollback", ...args });
+            row = { ...row, activeRevisionId: args.revisionId };
+          }),
         activateSheetConfigurationRevision: (args) =>
           Effect.sync(() => {
             verifiedWrites.push({ operation: "activate", ...args });
@@ -904,6 +909,20 @@ describe("Sheet Configuration timing reference lifecycle", () => {
   });
 });
 
+const createHistory = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`CREATE TABLE sheet_db_audit_sheet_configuration(workspace_id text,operation text,outcome text,metadata text,deleted_at integer)`;
+  return sql;
+});
+const withHistory =
+  (revisionId: string) =>
+  <A, E>(effect: Effect.Effect<A, E>) =>
+    Effect.gen(function* () {
+      const sql = yield* createHistory;
+      yield* sql`INSERT INTO sheet_db_audit_sheet_configuration VALUES (${workspaceId},'activate','succeeded',${JSON.stringify({ revisionId })},NULL)`;
+      return yield* effect;
+    }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" })));
+
 it.effect(
   "keeps rollback to a trusted historical spreadsheet available after a blocked replacement",
   () => {
@@ -946,7 +965,7 @@ it.effect(
       }),
       makePersistence({ row, revision }),
       makeSnapshotProvider(),
-    );
+    ).pipe(withHistory("history"));
   },
 );
 
@@ -1214,7 +1233,7 @@ for (const operation of ["activate", "rollback"] as const) {
               : snapshot.describe(id, policy);
           },
         },
-      );
+      ).pipe(withHistory("stored"));
     });
   }
 }
@@ -1340,7 +1359,7 @@ for (const pending of [false, true]) {
 }
 
 const reviewedReplacement = Effect.gen(function* () {
-  const sql = yield* SqlClient.SqlClient;
+  const sql = yield* createHistory;
   const configuration = {
     ...makeOwnedConfiguration(),
     schedules: makeOwnedLegacyConfiguration().schedules,
@@ -1451,10 +1470,61 @@ it.effect("a staged schedule correction invalidates prior replacement approval",
             operations.activate({ ...current, expectedBaselineDigest: null }, attribution),
           ),
         ).toBe(true);
+        expect(yield* Effect.isFailure(operations.rollback(current, attribution))).toBe(true);
+        expect(state.currentRow().activeRevisionId).toBe("live");
         expect(state.verifiedWrites).toHaveLength(1);
       }),
       makePersistence({ row, revision }),
       makeSnapshotProvider(),
+    );
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("rejects rollback to a saved replacement after an in-bounds grid resize", () =>
+  Effect.gen(function* () {
+    const { sql, configuration, row, revision } = yield* reviewedReplacement;
+    yield* sql`UPDATE sheet_replacement_review SET approved=total`;
+    const provider = makeSnapshotProvider();
+    let resized = false;
+    yield* runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const state = yield* ScheduleTimeReferenceTestState;
+        const input = {
+          workspaceId,
+          revisionId: "candidate",
+          expectedDraftVersion: row.draftVersion,
+        };
+        yield* operations.saveRevision({ ...input, configuration }, attribution);
+        resized = true;
+        expect(
+          yield* Effect.isFailure(
+            operations.activate({ ...input, expectedBaselineDigest: null }, attribution),
+          ),
+        ).toBe(true);
+        const exit = yield* Effect.exit(operations.rollback(input, attribution));
+        expect(Exit.findErrorOption(exit)).toMatchObject({
+          _tag: "Some",
+          value: { code: "RevisionNotActivated" },
+        });
+        expect(state.currentRow().activeRevisionId).toBe("live");
+        expect(state.verifiedWrites).toHaveLength(1);
+      }),
+      makePersistence({ row, revision }),
+      {
+        ...provider,
+        describe: (id, policy) =>
+          provider.describe(id, policy).pipe(
+            Effect.map((result) =>
+              resized
+                ? {
+                    ...result,
+                    tabs: result.tabs.map((tab) => ({ ...tab, rowCount: tab.rowCount + 1 })),
+                  }
+                : result,
+            ),
+          ),
+      },
     );
   }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );

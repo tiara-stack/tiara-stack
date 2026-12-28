@@ -127,6 +127,25 @@ const auditId = (
   return parts.map((part) => encodeURIComponent(part)).join(":");
 };
 
+// Only successful state transitions establish rollback history. The generic
+// audit endpoint must not be able to manufacture that evidence.
+const liveOperations = ["activate", "rollback"] as const;
+const requireRollbackHistory = async (
+  tx: SheetConfigurationTransaction,
+  workspaceId: string,
+  revisionId: string,
+) => {
+  const history = await tx.run(
+    zeroTableAccess.auditSheetConfiguration.table
+      .where("workspaceId", "=", workspaceId)
+      .where("operation", "IN", liveOperations)
+      .where("outcome", "=", "succeeded"),
+  );
+  const match = Schema.is(Schema.Struct({ revisionId: Schema.Literal(revisionId) }));
+  if (!history.some((event) => activeRecord(event) !== undefined && match(event.metadata)))
+    throw makeArgumentError("Rollback requires a previously active Sheet Configuration revision.");
+};
+
 const writeAudit = async (options: {
   readonly tx: SheetConfigurationTransaction;
   readonly ctx: unknown;
@@ -288,6 +307,13 @@ export const makeSheetConfigurationGroup = <
         ...auditRequestFields,
       }),
       mutator: async ({ tx, args, ctx }) => {
+        if (
+          args.outcome === "succeeded" &&
+          liveOperations.some((operation) => operation === args.operation)
+        )
+          throw makeArgumentError(
+            "Successful publication audits are reserved for state transitions.",
+          );
         await writeAudit({
           tx,
           ctx,
@@ -716,13 +742,11 @@ export const makeSheetConfigurationGroup = <
         if (!webSheetConfigurationEquivalence(draftForComparison, configuration)) {
           throw makeArgumentError("Save the current Sheet Configuration draft before publishing");
         }
-        const existingRevision = activeRecord(
-          await tx.run(
-            zeroTableAccess.configWorkspaceSheetRevision.table
-              .where("workspaceId", "=", args.workspaceId)
-              .where("revisionId", "=", args.revisionId)
-              .one(),
-          ),
+        const existingRevision = await tx.run(
+          zeroTableAccess.configWorkspaceSheetRevision.table
+            .where("workspaceId", "=", args.workspaceId)
+            .where("revisionId", "=", args.revisionId)
+            .one(),
         );
         if (existingRevision !== undefined) {
           throw makeArgumentError("The Sheet Configuration revision already exists");
@@ -991,6 +1015,8 @@ export const makeSheetConfigurationGroup = <
             "The Sheet Configuration rollback revision has invalid configuration diagnostics",
           );
         }
+        if (args.revisionId !== active.activeRevisionId || args.revisionId !== source.revisionId)
+          await requireRollbackHistory(tx, args.workspaceId, args.revisionId);
         const sourceScheduleTimeReference = scheduleTimeReferenceMetadataForSource(source);
         const requestedScheduleTimeReference = args.scheduleTimeReference ?? undefined;
         const revisionScheduleTimeReference = revisionConfiguration.event.scheduleTimeReference;

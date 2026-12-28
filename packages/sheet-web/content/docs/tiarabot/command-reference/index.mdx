@@ -75,7 +75,9 @@ access with Google. For a replacement, compare the full file IDs before staging.
 other pending edits and leaves live unchanged. Approve each range separately, even if the
 tab and coordinates match. Repair missing ranges in SheetWeb from `/sheet status`. Resume
 with `/sheet connect` using the pending file ID. Draft edits restart review. After approval,
-check the draft, save a revision and activate it separately.
+check the draft, save a revision and activate it separately. Use `/sheet rollback` to restore
+a revision that was previously live in this server. A saved revision that has never been live
+must go through `/sheet activate`.
 
 Run `/sheet check` for a private report on the shared draft. If there is no draft, it checks
 the live revision. Choose **Check live** (`action:live`) to check the active revision while a

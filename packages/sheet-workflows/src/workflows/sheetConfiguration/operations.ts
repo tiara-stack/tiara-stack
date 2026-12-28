@@ -2242,6 +2242,17 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           Effect.mapError((error) => operationError("sheetConfiguration.decodeRevision", error)),
         );
         yield* requireValidStoredRevision(configuration);
+        if (
+          input.revisionId !== source.revisionId &&
+          !(yield* consent.wasLive(input.workspaceId, input.revisionId))
+        ) {
+          return yield* Effect.fail(
+            interactiveBusinessRuleRejected(
+              "RevisionNotActivated",
+              "Rollback requires a previously active revision. Review and activate new revisions separately.",
+            ),
+          );
+        }
         const bindingDiagnostics = yield* validateConfigurationBindings({
           configuration,
           snapshotProvider,

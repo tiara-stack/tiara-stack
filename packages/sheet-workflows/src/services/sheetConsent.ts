@@ -87,6 +87,18 @@ export const previewFor = (
 export const consentStore = Effect.gen(function* () {
   const maybe = yield* Effect.serviceOption(SqlClient.SqlClient);
   const sql = Option.getOrUndefined(maybe);
+  // Reject unpublished revisions before contacting the spreadsheet provider.
+  // The rollback transaction independently checks the same history before writing.
+  const wasLive = (workspaceId: string, revisionId: string) => {
+    if (!sql) return Effect.succeed(false);
+    return sql`SELECT 1 FROM sheet_db_audit_sheet_configuration
+      WHERE workspace_id=${workspaceId} AND operation IN ('activate','rollback')
+      AND outcome='succeeded' AND deleted_at IS NULL AND metadata->>'revisionId'=${revisionId}
+      LIMIT 1`.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.orElseSucceed(() => false),
+    );
+  };
   const replacement = ({ workspaceId, spreadsheetId }: Candidate) => {
     if (!sql) return Effect.succeed(undefined);
     return sql<{ fingerprint: string; approved: number; total: number; draft_version: number }>`
@@ -154,5 +166,5 @@ export const consentStore = Effect.gen(function* () {
       });
     });
   };
-  return { trusted, initial, replacement, prepare, preview };
+  return { trusted, initial, replacement, prepare, preview, wasLive };
 });
