@@ -881,14 +881,16 @@ it.effect("retains a trusted draft on provider denial but refuses publication", 
       expect(stored.draft).toEqual(configuration);
       expect(stored.diagnostics).toEqual(saved.diagnostics);
       expect(stored.draftVersion).toBe(saved.draftVersion);
-      expect(
-        yield* Effect.isFailure(
-          operations.saveRevision(
-            { ...input, expectedDraftVersion: saved.draftVersion, revisionId: "next" },
-            attribution,
-          ),
+      const exit = yield* Effect.exit(
+        operations.saveRevision(
+          { ...input, expectedDraftVersion: saved.draftVersion, revisionId: "next" },
+          attribution,
         ),
-      ).toBe(true);
+      );
+      expect(Exit.findErrorOption(exit)).toMatchObject({
+        _tag: "Some",
+        value: { _tag: "ExternalOperationRejected", code: "AccessDenied" },
+      });
       expect(reads).toEqual(["fresh", "fresh"]);
     }),
     makePersistence({ row, revision }),

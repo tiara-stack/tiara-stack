@@ -1,7 +1,7 @@
 import { TestClock } from "effect/testing";
 import { CommandHelper } from "dfx/Interactions/commandHelper";
 import { SheetZeroClient, SheetWorkflowHttpClient } from "../services";
-import { SheetsDescribe } from "sheet-workflow-contracts";
+import { SheetsDescribe, type SheetsDescribeInput } from "sheet-workflow-contracts";
 import { expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
 import type { APIChatInputApplicationCommandInteraction } from "dfx/types";
@@ -1090,7 +1090,8 @@ it.effect("narrows ambiguous schedules by tab and hours and opens a single live 
   }),
 );
 
-const editCommandHarness = Effect.gen(function* () {
+const sheetCommandHarness = Effect.fnUntraced(function* (subcommand: "edit" | "check") {
+  const requests: SheetsDescribeInput[] = [];
   const h = yield* Harness;
   const ref = {
     invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174001"),
@@ -1126,6 +1127,7 @@ const editCommandHarness = Effect.gen(function* () {
             list: () => Stream.never,
           },
           enqueueSheetsDescribe: (input) => {
+            requests.push(input);
             h.metadata.submissions++;
             expect(input.workspaceId).toBe(north);
             if (h.blockNextSubmission) {
@@ -1140,7 +1142,7 @@ const editCommandHarness = Effect.gen(function* () {
           observeSheetsDescribe: (reference) => {
             expect(reference).toEqual(ref);
             h.metadata.observations++;
-            if (h.metadata.observations === 1)
+            if (subcommand === "edit" && h.metadata.observations === 1)
               return Stream.make(
                 Option.some({
                   reference,
@@ -1156,7 +1158,8 @@ const editCommandHarness = Effect.gen(function* () {
                   _tag: "Success" as const,
                   value: Schema.decodeUnknownSync(SheetsDescribe.success)({
                     workspaceId: north,
-                    spreadsheetId: "live-sheet",
+                    spreadsheetId:
+                      subcommand === "edit" ? "live-sheet" : requests.at(-1)?.spreadsheetId,
                     metadataFetchedAtEpochMs: 1,
                     tabs: [
                       {
@@ -1208,7 +1211,7 @@ const editCommandHarness = Effect.gen(function* () {
           options: [
             {
               type: Kind.Subcommand as const,
-              name: "edit",
+              name: subcommand,
               options,
             },
           ],
@@ -1225,6 +1228,11 @@ const editCommandHarness = Effect.gen(function* () {
       expect(destination.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
       return JSON.stringify(destination.replies[1]);
     }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))));
+  return { invoke, resume, start, h, started, release, requests };
+});
+
+const editCommandHarness = Effect.gen(function* () {
+  const { invoke, resume, start, h, started, release } = yield* sheetCommandHarness("edit");
   const opening = yield* invoke("123456789012345690", start).pipe(Effect.forkChild);
   yield* TestClock.adjust("1 second");
   const prompt = yield* Fiber.join(opening);
@@ -1683,6 +1691,30 @@ const checkSheet = (mode: Mode, provider = "ok", liveOnly = false) =>
     expect(reply).not.toContain("private details");
     return { reply, requests, reads: h.reads };
   });
+
+it.effect("dispatches /sheet check privately for the shared draft and explicit live action", () =>
+  Effect.gen(function* () {
+    const { invoke, requests, h } = yield* sheetCommandHarness("check");
+    const server = { type: Kind.String as const, name: "server", value: north };
+    const draft = yield* invoke("9500", [server]);
+    expect(draft).toContain("File next-sheet · Draft v4");
+    expect(draft).toContain("Readiness: ready");
+    const active = yield* invoke("9501", [
+      server,
+      { type: Kind.String, name: "action", value: "live" },
+    ]);
+    expect(active).toContain("File live-sheet · Live revision r1");
+    expect(active).toContain("Readiness: ready");
+    expect(requests).toEqual([
+      { workspaceId: north, spreadsheetId: "next-sheet", readPolicy: "fresh" },
+      { workspaceId: north, spreadsheetId: "live-sheet", readPolicy: "fresh" },
+    ]);
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("pending", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
 
 it.effect("checks the shared draft privately, with explicit live and no-draft fallback", () =>
   Effect.gen(function* () {
