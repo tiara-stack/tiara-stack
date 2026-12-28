@@ -1,3 +1,4 @@
+import { inspect } from "node:util";
 import { expect, it } from "@effect/vitest";
 import { Cause, Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
@@ -123,6 +124,104 @@ const observe = (resources: unknown[], desiredReplicas: 0 | 1 = 1, calls: string
     { ...plan, desiredReplicas },
     () => 123,
   );
+it.effect("rejects invalid expected plans before reading any resource", () =>
+  Effect.gen(function* () {
+    const spec = plan.deployment.spec;
+    for (const expected of [
+      { ...plan, name: "Runner/invalid" },
+      { ...plan, manifestDigest: "abc" },
+      { ...plan, namespaceUid: plan.serviceUid },
+      { ...plan, deploymentUid: plan.namespaceUid },
+      { ...plan, serviceUid: plan.deploymentUid },
+      ...[{ replicas: 0 }, { replicas: 2 }, { selector: {} }].map((patch) => ({
+        ...plan,
+        deployment: { ...plan.deployment, spec: { ...spec, ...patch } },
+      })),
+    ]) {
+      let reads = 0;
+      const error = yield* Effect.flip(
+        observeRunnerDeployment(
+          () => {
+            reads++;
+            return Effect.succeed({ status: 200, body: ns });
+          },
+          expected,
+          () => 123,
+        ),
+      );
+      expect(reads).toBe(0);
+      expect(error).toMatchObject({ _tag: "RunnerDeploymentError", reason: "plan" });
+    }
+  }),
+);
+
+it.effect("ignores only a positive decimal Deployment revision", () =>
+  Effect.gen(function* () {
+    const revision = (value: string) => ({
+      ...annotations,
+      "deployment.kubernetes.io/revision": value,
+    });
+    const deployment = (value: string) => ({
+      ...dep,
+      metadata: { ...dep.metadata, annotations: revision(value) },
+    });
+    const snapshot = yield* observe([ns, svc, deployment("12"), ...pages]);
+    expect(snapshot.completeEnumeration).toBe(true);
+    for (const value of ["", "0", "-1", "1.2", "abc"]) {
+      const error = yield* Effect.flip(observe([ns, svc, deployment(value), ...pages]));
+      expect(error.reason).toBe("deployment");
+    }
+    const drift = {
+      ...dep,
+      metadata: { ...dep.metadata, annotations: { ...revision("12"), extra: "drift" } },
+    };
+    expect((yield* Effect.flip(observe([ns, svc, drift, ...pages]))).reason).toBe("deployment");
+    const service = { ...svc, metadata: { ...svc.metadata, annotations: revision("12") } };
+    expect((yield* Effect.flip(observe([ns, service, dep, ...pages]))).reason).toBe("service");
+  }),
+);
+
+it.effect("reports the failed check without disclosing read or schema details", () =>
+  Effect.gen(function* () {
+    const stale = { ...dep, status: { observedGeneration: 2 } };
+    for (const [reason, resources] of [
+      ["namespace", [null]],
+      ["service", [ns, null]],
+      ["deployment", [ns, svc, null]],
+      [
+        "deployment",
+        [ns, svc, { ...dep, metadata: { ...dep.metadata, generation: "private-value" } }],
+      ],
+      ["status", [ns, svc, { ...dep, status: { observedGeneration: "private-value" } }]],
+      ["generation", [ns, svc, stale]],
+      ["inventory", [ns, svc, dep, null]],
+    ] as const) {
+      const error = yield* Effect.flip(observe([...resources]));
+      expect(error).toMatchObject({ _tag: "RunnerDeploymentError", reason });
+      expect(
+        [JSON.stringify(error), inspect(error), Cause.pretty(Cause.fail(error))].join(" "),
+      ).not.toContain("private-value");
+    }
+    const error = yield* Effect.flip(
+      observeRunnerDeployment(
+        () =>
+          Effect.fail(
+            Object.assign(new Error("private-value"), {
+              _tag: "RunnerDeploymentError",
+              reason: "generation",
+            }),
+          ),
+        plan,
+        () => 123,
+      ),
+    );
+    expect(error.reason).toBe("read-failed");
+    expect(
+      [JSON.stringify(error), inspect(error), Cause.pretty(Cause.fail(error))].join(" "),
+    ).not.toContain("private-value");
+  }),
+);
+
 it.effect("binds both intended states before enumerating and retains unknown termination", () =>
   Effect.gen(function* () {
     for (const replicas of [0, 1] as const) {
@@ -257,14 +356,16 @@ it.effect("refuses stale generations, malformed counts and incomplete pages", ()
 it.effect("bounds reads and preserves interruption", () =>
   Effect.gen(function* () {
     const stalled = yield* Effect.forkChild(
-      observeRunnerDeployment(
-        () => Effect.never,
-        plan,
-        () => 123,
+      Effect.flip(
+        observeRunnerDeployment(
+          () => Effect.never,
+          plan,
+          () => 123,
+        ),
       ),
     );
     yield* TestClock.adjust("30 seconds");
-    expect((yield* Fiber.await(stalled))._tag).toBe("Failure");
+    expect((yield* Fiber.join(stalled)).reason).toBe("read-timeout");
     const exit = yield* Effect.exit(
       observeRunnerDeployment(
         () => Effect.interrupt,
@@ -273,14 +374,13 @@ it.effect("bounds reads and preserves interruption", () =>
       ),
     );
     expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
-    expect(
-      yield* Effect.isFailure(
-        observeRunnerDeployment(
-          () => Effect.succeed({ status: 201, body: ns }),
-          plan,
-          () => 123,
-        ),
+    const refused = yield* Effect.flip(
+      observeRunnerDeployment(
+        () => Effect.succeed({ status: 201, body: ns }),
+        plan,
+        () => 123,
       ),
-    ).toBe(true);
+    );
+    expect(refused.reason).toBe("read-failed");
   }),
 );

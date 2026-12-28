@@ -1,6 +1,6 @@
 import { isIP } from "node:net";
 import { isDeepStrictEqual as same } from "node:util";
-import { Effect, Schema } from "effect";
+import { Cause, Effect, Redacted, Schema } from "effect";
 import { readRunnerStopSnapshot } from "./owned-runner-child-inventory";
 import { protectedRunnerNamespace as namespace } from "./owned-runner-hpa-admission";
 import { get, type Read } from "./owned-runner-list";
@@ -127,10 +127,37 @@ const validPlan = (target: Binding) => {
     new Set([target.serviceUid, target.deploymentUid, target.namespaceUid]).size === 3,
   ].every(Boolean);
 };
-const invalid = () => Effect.fail(new Error("runner-deployment-unproved"));
+const reason = Schema.Literals([
+  "plan",
+  "namespace",
+  "service",
+  "deployment",
+  "status",
+  "generation",
+  "inventory",
+  "read-timeout",
+  "read-failed",
+]);
+type Reason = typeof reason.Type;
+class RunnerDeploymentError extends Schema.TaggedErrorClass<RunnerDeploymentError>()(
+  "RunnerDeploymentError",
+  { reason, cause: Schema.optionalKey(Schema.Redacted(Schema.Unknown)) },
+) {}
+// Schema and reader failures may include the complete resource or request.
+const failed = (reason: Reason) => (cause: unknown) =>
+  new RunnerDeploymentError({ reason, cause: Redacted.make(cause) });
+const invalid = (reason: Reason) => Effect.fail(new RunnerDeploymentError({ reason }));
+const readResource = (read: Read, path: string) =>
+  // Classify reader failures before the shared GET timeout is applied. A
+  // reader-supplied tag must not impersonate the observer's own deadline.
+  get((method, url) => read(method, url).pipe(Effect.mapError(failed("read-failed"))), path).pipe(
+    Effect.mapError((error) =>
+      failed(Cause.isTimeoutError(error) ? "read-timeout" : "read-failed")(error),
+    ),
+  );
 const verifyNamespace = (read: Read, target: Binding, base: string) =>
   Effect.gen(function* () {
-    const ns = record(yield* get(read, "/api/v1" + base));
+    const ns = record(yield* readResource(read, "/api/v1" + base));
     const meta = record(ns.metadata);
     if (
       ns.kind !== "Namespace" ||
@@ -140,7 +167,7 @@ const verifyNamespace = (read: Read, target: Binding, base: string) =>
       meta.uid !== target.namespaceUid ||
       meta.annotations["tiara-stack.io/owned-workflow-authority"] !== target.authorityId
     )
-      return yield* invalid();
+      return yield* invalid("namespace");
   });
 const replicaCounts = (counts: typeof status.Type) => ({
   ...counts,
@@ -153,28 +180,36 @@ const replicaCounts = (counts: typeof status.Type) => ({
 // recorded UIDs. These sequential observations confer no stop or scale authority.
 export const observeRunnerDeployment = (read: Read, expected: Binding, now: () => number) =>
   Effect.gen(function* () {
-    const target = yield* Schema.decodeUnknownEffect(binding)(structuredClone(expected));
-    if (!validPlan(target)) return yield* invalid();
+    const target = yield* Schema.decodeUnknownEffect(binding)(structuredClone(expected)).pipe(
+      Effect.mapError(failed("plan")),
+    );
+    if (!validPlan(target)) return yield* invalid("plan");
     const base = "/namespaces/" + namespace;
     yield* verifyNamespace(read, target, base);
-    const service = record(yield* get(read, "/api/v1" + base + "/services/" + target.name));
+    const service = record(
+      yield* readResource(read, "/api/v1" + base + "/services/" + target.name),
+    );
     if (
       !matches(target, service, "Service") ||
       !same(serviceSpec(service.spec), serviceSpec(target.service.spec))
     )
-      return yield* invalid();
-    const dep = record(yield* get(read, "/apis/apps/v1" + base + "/deployments/" + target.name));
+      return yield* invalid("service");
+    const dep = record(
+      yield* readResource(read, "/apis/apps/v1" + base + "/deployments/" + target.name),
+    );
     const desired = { ...deploymentSpec(target.deployment.spec), replicas: target.desiredReplicas };
     if (!matches(target, dep, "Deployment") || !same(deploymentSpec(dep.spec), desired))
-      return yield* invalid();
+      return yield* invalid("deployment");
     const deployment = yield* Schema.decodeUnknownEffect(
       Schema.Struct({
         generation: Schema.Int.check(Schema.isGreaterThan(0)),
         resourceVersion: token,
       }),
-    )(dep.metadata);
-    const counts = yield* Schema.decodeUnknownEffect(status)(dep.status);
-    if (counts.observedGeneration !== deployment.generation) return yield* invalid();
+    )(dep.metadata).pipe(Effect.mapError(failed("deployment")));
+    const counts = yield* Schema.decodeUnknownEffect(status)(dep.status).pipe(
+      Effect.mapError(failed("status")),
+    );
+    if (counts.observedGeneration !== deployment.generation) return yield* invalid("generation");
     return yield* readRunnerStopSnapshot(
       read,
       {
@@ -191,5 +226,5 @@ export const observeRunnerDeployment = (read: Read, expected: Binding, now: () =
         ...replicaCounts(counts),
       },
       now,
-    );
-  }).pipe(Effect.mapError(() => new Error("runner-deployment-unproved")));
+    ).pipe(Effect.mapError(failed("inventory")));
+  });
