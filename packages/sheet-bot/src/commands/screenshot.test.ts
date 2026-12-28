@@ -744,6 +744,7 @@ it.effect(
         Effect.provide(
           Layer.merge(
             Layer.mock(SheetWorkflowHttpClient, {
+              sheetsVerifyMetadata: unused,
               checkinMessagesLoad: unused,
               checkinMessagesSave: unused,
               authorizationLoadWorkspaceCapabilities: unused,

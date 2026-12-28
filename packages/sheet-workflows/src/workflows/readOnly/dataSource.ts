@@ -1,3 +1,4 @@
+import { consentStore } from "../../services/sheetConsent";
 import { Context, Data, Effect, Layer, Match, Option, Predicate, Schema } from "effect";
 import type { EffectivePrincipal } from "sheet-auth/identity";
 import type { BotCollectionCursor } from "sheet-bot-api";
@@ -11,6 +12,8 @@ import {
   type DiscordLoadWorkspaceRolesSuccess,
   type NotificationsLoadSupportedClientsSuccess,
   type SchedulesLoadWorkspaceSuccess,
+  type SheetsVerifyMetadataInput,
+  type SheetsVerifyMetadataSuccess,
   type SheetsDescribeSuccess,
   type SheetsReadSnapshotInput,
   type SheetsReadSnapshotSuccess,
@@ -75,11 +78,18 @@ interface ReadOnlyWorkflowDataSourceShape {
   readonly loadSupportedClients: (
     platform: string,
   ) => ReadResult<NotificationsLoadSupportedClientsSuccess>;
+  readonly verifyMetadata: (
+    input: SheetsVerifyMetadataInput,
+    principal: EffectivePrincipal,
+    invocation: string,
+  ) => SnapshotReadResult<SheetsVerifyMetadataSuccess>;
   readonly describeSheets: (
     input: SheetsDescribeInput,
+    principal: EffectivePrincipal,
   ) => SnapshotReadResult<SheetsDescribeSuccess>;
   readonly readSheetSnapshot: (
     input: SheetsReadSnapshotInput,
+    principal: EffectivePrincipal,
   ) => SnapshotReadResult<SheetsReadSnapshotSuccess>;
 }
 
@@ -165,7 +175,7 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
   Effect.gen(function* () {
     const bot = yield* SheetBotCacheClient;
     const dataProvider = yield* SheetDataProvider;
-    const snapshotProvider = yield* SheetSnapshotProvider;
+    const [snapshotProvider, consent] = yield* Effect.all([SheetSnapshotProvider, consentStore]);
     const authorization = yield* ReadOnlyWorkflowAuthorization;
     const persistence = yield* TrustedSheetPersistence;
     const clientId = yield* config.sheetBotClientId;
@@ -307,6 +317,7 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
     const resolveSnapshotSpreadsheetId = (
       workspaceId: WorkspaceId,
       candidateSpreadsheetId: typeof SpreadsheetId.Type | undefined,
+      principal: EffectivePrincipal,
     ) => {
       const configurationPersistence = persistence.sheetConfiguration;
       const candidateNotBound = Effect.fail<SheetSnapshotDeclaredFailure>({
@@ -314,14 +325,19 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
         configuration: "spreadsheet",
       });
       // A candidate is valid only when it is the same authoritative spreadsheet bound to the workspace.
-      const matchCandidate = (spreadsheetId: typeof SpreadsheetId.Type) =>
+      const matchCandidate = (
+        spreadsheetId: typeof SpreadsheetId.Type,
+      ): SnapshotReadResult<typeof SpreadsheetId.Type> =>
         Predicate.isUndefined(candidateSpreadsheetId) // oxlint-disable-line no-nested-ternary -- inherited master site
           ? Effect.succeed(spreadsheetId)
           : spreadsheetId === candidateSpreadsheetId
             ? Effect.succeed(spreadsheetId)
             : candidateNotBound;
       const resolveAuthoritativeCandidate = () =>
-        resolveSpreadsheetId(workspaceId).pipe(Effect.flatMap(matchCandidate));
+        resolveSpreadsheetId(workspaceId).pipe(
+          Effect.flatMap(matchCandidate),
+          Effect.map((spreadsheetId) => ({ spreadsheetId, recoveredPreview: undefined })),
+        );
       if (Predicate.isUndefined(configurationPersistence)) return resolveAuthoritativeCandidate();
       return configurationPersistence.getSheetConfiguration({ workspaceId }).pipe(
         Effect.mapError(
@@ -347,7 +363,26 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
                 ),
                 // A malformed draft must not take down the read-only preview. The active
                 // authoritative binding remains the safe fallback until the draft is repaired.
-                Effect.flatMap(matchCandidate),
+                Effect.flatMap((spreadsheetId) =>
+                  consent
+                    .preview(
+                      { workspaceId, spreadsheetId, version: row.draftVersion },
+                      row.activeRevisionId,
+                      principal,
+                    )
+                    .pipe(
+                      Effect.flatMap((ok) =>
+                        ok
+                          ? matchCandidate(spreadsheetId).pipe(
+                              Effect.map((id) => ({
+                                spreadsheetId: id,
+                                recoveredPreview: ok === true ? undefined : ok,
+                              })),
+                            )
+                          : candidateNotBound,
+                      ),
+                    ),
+                ),
                 Effect.catch(() => resolveAuthoritativeCandidate()),
               );
             },
@@ -356,24 +391,35 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
       );
     };
 
-    const describeSheets: ReadOnlyWorkflowDataSourceShape["describeSheets"] = (input) =>
-      resolveSnapshotSpreadsheetId(input.workspaceId, input.spreadsheetId).pipe(
-        Effect.flatMap((spreadsheetId) =>
-          snapshotProvider.describe(spreadsheetId, input.readPolicy),
+    const describeSheets: ReadOnlyWorkflowDataSourceShape["describeSheets"] = (input, principal) =>
+      resolveSnapshotSpreadsheetId(input.workspaceId, input.spreadsheetId, principal).pipe(
+        Effect.flatMap(({ spreadsheetId, recoveredPreview }) =>
+          snapshotProvider
+            .describe(spreadsheetId, recoveredPreview ? "fresh" : input.readPolicy)
+            .pipe(
+              Effect.map((result) => (recoveredPreview ? { ...result, recoveredPreview } : result)),
+            ),
         ),
         Effect.map((result) => ({ ...result, workspaceId: input.workspaceId })),
         Effect.mapError(mapSnapshotFailure),
       );
 
-    const readSheetSnapshot: ReadOnlyWorkflowDataSourceShape["readSheetSnapshot"] = (input) =>
-      resolveSnapshotSpreadsheetId(input.workspaceId, input.spreadsheetId).pipe(
-        Effect.flatMap((spreadsheetId) =>
-          snapshotProvider.readSnapshot(
-            spreadsheetId,
-            input.sheetId,
-            input.window,
-            input.readPolicy,
-          ),
+    const readSheetSnapshot: ReadOnlyWorkflowDataSourceShape["readSheetSnapshot"] = (
+      input,
+      principal,
+    ) =>
+      resolveSnapshotSpreadsheetId(input.workspaceId, input.spreadsheetId, principal).pipe(
+        Effect.flatMap(({ spreadsheetId, recoveredPreview }) =>
+          snapshotProvider
+            .readSnapshot(
+              spreadsheetId,
+              input.sheetId,
+              input.window,
+              recoveredPreview ? "fresh" : input.readPolicy,
+            )
+            .pipe(
+              Effect.map((result) => (recoveredPreview ? { ...result, recoveredPreview } : result)),
+            ),
         ),
         Effect.map((result) => ({ ...result, workspaceId: input.workspaceId })),
         Effect.mapError(mapSnapshotFailure),
@@ -399,6 +445,10 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
           ),
         ),
       loadWorkspaceSchedules,
+      verifyMetadata: (input, principal, invocation) =>
+        consent.prepare(input, principal, invocation, () =>
+          snapshotProvider.verifyMetadata(input.spreadsheetId),
+        ),
       describeSheets,
       readSheetSnapshot,
     };

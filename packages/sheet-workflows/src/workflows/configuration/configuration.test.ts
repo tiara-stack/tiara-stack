@@ -465,9 +465,43 @@ describe("workspace and conversation configuration Workflow Definition slice", (
         responseReference,
         patch: { spreadsheetId: "sheet-2", autoCheckin: false },
       });
+      const rejected = yield* Effect.exit(
+        operations.updateWorkspace(workspaceInput, workspaceState, "policy"),
+      );
+      expect(Exit.findErrorOption(rejected)).toMatchObject({
+        _tag: "Some",
+        value: { _tag: "InvalidRequest", code: "ConsentRequired" },
+      });
+      const clear = Schema.decodeUnknownSync(WorkspacesUpdateConfigAndDeliver.input)({
+        ...workspaceInput,
+        patch: { spreadsheetId: null, autoCheckin: false },
+      });
+      const denied = yield* Effect.exit(
+        operations.updateWorkspace(clear, workspaceState, "policy"),
+      );
+      expect(Exit.findErrorOption(denied)).toMatchObject({
+        _tag: "Some",
+        value: {
+          _tag: "InvalidRequest",
+          code: "SpreadsheetClearUnsupported",
+          message: expect.stringContaining("Omit spreadsheetId"),
+        },
+      });
+      expect(calls).not.toContainEqual(expect.objectContaining({ method: "upsertWorkspace" }));
+      const same = Schema.decodeUnknownSync(WorkspacesUpdateConfigAndDeliver.input)({
+        ...workspaceInput,
+        patch: { spreadsheetId: "sheet-1" },
+      });
+      expect(yield* operations.updateWorkspace(same, workspaceState, "policy")).toMatchObject({
+        sheetId: "sheet-1",
+      });
       expect(
-        yield* operations.updateWorkspace(workspaceInput, workspaceState, "policy"),
-      ).toMatchObject({ sheetId: "sheet-2", autoCheckin: false });
+        yield* operations.updateWorkspace(
+          { ...workspaceInput, patch: { autoCheckin: false } },
+          workspaceState,
+          "policy",
+        ),
+      ).toMatchObject({ sheetId: "sheet-1", autoCheckin: false });
       const monitorRoleInput = Schema.decodeUnknownSync(WorkspacesSetMonitorRoleAndDeliver.input)({
         workspaceId: "workspace-1",
         responseReference,
@@ -500,7 +534,7 @@ describe("workspace and conversation configuration Workflow Definition slice", (
       ).toMatchObject({ running: false, name: null });
       expect(calls).toContainEqual({
         method: "upsertWorkspace",
-        args: { workspaceId: "workspace-1", sheetId: "sheet-2", autoCheckin: false },
+        args: { workspaceId: "workspace-1", autoCheckin: false },
       });
       expect(calls).toContainEqual({
         method: "upsertConversation",

@@ -19,6 +19,7 @@ const approvedIntentInventory = [
   "discord.loadWorkspaceChannels",
   "discord.loadWorkspaceRoles",
   "authorization.loadWorkspaceCapabilities",
+  "sheets.verifyMetadata",
   "sheets.describe",
   "sheets.readSnapshot",
   "sheetConfiguration.importLegacy",

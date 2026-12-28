@@ -50,7 +50,7 @@ const readSseBody = (response: HttpServerResponse.HttpServerResponse) =>
   Effect.gen(function* () {
     expect(response.status).toBe(200);
     expect(response.headers["content-type"]).toBe("text/event-stream");
-    expect(response.headers["cache-control"]).toBe("no-cache");
+    expect(response.headers["cache-control"]).toBe("private, no-store");
     expect(response.headers["x-accel-buffering"]).toBe("no");
     if (response.body._tag !== "Stream") {
       return yield* Effect.die("Expected an SSE stream response");

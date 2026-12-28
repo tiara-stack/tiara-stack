@@ -116,3 +116,28 @@ describe("Sheet workflow Zero component installation", () => {
     }),
   );
 });
+import { workflowContractKey } from "effect-zero-workflow/contract";
+import { SheetsDescribe, SheetsReadSnapshot } from "sheet-workflow-contracts";
+it("keeps protected spreadsheet rows out of generic Zero get and list", () => {
+  const ctx = context;
+  const expected = [workflowContractKey(SheetsDescribe), workflowContractKey(SheetsReadSnapshot)];
+  for (const query of [
+    api.runs.get.endpoint.query({ args: { runId: "id" }, ctx }),
+    api.runs.list.endpoint.query({ args: {}, ctx }),
+  ]) {
+    expect(query).toMatchObject({
+      ast: {
+        where: {
+          type: "and",
+          conditions: expect.arrayContaining([
+            expect.objectContaining({
+              left: { type: "column", name: "workflowName" },
+              op: "NOT IN",
+              right: { type: "literal", value: expected },
+            }),
+          ]),
+        },
+      },
+    });
+  }
+});

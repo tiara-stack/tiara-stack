@@ -13,11 +13,23 @@ import {
   MessageFlags,
 } from "discord-api-types/v10";
 import { ConfigProvider, Context, Deferred, Effect, Layer, Option, Schema, Stream } from "effect";
-import { AuthorizationLoadWorkspaceCapabilities as Access } from "sheet-workflow-contracts";
-import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
+import {
+  SheetsVerifyMetadata,
+  AuthorizationLoadWorkspaceCapabilities as Access,
+} from "sheet-workflow-contracts";
+import {
+  WorkflowTransportUnavailable,
+  workflowInvocationIdFromString,
+} from "sheet-workflow-http-client";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
-import { runSheetImport, runSheetActivation, runSheetRange, runSheetStatus } from "./sheet";
+import {
+  runSheetConnect,
+  runSheetImport,
+  runSheetActivation,
+  runSheetRange,
+  runSheetStatus,
+} from "./sheet";
 
 const north = "123456789012345680";
 const south = "123456789012345682";
@@ -72,6 +84,7 @@ const candidate = {
 };
 type Mode =
   | "candidate"
+  | "initial"
   | "pending"
   | "invalid"
   | "active"
@@ -80,6 +93,8 @@ type Mode =
   | "legacy"
   | "empty";
 const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) => {
+  const incomplete = mode === "invalid" || mode === "initial";
+  const revisionId = mode === "initial" ? null : "r1";
   const done = Deferred.makeUnsafe<void>();
   const replies: unknown[] = [];
   const interaction: APIChatInputApplicationCommandInteraction = {
@@ -189,24 +204,23 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
           ? Option.none()
           : Option.some({
               ...row,
-              source: { kind: "owned", revisionId: "r1" },
-              activeRevisionId: "r1",
+              source: { kind: "owned", revisionId },
+              activeRevisionId: revisionId,
               draftVersion: 4,
-              baseRevisionId: "r1",
+              baseRevisionId: revisionId,
               baselineDigest: null,
               legacyBinding: null,
               updatedBy: null,
-              diagnostics:
-                mode === "invalid"
-                  ? [
-                      {
-                        severity: "error",
-                        code: "InvalidRange",
-                        path: "users",
-                        message: "private details",
-                      },
-                    ]
-                  : [],
+              diagnostics: incomplete
+                ? [
+                    {
+                      severity: "error",
+                      code: "InvalidRange",
+                      path: "users.userIds",
+                      message: "private details",
+                    },
+                  ]
+                : [],
               draft: mode !== "active" ? { ...live, spreadsheetId: "next-sheet" } : live,
             }),
       );
@@ -324,7 +338,10 @@ const inspect = (
     );
     expect(reads).toEqual(
       manage && capabilityWorkspace === north
-        ? Array.from({ length: grid && mode !== "legacy" ? 1 : 2 }, () => north)
+        ? Array.from(
+            { length: mode === "initial" || (grid && mode !== "legacy") ? 1 : 2 },
+            () => north,
+          )
         : [],
     );
     return JSON.stringify(replies[1]);
@@ -358,7 +375,7 @@ it.effect("offers only applicable actions for unchanged, legacy and empty worksp
   Effect.gen(function* () {
     const active = yield* inspect("active");
     expect(active).toContain("No pending changes");
-    expect(active).toContain("Replace");
+    expect(active).toContain("Inspect live settings");
     expect(active).not.toContain("Review");
     const legacy = yield* inspect("legacy");
     expect(legacy).toContain("old-sheet");
@@ -612,4 +629,198 @@ it.effect(
         ),
       ),
     ),
+);
+
+const connect = (
+  action: string,
+  mode: Mode = "empty",
+  manage = true,
+  provider = "ok",
+  id = "secret-123456",
+) =>
+  Effect.gen(function* () {
+    const { client, workflow, response, interaction, replies } = makeHarness(mode, manage, north);
+    const reads: string[] = [];
+    let revoked = false;
+    let pending = provider === "pending";
+    const reference = {
+      invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174001"),
+      contractIdentity: SheetsVerifyMetadata.identity,
+      wireVersion: SheetsVerifyMetadata.wireVersion,
+    } as const;
+    yield* runSheetConnect(
+      Option.some(north),
+      action === "preview" ? "https://docs.google.com/spreadsheets/d/" + id + "/edit#gid=0" : id,
+      action,
+      {
+        ...client,
+        getSheetConfigurationRevisions: (id) =>
+          client.getSheetConfigurationRevisions(id).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                revoked = provider === "lost-during-lookup";
+              }),
+            ),
+          ),
+        observeAuthorizationLoadWorkspaceCapabilities: (...args) =>
+          (revoked
+            ? makeHarness(mode, false, north).client
+            : client
+          ).observeAuthorizationLoadWorkspaceCapabilities(...args),
+      },
+      {
+        ...workflow,
+        sheetsVerifyMetadata: {
+          enqueue: (input) => {
+            expect(input).toEqual({
+              workspaceId: north,
+              spreadsheetId: id,
+              version: mode === "empty" ? 0 : 4,
+            });
+            reads.push(input.spreadsheetId);
+            return Effect.succeed(reference);
+          },
+          get: (ref) => {
+            expect(ref).toEqual(reference);
+            revoked ||= provider === "revoked";
+            if (provider === "failed")
+              return Stream.fail(
+                new WorkflowTransportUnavailable({
+                  operation: "Observe",
+                  message: "private details",
+                  retryable: false,
+                }),
+              );
+            if (pending) {
+              pending = false;
+              return Stream.make(
+                Option.some({
+                  reference,
+                  result: { _tag: "Pending" as const, phase: "Queued" as const },
+                  submittedAt: new Date(),
+                  updatedAt: new Date(),
+                }),
+              );
+            }
+            const now = new Date();
+            const value = Schema.decodeUnknownSync(SheetsVerifyMetadata.success)({
+              workspaceId: provider === "wrong-server" ? south : north,
+              spreadsheetId: provider === "mismatch" ? "different" : id,
+              ticket: provider === "trusted" ? null : "123e4567-e89b-42d3-a456-426614174002",
+            });
+            return Stream.make(
+              Option.some({
+                reference,
+                result: { _tag: "Success" as const, value, completedAt: now },
+                submittedAt: now,
+                updatedAt: now,
+              }),
+            );
+          },
+          list: () => Stream.die("must observe only the user's invocation"),
+        },
+      },
+    ).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+        ),
+      ),
+      Effect.provideService(Ix.Interaction, interaction),
+      Effect.provideService(InteractionResponse, response),
+      Effect.provide(Unstorage.memoryLayer),
+    );
+    expect(replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
+    expect(replies).toHaveLength(2);
+    return { reply: JSON.stringify(replies[1]), reads };
+  });
+it.live("polls pending verification without submitting another workflow", () =>
+  Effect.gen(function* () {
+    const result = yield* connect("preview", "empty", true, "pending");
+    expect(result.reads).toEqual(["secret-123456"]);
+    expect(result.reply).toContain("/dashboard/?connect=google#");
+  }),
+);
+it.effect("checks identity privately before staging an incomplete initial draft", () =>
+  Effect.gen(function* () {
+    const preview = yield* connect("preview");
+    expect(preview.reads).toEqual(["secret-123456"]);
+    expect(preview.reply).toContain("https://example.org/dashboard/?connect=google#123e4567");
+    expect(preview.reply).not.toContain("secret");
+    expect(preview.reply).not.toContain("Tournament");
+    expect(preview.reply).toContain("Nothing is staged");
+  }),
+);
+it.effect("stops on cancellation, denied access, legacy sources and provider failures", () =>
+  Effect.gen(function* () {
+    const legacy = yield* connect("preview", "legacy");
+    expect(legacy.reply).toContain("sheetSection=overview");
+    for (const result of [
+      yield* connect("cancel"),
+      yield* connect("preview", "empty", false),
+      legacy,
+    ]) {
+      expect(result.reads).toEqual([]);
+
+      expect(result.reply).not.toContain("secret");
+    }
+    for (const provider of ["failed", "mismatch", "wrong-server"]) {
+      const result = yield* connect("preview", "empty", true, provider);
+      expect(result.reply).toContain("retry");
+      expect(result.reply).not.toContain("private details");
+    }
+    const revoked = yield* connect("preview", "empty", true, "revoked");
+    expect(revoked.reply).toContain("aren't allowed to manage Sheet Configuration");
+    expect(revoked.reply).not.toContain("Tournament");
+
+    const same = yield* connect("preview", "active", true, "ok", "live-sheet");
+    expect(same.reply).toContain("already");
+  }),
+);
+it.effect("resumes the incomplete draft without showing a live sheet or offering activation", () =>
+  Effect.gen(function* () {
+    const status = yield* inspect("initial");
+    for (const text of [
+      "Live spreadsheet: none",
+      "next-sheet",
+      "Resume in SheetWeb",
+      "user ranges",
+    ])
+      expect(status).toContain(text);
+    expect(status).not.toContain("Review and activate");
+  }),
+);
+
+it.effect("checks access before disclosing either outcome of an active revision lookup", () =>
+  Effect.gen(function* () {
+    for (const id of ["live-sheet", "foreign"]) {
+      const result = yield* connect("preview", "active", true, "lost-during-lookup", id);
+      expect(result.reply).toContain("aren't allowed");
+      expect(result.reply).not.toMatch(/already|Existing setup|dashboard/);
+    }
+  }),
+);
+it.effect("resumes verified initial setup without opening a new consent flow", () =>
+  Effect.gen(function* () {
+    const verified = yield* connect("preview", "initial", true, "trusted", "next-sheet");
+    expect(verified.reply).toContain("already verified");
+    expect(verified.reply).toContain("/sheet status");
+    expect(verified.reply).not.toContain("dashboard");
+    const pending = yield* connect("preview", "initial", true, "ok", "next-sheet");
+    expect(pending.reply).toContain("dashboard");
+  }),
+);
+
+it.effect(
+  "opens a private replacement handoff for active and pending files without disclosing their IDs",
+  () =>
+    Effect.gen(function* () {
+      for (const mode of ["active", "initial", "pending"] as const) {
+        const result = yield* connect("preview", mode, true, "ok", "new-sheet");
+        expect(result.reads).toEqual(["new-sheet"]);
+        expect(result.reply).toContain("/dashboard/?connect=google#");
+        expect(result.reply).toContain("preview-only");
+        expect(result.reply).not.toMatch(/live-sheet|next-sheet|new-sheet/);
+      }
+    }),
 );

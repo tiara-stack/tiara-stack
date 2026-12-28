@@ -3,7 +3,12 @@ import { describe, expect, it } from "@effect/vitest";
 import { InvocationId, workflowContractKey } from "effect-zero-workflow/contract";
 import { workflowContractZeroGroupIdentifier } from "effect-zero-workflow/contract/transport";
 import { UserId } from "sheet-auth/identity";
-import { DiscordLoadProfile, SheetWorkflowContractCatalog } from "sheet-workflow-contracts";
+import {
+  SheetsDescribe,
+  SheetsReadSnapshot,
+  DiscordLoadProfile,
+  SheetWorkflowContractCatalog,
+} from "sheet-workflow-contracts";
 import { ZeroApiEndpoint } from "typhoon-zero/zeroApi";
 import { makeSheetWorkflowZeroGroups, type SheetWorkflowZeroContext } from "./workflows";
 
@@ -51,9 +56,15 @@ const makeQueryRecorder = () => {
 const makeGroups = (workflowRun: SheetWorkflowRunQuery = makeQueryRecorder().query) =>
   makeSheetWorkflowZeroGroups(() => Promise.resolve(), workflowRun);
 
-const profileQueries = (workflowRun: SheetWorkflowRunQuery) => {
+const profileQueries = (
+  workflowRun: SheetWorkflowRunQuery,
+  contract:
+    | typeof DiscordLoadProfile
+    | typeof SheetsDescribe
+    | typeof SheetsReadSnapshot = DiscordLoadProfile,
+) => {
   const group = makeGroups(workflowRun).find(
-    ({ identifier }) => identifier === workflowContractZeroGroupIdentifier(DiscordLoadProfile),
+    ({ identifier }) => identifier === workflowContractZeroGroupIdentifier(contract),
   );
   const get = group?.endpoints.get;
   const list = group?.endpoints.list;
@@ -118,3 +129,21 @@ describe("Sheet Workflow Contract Zero registry", () => {
     ]);
   });
 });
+
+for (const contract of [SheetsDescribe, SheetsReadSnapshot]) {
+  it("excludes " + contract.identity + " from reactive Zero get and list", () => {
+    const recorder = makeQueryRecorder();
+    const { get, list } = profileQueries(recorder.query, contract);
+    get.query({ args: { invocationId }, ctx: context });
+    const exclude = [
+      "where",
+      "workflowName",
+      "NOT IN",
+      [workflowContractKey(SheetsDescribe), workflowContractKey(SheetsReadSnapshot)],
+    ];
+    expect(recorder.calls).toContainEqual(exclude);
+    recorder.calls.length = 0;
+    list.query({ args: { limit: 10 }, ctx: context });
+    expect(recorder.calls).toContainEqual(exclude);
+  });
+}

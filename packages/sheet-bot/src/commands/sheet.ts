@@ -23,6 +23,7 @@ import {
   Option,
   Predicate,
   Random,
+  Schedule,
   Schema,
   Stream,
 } from "effect";
@@ -773,7 +774,7 @@ type StatusContext = {
 
 const statusWithoutDiff = ({ state, live, editor }: StatusContext) => {
   if (state.source.kind !== "legacy") {
-    const action = live === null ? "Connect spreadsheet" : "Replace spreadsheet";
+    const action = live === null ? "Connect spreadsheet" : "Inspect live settings";
     return ["No pending changes.", `[${action}](${editor})`];
   }
   // A legacy import can save its baseline before it yields a usable configuration.
@@ -809,6 +810,15 @@ const pendingStatus = (context: StatusContext) => {
   ];
   if (hasConfigurationErrors(state.diagnostics)) {
     lines.push("Resolve draft errors before activation.");
+    if (
+      live === null &&
+      !legacy &&
+      state.diagnostics.some(
+        ({ code, path }) => code === "InvalidRange" && path.startsWith("users."),
+      )
+    ) {
+      lines.push("Finish configuring the user ranges in SheetWeb.");
+    }
   } else if (!legacy) {
     lines.push("Review and activate in SheetWeb when ready.");
   }
@@ -1047,6 +1057,150 @@ const makeImportSubCommand = Effect.gen(function* () {
         httpClient,
         command.optionValue("file"),
         command.optionValue("confirm"),
+      ),
+  );
+});
+
+const connectActions = Schema.Literals(["preview", "cancel"]);
+type MetadataReader = SheetWorkflowHttpClientShape["sheetsVerifyMetadata"];
+const loadMetadata = SheetWorkflowHttpRequestContext.asInteractionUser(
+  (
+    reader: MetadataReader,
+    workspaceId: typeof WorkspaceId.Type,
+    spreadsheetId: typeof SpreadsheetId.Type,
+    version: number,
+  ) =>
+    Effect.gen(function* () {
+      const reference = yield* reader.enqueue({ workspaceId, spreadsheetId, version });
+      const run = yield* terminalRunFromSubscription(() =>
+        Stream.suspend(() => reader.get(reference)).pipe(
+          Stream.repeat(Schedule.spaced("500 millis")),
+        ),
+      );
+      if (run.reference.invocationId !== reference.invocationId || run.result._tag !== "Success")
+        return yield* Effect.fail("Verification unavailable");
+      return run.result.value;
+    }),
+);
+const connectId = Effect.fn("sheet.connectId")(function* (input: string) {
+  const raw = input.trim();
+  const key =
+    /^https:\/\/docs\.google\.com\/spreadsheets\/(?:u\/\d+\/)?d\/([\w-]+)(?:[/?#].*)?$/u.exec(
+      raw,
+    )?.[1] ?? raw;
+  if (!/^[\w-]{1,160}$/u.test(key))
+    return yield* Effect.fail(
+      new SheetCommandError({ message: "Enter a Google Sheets link or spreadsheet ID." }),
+    );
+  return yield* decodeCommandValue(SpreadsheetId, key, "spreadsheet ID");
+});
+const existingSetup = Effect.fn("sheet.existingSetup")(function* (
+  client: StatusClient,
+  workspaceId: string,
+  state: OwnedSheetConfigurationState,
+  id: string,
+) {
+  const revision = state.activeRevisionId ?? state.source.revisionId;
+  const live = yield* loadActiveConfiguration(client, workspaceId, revision);
+  if (live?.spreadsheetId === id)
+    return "This spreadsheet is already connected. Nothing changed. Resume with /sheet status.";
+  if (revision !== null && !live) return "Live configuration unavailable. Retry /sheet status.";
+  return null;
+});
+const verifySpreadsheet = Effect.fn("sheet.verifySpreadsheet")(function* (
+  id: typeof SpreadsheetId.Type,
+  workspaceId: typeof WorkspaceId.Type,
+  read: MetadataReader,
+  version: number,
+) {
+  const failure = "Could not start private verification. Check the link and retry.";
+  const result = yield* loadMetadata(read, workspaceId, id, version).pipe(
+    Effect.timeout("20 seconds"),
+    Effect.option,
+  );
+  if (
+    Option.isNone(result) ||
+    result.value.workspaceId !== workspaceId ||
+    result.value.spreadsheetId !== id
+  )
+    return yield* Effect.fail(new SheetCommandError({ message: failure }));
+  return { id, ticket: result.value.ticket };
+});
+
+export const runSheetConnect = (
+  server: Option.Option<string>,
+  input: string,
+  action: string,
+  client: StatusClient,
+  workflow: SheetConfigurationAuthorizationClient &
+    Pick<SheetWorkflowHttpClientShape, "sheetsVerifyMetadata">,
+) =>
+  runDeferredCommand(server, (target, response) =>
+    Effect.gen(function* () {
+      const reply = (content: string) =>
+        response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
+      if (action === "cancel") return yield* reply("Cancelled. Nothing was saved.");
+      const { workspaceId, state } = yield* loadOwnedCommandState(client, workflow, target);
+      const id = yield* connectId(input);
+      const existing = yield* existingSetup(client, workspaceId, state, id);
+      const ticket = existing
+        ? null
+        : (yield* verifySpreadsheet(
+            id,
+            workspaceId,
+            workflow.sheetsVerifyMetadata,
+            state.draftVersion,
+          )).ticket;
+      // Looking up revisions or preparing the handoff can outlast the manager's access.
+      yield* requireSheetConfigurationManageAccess(
+        workflow,
+        client.observeAuthorizationLoadWorkspaceCapabilities,
+        workspaceId,
+      );
+
+      if (existing) return yield* reply(existing);
+      if (ticket === null)
+        return yield* reply(
+          "This spreadsheet is already verified and pending. Nothing changed. Resume with /sheet status.",
+        );
+      const url = new URL("/dashboard/?connect=google", yield* config.sheetWebBaseUrl);
+      url.hash = ticket;
+      return yield* reply(
+        "[Continue privately in SheetWeb](" +
+          url.href +
+          "). Other files are preview-only until mapping review is available. Sign in with this Discord account and grant one-time Google read access within five minutes. Nothing is staged until you confirm. Resume with /sheet status.",
+      );
+    }),
+  );
+
+const makeConnectSubCommand = Effect.gen(function* () {
+  const client = yield* SheetZeroClient;
+  const workflow = yield* SheetWorkflowHttpClient;
+  return yield* CommandHelper.makeSubCommand(
+    (builder) =>
+      builder
+        .setName("connect")
+        .setDescription("Verify a spreadsheet privately or stage initial setup")
+        .addStringOption((option) =>
+          option
+            .setName("spreadsheet")
+            .setDescription("Google Sheets link or ID")
+            .setRequired(true),
+        )
+        .addStringOption((option) =>
+          option
+            .setName("action")
+            .setDescription("Continue in SheetWeb or cancel without saving.")
+            .addChoices(...connectActions.literals.map((value) => ({ name: value, value }))),
+        )
+        .addStringOption(serverOption),
+    (command) =>
+      runSheetConnect(
+        command.optionValueOptional("server"),
+        String(command.optionValue("spreadsheet")),
+        String(Option.getOrElse(command.optionValueOptional("action"), () => "preview")),
+        client,
+        workflow,
       ),
   );
 });
@@ -1768,6 +1922,7 @@ const makeDiscardSubCommand = Effect.gen(function* () {
 
 export const makeSheetCommand = Effect.gen(function* () {
   const storage = yield* Unstorage;
+  const connectSubCommand = yield* makeConnectSubCommand;
   const statusSubCommand = yield* makeStatusSubCommand;
   const listSubCommand = yield* makeListSubCommand;
   const exportSubCommand = yield* makeExportSubCommand;
@@ -1795,6 +1950,7 @@ export const makeSheetCommand = Effect.gen(function* () {
           InteractionContextType.Guild,
           InteractionContextType.PrivateChannel,
         )
+        .addSubcommand(() => connectSubCommand.data)
         .addSubcommand(() => statusSubCommand.data)
         .addSubcommand(() => listSubCommand.data)
         .addSubcommand(() => exportSubCommand.data)
@@ -1810,6 +1966,7 @@ export const makeSheetCommand = Effect.gen(function* () {
     (command) =>
       command
         .subCommands({
+          connect: connectSubCommand.handler,
           status: statusSubCommand.handler,
           list: listSubCommand.handler,
           export: exportSubCommand.handler,

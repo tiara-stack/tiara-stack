@@ -276,6 +276,7 @@ describe("sheet Zero workflow observation", () => {
 
   it.effect("polls a pending snapshot observation until it reaches a terminal state", () =>
     Effect.gen(function* () {
+      const onObservationStart = vi.fn();
       const fiber = yield* runSheetWorkflow(
         makeWorkflowSequence(
           [Option.none(), Option.some(pendingRun)],
@@ -287,11 +288,13 @@ describe("sheet Zero workflow observation", () => {
         ),
         {},
         successSchema,
+        onObservationStart,
       ).pipe(Effect.forkChild);
 
       yield* TestClock.adjust(Duration.millis(250));
       const result = yield* Fiber.join(fiber);
 
+      expect(onObservationStart).toHaveBeenCalledTimes(2);
       expect(result).toEqual({ value: "done" });
     }),
   );

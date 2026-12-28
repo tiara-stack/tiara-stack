@@ -492,6 +492,7 @@ it.effect("recovers /sheet set after a lost acknowledgement without submitting a
       Effect.provide(
         Layer.merge(
           Layer.mock(SheetWorkflowHttpClient, {
+            sheetsVerifyMetadata: unused,
             checkinMessagesLoad: unused,
             checkinMessagesSave: unused,
             authorizationLoadWorkspaceCapabilities: {

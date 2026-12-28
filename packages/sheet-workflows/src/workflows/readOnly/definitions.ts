@@ -22,6 +22,7 @@ import {
   NotificationsLoadSupportedClients,
   SchedulesLoadRooms,
   SchedulesLoadWorkspace,
+  SheetsVerifyMetadata,
   SheetsDescribe,
   SheetsReadSnapshot,
 } from "sheet-workflow-contracts";
@@ -145,12 +146,20 @@ const NotificationsLoadSupportedClientsDefinition = makeDefinition(
   (dataSource, { input }) => dataSource.loadSupportedClients(input.platform),
 );
 
-const SheetsDescribeDefinition = makeDefinition(SheetsDescribe, (dataSource, { input }) =>
-  dataSource.describeSheets(input),
+const SheetsVerifyMetadataDefinition = makeDefinition(
+  SheetsVerifyMetadata,
+  (dataSource, { input, principal, invocationId }) =>
+    dataSource.verifyMetadata(input, principal, invocationId),
 );
 
-const SheetsReadSnapshotDefinition = makeDefinition(SheetsReadSnapshot, (dataSource, { input }) =>
-  dataSource.readSheetSnapshot(input),
+const SheetsDescribeDefinition = makeDefinition(
+  SheetsDescribe,
+  (dataSource, { input, principal }) => dataSource.describeSheets(input, principal),
+);
+
+const SheetsReadSnapshotDefinition = makeDefinition(
+  SheetsReadSnapshot,
+  (dataSource, { input, principal }) => dataSource.readSheetSnapshot(input, principal),
 );
 
 export const ReadOnlySheetWorkflowDefinitions = Object.freeze([
@@ -158,6 +167,7 @@ export const ReadOnlySheetWorkflowDefinitions = Object.freeze([
   DiscordLoadWorkspaceChannelsDefinition,
   DiscordLoadWorkspaceRolesDefinition,
   AuthorizationLoadWorkspaceCapabilitiesDefinition,
+  SheetsVerifyMetadataDefinition,
   SheetsDescribeDefinition,
   SheetsReadSnapshotDefinition,
   SchedulesLoadRoomsDefinition,
@@ -183,6 +193,8 @@ export const readOnlySheetWorkflowLayers = Layer.mergeAll(
   DiscordLoadWorkspaceRolesDefinition.workflowLayer,
   AuthorizationLoadWorkspaceCapabilitiesDefinition.action.toLayer(),
   AuthorizationLoadWorkspaceCapabilitiesDefinition.workflowLayer,
+  SheetsVerifyMetadataDefinition.action.toLayer(),
+  SheetsVerifyMetadataDefinition.workflowLayer,
   SheetsDescribeDefinition.action.toLayer(),
   SheetsDescribeDefinition.workflowLayer,
   SheetsReadSnapshotDefinition.action.toLayer(),

@@ -621,5 +621,66 @@ describe("PGlite Sheet Zero contract", () => {
         expect(yield* database.rows("messageRoomOrder")).toEqual([]);
       }),
     );
+    it.effect("blocks direct spreadsheet binding while retaining unrelated workspace edits", () =>
+      Effect.gen(function* () {
+        const { client, database } = yield* resetContractFixture;
+        const patch = client.workspaceConfig.upsertWorkspaceConfig;
+        const workspaceId = "workspace-1";
+        expect(
+          Exit.isFailure(yield* Effect.exit(patch({ workspaceId, sheetId: "foreign-sheet" }))),
+        ).toBe(true);
+        expect(yield* database.rows("configWorkspace")).toEqual([]);
+        yield* patch({ workspaceId, autoCheckin: true });
+        expect(yield* database.rows("configWorkspace")).toMatchObject([
+          { workspaceId, autoCheckin: true, sheetId: null },
+        ]);
+      }),
+    );
+    it.effect(
+      "rejects a clear at the public boundary and preserves a bound spreadsheet on omitted and same-ID patches",
+      () =>
+        Effect.gen(function* () {
+          const { client, database } = yield* resetContractFixture;
+          const workspaceId = "workspace-1";
+          const sheetId = "trusted";
+          yield* database.seed({
+            configWorkspace: [
+              {
+                workspaceId,
+                sheetId,
+                autoCheckin: true,
+                monitorConversationId: null,
+                announcementConversationId: null,
+                createdAt: 1,
+                updatedAt: 1,
+                deletedAt: null,
+              },
+            ],
+          });
+          const schema =
+            SheetZeroApi.groups.workspaceConfig?.endpoints.upsertWorkspaceConfig?.request;
+          if (!schema) return yield* Effect.die("Missing workspace configuration request schema");
+          const exit = yield* Effect.exit(
+            Schema.decodeUnknownEffect(schema)({ workspaceId, sheetId: null }),
+          );
+          expect(Exit.isFailure(exit)).toBe(true);
+          if (Exit.isFailure(exit))
+            expect(Cause.pretty(exit.cause)).toContain(
+              "Clearing a spreadsheet binding is unsupported",
+            );
+          yield* client.workspaceConfig.upsertWorkspaceConfig({ workspaceId, autoCheckin: false });
+          expect(yield* database.rows("configWorkspace")).toMatchObject([
+            { workspaceId, sheetId, autoCheckin: false },
+          ]);
+          yield* client.workspaceConfig.upsertWorkspaceConfig({
+            workspaceId,
+            sheetId,
+            autoCheckin: true,
+          });
+          expect(yield* database.rows("configWorkspace")).toMatchObject([
+            { workspaceId, sheetId, autoCheckin: true },
+          ]);
+        }),
+    );
   });
 });

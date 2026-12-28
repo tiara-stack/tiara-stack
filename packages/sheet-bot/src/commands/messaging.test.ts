@@ -75,6 +75,7 @@ const makeHarness = (
     Unstorage.memoryLayer,
     Layer.mock(SheetWorkflowHttpClient, {
       authorizationLoadWorkspaceCapabilities: unusedWorkflow,
+      sheetsVerifyMetadata: unusedWorkflow,
       checkinMessagesLoad: unusedWorkflow,
       checkinMessagesSave: unusedWorkflow,
       enqueueWorkspacesFeatureFlagsSetAndDeliver: (input) =>

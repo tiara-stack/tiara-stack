@@ -1,3 +1,4 @@
+import { consentRoute } from "./sheetConsent";
 import {
   Cause,
   Effect,
@@ -459,7 +460,7 @@ const observationResponse = <Requirements>(
     );
     return HttpServerResponse.stream(Stream.encodeText(body), {
       contentType: "text/event-stream",
-      headers: { "cache-control": "no-cache", "x-accel-buffering": "no" },
+      headers: { "cache-control": "private, no-store", "x-accel-buffering": "no" },
     });
   });
 
@@ -569,6 +570,16 @@ export const workflowHttpRoutesLayer = Layer.unwrap(
       serviceEnqueueAuthorizer,
       serviceObservationAuthorizer,
       () => isBrowserRunnerFleetReady,
+    ).pipe(
+      Layer.merge(
+        consentRoute(
+          (req) =>
+            browserEnqueueAuthorizer
+              .requireAuthorizedHeaders(req.headers)
+              .pipe(Effect.flatMap((token) => contextFromToken(token, gatewayIdentity))),
+          executor,
+        ),
+      ),
     );
   }),
 );

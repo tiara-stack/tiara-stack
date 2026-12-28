@@ -1,0 +1,612 @@
+import { ConfigProvider, Layer } from "effect";
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
+import { ReadOnlyWorkflowAuthorization } from "../workflows/readOnly/authorization";
+import { WorkflowInvocationUnauthorized } from "effect-zero-workflow/contract/transport";
+import { stageSheetConsent } from "../services/stageSheetConsent";
+import { createHash } from "node:crypto";
+import { SqliteClient } from "@effect/sql-sqlite-node";
+import { expect, it } from "@effect/vitest";
+import { Effect, Exit, Schema } from "effect";
+import { SqlClient } from "effect/unstable/sql";
+import { EffectivePrincipal } from "sheet-auth/identity";
+import { SheetsVerifyMetadataInput } from "sheet-workflow-contracts";
+import { consentStore } from "../services/sheetConsent";
+import {
+  cancelConsent,
+  makeConsentRoute,
+  consentCandidate,
+  completePreview,
+  claimConsent,
+  verifyGoogleFile,
+} from "./sheetConsent";
+
+it.effect("accepts exact Viewer metadata and never returns cell data", () =>
+  Effect.gen(function* () {
+    const read = async () => ({
+      spreadsheetId: "sheet-a",
+      properties: { title: "Event" },
+      sheets: [{ properties: { title: "Roster" }, data: ["private"] }],
+    });
+    expect(yield* verifyGoogleFile("sheet-a", read)).toEqual({
+      title: "Event",
+      tabNames: ["Roster"],
+    });
+    expect(yield* Effect.isFailure(verifyGoogleFile("sheet-b", read))).toBe(true);
+    expect(
+      yield* Effect.isFailure(
+        verifyGoogleFile("sheet-a", () => Promise.reject(new Error("revoked"))),
+      ),
+    ).toBe(true);
+  }),
+);
+const setup = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`CREATE TABLE sheet_connect_consent(ticket text primary key,discord_id text,workspace_id text,spreadsheet_id text,draft_version integer,active_revision_id text,expires_at text,preview_id text unique,preview_user_id text,state_hash text,probe_id text,stage_id text,verified boolean default false)`;
+  yield* sql`CREATE TABLE sheet_db_config_workspace_sheet_revision(workspace_id text,revision_id text,spreadsheet_id text,configuration text,deleted_at integer)`;
+  const state = crypto.randomUUID();
+  const digest = createHash("sha256").update(state).digest("hex");
+  yield* sql`INSERT INTO sheet_connect_consent(ticket,discord_id,workspace_id,spreadsheet_id,draft_version,expires_at,state_hash) VALUES ('ticket','123456789012345678','workspace','sheet-a',3,datetime('now','+5 minutes'),${digest})`;
+  const principal = Schema.decodeUnknownSync(EffectivePrincipal)({
+    kind: "user",
+    userId: "user",
+    discordAccount: { accountId: "123456789012345678" },
+  });
+  const input = Schema.decodeUnknownSync(SheetsVerifyMetadataInput)({
+    workspaceId: "workspace",
+    spreadsheetId: "sheet-a",
+    probe: true,
+  });
+  const store = yield* consentStore;
+  return { sql, state, principal, input, store };
+});
+it.effect("claims once and rejects foreign users, spoofed state and early staging", () =>
+  Effect.gen(function* () {
+    const { sql, state, principal, input, store } = yield* setup;
+    const claim = (nonce: string, owner = "123456789012345678") =>
+      claimConsent(sql, "ticket", owner, nonce, "preview");
+    expect(yield* Effect.isFailure(claim(state, "other"))).toBe(true);
+    expect(yield* Effect.isFailure(claim("spoof"))).toBe(true);
+    expect(
+      yield* Effect.isFailure(claimConsent(sql, "ticket", "123456789012345678", state, "stage")),
+    ).toBe(true);
+    const probe = yield* claim(state);
+    expect(yield* Effect.isFailure(claim(state))).toBe(true);
+    let reads = 0;
+    const read = () =>
+      Effect.sync(() => {
+        reads++;
+      });
+    const foreign = Schema.decodeUnknownSync(SheetsVerifyMetadataInput)({
+      ...input,
+      workspaceId: "other",
+    });
+    expect(yield* Effect.isFailure(store.prepare(foreign, principal, probe, read))).toBe(true);
+    expect(yield* Effect.isFailure(store.prepare(input, principal, "other", read))).toBe(true);
+    expect(reads).toBe(0);
+    expect(yield* store.prepare(input, principal, probe, read)).toEqual({
+      workspaceId: "workspace",
+      spreadsheetId: "sheet-a",
+      ticket: null,
+    });
+    expect(reads).toBe(1);
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+it.effect(
+  "rejects stale setup, another Discord account, stale live revision and legacy sources",
+  () =>
+    Effect.gen(function* () {
+      const { sql } = yield* setup;
+      yield* sql`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,deleted_at integer,draft_version integer,active_revision_id text,source text,draft text)`;
+      yield* sql`CREATE TABLE sheet_db_config_workspace(workspace_id text,deleted_at integer,sheet_id text)`;
+      const check = consentCandidate(sql, "ticket", "123456789012345678");
+      expect(yield* Effect.isFailure(check)).toBe(true);
+      yield* sql`UPDATE sheet_connect_consent SET draft_version=0`;
+      expect(yield* check).toEqual({
+        workspaceId: "workspace",
+        spreadsheetId: "sheet-a",
+        version: 0,
+        recoverable: false,
+        previewOnly: false,
+      });
+      expect(yield* Effect.isFailure(consentCandidate(sql, "ticket", "other"))).toBe(true);
+      yield* sql`INSERT INTO sheet_db_config_workspace VALUES ('workspace',NULL,'legacy')`;
+      expect(yield* Effect.isFailure(check)).toBe(true);
+      yield* sql`DELETE FROM sheet_db_config_workspace`;
+      yield* sql`INSERT INTO sheet_db_config_workspace_sheet VALUES ('workspace',NULL,0,NULL,'{"kind":"owned","revisionId":null}','{"spreadsheetId":"other"}')`;
+      expect((yield* check).previewOnly).toBe(true);
+      yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft='{"spreadsheetId":"sheet-a"}'`;
+      expect(yield* Effect.isSuccess(check)).toBe(true);
+      yield* sql`UPDATE sheet_db_config_workspace_sheet SET active_revision_id='live'`;
+      expect(yield* Effect.isFailure(check)).toBe(true);
+    }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+const stagingFixture = (resume: boolean) =>
+  Effect.gen(function* () {
+    const { sql, state, principal, store, input } = yield* setup;
+    yield* sql`CREATE TABLE sheet_db_config_workspace(workspace_id text,deleted_at integer,sheet_id text)`;
+    yield* sql`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text primary key,deleted_at integer,draft_version integer,active_revision_id text,source text,draft text,base_revision_id text,diagnostics text,created_at text,updated_at text)`;
+    yield* sql`CREATE TABLE sheet_verified_binding(workspace_id text,spreadsheet_id text,primary key(workspace_id,spreadsheet_id))`;
+    yield* sql`CREATE TABLE sheet_db_audit_sheet_configuration(event_id text primary key,workspace_id text,operation text,outcome text,invocation_id text,effective_principal text,metadata text,created_at text,updated_at text)`;
+    const range = JSON.stringify({
+      spreadsheetId: "sheet-a",
+      users: { userIds: { startColumn: 17 } },
+    });
+    if (resume)
+      yield* sql`INSERT INTO sheet_db_config_workspace_sheet(workspace_id,draft_version,source,draft,diagnostics) VALUES ('workspace',3,'{"kind":"owned","revisionId":null}',${range},'[]')`;
+    else yield* sql`UPDATE sheet_connect_consent SET draft_version=0`;
+    const owner = "123456789012345678";
+    const preview = yield* claimConsent(sql, "ticket", owner, state, "preview");
+    expect(yield* Effect.isFailure(completePreview(sql, "ticket", owner, "spoof"))).toBe(true);
+    yield* completePreview(sql, "ticket", owner, preview);
+    const next = crypto.randomUUID();
+    yield* sql`UPDATE sheet_connect_consent SET state_hash=${createHash("sha256").update(next).digest("hex")}`;
+    const probe = yield* claimConsent(sql, "ticket", owner, next, "stage");
+    const stage = { ...input, principal, ticket: "ticket", probe, version: resume ? 3 : 0 };
+    return { sql, stage, range, store };
+  });
+
+for (const resume of [false, true]) {
+  it.effect(
+    "rolls back proof and audit failures and stages once on replay, resume=" + String(resume),
+    () =>
+      Effect.gen(function* () {
+        const { sql, stage, range, store } = yield* stagingFixture(resume);
+        const commit = stageSheetConsent(sql, stage);
+        const before = yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`;
+        for (const table of ["sheet_verified_binding", "sheet_db_audit_sheet_configuration"]) {
+          yield* sql`CREATE TRIGGER inject_failure BEFORE INSERT ON ${sql(table)} BEGIN SELECT RAISE(ABORT,'injected failure'); END`;
+          expect(yield* Effect.isFailure(commit)).toBe(true);
+          expect(yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`).toEqual(before);
+          expect(yield* sql`SELECT * FROM sheet_verified_binding`).toEqual([]);
+          expect(yield* sql`SELECT * FROM sheet_db_audit_sheet_configuration`).toEqual([]);
+          expect(yield* sql`SELECT probe_id,stage_id FROM sheet_connect_consent`).toEqual([
+            { probe_id: stage.probe, stage_id: null },
+          ]);
+          yield* sql`DROP TRIGGER inject_failure`;
+        }
+        yield* commit;
+        yield* commit;
+        expect(yield* store.trusted(stage)).toBe(true);
+        const rows = yield* sql<{
+          draft: string;
+          diagnostics: string;
+        }>`SELECT draft,diagnostics,draft_version,active_revision_id FROM sheet_db_config_workspace_sheet`;
+        expect(rows).toMatchObject([
+          { draft_version: stage.version + 1, active_revision_id: null },
+        ]);
+        if (resume) expect(rows[0]?.draft).toBe(range);
+        else expect(rows[0]?.diagnostics).toContain("InvalidRange");
+        expect(
+          yield* sql`SELECT invocation_id,effective_principal,metadata,operation,outcome FROM sheet_db_audit_sheet_configuration`,
+        ).toEqual([
+          {
+            invocation_id: stage.probe,
+            effective_principal: JSON.stringify({ kind: "user", id: "user" }),
+            metadata: JSON.stringify({ draftVersion: stage.version + 1 }),
+            operation: "connect",
+            outcome: "succeeded",
+          },
+        ]);
+      }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+  );
+}
+const expectStageDenied = Effect.fn("test.expectStageDenied")(function* (
+  ...args: Parameters<typeof stageSheetConsent>
+) {
+  const exit = yield* Effect.exit(stageSheetConsent(...args));
+  expect(Exit.findErrorOption(exit)).toMatchObject({
+    _tag: "Some",
+    value: { _tag: "AuthorizationRevoked", policy: "sheet.connect" },
+  });
+});
+
+it.effect("denies wrong owner, stale version, conflicting files and expired stage requests", () =>
+  Effect.gen(function* () {
+    const { sql, stage } = yield* stagingFixture(true);
+    const other = Schema.decodeUnknownSync(EffectivePrincipal)({
+      kind: "user",
+      userId: "other",
+      discordAccount: { accountId: "123456789012345679" },
+    });
+    for (const patch of [
+      { principal: other },
+      { workspaceId: "other" },
+      { spreadsheetId: "other" },
+      { version: 4 },
+      { probe: "other" },
+    ]) {
+      yield* expectStageDenied(sql, { ...stage, ...patch });
+    }
+    yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft_version=4`;
+    yield* expectStageDenied(sql, stage);
+    yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft_version=3`;
+    yield* sql`UPDATE sheet_connect_consent SET expires_at=datetime('now','-1 minute')`;
+    yield* expectStageDenied(sql, stage);
+    expect(yield* sql`SELECT * FROM sheet_verified_binding`).toEqual([]);
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("only one competing ticket can advance a pending setup version", () =>
+  Effect.gen(function* () {
+    const { sql, stage } = yield* stagingFixture(true);
+    const second = { ...stage, ticket: "second", probe: crypto.randomUUID() };
+    yield* sql`INSERT INTO sheet_connect_consent(ticket,discord_id,workspace_id,spreadsheet_id,draft_version,expires_at,probe_id,verified)
+ SELECT ${second.ticket},discord_id,workspace_id,spreadsheet_id,draft_version,expires_at,${second.probe},verified FROM sheet_connect_consent`;
+    const winners = yield* Effect.forEach(
+      [stage, second],
+      (request) => Effect.isSuccess(stageSheetConsent(sql, request)),
+      { concurrency: 2 },
+    );
+    expect(winners.filter(Boolean)).toHaveLength(1);
+    expect(yield* sql`SELECT draft_version FROM sheet_db_config_workspace_sheet`).toEqual([
+      { draft_version: 4 },
+    ]);
+    expect(yield* sql`SELECT invocation_id FROM sheet_db_audit_sheet_configuration`).toHaveLength(
+      1,
+    );
+    expect(
+      yield* sql`SELECT stage_id FROM sheet_connect_consent WHERE stage_id IS NOT NULL`,
+    ).toHaveLength(1);
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect(
+  "cancels only the owner's pending ticket and reports a completed stage without undoing it",
+  () =>
+    Effect.gen(function* () {
+      const { sql, stage, store } = yield* stagingFixture(false);
+      const owner = "123456789012345678";
+      expect(yield* Effect.isFailure(cancelConsent(sql, stage.ticket, "other"))).toBe(true);
+      yield* stageSheetConsent(sql, stage);
+      expect(yield* cancelConsent(sql, stage.ticket, owner)).toEqual({ cancelled: false });
+      expect(yield* store.trusted(stage)).toBe(true);
+      yield* sql`INSERT INTO sheet_connect_consent(ticket,discord_id) VALUES ('pending',${owner})`;
+      expect(yield* cancelConsent(sql, "pending", owner)).toEqual({ cancelled: true });
+      expect(yield* Effect.isFailure(cancelConsent(sql, "pending", owner))).toBe(true);
+    }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("does not reissue consent or churn a verified pending draft", () =>
+  Effect.gen(function* () {
+    const { sql, stage, store } = yield* stagingFixture(true);
+    const request = {
+      workspaceId: stage.workspaceId,
+      spreadsheetId: stage.spreadsheetId,
+      version: stage.version,
+    };
+    const prepare = () =>
+      store.prepare(request, stage.principal, crypto.randomUUID(), () =>
+        Effect.die("unexpected provider read"),
+      );
+    expect((yield* prepare()).ticket).not.toBeNull();
+    yield* stageSheetConsent(sql, stage);
+    const before = yield* sql`SELECT * FROM sheet_connect_consent`;
+    expect(
+      (yield* store.prepare({ ...request, version: 4 }, stage.principal, crypto.randomUUID(), () =>
+        Effect.die("unexpected provider read"),
+      )).ticket,
+    ).toBeNull();
+    expect(yield* sql`SELECT * FROM sheet_connect_consent`).toEqual(before);
+    const probe = crypto.randomUUID();
+    yield* sql`INSERT INTO sheet_connect_consent(ticket,discord_id,workspace_id,spreadsheet_id,draft_version,expires_at,probe_id,verified)
+ SELECT 'preissued',discord_id,workspace_id,spreadsheet_id,4,expires_at,${probe},true FROM sheet_connect_consent WHERE ticket='ticket'`;
+    yield* stageSheetConsent(sql, { ...stage, ticket: "preissued", version: 4, probe });
+    expect(yield* sql`SELECT draft_version FROM sheet_db_config_workspace_sheet`).toEqual([
+      { draft_version: 4 },
+    ]);
+    expect(yield* sql`SELECT event_id FROM sheet_db_audit_sheet_configuration`).toHaveLength(1);
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+const origin = "https://dashboard.example.org";
+const privateInfo = { title: "Private event", tabNames: ["Roster", "Times"] };
+const denials = ["personal", "runner", "revoked"] as const;
+type Denial = (typeof denials)[number];
+const routeFixture = Effect.gen(function* () {
+  const { sql, stage } = yield* stagingFixture(false);
+  const ticket = crypto.randomUUID();
+  yield* sql`UPDATE sheet_connect_consent SET ticket=${ticket},probe_id=NULL,verified=false`;
+  const calls: string[] = [];
+  let denied: Denial | undefined;
+  let revoked = false;
+  const auth = Layer.mock(ReadOnlyWorkflowAuthorization)({
+    authorize: () =>
+      Effect.suspend(() =>
+        revoked
+          ? Effect.fail(new WorkflowInvocationUnauthorized({ message: "revoked" }))
+          : Effect.void,
+      ),
+  });
+  const route = makeConsentRoute(
+    () => Effect.succeed({ ownerKey: "user:user", principal: stage.principal }),
+    (id) =>
+      verifyGoogleFile(id, async () => {
+        calls.push("personal:" + id);
+        if (denied === "personal") throw new Error("private error");
+        return {
+          spreadsheetId: id,
+          properties: { title: privateInfo.title },
+          sheets: privateInfo.tabNames.map((title) => ({ properties: { title } })),
+        };
+      }),
+    (_, input, probe) =>
+      Effect.gen(function* () {
+        calls.push("runner:" + input.spreadsheetId);
+        if (denied === "runner") return yield* Effect.fail("private error");
+        if (denied === "revoked") revoked = true;
+        expect(probe).toBeTruthy();
+      }),
+  );
+  const handler = yield* HttpRouter.toHttpEffect(route.pipe(Layer.provide(HttpRouter.layer)));
+  const send = (action: string, state?: string) =>
+    handler.pipe(
+      Effect.provideService(
+        HttpServerRequest.HttpServerRequest,
+        HttpServerRequest.fromWeb(
+          new Request(origin + "/sheet-connect", {
+            method: "POST",
+            headers: { origin, "content-type": "application/json" },
+            body: JSON.stringify({ action, ticket, state, code: "simulated" }),
+          }),
+        ),
+      ),
+      Effect.provide(auth),
+      Effect.map((response) => HttpServerResponse.toWeb(response)),
+    );
+  const submit = (action: string) =>
+    Effect.gen(function* () {
+      const begin = yield* send("begin");
+      const { state } = yield* Effect.tryPromise(() => begin.json()).pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(Schema.Struct({ state: Schema.String }))),
+      );
+      const response = yield* send(action, state);
+      const body = yield* Effect.tryPromise(() => response.text());
+      return { status: response.status, body };
+    });
+  return {
+    submit,
+    ticket,
+    principal: stage.principal,
+    send,
+    sql,
+    calls,
+    deny: (value: Denial) => {
+      denied = value;
+    },
+  };
+});
+const routeLayers = Layer.mergeAll(
+  SqliteClient.layer({ filename: ":memory:" }),
+  ConfigProvider.layer(
+    ConfigProvider.fromUnknown({
+      SHEET_WEB_BASE_URL: origin,
+      SHEET_CONNECT_GOOGLE_CLIENT_ID: "simulated",
+      SHEET_CONNECT_GOOGLE_CLIENT_SECRET: "simulated",
+    }),
+  ),
+);
+for (const action of ["preview", "stage"]) {
+  for (const denial of denials) {
+    it.effect(action + " fails privately on " + denial + " denial", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { submit, sql, calls, deny } = yield* routeFixture;
+          if (action === "stage") expect((yield* submit("preview")).status).toBe(200);
+          calls.length = 0;
+          deny(denial);
+          expect(yield* submit(action)).toEqual({ status: 403, body: "" });
+          expect(calls).toEqual(
+            denial === "personal" ? ["personal:sheet-a"] : ["personal:sheet-a", "runner:sheet-a"],
+          );
+          expect(yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`).toEqual([]);
+          expect(yield* sql`SELECT * FROM sheet_verified_binding`).toEqual([]);
+          expect(yield* sql`SELECT * FROM sheet_db_audit_sheet_configuration`).toEqual([]);
+        }),
+      ).pipe(Effect.provide(routeLayers)),
+    );
+  }
+}
+it.effect("checks both readers for preview and again before explicit staging", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { submit, sql, calls } = yield* routeFixture;
+      const preview = yield* submit("preview");
+      expect(preview.status).toBe(200);
+      expect(JSON.parse(preview.body)).toEqual({
+        ...privateInfo,
+        previewOnly: false,
+        spreadsheetId: "sheet-a",
+        verifiedAt: expect.any(String),
+      });
+      expect(yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`).toEqual([]);
+      expect(yield* submit("stage")).toEqual({ status: 200, body: '{"staged":true}' });
+      expect(calls).toEqual([
+        "personal:sheet-a",
+        "runner:sheet-a",
+        "personal:sheet-a",
+        "runner:sheet-a",
+      ]);
+      expect(
+        yield* sql`SELECT draft_version,active_revision_id FROM sheet_db_config_workspace_sheet`,
+      ).toEqual([{ draft_version: 1, active_revision_id: null }]);
+    }),
+  ).pipe(Effect.provide(routeLayers)),
+);
+
+const replacementFixture = (mode: "active" | "pending" | "both") =>
+  Effect.gen(function* () {
+    const fixture = yield* routeFixture;
+    const { sql } = fixture;
+    const live = mode === "pending" ? null : "r1";
+    const source = JSON.stringify({ kind: "owned", revisionId: live });
+    const ids = { sheetId: 7, startRow: 0, endRow: 4, startColumn: 0, endColumn: 1 };
+    const configuration = {
+      schemaVersion: 1,
+      spreadsheetId: "original",
+      users: { userIds: ids, userSheetNames: { ...ids, startColumn: 1, endColumn: 2 } },
+      teams: [],
+      event: { startTimeEpochMs: 123 },
+      schedules: [],
+      runners: [],
+    };
+    const pending =
+      mode === "active"
+        ? null
+        : { ...configuration, spreadsheetId: "pending", event: { startTimeEpochMs: 456 } };
+    if (live)
+      yield* sql`INSERT INTO sheet_db_config_workspace_sheet_revision VALUES ('workspace','r1','original',${JSON.stringify(configuration)},NULL)`;
+    yield* sql`INSERT INTO sheet_db_config_workspace_sheet(workspace_id,draft_version,source,active_revision_id,draft,diagnostics) VALUES ('workspace',3,${source},${live},${pending ? JSON.stringify(pending) : null},'[]')`;
+    yield* sql`UPDATE sheet_connect_consent SET active_revision_id=${live},draft_version=3`;
+    return { ...fixture, configuration, pending, live };
+  });
+for (const mode of ["active", "pending", "both"] as const) {
+  it.effect("allows private preview but rejects replacement writes for " + mode, () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { sql, submit, send, calls } = yield* replacementFixture(mode);
+        yield* sql`INSERT INTO sheet_verified_binding VALUES ('workspace','original')`;
+        const before = yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`;
+        const revisions = yield* sql`SELECT * FROM sheet_db_config_workspace_sheet_revision`;
+        const begin = yield* send("begin");
+        expect(yield* Effect.tryPromise(() => begin.json())).toMatchObject({ previewOnly: true });
+        expect(calls).toEqual([]);
+        expect((yield* submit("replace")).status).toBe(403);
+        const preview = yield* submit("preview");
+        expect(preview.status).toBe(200);
+        expect(JSON.parse(preview.body)).toMatchObject({ ...privateInfo, previewOnly: true });
+        expect(yield* sql`SELECT ticket FROM sheet_connect_consent WHERE verified`).toEqual([]);
+        expect((yield* submit("stage")).status).toBe(403);
+        expect((yield* submit("replace")).status).toBe(403);
+        expect(calls).toEqual(["personal:sheet-a", "runner:sheet-a"]);
+        expect((yield* send("cancel")).status).toBe(200);
+        expect(yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`).toEqual(before);
+        expect(yield* sql`SELECT * FROM sheet_db_config_workspace_sheet_revision`).toEqual(
+          revisions,
+        );
+        expect(yield* sql`SELECT * FROM sheet_verified_binding`).toEqual([
+          { workspace_id: "workspace", spreadsheet_id: "original" },
+        ]);
+        expect(yield* sql`SELECT * FROM sheet_db_audit_sheet_configuration`).toEqual([]);
+      }),
+    ).pipe(Effect.provide(routeLayers)),
+  );
+}
+for (const failure of ["cancel", "stale", "source", ...denials] as const) {
+  it.effect("leaves replacement unpublished and pending edits intact on " + failure, () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { sql, deny, submit, send } = yield* replacementFixture("both");
+        expect((yield* submit("preview")).status).toBe(200);
+        if (failure === "stale")
+          yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft_version=4`;
+        if (failure === "source")
+          yield* sql`UPDATE sheet_db_config_workspace_sheet SET active_revision_id=NULL`;
+        const before = yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`;
+        if (failure === "cancel") expect((yield* send("cancel")).status).toBe(200);
+        if (failure === "stale" || failure === "source" || failure === "cancel")
+          expect((yield* send("begin")).status).toBe(403);
+        else {
+          deny(failure);
+          expect((yield* submit("preview")).status).toBe(403);
+        }
+        expect(yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`).toEqual(before);
+        expect(yield* sql`SELECT * FROM sheet_verified_binding`).toEqual([]);
+        expect(yield* sql`SELECT * FROM sheet_db_audit_sheet_configuration`).toEqual([]);
+      }),
+    ).pipe(Effect.provide(routeLayers)),
+  );
+}
+
+it.effect(
+  "direct staging cannot replace a pending or active spreadsheet even with a verified ticket",
+  () =>
+    Effect.gen(function* () {
+      const { sql, stage } = yield* stagingFixture(true);
+      yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft='{"spreadsheetId":"other","edits":42}'`;
+      yield* expectStageDenied(sql, stage);
+      yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft=NULL,active_revision_id='r1',source='{"kind":"owned","revisionId":"r1"}'`;
+      yield* expectStageDenied(sql, stage);
+      expect(
+        yield* sql`SELECT draft_version,active_revision_id FROM sheet_db_config_workspace_sheet`,
+      ).toEqual([{ draft_version: 3, active_revision_id: "r1" }]);
+      expect(yield* sql`SELECT * FROM sheet_verified_binding`).toEqual([]);
+      expect(yield* sql`SELECT * FROM sheet_db_audit_sheet_configuration`).toEqual([]);
+    }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+const migratedDraft = Effect.gen(function* () {
+  const fixture = yield* replacementFixture("both");
+  yield* fixture.sql`UPDATE sheet_connect_consent SET spreadsheet_id='pending'`;
+  return fixture;
+});
+it.effect(
+  "recovers only the requesting manager's exact pre-migration draft preview without trusting it for writes",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { sql, principal, send, submit, calls } = yield* migratedDraft;
+        const store = yield* consentStore;
+        const candidate = { workspaceId: "workspace", spreadsheetId: "pending", version: 3 };
+        const check = store.preview(candidate, "r1", principal);
+        const before = yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`;
+        expect(yield* check).toBe(false);
+        expect((yield* submit("preview")).status).toBe(200);
+        expect(yield* check).toBe(false);
+        expect((yield* submit("stage")).status).toBe(403);
+        const begin = yield* send("begin");
+        expect(yield* Effect.tryPromise(() => begin.json())).toMatchObject({
+          previewOnly: true,
+          recoverable: true,
+        });
+        calls.length = 0;
+        expect((yield* submit("recover")).status).toBe(200);
+        expect(calls).toEqual(["personal:pending", "runner:pending"]);
+        expect(yield* check).toMatchObject({ id: expect.any(String), version: 3, revision: "r1" });
+        expect(yield* store.trusted(candidate)).toBe(false);
+        const other = Schema.decodeUnknownSync(EffectivePrincipal)({
+          kind: "user",
+          userId: "other",
+          discordAccount: { accountId: "123456789012345679" },
+        });
+        expect(yield* store.preview(candidate, "r1", other)).toBe(false);
+        expect(yield* store.preview({ ...candidate, workspaceId: "other" }, "r1", principal)).toBe(
+          false,
+        );
+        expect(
+          yield* store.preview({ ...candidate, spreadsheetId: "other" }, "r1", principal),
+        ).toBe(false);
+        expect(yield* store.preview({ ...candidate, version: 4 }, "r1", principal)).toBe(false);
+        expect(yield* store.preview(candidate, "r2", principal)).toBe(false);
+        expect((yield* send("begin")).status).toBe(403);
+        expect(yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`).toEqual(before);
+        expect(yield* sql`SELECT * FROM sheet_verified_binding`).toEqual([]);
+        expect(
+          yield* sql`SELECT operation,metadata FROM sheet_db_audit_sheet_configuration`,
+        ).toEqual([{ operation: "recoverDraftPreview", metadata: '{"draftVersion":3}' }]);
+        yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft_version=4`;
+        expect(yield* check).toBe(false);
+        yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft_version=3,active_revision_id='r2'`;
+        expect(yield* check).toBe(false);
+        yield* sql`UPDATE sheet_db_config_workspace_sheet SET active_revision_id='r1'`;
+        yield* sql`UPDATE sheet_connect_consent SET expires_at=datetime('now','-1 minute')`;
+        expect(yield* check).toBe(false);
+      }),
+    ).pipe(Effect.provide(routeLayers)),
+);
+for (const failure of [...denials, "audit"] as const) {
+  it.effect("denies draft recovery and rolls back on " + failure, () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { sql, deny, submit } = yield* migratedDraft;
+        if (failure === "audit")
+          yield* sql`CREATE TRIGGER reject_audit BEFORE INSERT ON sheet_db_audit_sheet_configuration BEGIN SELECT RAISE(ABORT,'injected failure'); END`;
+        else deny(failure);
+        expect(yield* submit("recover")).toEqual({ status: 403, body: "" });
+        expect(
+          yield* sql`SELECT ticket FROM sheet_connect_consent WHERE preview_id IS NOT NULL`,
+        ).toEqual([]);
+        expect(yield* sql`SELECT * FROM sheet_db_audit_sheet_configuration`).toEqual([]);
+      }),
+    ).pipe(Effect.provide(routeLayers)),
+  );
+}

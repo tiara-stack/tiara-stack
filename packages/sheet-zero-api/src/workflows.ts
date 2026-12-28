@@ -25,6 +25,8 @@ import {
   CheckinMessagesSave,
   SheetWorkflowContractCatalog,
   SheetWorkflowContracts,
+  SheetsDescribe,
+  SheetsReadSnapshot,
 } from "sheet-workflow-contracts";
 import { zql, type Schema } from "./schema";
 import type { Query } from "@rocicorp/zero";
@@ -75,19 +77,30 @@ const observationStatuses = {
   Failure: ["failed", "cancelled"],
 } as const;
 
+// Zero queries are reactive and cannot run a fresh workspace and SQL grant check.
+// SheetWeb observes these sensitive reads through the authenticated HTTP transport.
+export const protectedSheetRuns = [
+  workflowContractKey(SheetsDescribe),
+  workflowContractKey(SheetsReadSnapshot),
+];
+const observableRuns = (workflowRun: typeof zql.workflowRun, contract: AnyWorkflowContract) =>
+  protectedSheetRuns.includes(workflowContractKey(contract))
+    ? workflowRun.where("workflowName", "NOT IN", protectedSheetRuns)
+    : workflowRun;
+
 export const makeSheetWorkflowZeroObservationOptions = (
   workflowRun: typeof zql.workflowRun,
 ): WorkflowZeroObservationGroupOptions<Schema, SheetWorkflowZeroObservationContext> => ({
   get: ({ contract, context, invocationId }) =>
     asSheetWorkflowRunQuery(
-      workflowRun
+      observableRuns(workflowRun, contract)
         .where("runId", "=", invocationId)
         .where("workflowName", "=", workflowContractKey(contract))
         .where("visibilityKey", "=", context.ownerKey)
         .one(),
     ),
   list: ({ contract, context, filter }) => {
-    const scoped = workflowRun
+    const scoped = observableRuns(workflowRun, contract)
       .where("workflowName", "=", workflowContractKey(contract))
       .where("visibilityKey", "=", context.ownerKey);
     const states = filter.states?.flatMap((state) => observationStatuses[state]);

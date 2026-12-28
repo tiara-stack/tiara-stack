@@ -188,7 +188,7 @@ type ConversationConfigurationPatch = ConversationsUpdateConfigAndDeliverInput["
 type WorkspaceConfigurationPatch = WorkspacesUpdateConfigAndDeliverInput["patch"];
 
 const definedWorkspacePatch = (patch: WorkspaceConfigurationPatch) => ({
-  ...(Predicate.isUndefined(patch.spreadsheetId) ? {} : { sheetId: patch.spreadsheetId }),
+  ...(Predicate.isString(patch.spreadsheetId) ? { sheetId: patch.spreadsheetId } : {}),
   ...(Predicate.isUndefined(patch.autoCheckin) ? {} : { autoCheckin: patch.autoCheckin }),
   ...(Predicate.isUndefined(patch.monitorConversationId)
     ? {}
@@ -453,6 +453,24 @@ export const configurationWorkflowOperationsLayer = Layer.effect(
     ) =>
       Effect.gen(function* () {
         yield* requireChanges("update workspace config", input.patch);
+        // Keep decoding v1 requests so queued clears receive an explicit rejection.
+        if (input.patch.spreadsheetId === null)
+          return yield* Effect.fail(
+            invalidRequest(
+              "SpreadsheetClearUnsupported",
+              "Clearing a spreadsheet binding is unsupported. Omit spreadsheetId to keep the current binding.",
+            ),
+          );
+        if (
+          Predicate.isString(input.patch.spreadsheetId) &&
+          input.patch.spreadsheetId !== current.sheetId
+        )
+          return yield* Effect.fail(
+            invalidRequest(
+              "ConsentRequired",
+              "Use /sheet connect for initial setup. Replacement is unavailable until mapping review is supported.",
+            ),
+          );
         const projectedPatch = definedWorkspacePatch(input.patch);
         if (Predicate.isString(input.patch.monitorConversationId)) {
           const conversation = yield* validateConversation(

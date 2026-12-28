@@ -99,6 +99,7 @@ const makeSnapshotProvider = (
 ): SheetSnapshotProviderService["Service"] => {
   const currentHours = typeof hours === "function" ? hours : () => hours;
   return {
+    verifyMetadata: () => Effect.die("unexpected verification"),
     describe: (requestedSpreadsheetId) =>
       Effect.succeed({
         spreadsheetId: Schema.decodeUnknownSync(SpreadsheetId)(requestedSpreadsheetId),
@@ -576,6 +577,94 @@ describe("Sheet Configuration timing reference lifecycle", () => {
     },
   );
 
+  it.effect(
+    "restores an active ID without reading the unverified draft or accepting a foreign replacement",
+    () => {
+      const source = { kind: "owned" as const, revisionId: "revision-1" };
+      const configuration = makeOwnedConfiguration();
+      const draft = {
+        ...configuration,
+        spreadsheetId: "unverified",
+        event: { ...configuration.event, startTimeEpochMs: 123 },
+      };
+      const persistence = makePersistence({
+        row: { ...makeSheetRow(source), draft },
+        revision: {
+          workspaceId,
+          revisionId: source.revisionId,
+          spreadsheetId,
+          configuration,
+          createdBy: "user-1",
+          createdAt: 0,
+          updatedAt: 0,
+          deletedAt: null,
+        },
+      });
+      const snapshot = makeSnapshotProvider();
+      const reads: string[] = [];
+      return runWith(
+        Effect.gen(function* () {
+          const operations = yield* SheetConfigurationWorkflowOperations;
+          const input = { workspaceId, expectedDraftVersion: 4 };
+          const replace = (id: string) =>
+            operations.editDraft(
+              {
+                ...input,
+                edit: {
+                  kind: "setSpreadsheetId",
+                  value: Schema.decodeUnknownSync(SpreadsheetId)(id),
+                },
+              },
+              attribution,
+            );
+          const blocked = yield* Effect.exit(
+            operations.saveRevision(
+              {
+                ...input,
+                revisionId: "other",
+                configuration: { ...configuration, spreadsheetId: draft.spreadsheetId },
+              },
+              attribution,
+            ),
+          );
+          expect(Exit.findErrorOption(blocked)).toMatchObject({
+            _tag: "Some",
+            value: { _tag: "InvalidRequest", code: "ConsentRequired" },
+          });
+          expect(yield* Effect.isFailure(replace("foreign"))).toBe(true);
+          expect(
+            yield* Effect.isFailure(
+              operations.editDraft(
+                {
+                  ...input,
+                  edit: {
+                    kind: "setRange",
+                    path: "users.userIds",
+                    entryId: null,
+                    a1: "Roster!A1:A2",
+                  },
+                },
+                attribution,
+              ),
+            ),
+          ).toBe(true);
+          expect(reads).toEqual([]);
+          const restored = yield* replace(spreadsheetId);
+          expect(restored.configuration.spreadsheetId).toBe(spreadsheetId);
+          expect(restored.configuration.event.startTimeEpochMs).toBe(123);
+          expect(reads).toEqual([spreadsheetId]);
+        }),
+        persistence,
+        {
+          ...snapshot,
+          describe: (id, policy) => {
+            reads.push(id);
+            return snapshot.describe(id, policy);
+          },
+        },
+      );
+    },
+  );
   it.effect("does not inspect legacy sheets for an active owned revision", () => {
     const ownedSource = { kind: "owned" as const, revisionId: "revision-1" };
     const configuration = makeOwnedConfiguration();
@@ -591,6 +680,7 @@ describe("Sheet Configuration timing reference lifecycle", () => {
     };
     const persistenceLayer = makePersistence({ row: makeSheetRow(ownedSource), revision });
     const snapshotProvider: SheetSnapshotProviderService["Service"] = {
+      verifyMetadata: () => Effect.die("unexpected verification"),
       describe: () => Effect.die("inactive legacy source must not be read"),
       readSnapshot: () => Effect.die("inactive legacy source must not be read"),
     };
@@ -689,3 +779,49 @@ describe("Sheet Configuration timing reference lifecycle", () => {
     );
   });
 });
+
+it.effect(
+  "keeps rollback to a trusted historical spreadsheet available after a blocked replacement",
+  () => {
+    const configuration = makeOwnedConfiguration();
+    const row = makeSheetRow({ kind: "owned", revisionId: "live" });
+    const revision = {
+      workspaceId,
+      revisionId: "history",
+      spreadsheetId,
+      configuration,
+      createdBy: "user-1",
+      createdAt: 0,
+      updatedAt: 0,
+      deletedAt: null,
+    };
+    return runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const input = { workspaceId, expectedDraftVersion: row.draftVersion };
+        const exit = yield* Effect.exit(
+          operations.saveRevision(
+            {
+              ...input,
+              revisionId: "untrusted",
+              configuration: { ...configuration, spreadsheetId: "untrusted" },
+            },
+            attribution,
+          ),
+        );
+        expect(Exit.findErrorOption(exit)).toMatchObject({
+          _tag: "Some",
+          value: { _tag: "InvalidRequest", code: "ConsentRequired" },
+        });
+        const restored = yield* operations.rollback(
+          { ...input, revisionId: "history" },
+          attribution,
+        );
+        expect(restored.activeRevisionId).toBe("history");
+        expect(restored.draftVersion).toBe(row.draftVersion + 1);
+      }),
+      makePersistence({ row, revision }),
+      makeSnapshotProvider(),
+    );
+  },
+);

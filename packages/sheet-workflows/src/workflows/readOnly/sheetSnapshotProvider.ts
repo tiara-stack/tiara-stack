@@ -1,3 +1,4 @@
+import { connectFields, connectMetadata } from "../shared/connectMetadata";
 import { sheets, type sheets_v4 } from "@googleapis/sheets";
 import {
   Cache,
@@ -145,6 +146,9 @@ export class SheetSnapshotProviderError extends Data.TaggedError("SheetSnapshotP
 }> {}
 
 interface SheetSnapshotProviderShape {
+  readonly verifyMetadata: (
+    id: typeof SpreadsheetId.Type,
+  ) => Effect.Effect<void, SheetSnapshotProviderError>;
   readonly describe: (
     spreadsheetId: string,
     readPolicy: SheetSnapshotReadPolicy,
@@ -736,7 +740,22 @@ const makeSnapshotProvider = (
             );
       });
 
-    return { describe, readSnapshot };
+    // Unbound candidates must never enter the snapshot caches or read grid data.
+    const verifyMetadata: SheetSnapshotProviderShape["verifyMetadata"] = (spreadsheetId) =>
+      request("describe", async () => {
+        const response = await client.spreadsheets.get(
+          {
+            spreadsheetId,
+            includeGridData: false,
+            fields: connectFields,
+          },
+          { timeout: providerRequestTimeoutMillis },
+        );
+        const data = decodeProviderResponse("describe", connectMetadata, response.data);
+        if (data.spreadsheetId !== spreadsheetId)
+          throw providerError("describe", "InvalidProviderResponse");
+      });
+    return { verifyMetadata, describe, readSnapshot };
   });
 
 export const sheetSnapshotProviderLayer = Layer.effect(

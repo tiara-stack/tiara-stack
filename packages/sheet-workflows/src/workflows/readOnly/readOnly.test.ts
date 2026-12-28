@@ -1,3 +1,5 @@
+import { SqliteClient } from "@effect/sql-sqlite-node";
+import { SqlClient } from "effect/unstable/sql";
 import { SchedulesLoadRooms } from "sheet-workflow-contracts";
 import { fillerRooms } from "./scheduleRooms";
 import { legacyScreenshotRooms } from "../screenshots/sourceProvider";
@@ -48,6 +50,8 @@ import {
   SchedulesDeliverUserSchedule,
   ServicesDeliverStatus,
   SheetSnapshotDeclaredFailure,
+  SheetsVerifyMetadata,
+  SheetsVerifyMetadataInput,
   SheetsDescribeInput,
   SheetsReadSnapshotInput,
   SheetSnapshotTab,
@@ -163,6 +167,10 @@ const makeSnapshotProvider = (
   calls: Array<string>,
   policies: Array<string> = [],
 ): SheetSnapshotProvider["Service"] => ({
+  verifyMetadata: (spreadsheetId) =>
+    Effect.sync(() => {
+      calls.push("verify:" + spreadsheetId);
+    }),
   describe: (spreadsheetId, readPolicy) =>
     Effect.sync(() => {
       calls.push(`describe:${spreadsheetId}`);
@@ -367,8 +375,8 @@ it.effect("distinguishes missing room configuration from an active empty schedul
   }),
 );
 describe("read-only Sheet Workflow Definition slice", () => {
-  it("registers exactly the nine pinned published definitions", () => {
-    expect(ReadOnlySheetWorkflowContracts).toHaveLength(9);
+  it("registers exactly the ten pinned published definitions", () => {
+    expect(ReadOnlySheetWorkflowContracts).toHaveLength(10);
     expect(
       ReadOnlySheetWorkflowDefinitions.map(({ contract, workflow }) => ({
         contract: workflowContractKey(contract),
@@ -380,7 +388,7 @@ describe("read-only Sheet Workflow Definition slice", () => {
         workflow: workflowContractKey(contract),
       })),
     );
-    expect(ReadOnlySheetWorkflows).toHaveLength(9);
+    expect(ReadOnlySheetWorkflows).toHaveLength(10);
     expect(
       ReadOnlySheetWorkflowRegistrations.every(
         ({ definitionVersion }) => definitionVersion === "1",
@@ -406,8 +414,8 @@ describe("read-only Sheet Workflow Definition slice", () => {
 
   it("mounts only selected generated enqueue/get/list procedures", () => {
     const groups = makeReadOnlySheetWorkflowZeroGroups(() => Promise.resolve());
-    expect(groups).toHaveLength(9);
-    expect(groups.flatMap(({ endpoints }) => Object.keys(endpoints))).toHaveLength(27);
+    expect(groups).toHaveLength(10);
+    expect(groups.flatMap(({ endpoints }) => Object.keys(endpoints))).toHaveLength(30);
     expect(groups.map(({ identifier }) => identifier)).toEqual(
       ReadOnlySheetWorkflowContracts.map(workflowContractZeroGroupIdentifier),
     );
@@ -421,50 +429,61 @@ describe("read-only Sheet Workflow Definition slice", () => {
     }).pipe(Effect.provide(allowAuthorizationLayer)),
   );
 
-  it.effect("preserves invocation replay identity and owner isolation", () =>
-    Effect.gen(function* () {
-      let stored: AcceptedWorkflowInvocation | undefined;
-      let enqueueCalls = 0;
-      const store: WorkflowInvocationStore = {
-        enqueue: (invocation) => {
-          enqueueCalls += 1;
-          stored ??= invocation;
-          return Effect.succeed(stored.fingerprint);
-        },
-        get: (ownerKey, workflowName, requestedId) =>
-          Effect.succeed(
-            stored &&
-              stored.ownerKey === ownerKey &&
-              stored.workflowName === workflowName &&
-              stored.fingerprint.invocationId === requestedId
-              ? {
-                  runId: requestedId,
-                  status: "pending" as const,
-                  result: null,
-                  error: null,
-                  completedAt: null,
-                  createdAt: 0,
-                  updatedAt: 0,
-                }
-              : undefined,
+  for (const contract of [DiscordLoadProfile, SheetsVerifyMetadata] as const) {
+    it.effect(contract.identity + " preserves invocation replay identity and owner isolation", () =>
+      Effect.gen(function* () {
+        let stored: AcceptedWorkflowInvocation | undefined;
+        let enqueueCalls = 0;
+        const store: WorkflowInvocationStore = {
+          enqueue: (invocation) => {
+            enqueueCalls += 1;
+            stored ??= invocation;
+            return Effect.succeed(stored.fingerprint);
+          },
+          get: (ownerKey, workflowName, requestedId) =>
+            Effect.succeed(
+              stored &&
+                stored.ownerKey === ownerKey &&
+                stored.workflowName === workflowName &&
+                stored.fingerprint.invocationId === requestedId
+                ? {
+                    runId: requestedId,
+                    status: "pending" as const,
+                    result: null,
+                    error: null,
+                    completedAt: null,
+                    createdAt: 0,
+                    updatedAt: 0,
+                  }
+                : undefined,
+            ),
+          list: () => Effect.succeed([]),
+        };
+        const handler = yield* makeReadOnlyWorkflowTransportHandler(store);
+        const request = {
+          invocationId,
+          input: Schema.decodeUnknownSync(contract.input)(
+            contract === DiscordLoadProfile
+              ? {}
+              : {
+                  workspaceId: "workspace-1",
+                  spreadsheetId: "candidate-sheet",
+                },
           ),
-        list: () => Effect.succeed([]),
-      };
-      const handler = yield* makeReadOnlyWorkflowTransportHandler(store);
-      const request = { invocationId, input: {} };
-      const first = yield* handler.enqueue(DiscordLoadProfile, context, request);
-      const replay = yield* handler.enqueue(DiscordLoadProfile, context, request);
-      expect(first).toEqual(replay);
-      expect(enqueueCalls).toBe(2);
-      expect(stored?.principal).toEqual(principal);
-      expect(yield* handler.get(DiscordLoadProfile, context, invocationId)).toBeDefined();
-      const foreign = yield* Effect.exit(
-        handler.get(DiscordLoadProfile, { ...context, ownerKey: "user:other" }, invocationId),
-      );
-      expect(Exit.isFailure(foreign)).toBe(true);
-    }).pipe(Effect.provide(allowAuthorizationLayer)),
-  );
-
+        };
+        const first = yield* handler.enqueue(contract, context, request);
+        const replay = yield* handler.enqueue(contract, context, request);
+        expect(first).toEqual(replay);
+        expect(enqueueCalls).toBe(2);
+        expect(stored?.principal).toEqual(principal);
+        expect(yield* handler.get(contract, context, invocationId)).toBeDefined();
+        const foreign = yield* Effect.exit(
+          handler.get(contract, { ...context, ownerKey: "user:other" }, invocationId),
+        );
+        expect(Exit.isFailure(foreign)).toBe(true);
+      }).pipe(Effect.provide(allowAuthorizationLayer)),
+    );
+  }
   it.effect("composes published policy authorization with the Effective Principal", () =>
     Effect.gen(function* () {
       const calls: Array<unknown> = [];
@@ -496,7 +515,7 @@ describe("read-only Sheet Workflow Definition slice", () => {
           spreadsheetId: "candidate-sheet",
           readPolicy: "fresh",
         });
-        const description = yield* dataSource.describeSheets(describeInput);
+        const description = yield* dataSource.describeSheets(describeInput, principal);
         expect(description.spreadsheetId).toBe("candidate-sheet");
         expect(description.tabs).toEqual([previewTab]);
 
@@ -507,7 +526,7 @@ describe("read-only Sheet Workflow Definition slice", () => {
           window: { startRow: 0, startColumn: 0, rowCount: 4, columnCount: 4 },
           readPolicy: "fresh",
         });
-        const snapshot = yield* dataSource.readSheetSnapshot(snapshotInput);
+        const snapshot = yield* dataSource.readSheetSnapshot(snapshotInput, principal);
         expect(snapshot.spreadsheetId).toBe("candidate-sheet");
         expect(calls).toEqual(["describe:candidate-sheet", "snapshot:candidate-sheet"]);
         expect(policies).toEqual(["describe:fresh", "snapshot:fresh"]);
@@ -540,69 +559,146 @@ describe("read-only Sheet Workflow Definition slice", () => {
     },
   );
 
-  it.effect("uses a persisted draft spreadsheet for a pre-activation preview", () => {
-    const calls: Array<string> = [];
-    const policies: Array<string> = [];
-    const { configurationRow } = emptySheetFixture();
-    const basePersistence = makeTrustedSheetPersistenceMock();
-    const configurationPersistence: NonNullable<
-      TrustedSheetPersistenceShape["sheetConfiguration"]
-    > = {
-      getSheetConfiguration: () => Effect.succeed(Option.some(configurationRow)),
-      getSheetConfigurationRevisions: () => Effect.die("unused"),
-      getSheetConfigurationRevisionById: () => Effect.die("unused"),
-      getSheetConfigurationRevisionsBySpreadsheetId: () => Effect.die("unused"),
-      getSheetConfigurationImportAttempt: () => Effect.die("unused"),
-      upsertSheetConfigurationDraft: () => Effect.die("unused"),
-      establishSheetConfigurationScheduleTimeReference: () => Effect.die("unused"),
-      saveSheetConfigurationRevision: () => Effect.die("unused"),
-      activateSheetConfigurationRevision: () => Effect.die("unused"),
-      rollbackSheetConfiguration: () => Effect.die("unused"),
-      discardSheetConfigurationDraft: () => Effect.die("unused"),
-      upsertSheetConfigurationImportAttempt: () => Effect.die("unused"),
-      recordSheetConfigurationAudit: () => Effect.die("unused"),
-    };
-    return Effect.gen(function* () {
-      const dataSource = yield* ReadOnlyWorkflowDataSource;
-      const description = yield* dataSource.describeSheets(
-        Schema.decodeUnknownSync(SheetsDescribeInput)({
+  for (const binding of [
+    "no SQL",
+    "missing binding",
+    "matching binding",
+    "recovered preview",
+  ] as const) {
+    it.effect("checks draft preview with " + binding, () => {
+      const calls: Array<string> = [];
+      const policies: Array<string> = [];
+      const { configurationRow } = emptySheetFixture();
+      const basePersistence = makeTrustedSheetPersistenceMock();
+      const configurationPersistence: NonNullable<
+        TrustedSheetPersistenceShape["sheetConfiguration"]
+      > = {
+        getSheetConfiguration: () =>
+          Effect.succeed(
+            Option.some(
+              binding === "recovered preview"
+                ? {
+                    ...configurationRow,
+                    activeRevisionId: "live",
+                    source: { kind: "owned", revisionId: "live" },
+                  }
+                : configurationRow,
+            ),
+          ),
+        getSheetConfigurationRevisions: () => Effect.die("unused"),
+        getSheetConfigurationRevisionById: () => Effect.die("unused"),
+        getSheetConfigurationRevisionsBySpreadsheetId: () => Effect.die("unused"),
+        getSheetConfigurationImportAttempt: () => Effect.die("unused"),
+        upsertSheetConfigurationDraft: () => Effect.die("unused"),
+        establishSheetConfigurationScheduleTimeReference: () => Effect.die("unused"),
+        saveSheetConfigurationRevision: () => Effect.die("unused"),
+        activateSheetConfigurationRevision: () => Effect.die("unused"),
+        rollbackSheetConfiguration: () => Effect.die("unused"),
+        discardSheetConfigurationDraft: () => Effect.die("unused"),
+        upsertSheetConfigurationImportAttempt: () => Effect.die("unused"),
+        recordSheetConfigurationAudit: () => Effect.die("unused"),
+      };
+      return Effect.gen(function* () {
+        const dataSource = yield* ReadOnlyWorkflowDataSource;
+        const request = Schema.decodeUnknownSync(SheetsDescribeInput)({
           workspaceId: "workspace-1",
           spreadsheetId: "candidate-sheet",
-          readPolicy: "fresh",
-        }),
+          readPolicy: binding === "recovered preview" ? "cached" : "fresh",
+        });
+        const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
+        expect(Option.isSome(sql)).toBe(binding !== "no SQL");
+        if (Option.isSome(sql)) {
+          const db = sql.value;
+          yield* db`CREATE TABLE sheet_verified_binding(workspace_id text,spreadsheet_id text)`;
+          yield* db`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,draft_version integer,deleted_at integer,draft text,active_revision_id text,source text)`;
+          yield* db`INSERT INTO sheet_db_config_workspace_sheet VALUES ('workspace-1',1,NULL,${JSON.stringify(configurationRow.draft)},NULL,NULL)`;
+          yield* db`INSERT INTO sheet_verified_binding VALUES ('other','candidate-sheet'),('workspace-1','different')`;
+          if (binding === "recovered preview") {
+            yield* db`UPDATE sheet_db_config_workspace_sheet SET active_revision_id='live',source='{"kind":"owned","revisionId":"live"}'`;
+            yield* db`CREATE TABLE sheet_db_config_workspace_sheet_revision(workspace_id text,revision_id text,spreadsheet_id text,configuration text,deleted_at integer)`;
+            yield* db`INSERT INTO sheet_db_config_workspace_sheet_revision VALUES ('workspace-1','live','original','{"spreadsheetId":"original"}',NULL)`;
+            yield* db`CREATE TABLE sheet_connect_consent(preview_id text,preview_user_id text,discord_id text,workspace_id text,spreadsheet_id text,draft_version integer,active_revision_id text,expires_at text,stage_id text)`;
+            yield* db`INSERT INTO sheet_connect_consent VALUES ('probe',${principal.userId},${accountId},'workspace-1','candidate-sheet',1,'live',datetime('now','+5 minutes'),NULL)`;
+            const foreign = Schema.decodeUnknownSync(EffectivePrincipal)({
+              ...principal,
+              userId: "different",
+            });
+            const denied = yield* Effect.exit(dataSource.describeSheets(request, foreign));
+            expect(Exit.findErrorOption(denied)).toMatchObject({
+              _tag: "Some",
+              value: { _tag: "ConfigurationMissing", configuration: "spreadsheet" },
+            });
+            expect(calls).toEqual([]);
+          }
+          if (binding === "matching binding")
+            yield* db`INSERT INTO sheet_verified_binding VALUES ('workspace-1','candidate-sheet')`;
+        }
+        if (binding === "matching binding" || binding === "recovered preview") {
+          const description = yield* dataSource.describeSheets(request, principal);
+          expect(description.recoveredPreview).toEqual(
+            binding === "recovered preview"
+              ? { id: "probe", version: 1, revision: "live", expiresAtEpochMs: expect.any(Number) }
+              : undefined,
+          );
+          expect(description).toMatchObject({
+            workspaceId: "workspace-1",
+            spreadsheetId: "candidate-sheet",
+            tabs: [previewTab],
+          });
+          expect(calls).toEqual(["describe:candidate-sheet"]);
+          expect(policies).toEqual(["describe:fresh"]);
+          if (binding === "recovered preview") {
+            const snapshot = yield* dataSource.readSheetSnapshot(
+              {
+                ...request,
+                sheetId: 0,
+                window: { startRow: 0, startColumn: 0, rowCount: 1, columnCount: 1 },
+              },
+              principal,
+            );
+            expect(snapshot.recoveredPreview).toEqual(description.recoveredPreview);
+            expect(policies).toEqual(["describe:fresh", "snapshot:fresh"]);
+          }
+          return;
+        }
+        const exit = yield* Effect.exit(dataSource.describeSheets(request, principal));
+        expect(Exit.findErrorOption(exit)).toMatchObject({
+          _tag: "Some",
+          value: { _tag: "ConfigurationMissing", configuration: "spreadsheet" },
+        });
+        expect(calls).toEqual([]);
+      }).pipe(
+        Effect.provide(readOnlyWorkflowDataSourceLayer),
+        Effect.provide(
+          binding === "no SQL" ? Layer.empty : SqliteClient.layer({ filename: ":memory:" }),
+        ),
+        Effect.provide(SheetSnapshotProvider.testLayer(makeSnapshotProvider(calls, policies))),
+        Effect.provide(
+          SheetBotCacheClient.testLayer({
+            get: () => makeAuthorizationBotClient(() => Effect.die("unused")),
+          }),
+        ),
+        Effect.provide(
+          Layer.succeed(
+            SheetDataProvider,
+            makeDataProvider(undefined, () => Effect.succeed(Option.none())),
+          ),
+        ),
+        Effect.provide(
+          TrustedSheetPersistence.testLayer({
+            ...basePersistence,
+            sheetConfiguration: configurationPersistence,
+          }),
+        ),
+        Effect.provide(allowAuthorizationLayer),
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ SHEET_BOT_GATEWAY_OAUTH_CLIENT_ID: "sheet-bot-client" }),
+          ),
+        ),
       );
-      expect(description.spreadsheetId).toBe("candidate-sheet");
-      expect(calls).toEqual(["describe:candidate-sheet"]);
-      expect(policies).toEqual(["describe:fresh"]);
-    }).pipe(
-      Effect.provide(readOnlyWorkflowDataSourceLayer),
-      Effect.provide(SheetSnapshotProvider.testLayer(makeSnapshotProvider(calls, policies))),
-      Effect.provide(
-        SheetBotCacheClient.testLayer({
-          get: () => makeAuthorizationBotClient(() => Effect.die("unused")),
-        }),
-      ),
-      Effect.provide(
-        Layer.succeed(
-          SheetDataProvider,
-          makeDataProvider(undefined, () => Effect.die("authoritative fallback was used")),
-        ),
-      ),
-      Effect.provide(
-        TrustedSheetPersistence.testLayer({
-          ...basePersistence,
-          sheetConfiguration: configurationPersistence,
-        }),
-      ),
-      Effect.provide(allowAuthorizationLayer),
-      Effect.provide(
-        ConfigProvider.layer(
-          ConfigProvider.fromUnknown({ SHEET_BOT_GATEWAY_OAUTH_CLIENT_ID: "sheet-bot-client" }),
-        ),
-      ),
-    );
-  });
-
+    });
+  }
   it.effect("rejects a preview candidate that is not the bound spreadsheet", () => {
     const calls: Array<string> = [];
     return Effect.gen(function* () {
@@ -614,6 +710,7 @@ describe("read-only Sheet Workflow Definition slice", () => {
             spreadsheetId: "unrelated-sheet",
             readPolicy: "fresh",
           }),
+          principal,
         ),
       );
       expect(Exit.isFailure(exit)).toBe(true);
@@ -624,8 +721,32 @@ describe("read-only Sheet Workflow Definition slice", () => {
         });
       }
       expect(calls).toEqual([]);
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE sheet_connect_consent(probe_id text,discord_id text,workspace_id text,spreadsheet_id text,expires_at text)`;
+      yield* sql`INSERT INTO sheet_connect_consent VALUES (${invocationId},${accountId},'workspace-1','bound-sheet',datetime('now','+5 minutes'))`;
+      const bound = Schema.decodeUnknownSync(SheetsVerifyMetadataInput)({
+        workspaceId: "workspace-1",
+        spreadsheetId: "bound-sheet",
+        probe: true,
+      });
+      expect(yield* dataSource.verifyMetadata(bound, principal, invocationId)).toMatchObject({
+        ticket: null,
+      });
+      expect(calls).toEqual(["verify:bound-sheet"]);
+      const input = Schema.decodeUnknownSync(SheetsVerifyMetadataInput)({
+        workspaceId: "workspace-1",
+        spreadsheetId: "unrelated-sheet",
+      });
+      expect(
+        yield* Effect.isFailure(
+          dataSource.verifyMetadata({ ...input, probe: true }, principal, invocationId),
+        ),
+      ).toBe(true);
+      expect(calls).toEqual(["verify:bound-sheet"]);
     }).pipe(
       Effect.provide(readOnlyWorkflowDataSourceLayer),
+      Effect.provide(SqliteClient.layer({ filename: ":memory:" })),
+
       Effect.provide(SheetSnapshotProvider.testLayer(makeSnapshotProvider(calls))),
       Effect.provide(
         SheetBotCacheClient.testLayer({
@@ -723,6 +844,26 @@ describe("read-only Sheet Workflow Definition slice", () => {
         expect(
           yield* invalidPermissionsAuthorization.workspaceCapabilities(principal, "workspace-1"),
         ).toMatchObject({ member: true, manage: false, participant: false });
+      }
+    }),
+  );
+
+  it.effect("requires current workspace management for metadata verification", () =>
+    Effect.gen(function* () {
+      const input = Schema.decodeUnknownSync(SheetsVerifyMetadataInput)({
+        workspaceId: "workspace-1",
+        spreadsheetId: "candidate-sheet",
+      });
+      for (const roles of [["member-role"], []]) {
+        const auth = yield* authorizationWithBot(
+          makeAuthorizationBotClient(
+            () => Effect.succeed({ userId: accountId, roleIds: roles }),
+            "32",
+          ),
+        );
+        const access = auth.authorize(SheetsVerifyMetadata, principal, input);
+        if (roles.length) yield* access;
+        else expectUnauthorized(yield* Effect.exit(access));
       }
     }),
   );

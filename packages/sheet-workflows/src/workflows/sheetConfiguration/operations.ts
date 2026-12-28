@@ -1,3 +1,4 @@
+import { consentStore } from "../../services/sheetConsent";
 import { createHash } from "node:crypto";
 import {
   Clock,
@@ -1361,9 +1362,38 @@ export class SheetConfigurationWorkflowOperations extends Context.Service<
 export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
   SheetConfigurationWorkflowOperations,
   Effect.gen(function* () {
-    const persistence = yield* TrustedSheetPersistence;
-    const dataProvider = yield* SheetDataProvider;
-    const snapshotProvider = yield* SheetSnapshotProvider;
+    const [persistence, dataProvider] = yield* Effect.all([
+      TrustedSheetPersistence,
+      SheetDataProvider,
+    ]);
+    const [snapshotProvider, consent] = yield* Effect.all([SheetSnapshotProvider, consentStore]);
+    const requireBinding = Effect.fn("configuration.requireBinding")(function* (
+      workspaceId: WorkspaceId,
+      spreadsheetId: string,
+      source: typeof SheetConfigurationSource.Type,
+    ) {
+      if (source.kind === "legacy") {
+        if (
+          (yield* spreadsheetForLegacySource(dataProvider, workspaceId, source)) === spreadsheetId
+        )
+          return;
+      } else {
+        if (source.revisionId !== null) {
+          const store = yield* optionalPersistence(persistence);
+          const revision = yield* store
+            .getSheetConfigurationRevisionById({ workspaceId, revisionId: source.revisionId })
+            .pipe(Effect.mapError(mapPersistenceError("sheetConfiguration.loadRevisions")));
+          if (Option.isSome(revision) && revision.value.spreadsheetId === spreadsheetId) return;
+        }
+        if (yield* consent.trusted({ workspaceId, spreadsheetId })) return;
+      }
+      return yield* Effect.fail(
+        interactiveInvalidRequest(
+          "ConsentRequired",
+          "Use /sheet connect for initial setup or same-file verification. Replacement is unavailable until mapping review is supported.",
+        ),
+      );
+    });
 
     const recordAudit = (options: {
       readonly workspaceId: WorkspaceId;
@@ -1676,6 +1706,8 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
         const source = yield* sourceForDraft(persistence, input.workspaceId);
         const configuration =
           input.configuration === null ? null : normalizeConfiguration(input.configuration);
+        if (configuration)
+          yield* requireBinding(input.workspaceId, configuration.spreadsheetId, source);
         const semanticDiagnostics =
           configuration === null
             ? input.diagnostics
@@ -1782,6 +1814,9 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           return yield* Effect.fail(interactiveConfigurationMissing("Sheet Configuration draft"));
         }
 
+        // Replacing an ID reads no old sheet. saveDraft validates the replacement before provider access.
+        if (input.edit.kind !== "setSpreadsheetId")
+          yield* requireBinding(input.workspaceId, configuration.spreadsheetId, source);
         const edited = yield* applyDraftEdit({
           configuration,
           edit: input.edit,
@@ -1836,7 +1871,11 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
             ),
           );
         }
-        const source = yield* sourceForDraft(persistence, input.workspaceId);
+        const source = yield* sourceForDraft(persistence, input.workspaceId).pipe(
+          Effect.tap((source) =>
+            requireBinding(input.workspaceId, input.configuration.spreadsheetId, source),
+          ),
+        );
         const sourceReference = scheduleTimeReferenceMetadataForSource(source);
         const bindingDiagnostics = yield* validateConfigurationBindings({
           configuration: input.configuration,
