@@ -154,9 +154,13 @@ const nextWorkflowObservationPollInterval = (current: Duration.Duration) =>
 const observeWorkflowUntilTerminal = <Contract extends AnyWorkflowContract>(
   workflow: WorkflowInvoker<Contract>,
   reference: RunReference<Contract>,
+  onObservationStart: (() => void) | undefined,
   pollInterval: Duration.Duration = workflowObservationInitialPollInterval,
 ): Effect.Effect<Option.Option<WorkflowRun<Contract>>, WorkflowObservationError> =>
-  workflow.get(reference).pipe(
+  Stream.suspend(() => {
+    onObservationStart?.();
+    return workflow.get(reference);
+  }).pipe(
     Stream.filter((run): run is Option.Some<WorkflowRun<Contract>> => Option.isSome(run)),
     Stream.map((run) => run.value),
     Stream.takeUntil((run) => run.result._tag !== "Pending"),
@@ -168,6 +172,7 @@ const observeWorkflowUntilTerminal = <Contract extends AnyWorkflowContract>(
             observeWorkflowUntilTerminal(
               workflow,
               reference,
+              onObservationStart,
               nextWorkflowObservationPollInterval(pollInterval),
             ),
           ),
@@ -499,6 +504,7 @@ export const runSheetWorkflow = <
   workflow: WorkflowInvoker<Contract>,
   input: WorkflowContractInput<Contract>,
   successSchema: SuccessSchema,
+  onObservationStart?: () => void,
 ) =>
   Effect.gen(function* () {
     const reference = yield* workflow.enqueue(input).pipe(
@@ -507,7 +513,11 @@ export const runSheetWorkflow = <
         orElse: () => Effect.fail(unavailable("Enqueue", "Sheet Zero workflow enqueue timed out")),
       }),
     );
-    const terminal = yield* observeWorkflowUntilTerminal(workflow, reference).pipe(
+    const terminal = yield* observeWorkflowUntilTerminal(
+      workflow,
+      reference,
+      onObservationStart,
+    ).pipe(
       Effect.timeoutOrElse({
         duration: workflowObservationTimeout,
         orElse: () =>

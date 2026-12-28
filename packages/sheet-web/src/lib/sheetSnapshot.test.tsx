@@ -7,6 +7,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { resultValue } from "./asyncResult";
 import { useSheetDescriptionResult, useSheetSnapshotResult } from "./sheetSnapshot";
 
+const beforeObservation = vi.hoisted(() => vi.fn(() => Effect.void));
 const simulate = vi.hoisted(() => vi.fn<() => Effect.Effect<unknown> | undefined>());
 const calls = vi.hoisted(() => ({ describe: 0, snapshot: 0 }));
 vi.mock("#/lib/sheetZero", async () => {
@@ -17,8 +18,15 @@ vi.mock("#/lib/sheetZero", async () => {
         workflows: { sheets: { describe: "describe", readSnapshot: "snapshot" } },
       }),
     ),
-    runSheetWorkflow: (operation: keyof typeof calls) =>
+    runSheetWorkflow: (
+      operation: keyof typeof calls,
+      _input: unknown,
+      _schema: unknown,
+      onObservation?: () => void,
+    ) =>
       Effect.gen(function* () {
+        yield* beforeObservation();
+        onObservation?.();
         const fixture = simulate();
         if (fixture) return yield* fixture;
         calls[operation]++;
@@ -177,3 +185,27 @@ it("cannot revive expired cells by rolling back time after resume", async () => 
     expect(screen.queryByText("temporary")).toBeNull();
   }
 });
+
+for (const kind of ["metadata", "cells"] as const) {
+  it(
+    "charges only final observation delivery against the remaining lifetime for " + kind,
+    async () => {
+      vi.useFakeTimers();
+      beforeObservation.mockReturnValueOnce(Effect.sleep(600));
+      const result = { ...sample("protected", Date.now() + 400), tabs: [{ title: "protected" }] };
+      simulate.mockReturnValue(Effect.succeed(result).pipe(Effect.delay(100)));
+      render(
+        <Suspense fallback="loading">
+          {kind === "metadata" ? <Metadata /> : <Sample sheetId={3} />}
+        </Suspense>,
+      );
+      await act(() => vi.advanceTimersByTimeAsync(750));
+      expect(screen.getByText("protected")).toBeTruthy();
+      await act(() => vi.advanceTimersByTimeAsync(249));
+      expect(screen.getByText("protected")).toBeTruthy();
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(screen.queryByText("protected")).toBeNull();
+      expect(screen.getByText("expired")).toBeTruthy();
+    },
+  );
+}

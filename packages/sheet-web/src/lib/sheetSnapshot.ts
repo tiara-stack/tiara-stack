@@ -26,14 +26,20 @@ const spreadsheetIdField = (spreadsheetId: string | undefined) => {
 type PreviewResult = { readonly recoveredPreview?: typeof RecoveredPreviewScope.Type | undefined };
 const lifetimes = new WeakMap<PreviewResult, () => number>();
 
-// Anchor before enqueue, not when a delayed or replayed result reaches React.
+// Each GET replaces the timing anchor. The server already deducted enqueue,
+// execution and previous polls from the terminal response's budget.
 // Browser monotonic time resists clock adjustments. Elapsed wall time also
 // counts system sleep on platforms where performance.now() pauses.
-const timedRead = <A extends PreviewResult, E, R>(read: Effect.Effect<A, E, R>) =>
+const timedRead = <A extends PreviewResult, E, R>(
+  read: (onObservationStart: () => void) => Effect.Effect<A, E, R>,
+) =>
   Effect.gen(function* () {
-    const start = performance.now();
-    const wall = Date.now();
-    const value = yield* read;
+    let start = Number.NEGATIVE_INFINITY;
+    let wall = Number.NEGATIVE_INFINITY;
+    const value = yield* read(() => {
+      start = performance.now();
+      wall = Date.now();
+    });
     if (!value.recoveredPreview || lifetimes.has(value)) return value;
     const budget = value.recoveredPreview.remainingMs ?? 0;
     let remaining = budget;
@@ -60,8 +66,13 @@ const sheetDescriptionAtom = Atom.family(
           ...spreadsheetIdField(input.spreadsheetId),
           readPolicy: input.readPolicy,
         });
-        return yield* timedRead(
-          runSheetWorkflow(runtime.workflows.sheets.describe, decoded, SheetsDescribeSuccess),
+        return yield* timedRead((onObservationStart) =>
+          runSheetWorkflow(
+            runtime.workflows.sheets.describe,
+            decoded,
+            SheetsDescribeSuccess,
+            onObservationStart,
+          ),
         );
       }),
     ).pipe(Atom.setIdleTTL(0)),
@@ -85,8 +96,13 @@ const makeSheetSnapshotAtom = (input: {
         ...spreadsheetIdField(input.spreadsheetId),
         readPolicy: input.readPolicy,
       });
-      return yield* timedRead(
-        runSheetWorkflow(runtime.workflows.sheets.readSnapshot, decoded, SheetsReadSnapshotSuccess),
+      return yield* timedRead((onObservationStart) =>
+        runSheetWorkflow(
+          runtime.workflows.sheets.readSnapshot,
+          decoded,
+          SheetsReadSnapshotSuccess,
+          onObservationStart,
+        ),
       );
     }),
   ).pipe(Atom.setIdleTTL(0));
