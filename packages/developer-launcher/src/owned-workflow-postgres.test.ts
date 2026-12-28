@@ -1,3 +1,9 @@
+import { createHash } from "node:crypto";
+import { recoverUnboundOwnedDatabaseCredentials } from "./owned-workflow-postgres-recovery";
+import {
+  ownedWorkflowPostgresCredentialPreparationId,
+  OwnedWorkflowPostgresCredentialGrantBindingSchema,
+} from "./owned-workflow-postgres-credential-binding";
 import { Schema } from "effect";
 import { OwnedPreviewRuntimeBindingsSchema } from "sheet-workflow-contracts";
 import {
@@ -1426,5 +1432,288 @@ it.effect("refuses substituted plans and ambiguous workflow resources", () =>
           ownedWorkflowPostgresIdentityForPlan(config, { ...plan, ...patch }),
         ),
       ).toBe(true);
+  }),
+);
+
+const roleValue = (role: string) => ({
+  connectionUrl: Redacted.make(
+    serverEndpoint
+      .replace("://", "://" + role + ":fixture-only@")
+      .replace("/workflow_control", "/" + database + "?sslmode=verify-full"),
+  ),
+  passwordVerifier: Redacted.make(
+    "SCRAM-SHA-256$4096:" + Buffer.from(role).toString("base64") + "$c3RvcmVk:c2VydmVy",
+  ),
+});
+const preparedRoles = () => ({
+  api: roleValue(expectedIdentity.apiRole),
+  runner: roleValue(expectedIdentity.runnerRole),
+  migration: roleValue(expectedIdentity.migrationRole),
+});
+const expectRecoveredRoles = (actual: ReturnType<typeof preparedRoles>) => {
+  // Rebuild independently so mutations to the supplied grant cannot affect expectations.
+  const expected = preparedRoles();
+  for (const role of ["api", "runner", "migration"] as const) {
+    for (const field of ["connectionUrl", "passwordVerifier"] as const) {
+      const matches = Redacted.value(actual[role][field]) === Redacted.value(expected[role][field]);
+      expect(matches, role + "." + field).toBe(true);
+    }
+  }
+};
+const recoveryFixture = () => {
+  const stored = Schema.decodeUnknownSync(RepositoryOwnedWorkflowProviderPlanSchema)(plan);
+  const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+  const digest = hash(JSON.stringify(stored));
+  const serialized = JSON.stringify(resourceBindings);
+  const binding = Schema.decodeUnknownSync(OwnedWorkflowPostgresCredentialGrantBindingSchema)({
+    ...expectedIdentity,
+    ...attempt,
+    authorityId,
+    providerResourceId,
+    resource: "workflow-execution",
+    issuerId: "fixture",
+    credentialSetId: "set-a",
+    issuedAt: 10000,
+    expiresAt: 20000,
+  });
+  const pin = { binding, planDigest: digest, resourceBindingsDigest: hash(serialized) };
+  const preparation = {
+    ...pin,
+    preparedAt: 10000,
+    schemaVersion: 1,
+    preparationId: ownedWorkflowPostgresCredentialPreparationId(pin),
+  };
+  const snapshot = {
+    attempt,
+    state: "starting",
+    plan: stored,
+    resourceBindings: serialized,
+    recordedAt: 9000,
+    digest,
+    revision: 1,
+    preparation,
+    oidBinding: null,
+  };
+  const credentials = preparedRoles();
+  const grant = { binding, credentials };
+  const state = { now: 12000, reads: 0, calls: 0 };
+  const source = {
+    issuerId: "fixture",
+    credentialsFor: () =>
+      Effect.sync(() => {
+        state.calls++;
+        return grant;
+      }),
+  };
+  const deps = {
+    now: () => state.now,
+    source,
+    inspect: () =>
+      Effect.sync(() => {
+        state.reads++;
+        return structuredClone(snapshot);
+      }),
+  };
+  const recover = () => recoverUnboundOwnedDatabaseCredentials(config, plan, deps);
+  return { state, source, deps, snapshot, preparation, grant, credentials, recover };
+};
+it.effect("recovers the exact prepared set after reconstruction", () =>
+  Effect.gen(function* () {
+    const f = recoveryFixture();
+    expect([
+      f.preparation.preparationId,
+      f.snapshot.digest,
+      f.preparation.resourceBindingsDigest,
+    ]).toEqual([
+      "d01378b71e551a14b6e171579aef1971d566c2ceeca358ef4a8f10d298e283ca",
+      "36c037589bf7c3b542bb08cfb5e2712dc0f3bcfe285c1e59a48ea68fd3c8508d",
+      "da31b9f258be517a275129eddc2690a553076a8f14da33dd3d74e6eb1c4359ca",
+    ]);
+    const result = yield* f.recover();
+    expect(result.requiresOidBinding).toBe(true);
+    expectRecoveredRoles(result.credentials);
+    expect(f.state).toMatchObject({ reads: 2, calls: 1 });
+  }),
+);
+it.effect("rejects absent, stale and ambiguous journal evidence before grant lookup", () =>
+  Effect.gen(function* () {
+    const f = recoveryFixture();
+    const invalid: (Record<string, unknown> | undefined)[] = [
+      undefined,
+      {},
+      { state: "ready", attempt: { ...attempt, generation: 2 } },
+      { state: "unconfirmed" },
+      { resourceBindings: "bad" },
+      { resourceBindings: "[]" },
+      { resourceBindings: JSON.stringify([...resourceBindings, ...resourceBindings]) },
+      { resourceBindings: " " + JSON.stringify(resourceBindings) },
+      { revision: 2 },
+      { digest: "a".repeat(64) },
+      { plan: { ...plan, runnerImageDigest: "sha256:" + "b".repeat(64) } },
+      { oidBinding: "42" },
+      { preparation: null },
+      { recordedAt: 13000 },
+    ];
+    for (const patch of invalid) {
+      const raw =
+        patch === undefined || Object.keys(patch).length === 0
+          ? patch
+          : Object.assign({}, f.snapshot, patch);
+      const error = yield* Effect.flip(
+        recoverUnboundOwnedDatabaseCredentials(config, plan, {
+          ...f.deps,
+          inspect: () => Effect.succeed(raw),
+        }),
+      );
+      expect(error.reason).toMatch(/reservation|resources|plan|preparation/);
+    }
+    expect(f.state.calls).toBe(0);
+  }),
+);
+it.effect("rejects forged preparation pins even with recomputed IDs", () =>
+  Effect.gen(function* () {
+    const f = recoveryFixture();
+    for (const patch of [
+      { issuerId: "other" },
+      { ownerMarker: "other" },
+      { databaseOid: "42" },
+      { apiRole: "other" },
+      { commandStore: "other" },
+      { database: "other" },
+      { serverIdentity: "sha256:" + "0".repeat(64) },
+      { issuedAt: 11001 },
+      { expiresAt: 12000 },
+      { expiresAt: 86410001 },
+    ]) {
+      const p = { ...f.preparation, binding: { ...f.preparation.binding, ...patch } };
+      p.preparationId = ownedWorkflowPostgresCredentialPreparationId(p);
+      const error = yield* Effect.flip(
+        recoverUnboundOwnedDatabaseCredentials(config, plan, {
+          ...f.deps,
+          inspect: () => Effect.succeed({ ...f.snapshot, preparation: p }),
+        }),
+      );
+      expect(error.reason).toMatch(/preparation/);
+    }
+    expect(f.state.calls).toBe(0);
+  }),
+);
+it.effect("holds rotations across the issuer wait and checks expiry at final readback", () =>
+  Effect.gen(function* () {
+    for (const change of ["issuer", "plan", "attempt", "preparation", "expiry", "final"]) {
+      const f = recoveryFixture();
+      const lookup = f.source.credentialsFor;
+      f.source.credentialsFor = () =>
+        lookup().pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              if (change === "issuer") f.source.issuerId = "rotated";
+              if (change === "plan") f.snapshot.revision++;
+              if (change === "attempt") f.snapshot.state = "ready";
+              if (change === "preparation") f.preparation.preparedAt++;
+              if (change === "expiry") f.state.now = 20000;
+            }),
+          ),
+        );
+      const inspect = f.deps.inspect;
+      if (change === "final")
+        f.deps.inspect = () =>
+          inspect().pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                if (f.state.reads === 2) f.state.now = 20000;
+              }),
+            ),
+          );
+      expect(yield* Effect.isFailure(f.recover())).toBe(true);
+      expect(f.state.calls).toBe(1);
+    }
+  }),
+);
+it.effect("rejects substituted sets and unsafe role URLs without exposing them", () =>
+  Effect.gen(function* () {
+    const f = recoveryFixture();
+    const { api, runner } = f.credentials;
+    const raw = Redacted.value(api.connectionUrl);
+    for (const grant of [
+      { ...f.grant, binding: { ...f.grant.binding, credentialSetId: "other" } },
+      { ...f.grant, binding: { ...f.grant.binding, databaseOid: "42" } },
+      { ...f.grant, credentials: { ...f.credentials, api: runner, runner: api } },
+      ...[
+        "invalid",
+        raw.replace(database + "?", "other?"),
+        raw.replace("workflow.", "elsewhere."),
+        raw.replace("verify-full", "disable"),
+        raw + "&host=other",
+      ].map((url) => ({
+        ...f.grant,
+        credentials: { ...f.credentials, api: { ...api, connectionUrl: Redacted.make(url) } },
+      })),
+    ]) {
+      const error = yield* Effect.flip(
+        recoverUnboundOwnedDatabaseCredentials(config, plan, {
+          ...f.deps,
+          source: { issuerId: "fixture", credentialsFor: () => Effect.succeed(grant) },
+        }),
+      );
+      expect(error.reason).toMatch(/^grant-/);
+      expect(JSON.stringify(error)).not.toContain("fixture-only");
+    }
+  }),
+);
+it.effect("preserves interruption and sanitizes failed reads without replacement", () =>
+  Effect.gen(function* () {
+    const f = recoveryFixture();
+    const failed = () => Effect.fail(new Error("fixture-only"));
+    const source = { ...f.source, credentialsFor: failed };
+    expect(
+      yield* Effect.flip(
+        recoverUnboundOwnedDatabaseCredentials(config, plan, { ...f.deps, source }),
+      ),
+    ).toMatchObject({ reason: "grant-unavailable" });
+    expect(
+      yield* Effect.flip(
+        recoverUnboundOwnedDatabaseCredentials(config, plan, { ...f.deps, inspect: failed }),
+      ),
+    ).toMatchObject({ reason: "reservation-unavailable" });
+    const exit = yield* Effect.exit(
+      recoverUnboundOwnedDatabaseCredentials(config, plan, {
+        ...f.deps,
+        source: { ...source, credentialsFor: () => Effect.interrupt },
+      }),
+    );
+    expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+    const reconstructed = yield* recoverUnboundOwnedDatabaseCredentials(
+      config,
+      structuredClone(plan),
+      f.deps,
+    );
+    expect(reconstructed.requiresOidBinding).toBe(true);
+    expectRecoveredRoles(reconstructed.credentials);
+    expect(f.state.calls).toBe(1);
+  }),
+);
+
+it.effect("accepts the skew boundary, rejects a late readback and never retries the lookup", () =>
+  Effect.gen(function* () {
+    const f = recoveryFixture();
+    f.state.now = 9000;
+    const recovered = yield* f.recover();
+    expect(recovered.requiresOidBinding).toBe(true);
+    expectRecoveredRoles(recovered.credentials);
+    f.state.now = 8999;
+    expect(yield* Effect.flip(f.recover())).toMatchObject({ reason: "preparation-stale" });
+    expect(f.state.calls).toBe(1);
+    f.state.now = 19999;
+    const inspect = f.deps.inspect;
+    const error = yield* Effect.flip(
+      recoverUnboundOwnedDatabaseCredentials(config, plan, {
+        ...f.deps,
+        inspect: () => (f.state.reads === 3 ? inspect() : Effect.fail(new Error("fixture-only"))),
+      }),
+    );
+    expect(error.reason).toBe("reservation-unavailable");
+    expect(JSON.stringify(error)).not.toContain("fixture-only");
+    expect(f.state.calls).toBe(2);
   }),
 );
