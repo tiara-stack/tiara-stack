@@ -2257,6 +2257,15 @@ const saveSchedulePreview = (
     );
   });
 
+const previewGridLink = (workspaceId: string, result: ReturnType<typeof schedulePreview>) => {
+  if (!("grid" in result) || !result.grid) return Effect.succeed("");
+  const { field, entryId } = result.grid;
+  return editorUrl(workspaceId, "schedules", field, entryId).pipe(
+    Effect.map((url) => "\n[Select cells in SheetWeb](" + url + ")"),
+    Effect.catch(() => Effect.succeed("")),
+  );
+};
+
 const rememberPreview = (
   server: EditServer,
   state: OwnedSheetConfigurationState,
@@ -2266,6 +2275,7 @@ const rememberPreview = (
 ) =>
   Effect.gen(function* () {
     const { preview, next } = result;
+    const link = yield* previewGridLink(server.id, result);
     const review =
       "edit" in result
         ? {
@@ -2276,7 +2286,7 @@ const rememberPreview = (
         : undefined;
     if (!(yield* remember(server, next, review)))
       return "This prompt was cancelled, replaced or expired. Nothing was saved.";
-    return `${previewHeading(server, pending)}\n${preview}\n${review ? `Save to draft with /sheet edit save_to_draft:${review.id}.\n` : ""}Use /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.`.slice(
+    return `${previewHeading(server, pending)}\n${preview}${link}\n${review ? `Save to draft with /sheet edit save_to_draft:${review.id}.\n` : ""}Use /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.`.slice(
       0,
       2000,
     );

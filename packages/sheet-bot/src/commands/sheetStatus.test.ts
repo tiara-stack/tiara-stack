@@ -333,6 +333,7 @@ const makeHarness = (
                     channel,
                     day,
                     entryId: "grid-" + index,
+                    fillRange: channel === "Room B" ? { ...localRange, startRow: 8 } : localRange,
                   })),
                 })),
                 Match.when("selectable", () => ({
@@ -1388,6 +1389,44 @@ it.effect("allows a different displayed choice after the selected entry disappea
     expect(yield* invoke("9204", [resume, firstChoice])).toContain("unavailable");
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("links private repairs to the selected schedule and ignores absent optional ranges", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    const a = yield* invoke("7210", [resume, firstChoice]);
+    expect(a).toContain("Room A · Day 2");
+    expect(a).toContain("Focused check passed");
+    expect(a).toContain("Check workspace");
+    expect(a).not.toContain("sheetField");
+    const b = yield* invoke("7211", [resume, roomOption("Room B"), fillOption]);
+    expect(b).toContain("Room B · Day 2");
+    expect(b).toContain("fill is required");
+    expect(b).toContain("Expected 93 hour rows, got 92 fill rows");
+    const base = `https://example.org/dashboard/guilds/${north}/settings/sheet?sheetSection=schedules&sheetField=schedules%5B2%5D.`;
+    expect(b).toContain(base + "fillRange&sheetEntry=entry%3Agrid-2");
+    const visible = (value: string) => [
+      resume,
+      { ...fillOption, value: "visible" },
+      { ...proposal, value: "'Day Two'!" + value },
+    ];
+    const open = yield* invoke("7212", visible("A100:A"));
+    expect(open).toContain("explicit");
+    expect(open).not.toContain("Focused check passed");
+    expect(open).toContain(base + "visibleCell&sheetEntry=entry%3Agrid-2");
+    const fixed = yield* invoke("7213", visible("A100:A100"));
+    expect(fixed).toContain("Room B · Day 2");
+    expect(fixed).toContain("Focused check passed");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("grid-rooms", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+    Effect.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+      ),
+    ),
+  ),
 );
 
 it.effect("keeps the other resolved dimension when correcting a numbered selection", () =>

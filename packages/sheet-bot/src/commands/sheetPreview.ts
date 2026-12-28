@@ -307,6 +307,8 @@ const fieldError = (row: SheetScheduleConfiguration, tab: Tabs[number], name: Fi
   const range = row[paths[name]];
   if (!range) return requiredField(name) ? name + " is required. Enter its A1 range." : undefined;
   if (range === "auto") return undefined;
+  if (name === "visible" && range.endRow === "sheet-end")
+    return "Use explicit bounds for exactly one visible cell.";
   if (outsideGrid(range, tab))
     return `${name} is outside the ${tab.rowCount} × ${tab.columnCount} grid. Move it inside or expand the tab.`;
   return dimensionError(
@@ -321,17 +323,17 @@ const dependencies = (field?: Field): readonly Field[] => {
   return field === "visible" ? [field] : [field, "hours"];
 };
 const focusedCheck = (row: SheetScheduleConfiguration, tab: Tabs[number], field?: Field) => {
-  const findings = dependencies(field)
-    .map((name) => fieldError(row, tab, name))
-    .filter(Boolean);
-  return [
-    findings.length
-      ? "Focused check: " +
-        findings.join(" ") +
-        " Use /sheet edit resume:true with field and range, or omit range in /sheet edit_range to select cells in SheetWeb."
-      : "Focused check passed for this selection only.",
-    workspaceCheck,
-  ].join("\n");
+  const findings = dependencies(field).flatMap((name) => {
+    const message = fieldError(row, tab, name);
+    return message ? [{ name, message }] : [];
+  });
+  const first = findings[0];
+  const report = first
+    ? "Focused check: " +
+      findings.map((f) => f.message).join(" ") +
+      " Use /sheet edit resume:true with field and range."
+    : "Focused check passed for this selection only.";
+  return { report: report + "\n" + workspaceCheck, repair: first?.name };
 };
 
 const rangePrompt = (field: Field) => (requiredField(field) ? field + " is required. " : "");
@@ -353,36 +355,37 @@ const renderSchedule = (
         workspaceCheck,
     };
   const title = tab.title;
-  if (!Schema.is(fields)(input.field))
+  if (!Schema.is(fields)(input.field)) {
+    const { report, repair } = focusedCheck(row, tab);
     return {
-      preview:
-        label +
-        "\n" +
-        focusedCheck(row, tab) +
-        "\nChoose a field in /sheet edit, for example fill.",
+      preview: label + "\n" + report + "\nChoose a field in /sheet edit, for example fill.",
+      repair,
     };
+  }
   const path = paths[input.field];
   const current = live?.schedules.find((r) => r.entryId === row.entryId);
   const proposal = proposedRange(input, title, row.sheetId);
   const prompt = rangePrompt(input.field);
   const invalidProposal = typeof proposal === "string" && input.range !== undefined;
+  const { report, repair } = invalidProposal
+    ? { report: workspaceCheck, repair: input.field }
+    : focusedCheck(
+        typeof proposal === "string" ? row : { ...row, [path]: proposal.parsed },
+        tab,
+        input.field,
+      );
   const lines = [
     label + " · " + input.field,
     "Live: " + display(liveTabs, current, path),
     "Pending: " + display(tabs, draft ? row : undefined, path),
     typeof proposal === "string" ? prompt + proposal : "Proposed: " + proposal.a1,
-    invalidProposal
-      ? workspaceCheck
-      : focusedCheck(
-          typeof proposal === "string" ? row : { ...row, [path]: proposal.parsed },
-          tab,
-          input.field,
-        ),
+    report,
   ];
   const preview = lines.join("\n");
-  if (typeof proposal === "string") return { preview };
+  if (typeof proposal === "string") return { preview, repair };
   return {
     preview,
+    repair,
     edit: {
       kind: "setRange",
       path: `schedules.${path}`,
@@ -415,6 +418,18 @@ const bindTarget = (
     input.range = range ?? restoreRange(previous, row.sheetId, title);
   input.target = { key, title, room: row.channel, day: row.day };
   return same && tabRenamed(oldTitle, title);
+};
+
+const gridTarget = (
+  source: WebSheetConfiguration,
+  row: SheetScheduleConfiguration,
+  field?: Field,
+) => {
+  if (!field) return undefined;
+  const path = paths[field];
+  // SheetWeb only exposes persisted rectangles, never auto or absent fields.
+  if (!row[path] || row[path] === "auto") return undefined;
+  return { field: `schedules[${source.schedules.indexOf(row)}].${path}`, entryId: row.entryId };
 };
 
 export const schedulePreview = (
@@ -469,6 +484,7 @@ export const schedulePreview = (
   const result = renderSchedule(row, label(row), input, draft, live, tabs, liveTabs);
   return {
     ...result,
+    grid: gridTarget(source, row, result.repair),
     preview: (renamed ? "Tab renamed. Same tab ID.\n" : "") + result.preview,
     next: input,
   };
