@@ -380,9 +380,12 @@ const diagnostic = (
   message: string,
 ): SheetConfigurationDiagnostic => ({ code, path, message, severity: "error" });
 
+type VisibilityPolicy = "single-cell" | "stored-first-cell";
+
 const rangeDiagnostics = (
   path: string,
   range: SheetRange,
+  visibility: VisibilityPolicy,
 ): ReadonlyArray<SheetConfigurationDiagnostic> => {
   if (!isValidRange(range) || !isWithinSheetRowBounds(range)) {
     return [
@@ -394,6 +397,7 @@ const rangeDiagnostics = (
     ];
   }
   if (
+    visibility === "single-cell" &&
     path.endsWith(".visibleCell") &&
     (range.endRow !== range.startRow + 1 || range.endColumn !== range.startColumn + 1)
   ) {
@@ -465,11 +469,12 @@ export const sheetConfigurationRanges = (configuration: WebSheetConfiguration) =
 };
 
 /** Validates cross-field configuration rules after schema decoding has completed. */
-export const validateDecodedWebSheetConfiguration = (
+const configurationDiagnostics = (
   configuration: WebSheetConfiguration,
+  visibility: VisibilityPolicy,
 ): ReadonlyArray<SheetConfigurationDiagnostic> => {
   const diagnostics = sheetConfigurationRanges(configuration).flatMap(([path, range]) =>
-    rangeDiagnostics(path, range),
+    rangeDiagnostics(path, range, visibility),
   );
   configuration.runners.forEach((runner, runnerIndex) => {
     runner.hours.forEach((interval, intervalIndex) => {
@@ -549,6 +554,14 @@ export const validateDecodedWebSheetConfiguration = (
   });
   return diagnostics;
 };
+
+export const validateDecodedWebSheetConfiguration = (configuration: WebSheetConfiguration) =>
+  configurationDiagnostics(configuration, "single-cell");
+
+// Older immutable revisions stored rectangles whose first cell controls visibility.
+// Keep the original coordinates for fresh binding checks and history comparisons.
+export const validateStoredSheetConfigurationRevision = (configuration: WebSheetConfiguration) =>
+  configurationDiagnostics(configuration, "stored-first-cell");
 
 /** Returns structured diagnostics without throwing on untrusted draft or import data. */
 export const validateWebSheetConfiguration = (

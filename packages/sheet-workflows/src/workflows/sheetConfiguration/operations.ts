@@ -39,6 +39,7 @@ import {
   scheduleTimeReferenceMetadataForConfiguration,
   scheduleHourInterval,
   ScheduleTimeReferenceMetadata,
+  validateStoredSheetConfigurationRevision,
   validateWebSheetConfiguration,
 } from "sheet-domain";
 import { scheduleTimeReferenceFromLegacy } from "sheet-domain/compatibility";
@@ -533,7 +534,7 @@ const hasBlockingDiagnostics = (
 const requireValidStoredRevision = Effect.fn("configuration.requireValidStoredRevision")(function* (
   configuration: Configuration,
 ) {
-  const diagnostics = yield* validateWebSheetConfiguration(configuration);
+  const diagnostics = validateStoredSheetConfigurationRevision(configuration);
   if (hasBlockingDiagnostics(diagnostics)) {
     return yield* Effect.fail(
       interactiveInvalidRequest(

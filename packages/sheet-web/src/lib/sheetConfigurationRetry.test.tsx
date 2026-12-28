@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { AsyncResult } from "effect/unstable/reactivity";
 import { afterEach, expect, it, vi } from "vitest";
+import type { SheetConfigurationRevision } from "sheet-domain";
 import type { SheetConfigurationSaveDraftInput } from "sheet-workflow-contracts";
 import type { SheetConfigurationState } from "./sheetConfiguration";
 import { Route } from "../routes/_authenticated/dashboard/guilds/$guildId.settings.sheet";
@@ -11,6 +12,8 @@ const services = vi.hoisted(() => ({
   manage: vi.fn(() => true),
   save: vi.fn<(input: SheetConfigurationSaveDraftInput) => Promise<SheetConfigurationState>>(),
   revision: vi.fn(),
+  history: vi.fn<() => readonly SheetConfigurationRevision[]>(() => []),
+  rollback: vi.fn(),
   activate: vi.fn(),
 }));
 
@@ -36,7 +39,7 @@ vi.mock("#/lib/guildConfig", () => ({
 }));
 vi.mock("#/lib/sheetConfiguration", () => ({
   useSheetConfigurationResult: () => AsyncResult.success(services.state()),
-  useSheetConfigurationRevisionsResult: () => AsyncResult.success([]),
+  useSheetConfigurationRevisionsResult: () => AsyncResult.success(services.history()),
   useRefreshSheetConfiguration: vi.fn(),
   useRefreshSheetConfigurationRevisions: vi.fn(),
   useSaveSheetConfigurationDraft: () => services.save,
@@ -44,7 +47,7 @@ vi.mock("#/lib/sheetConfiguration", () => ({
   useActivateSheetConfiguration: () => services.activate,
   useImportLegacyConfiguration: vi.fn(),
   useDiscardSheetConfigurationDraft: vi.fn(),
-  useRollbackSheetConfiguration: vi.fn(),
+  useRollbackSheetConfiguration: () => services.rollback,
   usePreviewSheetConfigurationScheduleTimeReference: vi.fn(),
   useApplySheetConfigurationScheduleTimeReference: vi.fn(),
 }));
@@ -184,4 +187,52 @@ it("keeps a stale retry blocked without overwriting a newer draft", async () => 
   expect(screen.getByRole("button", review).hasAttribute("disabled")).toBe(true);
   expect(services.save).toHaveBeenCalledTimes(2);
   expect(services.activate).not.toHaveBeenCalled();
+});
+
+it("restores a historical visibility rectangle by ID without republishing it", async () => {
+  const { submit, recover, advanceVersion, view } = setup();
+  recover();
+  await submit("Save draft");
+  const state = services.state();
+  const range = { startRow: 7, endRow: "sheet-end" as const, startColumn: 2, endColumn: 4 };
+  services.history.mockReturnValue([
+    {
+      workspaceId: state.workspaceId,
+      revisionId: "history",
+      createdAtEpochMs: 1,
+      createdBy: "manager",
+      configuration: {
+        ...state.configuration!,
+        schedules: [
+          {
+            entryId: "schedule",
+            channel: "main",
+            day: 1,
+            sheetId: 0,
+            hourRange: range,
+            breakRange: "auto",
+            encoding: "none",
+            fillRange: range,
+            overfillRange: range,
+            standbyRange: range,
+            visibleCell: range,
+          },
+        ],
+      },
+    },
+  ]);
+  advanceVersion({ activeRevisionId: "live", source: { kind: "owned", revisionId: "live" } });
+  view.rerender(<Editor />);
+  fireEvent.click(screen.getByRole("button", { name: "ROLL BACK" }));
+  expect(services.rollback).not.toHaveBeenCalled();
+  fireEvent.click(await screen.findByRole("button", { name: "ROLL BACK REVISION" }));
+  await waitFor(() =>
+    expect(services.rollback).toHaveBeenCalledWith({
+      workspaceId: state.workspaceId,
+      revisionId: "history",
+      expectedDraftVersion: state.draftVersion + 1,
+    }),
+  );
+  expect(services.revision).not.toHaveBeenCalled();
+  expect(services.save).toHaveBeenCalledTimes(1);
 });

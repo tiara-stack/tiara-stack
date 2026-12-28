@@ -22,6 +22,7 @@ import {
   scheduleTimeReferenceMetadataForEventIfAnchored,
   scheduleTimeReferenceMetadataForSource,
   validateDecodedWebSheetConfiguration,
+  validateStoredSheetConfigurationRevision,
 } from "sheet-domain";
 import { zeroTableAccess } from "../accessors";
 import { activeRecord } from "../timestamps";
@@ -628,6 +629,13 @@ export const makeSheetConfigurationGroup = <
         } catch {
           throw makeArgumentError("The Sheet Configuration is not valid");
         }
+        if (
+          validateDecodedWebSheetConfiguration(configuration).some(
+            ({ severity }) => severity === "error",
+          )
+        ) {
+          throw makeArgumentError("The Sheet Configuration is not valid");
+        }
         if (!diagnosticsAreEmpty(workspace.diagnostics)) {
           throw makeArgumentError("Resolve Sheet Configuration diagnostics before saving");
         }
@@ -779,6 +787,13 @@ export const makeSheetConfigurationGroup = <
           throw makeArgumentError(
             "The current Sheet Configuration activation candidate is not valid",
           );
+        }
+        if (
+          validateStoredSheetConfigurationRevision(candidate).some(
+            ({ severity }) => severity === "error",
+          )
+        ) {
+          throw makeArgumentError("The Sheet Configuration activation revision is not valid");
         }
         const scheduleTimeReference = scheduleTimeReferenceMetadataForEventFromSource(
           draft.event,
@@ -943,7 +958,7 @@ export const makeSheetConfigurationGroup = <
           throw makeArgumentError("The Sheet Configuration rollback revision is not valid");
         }
         if (
-          validateDecodedWebSheetConfiguration(revisionConfiguration).some(
+          validateStoredSheetConfigurationRevision(revisionConfiguration).some(
             ({ severity }) => severity === "error",
           )
         ) {

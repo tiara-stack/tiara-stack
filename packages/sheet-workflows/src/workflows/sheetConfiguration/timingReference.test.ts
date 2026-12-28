@@ -1045,21 +1045,90 @@ for (const [shape, endRow, endColumn] of [
           value: { _tag: "InvalidRequest", code: "InvalidConfiguration" },
         };
         expect(Exit.findErrorOption(yield* Effect.exit(save))).toMatchObject(invalid);
-        expect(
-          Exit.findErrorOption(
-            yield* Effect.exit(
-              operations.activate({ ...input, expectedBaselineDigest: null }, attribution),
-            ),
-          ),
-        ).toMatchObject(invalid);
-        expect(
-          Exit.findErrorOption(yield* Effect.exit(operations.rollback(input, attribution))),
-        ).toMatchObject(invalid);
       }),
       makePersistence({ row, revision }),
       makeSnapshotProvider(),
     );
   });
+}
+
+for (const operation of ["activate", "rollback"] as const) {
+  for (const [shape, endRow, endColumn, expected] of [
+    ["rectangle", 4, 7, "ok"],
+    ["open", "sheet-end", 7, "ok"],
+    ["empty", 0, 7, "InvalidConfiguration"],
+    ["too tall", 201, 7, "ConfigurationBindingChanged"],
+    ["too wide", "sheet-end", 11, "ConfigurationBindingChanged"],
+    ["invalid runner", "sheet-end", 7, "InvalidConfiguration"],
+    ["denied", "sheet-end", 7, "AccessDenied"],
+  ] as const) {
+    it.effect(operation + " checks the original stored visibility range: " + shape, () => {
+      const configuration = {
+        ...makeOwnedConfiguration(),
+        schedules: makeOwnedLegacyConfiguration().schedules.map((schedule) => ({
+          ...schedule,
+          visibleCell: { ...schedule.visibleCell, endRow, endColumn },
+        })),
+        runners:
+          shape === "invalid runner"
+            ? [{ entryId: "runner", name: "Runner", hours: [{ start: 4, end: 2 }] }]
+            : [],
+      };
+      const row = { ...makeSheetRow({ kind: "owned", revisionId: "live" }), draft: configuration };
+      const revision = {
+        workspaceId,
+        revisionId: "stored",
+        spreadsheetId,
+        configuration,
+        createdBy: "user-1",
+        createdAt: 0,
+        updatedAt: 0,
+        deletedAt: null,
+      };
+      const snapshot = makeSnapshotProvider();
+      const reads: string[] = [];
+      const original = structuredClone(configuration);
+      return runWith(
+        Effect.gen(function* () {
+          const operations = yield* SheetConfigurationWorkflowOperations;
+          const input = {
+            workspaceId,
+            expectedDraftVersion: row.draftVersion,
+            revisionId: revision.revisionId,
+          };
+          const restore =
+            operation === "activate"
+              ? operations.activate({ ...input, expectedBaselineDigest: null }, attribution)
+              : operations.rollback(input, attribution);
+          if (expected === "ok") {
+            const result = yield* restore;
+            expect(result.activeRevisionId).toBe(revision.revisionId);
+            expect(result.draftVersion).toBe(row.draftVersion + 1);
+          } else {
+            const exit = yield* Effect.exit(restore);
+            expect(Exit.findErrorOption(exit)).toMatchObject({
+              _tag: "Some",
+              value: { code: expected },
+            });
+          }
+          expect(reads).toEqual(expected === "InvalidConfiguration" ? [] : ["fresh"]);
+          expect(revision.configuration).toEqual(original);
+        }),
+        makePersistence({ row, revision }),
+        {
+          ...snapshot,
+          describe: (id, policy) => {
+            reads.push(policy);
+            return shape === "denied"
+              ? Effect.fail(
+                  new SheetSnapshotProviderError({ operation: "describe", code: "AccessDenied" }),
+                )
+              : snapshot.describe(id, policy);
+          },
+        },
+      );
+    });
+  }
 }
 
 for (const endRow of [20, "sheet-end"] as const) {
