@@ -346,7 +346,7 @@ describe("nested ternary adoption in Vite+ lint paths", () => {
 
     expect(changedIdentity.status).not.toBe(0);
     expect(residuals.sort()).toEqual(
-      [`${residualNestedPath}:1:1`, `${residualNestedPath}:453:9`].sort(),
+      [`${residualNestedPath}:1:1`, `${residualNestedPath}:454:9`].sort(),
     );
   }, 30_000);
 
