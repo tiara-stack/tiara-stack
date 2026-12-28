@@ -71,6 +71,7 @@ import {
 import { SheetDataProvider } from "@/services/sheetDataProvider";
 import {
   SheetSnapshotProvider,
+  SheetSnapshotProviderCode,
   SheetSnapshotProviderError,
 } from "../readOnly/sheetSnapshotProvider";
 import {
@@ -315,13 +316,31 @@ const settingsTab = (
       })()
     : tabs.find((tab) => tab.sheetId === boundSheetId);
 
-const validateConfigurationBindings = (options: {
+const readConfigurationBindings = (options: {
   readonly configuration: typeof WebSheetConfiguration.Type;
   readonly snapshotProvider: SheetSnapshotProvider["Service"];
-}): LifecycleResult<ReadonlyArray<typeof SheetConfigurationDiagnostic.Type>> =>
-  options.snapshotProvider.describe(options.configuration.spreadsheetId, "fresh").pipe(
-    Effect.mapError(mapSnapshotError),
-    Effect.map(({ tabs }) => configurationBindingDiagnostics(options.configuration, tabs)),
+}) =>
+  options.snapshotProvider
+    .describe(options.configuration.spreadsheetId, "fresh")
+    .pipe(Effect.map(({ tabs }) => configurationBindingDiagnostics(options.configuration, tabs)));
+
+const validateConfigurationBindings = (options: Parameters<typeof readConfigurationBindings>[0]) =>
+  readConfigurationBindings(options).pipe(Effect.mapError(mapSnapshotError));
+
+const unverifiedDraftBindings = (error: SheetSnapshotProviderError) =>
+  Effect.logWarning("Draft binding verification failed").pipe(
+    Effect.annotateLogs({
+      operation: "sheetConfiguration.saveDraft",
+      providerFailure: Schema.is(SheetSnapshotProviderCode)(error.code) ? error.code : "Unknown",
+    }),
+    Effect.as([
+      {
+        severity: "error" as const,
+        code: "ProviderRejected" as const,
+        path: "spreadsheetId",
+        message: unverifiedSheetBindingsMessage,
+      },
+    ]),
   );
 
 const currentSource = (
@@ -1705,20 +1724,8 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
         const bindingDiagnostics =
           configuration === null
             ? []
-            : yield* validateConfigurationBindings({
-                configuration,
-                snapshotProvider,
-              }).pipe(
-                Effect.catch(() =>
-                  Effect.succeed([
-                    {
-                      severity: "error" as const,
-                      code: "ProviderRejected" as const,
-                      path: "spreadsheetId",
-                      message: unverifiedSheetBindingsMessage,
-                    },
-                  ]),
-                ),
+            : yield* readConfigurationBindings({ configuration, snapshotProvider }).pipe(
+                Effect.catch(unverifiedDraftBindings),
               );
         const validation = [...semanticDiagnostics, ...bindingDiagnostics];
         yield* configurationPersistence

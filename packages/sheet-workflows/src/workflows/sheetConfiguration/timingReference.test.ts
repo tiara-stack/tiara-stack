@@ -1,4 +1,4 @@
-import { Context, Effect, Exit, Layer, Option, Schema } from "effect";
+import { Context, Effect, Exit, Layer, Logger, Option, Schema } from "effect";
 import { describe, expect, it } from "@effect/vitest";
 import {
   SheetConfigurationSource,
@@ -961,6 +961,10 @@ it.effect("publishes the same draft only after provider recovery", () => {
     updatedAt: 0,
     deletedAt: null,
   };
+  const logs: unknown[] = [];
+  const logger = Logger.make((options) => {
+    logs.push(Logger.formatStructured.log(options));
+  });
   const reads: string[] = [];
   let denied = true;
   const snapshot = makeSnapshotProvider();
@@ -979,6 +983,16 @@ it.effect("publishes the same draft only after provider recovery", () => {
         },
         attribution,
       );
+      expect(logs).toMatchObject([
+        {
+          annotations: {
+            operation: "sheetConfiguration.saveDraft",
+            providerFailure: "AccessDenied",
+          },
+        },
+      ]);
+      for (const sensitive of [spreadsheetId, workspaceId, "private token"])
+        expect(JSON.stringify(logs)).not.toContain(sensitive);
       expect(saved.draftVersion).toBe(row.draftVersion + 1);
       expect(saved.diagnostics).toMatchObject([{ code: "ProviderRejected", severity: "error" }]);
       const state = yield* ScheduleTimeReferenceTestState;
@@ -1039,11 +1053,15 @@ it.effect("publishes the same draft only after provider recovery", () => {
         reads.push(policy);
         if (!denied) return snapshot.describe(id, policy);
         return Effect.fail(
-          new SheetSnapshotProviderError({ operation: "describe", code: "AccessDenied" }),
+          new SheetSnapshotProviderError({
+            operation: "describe",
+            code: "AccessDenied",
+            cause: new Error("private token " + spreadsheetId),
+          }),
         );
       },
     },
-  );
+  ).pipe(Effect.provide(Logger.layer([logger])));
 });
 
 for (const [shape, endRow, endColumn] of [

@@ -138,7 +138,7 @@ const decodeStored = <A>(schema: Schema.Decoder<A, never>, value: unknown, label
 const loadConfigurationState = Effect.fn("sheet.loadConfigurationState")(function* (
   client: Pick<typeof SheetZeroClient.Service, "getSheetConfiguration" | "getWorkspaceConfig">,
   workspaceId: string,
-  mode: "command" | "check" = "command",
+  mode: "command" | "publication" = "command",
 ) {
   const row = yield* client.getSheetConfiguration(workspaceId);
   if (Option.isNone(row)) {
@@ -163,7 +163,7 @@ const loadConfigurationState = Effect.fn("sheet.loadConfigurationState")(functio
       : yield* decodeStored(WebSheetConfiguration, row.value.draft, "configuration draft");
   // A corrupt draft diagnostic must block readiness without preventing a live check.
   const diagnostics =
-    mode === "check"
+    mode === "publication"
       ? Option.getOrElse(
           decodeSheetDiagnostics(row.value.diagnostics),
           (): SheetConfigurationState["diagnostics"] => [
@@ -192,6 +192,11 @@ const loadConfigurationState = Effect.fn("sheet.loadConfigurationState")(functio
     activeRevisionId: row.value.activeRevisionId,
   } satisfies SheetConfigurationState;
 });
+
+const missingLiveConfigurationMessage = (revision: string | null) =>
+  revision === null
+    ? "No live configuration to check. Use /sheet status to review setup."
+    : "The live revision is unavailable. Try again.";
 
 const loadActiveConfiguration = Effect.fn("sheet.loadActiveConfiguration")(function* (
   client: Pick<typeof SheetZeroClient.Service, "getSheetConfigurationRevisions">,
@@ -627,7 +632,7 @@ const loadCommandState = (
   client: SheetConfigurationZeroClient,
   workflowClient: SheetConfigurationAuthorizationClient,
   serverId: Option.Option<string>,
-  mode: "command" | "check" = "command",
+  mode: "command" | "publication" = "command",
 ) =>
   Effect.gen(function* () {
     const workspaceId = yield* resolveWorkspace(serverId);
@@ -644,7 +649,7 @@ const loadOwnedCommandState = (
   client: SheetConfigurationZeroClient,
   workflowClient: SheetConfigurationAuthorizationClient,
   serverId: Option.Option<string>,
-  mode: "command" | "check" = "command",
+  mode: "command" | "publication" = "command",
 ) =>
   Effect.gen(function* () {
     const { workspaceId, state } = yield* loadCommandState(client, workflowClient, serverId, mode);
@@ -662,9 +667,10 @@ const runOwnedServerCommand = <A, E, R>(
     context: { workspaceId: typeof WorkspaceId.Type; state: OwnedSheetConfigurationState },
     response: Pick<CommandInteractionResponseContext, "editReply">,
   ) => Effect.Effect<A, E, R>,
+  mode: "command" | "publication" = "command",
 ) =>
   runDeferredCommand(server, (target, response) =>
-    loadOwnedCommandState(client, workflow, target).pipe(
+    loadOwnedCommandState(client, workflow, target, mode).pipe(
       Effect.flatMap((context) => action(context, response)),
     ),
   );
@@ -873,7 +879,7 @@ const loadLiveStatus = Effect.fn("sheet.loadLiveStatus")(function* (
   const live = yield* loadActiveConfiguration(client, workspaceId, revision);
   if (revision !== null && live === null) {
     return yield* Effect.fail(
-      new SheetCommandError({ message: "The live revision is unavailable. Try again." }),
+      new SheetCommandError({ message: missingLiveConfigurationMessage(revision) }),
     );
   }
   return {
@@ -1275,25 +1281,32 @@ const checkInputsChanged = (
       !Equal.equals(state.configuration, current.configuration) ||
       !Equal.equals(state.diagnostics, current.diagnostics)));
 
+// Both commands can request fresh verification. Only the workflow can attest to it.
+const publicationBlocker = (diagnostics: SheetConfigurationState["diagnostics"]) => {
+  if (sheetPublicationDiagnostics(diagnostics, true) !== undefined) return undefined;
+  if (
+    diagnostics.some(
+      ({ severity, code }) =>
+        severity === "error" && (code === "SheetMissing" || code === "SheetOutOfBounds"),
+    )
+  )
+    return "Re-save the draft with Retry verification in SheetWeb after restoring the original tab or expanding the grid.";
+  return "Resolve configuration errors in SheetWeb. Re-save the draft after correcting them.";
+};
+
 const checkReadiness = (
   freshChecksPassed: boolean,
   draft: boolean,
   diagnostics: SheetConfigurationState["diagnostics"],
 ) => {
   if (!freshChecksPassed) return "Readiness: blocked";
-  if (draft && sheetPublicationDiagnostics(diagnostics, true) === undefined) {
-    const action = diagnostics.some(
-      ({ severity, code }) =>
-        severity === "error" && (code === "SheetMissing" || code === "SheetOutOfBounds"),
-    )
-      ? "Re-save the draft with Retry verification in SheetWeb"
-      : "Review the stored errors in SheetWeb. Re-save the draft after correcting them";
+  const blocker = draft ? publicationBlocker(diagnostics) : undefined;
+  if (blocker)
     return (
       "Readiness: blocked\nStored diagnostics still block publication. " +
-      action +
-      ", then run /sheet check again."
+      blocker +
+      " Then run /sheet check again."
     );
-  }
   return "Readiness: ready at check time";
 };
 
@@ -1353,7 +1366,7 @@ export const runSheetCheck = (
         client,
         workflow,
         target,
-        "check",
+        "publication",
       );
       const draft = !liveOnly && state.configuration !== null;
       const revision = state.source.revisionId;
@@ -1362,8 +1375,7 @@ export const runSheetCheck = (
         : yield* loadActiveConfiguration(client, workspaceId, revision);
       const reply = (content: string) =>
         response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
-      if (!configuration)
-        return yield* reply("No live configuration to check. Use /sheet status to review setup.");
+      if (!configuration) return yield* reply(missingLiveConfigurationMessage(revision));
       const local = localCheckDiagnostics(configuration, state.source, draft);
       const file = configuration.spreadsheetId;
       const metadata = yield* describeForCheck(workflow, workspaceId, file).pipe(
@@ -1377,7 +1389,7 @@ export const runSheetCheck = (
         client.observeAuthorizationLoadWorkspaceCapabilities,
         workspaceId,
       );
-      const current = yield* loadConfigurationState(client, workspaceId, "check");
+      const current = yield* loadConfigurationState(client, workspaceId, "publication");
       const stale = checkInputsChanged(state, current, liveOnly);
       const bindings = metadata
         ? configurationBindingDiagnostics(configuration, metadata.tabs)
@@ -1980,21 +1992,8 @@ const makeSaveSubCommand = Effect.gen(function* () {
               new SheetCommandError({ message: "There is no editable draft to save." }),
             );
           }
-          // The revision workflow always checks provider bindings again, even after an outage.
-          if (
-            hasConfigurationErrors(
-              state.diagnostics.filter(
-                ({ code }) =>
-                  code !== "ProviderRejected" &&
-                  code !== "SheetMissing" &&
-                  code !== "SheetOutOfBounds",
-              ),
-            )
-          ) {
-            return yield* Effect.fail(
-              new SheetCommandError({ message: "Resolve configuration errors before saving." }),
-            );
-          }
+          const blocker = publicationBlocker(state.diagnostics);
+          if (blocker) return yield* Effect.fail(new SheetCommandError({ message: blocker }));
           const configuration = state.configuration;
           const revisionId = yield* Random.nextUUIDv4;
           return yield* enqueueAndReport(
@@ -2014,6 +2013,7 @@ const makeSaveSubCommand = Effect.gen(function* () {
               ),
           );
         }),
+        "publication",
       ),
   );
 });

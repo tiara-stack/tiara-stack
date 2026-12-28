@@ -1939,13 +1939,69 @@ for (const mode of ["historical", "historical-only"] as const) {
   );
 }
 
-for (const mode of ["unverified", "mixed-errors"] as const) {
-  it.effect("dispatches /sheet save with " + mode + " diagnostics", () =>
+for (const [mode, explicit] of [
+  ["live-only", false],
+  ["pending", true],
+  ["empty", false],
+  ["initial", true],
+] as const) {
+  it.effect("distinguishes unavailable and absent live revisions for " + mode, () =>
+    Effect.gen(function* () {
+      const { invoke, requests, h } = yield* sheetCommandHarness("check");
+      const missingRow = mode === "live-only" || mode === "pending";
+      if (missingRow) h.activate();
+      const server = { type: Kind.String as const, name: "server", value: north };
+      const reply = yield* invoke(
+        "9801",
+        explicit ? [server, { type: Kind.String, name: "action", value: "live" }] : [server],
+      );
+      expect(reply).toContain(
+        missingRow ? "live revision is unavailable. Try again" : "No live configuration",
+      );
+      expect(reply).not.toContain(missingRow ? "No live configuration" : "unavailable");
+      expect(requests).toEqual([]);
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness(mode, true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+for (const [scenario, diagnostics, expected] of [
+  ["unverified", recoveredProvider, "revision save"],
+  ["compatible warning", [visibilityWarning], "revision save"],
+  ["both exceptions", [...recoveredProvider, visibilityWarning], "revision save"],
+  ["mixed errors", draftDiagnostics("mixed-errors", false), "Resolve configuration errors"],
+  ["missing tab", [storedBindingError("SheetMissing")], "Retry verification"],
+  [
+    "grid bounds",
+    [storedBindingError("SheetOutOfBounds"), ...recoveredProvider],
+    "Retry verification",
+  ],
+  [
+    "dropped row",
+    [{ ...visibilityWarning, code: "DuplicateScheduleIdentity" }],
+    "Resolve configuration errors",
+  ],
+  [
+    "wrong provider path",
+    [{ ...recoveredProvider[0]!, path: "users.userIds" }],
+    "Resolve configuration errors",
+  ],
+  [
+    "malformed warning",
+    [{ ...visibilityWarning, extra: "private details" }],
+    "Resolve configuration errors",
+  ],
+] as const) {
+  it.effect("dispatches /sheet save with " + scenario + " diagnostics", () =>
     Effect.gen(function* () {
       const { invoke, h } = yield* sheetCommandHarness("save");
       const reply = yield* invoke("9701", [{ type: Kind.String, name: "server_id", value: north }]);
-      if (mode === "unverified") {
-        expect(reply).toContain("revision save");
+      expect(reply).toContain(expected);
+      expect(reply).not.toContain("private details");
+      if (expected === "revision save") {
         expect(h.queued).toMatchObject([
           {
             workspaceId: north,
@@ -1955,11 +2011,11 @@ for (const mode of ["unverified", "mixed-errors"] as const) {
         ]);
         expect(h.queued[0]).not.toHaveProperty("verifiedDraftVersion");
       } else {
-        expect(reply).toContain("Resolve configuration errors");
+        expect(reply).toContain("SheetWeb");
         expect(h.queued).toEqual([]);
       }
     }).pipe(
-      Effect.provide(Layer.sync(Harness, () => makeHarness(mode, true, north))),
+      Effect.provide(Layer.sync(Harness, () => makeHarness("pending", true, north, diagnostics))),
       Effect.provide(Unstorage.memoryLayer),
     ),
   );
