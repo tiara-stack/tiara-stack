@@ -33,7 +33,7 @@ const paths = {
 } as const;
 type EditChoices = ReadonlyMap<number, string>;
 export type EditInput = {
-  target?: { key: string; room: string; day: number } | undefined;
+  target?: { key: string; title?: string | undefined; room: string; day: number } | undefined;
   choice?: number | undefined;
   choices?: EditChoices | undefined;
   group?: string | undefined;
@@ -47,7 +47,12 @@ export type EditInput = {
   hours?: string | undefined;
   cancel?: boolean | undefined;
 };
-export type Tabs = readonly { sheetId: number; title: string }[];
+export type Tabs = readonly {
+  sheetId: number;
+  title: string;
+  rowCount: number;
+  columnCount: number;
+}[];
 const tabTitle = (tabs: Tabs, row: SheetScheduleConfiguration) =>
   tabs.find((t) => t.sheetId === row.sheetId)?.title;
 const display = (
@@ -68,14 +73,13 @@ const display = (
 const normalizedRoom = (room: string | undefined) => room?.trim().toLowerCase();
 
 // Bind each private choice to the schedule that was shown, even if rows are reordered.
-const choiceKey = (source: WebSheetConfiguration, row: SheetScheduleConfiguration, tabs: Tabs) =>
+const choiceKey = (source: WebSheetConfiguration, row: SheetScheduleConfiguration) =>
   JSON.stringify([
     source.spreadsheetId,
     row.entryId,
     row.channel,
     row.day,
     row.sheetId,
-    tabTitle(tabs, row),
     row.hourRange,
   ]);
 
@@ -106,9 +110,9 @@ const changesScope = (previous: EditInput, input: EditInput, source: WebSheetCon
   changesRoom(previous, input.room, source);
 
 // Changing filters must not silently retarget a disappeared room through normalized lookup.
-const canReleaseTarget = (previous: EditInput, source: WebSheetConfiguration, tabs: Tabs) =>
+const canReleaseTarget = (previous: EditInput, source: WebSheetConfiguration) =>
   !previous.target ||
-  source.schedules.some((row) => choiceKey(source, row, tabs) === previous.target?.key);
+  source.schedules.some((row) => choiceKey(source, row) === previous.target?.key);
 
 const selectionChanged = (previous: EditInput, input: EditInput, merged: EditInput) => {
   const filtersChanged = (["tab", "hours", "page"] as const).some(
@@ -141,7 +145,6 @@ const mergeEditInput = (
   previous: EditInput | undefined,
   input: EditInput,
   source: WebSheetConfiguration,
-  tabs: Tabs,
 ): EditInput => {
   if (!previous) return { ...input };
   if (input.choice !== undefined) return explicitChoice(previous, input);
@@ -153,7 +156,7 @@ const mergeEditInput = (
   }
   // Only restore a prior proposal after resolving both the entry and its field.
   const merged = { ...previous, ...supplied, range: input.range };
-  if (selectionChanged(previous, input, merged) && canReleaseTarget(previous, source, tabs))
+  if (selectionChanged(previous, input, merged) && canReleaseTarget(previous, source))
     merged.target = undefined;
   return merged;
 };
@@ -164,9 +167,7 @@ const findSchedules = (input: EditInput, source: WebSheetConfiguration, tabs: Ta
   // A resume must still refer to the exact entry shown, even when a case-insensitive
   // search would now find a different schedule.
   if (input.target) {
-    const matches = source.schedules.filter(
-      (row) => choiceKey(source, row, tabs) === input.target?.key,
-    );
+    const matches = source.schedules.filter((row) => choiceKey(source, row) === input.target?.key);
     return { matches, needsSelection: false };
   }
   const group = matchingRooms(source.schedules, input).filter(
@@ -181,7 +182,7 @@ const findSchedules = (input: EditInput, source: WebSheetConfiguration, tabs: Ta
     if (input.page !== undefined && input.page !== Math.ceil(input.choice / pageSize))
       return { matches: [], needsSelection: false };
     const key = input.choices?.get(input.choice);
-    const selected = matches.filter((row) => choiceKey(source, row, tabs) === key);
+    const selected = matches.filter((row) => choiceKey(source, row) === key);
     return { matches: selected, needsSelection: false };
   }
   return {
@@ -277,10 +278,63 @@ const proposedRange = (input: EditInput, title: string, sheetId: number) => {
   const range = input.range?.trim();
   const parsed =
     range && sheetTitleFromRange(range) === title ? parseSheetRange(range, sheetId) : undefined;
-  if (parsed) return { a1: formatSheetRange(title, parsed) };
+  if (parsed) return { parsed, a1: formatSheetRange(title, parsed) };
   return `${range ? "Invalid range. " : ""}Enter a tab-qualified range for ${title} in /sheet edit.`;
 };
 
+const workspaceCheck = "Workspace readiness is separate. Check workspace with /sheet check.";
+type Field = typeof fields.Type;
+type GridRange = SheetScheduleConfiguration["hourRange"];
+const height = (range: GridRange, tab: Tabs[number]) =>
+  (range.endRow === "sheet-end" ? tab.rowCount : range.endRow) - range.startRow;
+const requiredField = (name: Field) => !["monitor", "note", "screenshot"].includes(name);
+const outsideGrid = (range: GridRange, tab: Tabs[number]) =>
+  range.startRow >= tab.rowCount ||
+  (range.endRow !== "sheet-end" && range.endRow > tab.rowCount) ||
+  range.endColumn > tab.columnCount;
+const dimensionError = (name: Field, rows: number, columns: number, expected: number) => {
+  if (name === "visible")
+    return rows === 1 && columns === 1
+      ? undefined
+      : `Expected 1 × 1 visible cell, got ${rows} × ${columns}.`;
+  if (name === "hours")
+    return columns === 1 ? undefined : `Expected 1 hours column, got ${columns}.`;
+  if (expected > 0 && rows !== expected)
+    return `Expected ${expected} hour rows, got ${rows} ${name} rows.`;
+  return undefined;
+};
+const fieldError = (row: SheetScheduleConfiguration, tab: Tabs[number], name: Field) => {
+  const range = row[paths[name]];
+  if (!range) return requiredField(name) ? name + " is required. Enter its A1 range." : undefined;
+  if (range === "auto") return undefined;
+  if (outsideGrid(range, tab))
+    return `${name} is outside the ${tab.rowCount} × ${tab.columnCount} grid. Move it inside or expand the tab.`;
+  return dimensionError(
+    name,
+    height(range, tab),
+    range.endColumn - range.startColumn,
+    height(row.hourRange, tab),
+  );
+};
+const dependencies = (field?: Field): readonly Field[] => {
+  if (!field || field === "hours") return fields.literals;
+  return field === "visible" ? [field] : [field, "hours"];
+};
+const focusedCheck = (row: SheetScheduleConfiguration, tab: Tabs[number], field?: Field) => {
+  const findings = dependencies(field)
+    .map((name) => fieldError(row, tab, name))
+    .filter(Boolean);
+  return [
+    findings.length
+      ? "Focused check: " +
+        findings.join(" ") +
+        " Use /sheet edit resume:true with field and range, or omit range in /sheet edit_range to select cells in SheetWeb."
+      : "Focused check passed for this selection only.",
+    workspaceCheck,
+  ].join("\n");
+};
+
+const rangePrompt = (field: Field) => (requiredField(field) ? field + " is required. " : "");
 const renderSchedule = (
   row: SheetScheduleConfiguration,
   label: string,
@@ -290,18 +344,40 @@ const renderSchedule = (
   tabs: Tabs,
   liveTabs: Tabs,
 ) => {
-  const title = tabTitle(tabs, row);
-  if (!title) return { preview: "Schedule tab unavailable. Check the spreadsheet and retry." };
+  const tab = tabs.find((t) => t.sheetId === row.sheetId);
+  if (!tab)
+    return {
+      preview:
+        label +
+        "\nSchedule tab unavailable. Replace the missing tab binding in SheetWeb even if a new tab has the same title. " +
+        workspaceCheck,
+    };
+  const title = tab.title;
   if (!Schema.is(fields)(input.field))
-    return { preview: label + "\nChoose a field in /sheet edit, for example fill." };
+    return {
+      preview:
+        label +
+        "\n" +
+        focusedCheck(row, tab) +
+        "\nChoose a field in /sheet edit, for example fill.",
+    };
   const path = paths[input.field];
   const current = live?.schedules.find((r) => r.entryId === row.entryId);
   const proposal = proposedRange(input, title, row.sheetId);
+  const prompt = rangePrompt(input.field);
+  const invalidProposal = typeof proposal === "string" && input.range !== undefined;
   const lines = [
     label + " · " + input.field,
     "Live: " + display(liveTabs, current, path),
     "Pending: " + display(tabs, draft ? row : undefined, path),
-    typeof proposal === "string" ? proposal : "Proposed: " + proposal.a1,
+    typeof proposal === "string" ? prompt + proposal : "Proposed: " + proposal.a1,
+    invalidProposal
+      ? workspaceCheck
+      : focusedCheck(
+          typeof proposal === "string" ? row : { ...row, [path]: proposal.parsed },
+          tab,
+          input.field,
+        ),
   ];
   const preview = lines.join("\n");
   if (typeof proposal === "string") return { preview };
@@ -316,6 +392,31 @@ const renderSchedule = (
   };
 };
 
+const restoreRange = (previous: EditInput, sheetId: number, title: string | undefined) => {
+  const oldTitle = previous.target?.title;
+  if (!oldTitle || !title || oldTitle === title) return previous.range;
+  const prior = proposedRange(previous, oldTitle, sheetId);
+  return typeof prior === "string" ? previous.range : formatSheetRange(title, prior.parsed);
+};
+
+const tabRenamed = (before: string | undefined, after: string | undefined) =>
+  before && after && before !== after;
+const bindTarget = (
+  input: EditInput,
+  previous: EditInput | undefined,
+  range: string | undefined,
+  row: SheetScheduleConfiguration,
+  key: string,
+  title: string | undefined,
+) => {
+  const same = previous?.target?.key === key;
+  const oldTitle = previous?.target?.title;
+  if (same && input.field !== undefined && input.field === previous.field)
+    input.range = range ?? restoreRange(previous, row.sheetId, title);
+  input.target = { key, title, room: row.channel, day: row.day };
+  return same && tabRenamed(oldTitle, title);
+};
+
 export const schedulePreview = (
   supplied: EditInput,
   draft: WebSheetConfiguration | null,
@@ -326,7 +427,7 @@ export const schedulePreview = (
 ) => {
   const source = draft ?? live;
   if (!source) return { preview: "No schedules available.", next: supplied };
-  const input = mergeEditInput(previous, supplied, source, tabs);
+  const input = mergeEditInput(previous, supplied, source);
   const prompt = (preview: string) => ({ preview, next: input });
   if (input.group !== undefined && input.group !== "schedules")
     return prompt("Choose Schedules as the configuration group.");
@@ -352,20 +453,23 @@ export const schedulePreview = (
     input.choices = choices;
     return prompt(
       selectionPage(matches, input, label, (number, row) =>
-        choices.set(number, choiceKey(source, row, tabs)),
+        choices.set(number, choiceKey(source, row)),
       ),
     );
   }
-  const key = choiceKey(source, row, tabs);
-  if (
-    previous?.target?.key === key &&
-    input.field !== undefined &&
-    input.field === previous.field
-  ) {
-    input.range = supplied.range ?? previous.range;
-  }
-  input.target = { key, room: row.channel, day: row.day };
   if (input.choice === undefined) input.choices = undefined;
+  const renamed = bindTarget(
+    input,
+    previous,
+    supplied.range,
+    row,
+    choiceKey(source, row),
+    tabTitle(tabs, row),
+  );
   const result = renderSchedule(row, label(row), input, draft, live, tabs, liveTabs);
-  return { ...result, next: input };
+  return {
+    ...result,
+    preview: (renamed ? "Tab renamed. Same tab ID.\n" : "") + result.preview,
+    next: input,
+  };
 };

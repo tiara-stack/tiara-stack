@@ -442,6 +442,7 @@ const makeHarness = (
       draftVersion++;
     },
     tabName: "Day Two",
+    tabId: 0,
     columnCount: 20,
     blockNextSubmission: false,
     metadata: { submissions: 0, observations: 0 },
@@ -1014,8 +1015,8 @@ const preview = (
         expect(workspace).toBe(north);
         if (revokeDuringRead) h.revoke();
         return Effect.succeed([
-          { sheetId: 0, title: "Day Two" },
-          { sheetId: 1, title: "Evening" },
+          { sheetId: 0, title: "Day Two", rowCount: 31, columnCount: 20 },
+          { sheetId: 1, title: "Evening", rowCount: 31, columnCount: 20 },
         ]);
       },
       input,
@@ -1036,6 +1037,18 @@ const preview = (
     if (!manage) expect(h.reads).toEqual([]);
     return JSON.stringify(h.replies[1]);
   }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness(mode, manage, north))));
+it.effect("checks proposed fill against hours privately", () =>
+  Effect.gen(function* () {
+    const input = { room: "Room A", day: 2, field: "fill" };
+    const check = (range: string) =>
+      preview({ ...input, range: "'Day Two'!" + range }, "correction");
+    expect(yield* check("C1:C23")).toContain("Expected 24 hour rows, got 23 fill rows");
+    expect(yield* check("C1:C32")).toContain("outside");
+    const passed = yield* check("C1:C24");
+    expect(passed).toContain("Focused check passed");
+    expect(passed).toContain("Check workspace");
+  }),
+);
 it.effect("privately previews a schedule from South and checks access again on retry", () =>
   Effect.gen(function* () {
     const input = { room: "Room A", day: 2, field: "fill" as const, range: "'Day Two'!D3:F5" };
@@ -1206,7 +1219,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                     metadataFetchedAtEpochMs: 1,
                     tabs: [
                       {
-                        sheetId: 0,
+                        sheetId: h.tabId,
                         title: h.tabName,
                         hidden: false,
                         sheetType: "GRID",
@@ -1510,7 +1523,7 @@ it.effect("does not inherit a range from an unresolved schedule list", () =>
   }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
 );
 
-it.effect("only resumes choices displayed on the latest page and rejects stale tabs", () =>
+it.effect("only resumes displayed choices and follows stable tab IDs", () =>
   Effect.gen(function* () {
     const { prompt, invoke, resume, h } = yield* editCommandHarness;
     expect(prompt).toContain("choice:5");
@@ -1524,12 +1537,27 @@ it.effect("only resumes choices displayed on the latest page and rejects stale t
     expect(yield* invoke("5002", pick(1))).toContain("unavailable");
     expect(yield* invoke("5003", pick(6))).toContain("Day 6");
     h.tabName = "Renamed";
-    const stale = yield* invoke("5004", [
+    const renamed = yield* invoke("5004", [
       resume,
       { type: Kind.String, name: "field", value: "fill" },
     ]);
-    expect(stale).toContain("unavailable");
-    expect(stale).not.toContain("Pending:");
+    expect(renamed).toContain("renamed");
+    expect(renamed).toContain("Renamed");
+    const repair = (id: string, value: string) =>
+      invoke(id, [resume, { type: Kind.String, name: "range", value }]);
+    expect(yield* repair("5005", "Renamed!D1:D92")).toContain(
+      "Expected 93 hour rows, got 92 fill rows",
+    );
+    const fixed = yield* repair("5006", "Renamed!D1:D93");
+    expect(fixed).toContain("Day 6");
+    expect(fixed).toContain("Focused check passed");
+    h.tabName = "New";
+    const carried = yield* invoke("5008", [resume]);
+    expect(carried).toContain("Proposed: New!D1:D93");
+    h.tabId = 42;
+    const replaced = yield* invoke("5007", [resume]);
+    expect(replaced).toContain("Replace the missing tab");
+    expect(replaced).not.toContain("save_to_draft");
     expect(h.queued).toEqual([]);
   }).pipe(
     Effect.provide(Layer.sync(Harness, () => makeHarness("paged", true, north))),
