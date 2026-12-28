@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { Effect, Redacted, Schema } from "effect";
 import {
   OwnedWorkflowPostgresCredentialGrantBindingSchema as Binding,
+  WorkflowDatabaseOid,
+  WorkflowCredentialOidBinding as Receipt,
   OwnedWorkflowPostgresCredentialPreparationBindingSchema as Preparation,
   ownedWorkflowPostgresCredentialPreparationId as preparationId,
 } from "./owned-workflow-postgres-credential-binding";
@@ -112,6 +114,15 @@ const readSnapshot = (
     const snapshot = yield* Schema.decodeUnknownEffect(Snapshot)(raw, {
       onExcessProperty: "error",
     }).pipe(Effect.mapError(() => failure("reservation-invalid")));
+    return yield* validateSnapshot(snapshot, plan, identity, issuer);
+  });
+const validateSnapshot = (
+  snapshot: typeof Snapshot.Type,
+  plan: typeof Plan.Type,
+  identity: Identity,
+  issuer: string,
+) =>
+  Effect.gen(function* () {
     const resources = yield* Schema.decodeUnknownEffect(
       Schema.fromJsonString(OwnedWorkflowProviderResourceBindingsSchema),
     )(snapshot.resourceBindings, { onExcessProperty: "error" }).pipe(
@@ -201,7 +212,7 @@ const context = (configuration: Configuration, submitted: typeof Plan.Type, deps
 
     const current = () => source === deps.source && issuer === source.issuerId;
     const fresh = (snapshot: Prepared) => current() && validTime(snapshot, deps.now());
-    return { config, source, issuer, identity, read, current, fresh };
+    return { config, source, issuer, identity, read, current, fresh, plan };
   });
 const requirePrepared = (snapshot: Reservation) => {
   const preparation = snapshot.preparation;
@@ -327,4 +338,203 @@ export const prepareAbsentProvisioningCredentials = (
     if (!same(prepared, after) || !fresh(prepared))
       return yield* Effect.fail(failure("preparation-unconfirmed"));
     return { credentials: grant.credentials, requiresOidBinding: true as const };
+  });
+
+// The trusted catalog reader must independently verify ownership and return
+// one current observation. The journal must atomically compare the complete
+// expected snapshot and ownership revision after acquiring write ownership,
+// recheck issuer and expiry on its clock, and enforce attempt and set uniqueness.
+// An exact retry retains boundAt. These reads cannot exclude ABA or changes
+// after return. Neither the receipt nor the role comparison authorizes use.
+const Ownership = Schema.Struct({
+  databaseOid: WorkflowDatabaseOid,
+  authorityId: Schema.NonEmptyString,
+  serverIdentity: Schema.NonEmptyString,
+  database: Schema.NonEmptyString,
+  ownerMarker: Schema.NonEmptyString,
+  migrationRole: Schema.NonEmptyString,
+  revision: Schema.NonEmptyString,
+  validUntil: Schema.Int,
+});
+const OidSnapshot = Schema.Struct({
+  ...Snapshot.fields,
+  preparation: Preparation,
+  state: Schema.Literal("starting"),
+  oidBinding: Schema.NullOr(Receipt),
+});
+type OidDependencies = Dependencies & {
+  readonly observeOwnedDatabase: () => Effect.Effect<unknown, Error>;
+  readonly bindIfCurrent: (request: {
+    readonly expected: typeof OidSnapshot.Type;
+    readonly ownership: typeof Ownership.Type;
+    readonly candidate: typeof Receipt.Type;
+  }) => Effect.Effect<unknown, Error>;
+  readonly boundGrant: (request: {
+    readonly stage: "runtime";
+    readonly identity: Identity;
+    readonly databaseOid: string;
+    readonly credentialSetId: string;
+  }) => Effect.Effect<unknown, Error>;
+};
+const strict = { onExcessProperty: "error" } as const;
+const inspectBinding = (
+  deps: OidDependencies,
+  plan: typeof Plan.Type,
+  identity: Identity,
+  issuer: string,
+) =>
+  Effect.gen(function* () {
+    const snapshot = yield* Schema.decodeUnknownEffect(OidSnapshot)(
+      yield* deps
+        .inspect(identity.sessionId)
+        .pipe(Effect.mapError(() => failure("reservation-unavailable"))),
+      strict,
+    ).pipe(Effect.mapError(() => failure("oid-snapshot-invalid")));
+    // Reuse the exact reservation and preparation checks without admitting
+    // bound rows through the unbound recovery or preparation entry points.
+    const unbound = { ...snapshot, oidBinding: null };
+    yield* validateSnapshot(unbound, plan, identity, issuer);
+    const ownership = yield* Schema.decodeUnknownEffect(Ownership)(
+      yield* deps
+        .observeOwnedDatabase()
+        .pipe(Effect.mapError(() => failure("ownership-unavailable"))),
+      strict,
+    ).pipe(Effect.mapError(() => failure("ownership-invalid")));
+    const { databaseOid: _oid, validUntil, revision, ...fields } = ownership;
+    const { authorityId, serverIdentity, database, ownerMarker, migrationRole } = identity;
+    if (
+      !same(fields, { authorityId, serverIdentity, database, ownerMarker, migrationRole }) ||
+      !revision.trim()
+    )
+      return yield* Effect.fail(failure("ownership-mismatch"));
+    const now = deps.now();
+    if (!validTime(unbound, now) || now >= validUntil || issuer !== deps.source.issuerId)
+      return yield* Effect.fail(failure("binding-stale"));
+    return yield* bindingEvidence(snapshot, ownership, now);
+  });
+const bindingEvidence = (
+  snapshot: typeof OidSnapshot.Type,
+  ownership: typeof Ownership.Type,
+  now: number,
+) =>
+  Effect.gen(function* () {
+    const { databaseOid } = ownership;
+    const p = snapshot.preparation;
+    const boundAt = snapshot.oidBinding?.boundAt ?? now;
+    const candidate = {
+      schemaVersion: 1 as const,
+      ...p.binding,
+      databaseOid,
+      planDigest: p.planDigest,
+      resourceBindingsDigest: p.resourceBindingsDigest,
+      boundAt,
+    };
+    if (
+      boundAt < Math.max(p.preparedAt, p.binding.issuedAt) ||
+      boundAt > now + 1000 ||
+      boundAt >= p.binding.expiresAt
+    )
+      return yield* Effect.fail(failure("binding-time"));
+    if (snapshot.oidBinding && !same(snapshot.oidBinding, candidate))
+      return yield* Effect.fail(failure("binding-conflict"));
+    return { snapshot, ownership, candidate };
+  });
+type OidEvidence = Effect.Success<ReturnType<typeof inspectBinding>>;
+const matchesEvidence = (a: OidEvidence, b: OidEvidence) =>
+  same(a.snapshot, b.snapshot) && same(a.ownership, b.ownership);
+const persistCredentialOidBinding = (deps: OidDependencies, before: OidEvidence) =>
+  Effect.gen(function* () {
+    const { candidate, ownership, snapshot } = before;
+    const raw = yield* deps
+      .bindIfCurrent(structuredClone({ candidate, ownership, expected: snapshot }))
+      .pipe(Effect.mapError(() => failure("oid-write-uncertain")));
+    const ack = yield* Schema.decodeUnknownEffect(Receipt)(raw, strict).pipe(
+      Effect.mapError(() => failure("oid-ack-invalid")),
+    );
+    if (!same(ack, candidate)) return yield* Effect.fail(failure("oid-ack-mismatch"));
+    return { ...before, snapshot: { ...snapshot, oidBinding: candidate } };
+  });
+const sameRoleValues = (a: Output["credentials"], b: Output["credentials"]) =>
+  (["api", "runner", "migration"] as const).every(
+    (role) =>
+      Redacted.value(a[role].connectionUrl) === Redacted.value(b[role].connectionUrl) &&
+      Redacted.value(a[role].passwordVerifier) === Redacted.value(b[role].passwordVerifier),
+  );
+
+const bootstrapGrant = (
+  source: Dependencies["source"],
+  identity: Identity,
+  config: Configuration,
+  preparation: typeof Preparation.Type,
+) =>
+  Effect.gen(function* () {
+    const binding = preparation.binding;
+    const request = {
+      stage: "provision" as const,
+      identity: { ...identity },
+      credentialSetId: binding.credentialSetId,
+    };
+    const bootstrap = yield* source.credentialsFor(request).pipe(
+      Effect.mapError(() => failure("grant-unavailable")),
+      Effect.flatMap(decodeGrant),
+    );
+    if (
+      !same(bootstrap.binding, binding) ||
+      !validUrls(identity, config.serverEndpoint, bootstrap.credentials)
+    )
+      return yield* Effect.fail(failure("bootstrap-mismatch"));
+    return bootstrap;
+  });
+
+const verifyBoundGrant = (
+  deps: OidDependencies,
+  identity: Identity,
+  receipt: typeof Receipt.Type,
+  bootstrap: typeof Grant.Type,
+) =>
+  Effect.gen(function* () {
+    const binding = bootstrap.binding;
+    const { databaseOid, credentialSetId } = receipt;
+    const grant = yield* deps
+      .boundGrant({ identity: { ...identity }, stage: "runtime", databaseOid, credentialSetId })
+      .pipe(
+        Effect.mapError(() => failure("bound-grant-unavailable")),
+        Effect.flatMap(decodeGrant),
+      );
+    if (
+      !same(grant.binding, { ...binding, databaseOid }) ||
+      !sameRoleValues(bootstrap.credentials, grant.credentials)
+    )
+      return yield* Effect.fail(failure("bound-grant-mismatch"));
+    return grant.credentials;
+  });
+
+export const bindCredentialSetToDatabaseOid = (
+  configuration: Configuration,
+  submitted: typeof Plan.Type,
+  deps: OidDependencies,
+): Effect.Effect<
+  { readonly receipt: typeof Receipt.Type; readonly credentials: Output["credentials"] },
+  RecoveryError
+> =>
+  Effect.gen(function* () {
+    const { identity, issuer, current, config, source, plan } = yield* context(
+      configuration,
+      submitted,
+      deps,
+    );
+    const read = () => inspectBinding(deps, plan, identity, issuer);
+    const first = yield* read();
+    if (!current()) return yield* Effect.fail(failure("issuer-changed"));
+    const bootstrap = yield* bootstrapGrant(source, identity, config, first.snapshot.preparation);
+    const before = yield* read();
+    if (!current() || !matchesEvidence(first, before))
+      return yield* Effect.fail(failure("binding-changed"));
+    const expected = yield* persistCredentialOidBinding(deps, before);
+    if (!matchesEvidence(expected, yield* read()) || !current())
+      return yield* Effect.fail(failure("oid-unconfirmed"));
+    const credentials = yield* verifyBoundGrant(deps, identity, expected.candidate, bootstrap);
+    if (!matchesEvidence(expected, yield* read()) || !current())
+      return yield* Effect.fail(failure("bound-grant-stale"));
+    return { receipt: expected.candidate, credentials };
   });

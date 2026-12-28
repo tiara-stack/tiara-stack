@@ -84,3 +84,16 @@ export const ownedWorkflowPostgresCredentialPreparationId = (input: {
       ]),
     )
     .digest("hex");
+
+export const WorkflowDatabaseOid = Schema.String.check(
+  Schema.isPattern(/^[1-9][0-9]{0,9}$/),
+  Schema.makeFilter((value) => Number(value) <= 4294967295 || "invalid database OID"),
+);
+export const WorkflowCredentialOidBinding = Schema.Struct({
+  ...OwnedWorkflowPostgresCredentialGrantBindingSchema.fields,
+  schemaVersion: Schema.Literal(1),
+  databaseOid: WorkflowDatabaseOid,
+  planDigest: Digest,
+  resourceBindingsDigest: Digest,
+  boundAt: Schema.Int.check(Schema.isGreaterThan(0)),
+});

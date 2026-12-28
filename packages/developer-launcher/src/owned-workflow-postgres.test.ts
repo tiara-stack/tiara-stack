@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import {
   prepareAbsentProvisioningCredentials,
+  bindCredentialSetToDatabaseOid,
   recoverUnboundOwnedDatabaseCredentials,
 } from "./owned-workflow-postgres-recovery";
 import {
@@ -1893,5 +1894,292 @@ it.effect("rejects matching but substituted acknowledgement and readback", () =>
       }),
     );
     expect(result.reason).toBe("preparation-ack-mismatch");
+  }),
+);
+
+type OidDeps = Parameters<typeof bindCredentialSetToDatabaseOid>[2];
+type OidWrite = Parameters<OidDeps["bindIfCurrent"]>[0];
+const oidFixture = () => {
+  const f = recoveryFixture();
+  const { database, migrationRole, serverIdentity, ownerMarker } = expectedIdentity;
+  const ownership = {
+    database,
+    migrationRole,
+    serverIdentity,
+    ownerMarker,
+    authorityId,
+    databaseOid: "42",
+    revision: "catalog-a",
+    validUntil: 21000,
+  };
+  const journal = {
+    ...structuredClone(f.snapshot),
+    oidBinding: null as OidWrite["candidate"] | null,
+  };
+  const writes: OidWrite[] = [];
+  const used = new Set<string>();
+  let boundCalls = 0;
+  const deps: OidDeps = {
+    ...f.deps,
+    inspect: () => Effect.sync(() => structuredClone(journal)),
+    observeOwnedDatabase: () => Effect.sync(() => structuredClone(ownership)),
+    bindIfCurrent: (input) =>
+      Effect.suspend(() => {
+        writes.push(input);
+        const { expected, candidate } = input;
+        if (
+          !isDeepStrictEqual(expected, journal) ||
+          !isDeepStrictEqual(input.ownership, ownership) ||
+          f.state.now >= Math.min(ownership.validUntil, candidate.expiresAt) ||
+          f.source.issuerId !== candidate.issuerId
+        )
+          return Effect.fail(new Error("stale"));
+        if (!journal.oidBinding) {
+          if (used.has(candidate.credentialSetId)) return Effect.fail(new Error("duplicate"));
+          used.add(candidate.credentialSetId);
+          journal.oidBinding = structuredClone(candidate);
+        }
+        return Effect.succeed(structuredClone(journal.oidBinding));
+      }),
+    boundGrant: (request) =>
+      Effect.sync(() => {
+        boundCalls++;
+        expect(request).toMatchObject({
+          databaseOid: "42",
+          credentialSetId: "set-a",
+          stage: "runtime",
+        });
+        return { binding: { ...f.grant.binding, databaseOid: "42" }, credentials: preparedRoles() };
+      }),
+  };
+  const bind = (patch: Partial<OidDeps> = {}) =>
+    bindCredentialSetToDatabaseOid(config, structuredClone(plan), { ...deps, ...patch });
+  return {
+    ...f,
+    ownership,
+    journal,
+    writes,
+    used,
+    oid: deps,
+    bind,
+    get boundCalls() {
+      return boundCalls;
+    },
+  };
+};
+it.effect("confirms the exact OID receipt and keeps boundAt on reconstructed retry", () =>
+  Effect.gen(function* () {
+    const f = oidFixture();
+    const expected = {
+      schemaVersion: 1,
+      ...expectedIdentity,
+      ...attempt,
+      resource: "workflow-execution",
+      authorityId,
+      providerResourceId,
+      issuerId: "fixture",
+      credentialSetId: "set-a",
+      databaseOid: "42",
+      issuedAt: 10000,
+      expiresAt: 20000,
+      boundAt: 12000,
+      planDigest: "36c037589bf7c3b542bb08cfb5e2712dc0f3bcfe285c1e59a48ea68fd3c8508d",
+      resourceBindingsDigest: "da31b9f258be517a275129eddc2690a553076a8f14da33dd3d74e6eb1c4359ca",
+    };
+    for (const now of [12000, 13000]) {
+      f.state.now = now;
+      const result = yield* f.bind();
+      expect(result.receipt).toEqual(expected);
+      expectRecoveredRoles(result.credentials);
+    }
+    expect(f.writes).toHaveLength(2);
+    expect(f.boundCalls).toBe(2);
+    expect(/passwordVerifier|connectionUrl|fixture-only|SCRAM/.test(JSON.stringify(f.writes))).toBe(
+      false,
+    );
+    expect(
+      yield* Effect.isFailure(recoverUnboundOwnedDatabaseCredentials(config, plan, f.oid)),
+    ).toBe(true);
+    f.ownership.databaseOid = "43";
+    expect(yield* Effect.isFailure(f.bind())).toBe(true);
+    expect(f.journal.oidBinding).toEqual(expected);
+    expect(f.writes).toHaveLength(2);
+  }),
+);
+it.effect("denies malformed or unrelated database and preparation evidence", () =>
+  Effect.gen(function* () {
+    const f = oidFixture();
+    for (const patch of [
+      { ownerMarker: "wrong" },
+      { database: "other" },
+      { migrationRole: "other" },
+      { serverIdentity: "other" },
+      { validUntil: 12000 },
+      { revision: "" },
+      { databaseOid: "0" },
+      { databaseOid: "042" },
+      { databaseOid: "4294967296" },
+    ])
+      expect(
+        yield* Effect.isFailure(
+          f.bind({ observeOwnedDatabase: () => Effect.succeed({ ...f.ownership, ...patch }) }),
+        ),
+      ).toBe(true);
+    for (const patch of [
+      { preparation: null },
+      { state: "ready" },
+      { plan: null },
+      { resourceBindings: "[]" },
+      { oidBinding: {} },
+      { preparation: { ...f.preparation, preparedAt: 20001 } },
+    ])
+      expect(
+        yield* Effect.isFailure(
+          f.bind({ inspect: () => Effect.succeed({ ...f.journal, ...patch }) }),
+        ),
+      ).toBe(true);
+    expect(f.writes).toHaveLength(0);
+    expect(f.boundCalls).toBe(0);
+  }),
+);
+it.effect("holds lost or substituted OID writes without grant use or replay", () =>
+  Effect.gen(function* () {
+    for (const fault of [
+      "lost",
+      "interrupt",
+      "wrong",
+      "absent",
+      "changed",
+      "expired",
+      "conflict",
+      "race",
+      "failed",
+    ]) {
+      const f = oidFixture();
+      if (fault === "conflict") f.used.add("set-a");
+      const writer: OidDeps["bindIfCurrent"] = (input) => {
+        if (fault === "race") f.ownership.revision = "rotated";
+        if (fault === "absent") return Effect.succeed(input.candidate);
+        return f.oid.bindIfCurrent(input).pipe(
+          Effect.flatMap((saved): Effect.Effect<unknown, Error> => {
+            if (fault === "lost") return Effect.fail(new Error("fixture-only"));
+            if (fault === "interrupt") return Effect.interrupt;
+            if (fault === "wrong") return Effect.succeed({ ...input.candidate, databaseOid: "43" });
+            if (fault === "changed") f.ownership.databaseOid = "43";
+            if (fault === "expired") f.state.now = 20000;
+            return Effect.succeed(saved);
+          }),
+        );
+      };
+      const inspect = (id: string) =>
+        fault === "failed" && f.writes.length
+          ? Effect.fail(new Error("fixture-only"))
+          : f.oid.inspect(id);
+      const result = yield* Effect.exit(f.bind({ bindIfCurrent: writer, inspect }));
+      if (result._tag !== "Failure") return yield* Effect.die("accepted " + fault);
+      expect(Cause.hasInterruptsOnly(result.cause)).toBe(fault === "interrupt");
+      expect(Cause.pretty(result.cause).includes("fixture-only")).toBe(false);
+      expect(f.boundCalls).toBe(0);
+      expect(f.writes.length).toBeLessThanOrEqual(1);
+      if (fault === "lost") expect(f.journal.oidBinding?.boundAt).toBe(12000);
+    }
+  }),
+);
+it.effect("rejects bound grant substitutions and expiry after awaiting the source", () =>
+  Effect.gen(function* () {
+    for (const fault of ["set", "oid", "swap", "verifier", "issuer", "expiry", "final", "owner"]) {
+      const f = oidFixture();
+      const boundGrant = () =>
+        Effect.sync(() => {
+          const binding = { ...f.grant.binding, databaseOid: fault === "oid" ? "43" : "42" };
+          const credentials = preparedRoles();
+          if (fault === "set") binding.credentialSetId = "other";
+          if (fault === "swap") credentials.api = credentials.runner;
+          if (fault === "verifier")
+            credentials.runner.passwordVerifier = credentials.api.passwordVerifier;
+          if (fault === "issuer") f.source.issuerId = "changed";
+          if (fault === "expiry") f.state.now = 20000;
+          if (fault === "owner") f.ownership.ownerMarker = "different";
+          return { binding, credentials };
+        });
+      let reads = 0;
+      const inspect = (id: string) =>
+        f.oid.inspect(id).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              if (++reads === 4 && fault === "final") f.state.now = 20000;
+            }),
+          ),
+        );
+      expect(yield* Effect.isFailure(f.bind({ boundGrant, inspect })), fault).toBe(true);
+      expect(f.writes).toHaveLength(1);
+    }
+  }),
+);
+
+it.effect("revalidates prepared evidence after bootstrap and refuses a substituted receipt", () =>
+  Effect.gen(function* () {
+    for (const change of ["oid", "issuer", "expiry", "plan", "resource", "owner", "set"]) {
+      const f = oidFixture();
+      const credentialsFor = () =>
+        Effect.sync(() => {
+          if (change === "oid") f.ownership.databaseOid = "43";
+          if (change === "issuer") f.source.issuerId = "rotated";
+          if (change === "expiry") f.state.now = 20000;
+          if (change === "plan") f.journal.digest = "other";
+          if (change === "resource") f.journal.resourceBindings = "[]";
+          if (change === "owner") f.ownership.ownerMarker = "other";
+          if (change === "set") f.grant.binding = { ...f.grant.binding, credentialSetId: "other" };
+          return f.grant;
+        });
+      f.source.credentialsFor = credentialsFor;
+      expect(yield* Effect.isFailure(f.bind()), change).toBe(true);
+      expect(f.writes).toHaveLength(0);
+      expect(f.boundCalls).toBe(0);
+    }
+    const f = oidFixture();
+    const result = yield* f.bind();
+    f.journal.oidBinding = { ...result.receipt, planDigest: "0".repeat(64) };
+    expect(yield* Effect.isFailure(f.bind())).toBe(true);
+    expect(f.writes).toHaveLength(1);
+  }),
+);
+
+it.effect("retains the original expectation when writer and readback agree on a replacement", () =>
+  Effect.gen(function* () {
+    const f = oidFixture();
+    const error = yield* Effect.flip(
+      f.bind({
+        bindIfCurrent: (input) => {
+          const replacement = { ...input.candidate, boundAt: 11000 };
+          f.journal.oidBinding = replacement;
+          return Effect.succeed(replacement);
+        },
+      }),
+    );
+    expect(error.reason).toBe("oid-ack-mismatch");
+    expect(f.boundCalls).toBe(0);
+  }),
+);
+
+it.effect("holds expiry at writer admission and interruption after confirmation", () =>
+  Effect.gen(function* () {
+    const stale = oidFixture();
+    expect(
+      yield* Effect.isFailure(
+        stale.bind({
+          bindIfCurrent: (input) => {
+            stale.state.now = 20000;
+            return stale.oid.bindIfCurrent(input);
+          },
+        }),
+      ),
+    ).toBe(true);
+    expect(stale.journal.oidBinding).toBeNull();
+    const f = oidFixture();
+    const exit = yield* Effect.exit(f.bind({ boundGrant: () => Effect.interrupt }));
+    expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+    expect(f.journal.oidBinding?.boundAt).toBe(12000);
+    expect(f.writes).toHaveLength(1);
   }),
 );
