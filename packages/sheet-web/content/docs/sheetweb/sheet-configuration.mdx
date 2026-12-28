@@ -90,6 +90,10 @@ Use **Save draft** as you work. Saving does not activate anything. When the draf
 Runners. Activation selects the existing immutable revision identified by
 `SheetConfigurationActivateInput.revisionId`, makes it active, and records who activated it.
 
+If Google Sheets verification fails, the draft stays saved. Check sharing or wait for service to
+recover, then choose **Retry verification**. This saves a new draft version and rechecks the
+unchanged mappings. You still need to review and activate the draft separately.
+
 Errors stay attached to the draft and block revision creation or activation until you fix them.
 Warnings remain visible for review. If you leave with unsaved changes or an incomplete range edit,
 the editor asks before discarding them.

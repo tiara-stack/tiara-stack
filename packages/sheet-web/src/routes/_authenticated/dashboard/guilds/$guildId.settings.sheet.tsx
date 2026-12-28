@@ -1121,6 +1121,23 @@ function ConfigurationStudio({ workspaceId }: { readonly workspaceId: typeof Wor
   );
 }
 
+const retryVerificationLabel = "Retry verification";
+
+const draftSaveLabel = (
+  state: SheetConfigurationState,
+  editing: Configuration | null,
+  dirty: boolean,
+  hasPendingEditorState: boolean,
+) => {
+  if (hasPendingEditorState) return undefined;
+  if (dirty) return "Save draft";
+  // Re-save only the displayed checkpoint through the versioned workflow.
+  if (state.configuration === null || !Equal.equals(editing, state.configuration)) return undefined;
+  return state.diagnostics.some(({ code }) => code === "ProviderRejected")
+    ? retryVerificationLabel
+    : undefined;
+};
+
 // The loaded studio intentionally owns the draft lifecycle and its optimistic action statuses.
 // fallow-ignore-next-line complexity
 function StudioLoaded({
@@ -1221,7 +1238,7 @@ function StudioLoaded({
   const hasPendingInputError = pendingInputError !== undefined;
   const hasPendingEditorState = hasPendingRangeEdit || hasPendingInputError;
   const hasUnsavedEditorState = dirty || hasPendingEditorState;
-  const showSaveDraftAction = dirty && !hasPendingEditorState;
+  const saveLabel = draftSaveLabel(state, editing, dirty, hasPendingEditorState);
   const showReviewActivationAction =
     !dirty && !hasPendingEditorState && hasDraft && editing !== null && !draftIsActive;
   const showUndoAction = rangeUndoStack.length > 0 && !hasPendingEditorState;
@@ -1627,11 +1644,17 @@ function StudioLoaded({
     return persistConfigurationDraft(editing);
   };
 
-  const saveDraftAction = () =>
+  const saveDraftAction = (label: string) =>
     void runAction(
-      "Save draft",
-      async () => (await persistDraft()).draftVersion,
-      (result) => `Draft v${String(result)} saved.`,
+      label,
+      async () => {
+        const draft = await persistDraft();
+        if (draft.diagnostics.some(({ code }) => code === "ProviderRejected")) {
+          return `Draft v${draft.draftVersion} saved. Check Google Sheets sharing and retry verification.`;
+        }
+        return `Draft v${draft.draftVersion} saved.`;
+      },
+      String,
     );
 
   const importAction = () =>
@@ -1890,7 +1913,10 @@ function StudioLoaded({
           onConfirm={reviewAndActivate}
         />
       ) : (
-        <div className="grid min-h-[calc(100vh-18rem)] min-w-0 grid-cols-1 lg:grid-cols-[14rem_minmax(0,1fr)]">
+        <div
+          inert={busy === retryVerificationLabel}
+          className="grid min-h-[calc(100vh-18rem)] min-w-0 grid-cols-1 lg:grid-cols-[14rem_minmax(0,1fr)]"
+        >
           <aside
             className="border-b border-[#33ccbb]/15 bg-[#0a1210] p-3 lg:border-b-0 lg:border-r sm:p-4"
             aria-label="Sheet mapping sections"
@@ -2058,7 +2084,7 @@ function StudioLoaded({
               </>
             )}
           </div>
-          {showUndoAction || showSaveDraftAction || showReviewActivationAction ? (
+          {showUndoAction || saveLabel !== undefined || showReviewActivationAction ? (
             <div className="flex w-full shrink-0 justify-end gap-2 sm:w-auto">
               {showUndoAction ? (
                 <details className="relative">
@@ -2086,20 +2112,23 @@ function StudioLoaded({
                   </div>
                 </details>
               ) : null}
-              {showSaveDraftAction ? (
+              {saveLabel !== undefined ? (
                 <button
                   type="button"
                   className={`${primaryButton} min-h-11 min-w-0 flex-1 px-3 text-[10px] sm:min-h-0 sm:flex-none sm:px-4 sm:text-xs`}
-                  aria-label="Save draft"
-                  disabled={busy !== undefined}
-                  onClick={saveDraftAction}
+                  aria-label={saveLabel}
+                  disabled={
+                    busy !== undefined ||
+                    (saveLabel === retryVerificationLabel && configurationUnavailable)
+                  }
+                  onClick={() => saveDraftAction(saveLabel)}
                 >
-                  {busy === "Save draft" ? (
+                  {busy === saveLabel ? (
                     <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" />
                   ) : (
                     <Save className="h-4 w-4" />
                   )}
-                  SAVE DRAFT
+                  {saveLabel.toUpperCase()}
                 </button>
               ) : null}
               {showReviewActivationAction ? (
