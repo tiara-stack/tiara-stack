@@ -48,6 +48,7 @@ import {
   sheetConfigurationRanges,
   configurationBindingDiagnostics,
   validateDecodedWebSheetConfiguration,
+  validateStoredSheetConfigurationRevision,
   SheetConfigurationDiagnostic,
   SheetConfigurationSource,
   WebSheetConfiguration,
@@ -1221,8 +1222,12 @@ const checkFindings = (diagnostics: ReadonlyArray<typeof SheetConfigurationDiagn
 const localCheckDiagnostics = (
   configuration: typeof WebSheetConfiguration.Type,
   source: OwnedSheetConfigurationState["source"],
+  draft: boolean,
 ) => {
-  const local = [...validateDecodedWebSheetConfiguration(configuration)];
+  const validate = draft
+    ? validateDecodedWebSheetConfiguration
+    : validateStoredSheetConfigurationRevision;
+  const local = [...validate(configuration)];
   if (
     !scheduleTimeReferenceMetadataForEventFromSource(
       configuration.event,
@@ -1312,7 +1317,7 @@ export const runSheetCheck = (
         response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
       if (!configuration)
         return yield* reply("No live configuration to check. Use /sheet status to review setup.");
-      const local = localCheckDiagnostics(configuration, state.source);
+      const local = localCheckDiagnostics(configuration, state.source, draft);
       const file = configuration.spreadsheetId;
       const metadata = yield* describeForCheck(workflow, workspaceId, file).pipe(
         Effect.timeout("20 seconds"),

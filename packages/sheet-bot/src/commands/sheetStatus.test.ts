@@ -93,6 +93,10 @@ const live = {
   runners: [],
   event: { startTimeEpochMs: 0 },
 };
+const historical = {
+  ...live,
+  schedules: [{ ...schedule, visibleCell: { ...localRange, endColumn: 4 } }],
+};
 const candidate = {
   ...live,
   schemaVersion: 2,
@@ -120,6 +124,8 @@ type Mode =
   | "long-rooms"
   | "paged"
   | "multiple"
+  | "historical"
+  | "historical-only"
   | "live-only"
   | "correction"
   | "candidate"
@@ -279,7 +285,8 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
                     },
                   ],
                 })),
-                Match.when("live-only", () => null),
+                Match.when("historical", () => historical),
+                Match.whenOr("live-only", "historical-only", () => null),
                 Match.whenOr("long-rooms", "middle-rooms", (kind) => ({
                   ...live,
                   schedules: ["East", "West"].map((direction) => ({
@@ -375,7 +382,11 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
           ...row,
           revisionId: "r1",
           spreadsheetId: live.spreadsheetId,
-          configuration: mode === "candidate" ? candidate : live,
+          configuration: Match.value(mode).pipe(
+            Match.when("candidate", () => candidate),
+            Match.whenOr("historical", "historical-only", () => historical),
+            Match.orElse(() => live),
+          ),
           createdBy: "user",
         },
       ]);
@@ -409,6 +420,7 @@ const makeHarness = (mode: Mode, manage: boolean, capabilityWorkspace: string) =
   return {
     removed,
     tabName: "Day Two",
+    columnCount: 20,
     blockNextSubmission: false,
     metadata: { submissions: 0, observations: 0 },
     queued,
@@ -1168,7 +1180,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (subcommand: "edit" | "c
                         hidden: false,
                         sheetType: "GRID",
                         rowCount: 100,
-                        columnCount: 20,
+                        columnCount: h.columnCount,
                       },
                     ],
                   }),
@@ -1801,3 +1813,42 @@ it.effect("blocks in-bounds visibility ranges spanning multiple rows or columns"
     }
   }),
 );
+
+for (const mode of ["historical", "historical-only"] as const) {
+  it.effect(
+    "checks stored visibility with " +
+      (mode === "historical" ? "explicit live selection" : "no draft"),
+    () =>
+      Effect.gen(function* () {
+        const { invoke, requests, h } = yield* sheetCommandHarness("check");
+        const server = { type: Kind.String as const, name: "server", value: north };
+        const options = [server];
+        if (mode === "historical") {
+          const draft = yield* invoke("9600", options);
+          expect(draft).toContain("Draft v4");
+          expect(draft).toContain("schedules[0].visibleCell (InvalidRange)");
+          expect(draft).toContain("Readiness: blocked");
+          options.push({ type: Kind.String, name: "action", value: "live" });
+        }
+        const active = yield* invoke("9601", options);
+        expect(active).toContain("Live revision r1");
+        expect(active).toContain("Configuration: passed");
+        expect(active).toContain("Readiness: ready");
+        h.columnCount = 3;
+        const shrunk = yield* invoke("9602", options);
+        expect(shrunk).toContain("schedules[0].visibleCell (SheetOutOfBounds)");
+        expect(shrunk).toContain("Readiness: blocked");
+        expect(requests).toEqual(
+          Array(mode === "historical" ? 3 : 2).fill({
+            workspaceId: north,
+            spreadsheetId: "live-sheet",
+            readPolicy: "fresh",
+          }),
+        );
+        expect(h.queued).toEqual([]);
+      }).pipe(
+        Effect.provide(Layer.sync(Harness, () => makeHarness(mode, true, north))),
+        Effect.provide(Unstorage.memoryLayer),
+      ),
+  );
+}
