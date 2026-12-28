@@ -1261,7 +1261,11 @@ const applyDraftEdit = (options: {
           fillRange: { ...coordinates },
           overfillRange: { ...coordinates },
           standbyRange: { ...coordinates },
-          visibleCell: { ...coordinates },
+          visibleCell: {
+            ...coordinates,
+            endRow: coordinates.startRow + 1,
+            endColumn: coordinates.startColumn + 1,
+          },
         };
         return {
           ...configuration,

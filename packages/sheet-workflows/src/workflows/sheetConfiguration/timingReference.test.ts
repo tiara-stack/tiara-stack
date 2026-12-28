@@ -1061,3 +1061,63 @@ for (const [shape, endRow, endColumn] of [
     );
   });
 }
+
+for (const endRow of [20, "sheet-end"] as const) {
+  it.effect(`inserts a single visibility cell for a user range ending at ${endRow}`, () => {
+    const coordinates = { startRow: 7, startColumn: 3, endRow, endColumn: 6 };
+    const original = makeOwnedConfiguration();
+    const configuration = {
+      ...original,
+      users: { ...original.users, userIds: { sheetId: 2, ...coordinates } },
+    };
+    const row = makeSheetRow({ kind: "owned", revisionId: "live" });
+    const revision = {
+      workspaceId,
+      revisionId: "live",
+      spreadsheetId,
+      configuration,
+      createdBy: "user-1",
+      createdAt: 0,
+      updatedAt: 0,
+      deletedAt: null,
+    };
+    return runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const draft = yield* operations.editDraft(
+          {
+            workspaceId,
+            expectedDraftVersion: row.draftVersion,
+            edit: { kind: "addEntry", collection: "schedules", entryId: "inserted", position: 0 },
+          },
+          attribution,
+        );
+        expect(draft.configuration.schedules).toMatchObject([
+          {
+            entryId: "inserted",
+            sheetId: 2,
+            hourRange: coordinates,
+            fillRange: coordinates,
+            overfillRange: coordinates,
+            standbyRange: coordinates,
+            visibleCell: { startRow: 7, endRow: 8, startColumn: 3, endColumn: 4 },
+          },
+        ]);
+        expect(draft.configuration.users).toEqual(configuration.users);
+        expect(draft.diagnostics).toEqual([]);
+        const saved = yield* operations.saveRevision(
+          {
+            workspaceId,
+            expectedDraftVersion: draft.draftVersion,
+            revisionId: "next",
+            configuration: draft.configuration,
+          },
+          attribution,
+        );
+        expect(saved.revision.configuration.schedules).toEqual(draft.configuration.schedules);
+      }),
+      makePersistence({ row, revision }),
+      makeSnapshotProvider(),
+    );
+  });
+}
