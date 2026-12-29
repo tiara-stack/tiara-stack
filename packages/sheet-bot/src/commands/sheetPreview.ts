@@ -491,29 +491,47 @@ const userDisplay = (tabs: Tabs, range?: Users["userIds"]) => {
   const tab = tabs.find((t) => t.sheetId === range.sheetId);
   return tab ? formatSheetRange(tab.title, range) : "missing tab";
 };
+const userColumnHeight = (range: Users["userIds"] | undefined, tabs: Tabs) => {
+  const tab = tabs.find((t) => t.sheetId === range?.sheetId);
+  return range && tab && !outsideGrid(range, tab) && !emptyRectangle(range)
+    ? height(range, tab)
+    : undefined;
+};
+
 const userDependency = (
   field: typeof userFields.Type,
-  source: WebSheetConfiguration,
+  ranges: ReturnType<typeof userRanges>,
   tabs: Tabs,
 ) => {
-  const ranges = userRanges(source.users);
-  const peer = {
-    ids: "names",
-    names: "ids",
-    notes: "ids",
-    oshis: "ids",
-    monitor_ids: "monitor_names",
-    monitor_names: "monitor_ids",
-  } as const;
-  const pairedField = peer[field];
-  const dependency = ranges[pairedField];
-  const tab = tabs.find((t) => t.sheetId === dependency?.sheetId);
-  const rows =
-    dependency && tab && !outsideGrid(dependency, tab) && !emptyRectangle(dependency)
-      ? height(dependency, tab)
-      : undefined;
-  return { ranges, pairedField, rows };
+  if (field === "oshis")
+    return { rows: undefined, guidance: "independent list of choices.", peers: [] };
+  if (field === "ids" || field === "monitor_ids") {
+    const linked: Array<typeof userFields.Type> = [
+      field === "monitor_ids" ? "monitor_names" : "names",
+    ];
+    if (field === "ids" && ranges.notes) linked.push("notes");
+    return {
+      rows: undefined,
+      guidance: "Sets the row count for " + linked.join(" and ") + ".",
+      peers: linked.map((name) => ({ name, rows: userColumnHeight(ranges[name], tabs) })),
+    };
+  }
+  const anchor = field === "monitor_names" ? "monitor_ids" : "ids";
+  const rows = userColumnHeight(ranges[anchor], tabs);
+  return {
+    rows,
+    guidance: rows
+      ? "match " + anchor + " rows."
+      : "configure or repair " + anchor + " before activation.",
+    peers: [],
+  };
 };
+const resizeWarnings = (dependency: ReturnType<typeof userDependency>, count: number) =>
+  dependency.peers
+    .filter((peer) => peer.rows !== count)
+    .map((peer) => "\nUpdate " + peer.name + " to " + count + " rows before activation.")
+    .join("");
+
 const mergeUserInput = (input: EditInput, previous?: EditInput): EditInput => {
   const field = input.field ?? previous?.field;
   return {
@@ -543,23 +561,21 @@ const usersPreview = (
     )
   )
     return prompt("Omit schedule filters for Users.");
-  const { ranges, pairedField, rows } = userDependency(field, source, tabs);
+  const ranges = userRanges(source.users);
+  const dependency = userDependency(field, ranges, tabs);
   const lines = [
     "Users · " +
       field +
       " · workspace-wide. Activation changes lookups across the workspace. Schedule Hours will not move.",
-    "Expected " + (rows ?? "one or more") + " × 1 (rows × columns).",
+    "Expected " + (dependency.rows ?? "one or more") + " × 1 (rows × columns).",
     "Live: " + userDisplay(liveTabs, live ? userRanges(live.users)[field] : undefined),
     "Pending: " + userDisplay(tabs, draft ? ranges[field] : undefined),
     "Proposed: " + (next.range?.trim() || "Enter a tab-qualified range, e.g. Users!C8:C."),
-    "Dependencies: " +
-      (rows
-        ? "match " + pairedField + " rows."
-        : "configure or repair " + pairedField + " before activation."),
+    "Dependencies: " + dependency.guidance,
     workspaceCheck,
   ];
   const preview = lines.join("\n");
-  return reviewUserRange(next, field, source.spreadsheetId, tabs, rows, preview);
+  return reviewUserRange(next, field, source.spreadsheetId, tabs, dependency, preview);
 };
 
 const reviewUserRange = (
@@ -567,7 +583,7 @@ const reviewUserRange = (
   field: typeof userFields.Type,
   spreadsheetId: string,
   tabs: Tabs,
-  rows: number | undefined,
+  dependency: ReturnType<typeof userDependency>,
   preview: string,
 ) => {
   const prompt = (preview: string) => ({ next, preview });
@@ -581,13 +597,14 @@ const reviewUserRange = (
   if (emptyRectangle(parsed) || outsideGrid(parsed, target))
     return prompt(preview + "\nUse a non-empty range inside the grid.");
   const count = height(parsed, target);
+  const { rows } = dependency;
   const width = parsed.endColumn - parsed.startColumn;
   if (width !== 1 || (rows !== undefined && count !== rows))
     return prompt(preview + "\nWrong dimensions: got " + count + " × " + width + ".");
-  next.userKey = JSON.stringify([spreadsheetId, target.sheetId, field, a1, count, rows]);
+  next.userKey = JSON.stringify([spreadsheetId, target.sheetId, field, a1, count, dependency]);
   return {
     next,
-    preview,
+    preview: preview + resizeWarnings(dependency, count),
     edit: { kind: "setRange", path: userPaths[field], entryId: null, a1 } as const,
   };
 };

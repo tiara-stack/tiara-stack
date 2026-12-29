@@ -181,6 +181,13 @@ const makeHarness = (
       : candidate.event.scheduleTimeReference;
   const removed = new Set<string>();
   let draftVersion = 4;
+  const userColumns = {
+    userIds: { ...range, endRow: 47 },
+    userSheetNames: { ...range, startColumn: 2, endColumn: 3, endRow: 47 },
+  };
+  let monitorColumns:
+    | { ids: typeof userColumns.userIds; names: typeof userColumns.userSheetNames }
+    | undefined;
   const incomplete = mode === "invalid" || mode === "initial";
   let revisionId = mode === "initial" ? null : "r1";
   const done = Deferred.makeUnsafe<void>();
@@ -431,8 +438,8 @@ const makeHarness = (
                 Match.when("users", () => ({
                   ...live,
                   users: {
-                    userIds: { ...range, endRow: 47 },
-                    userSheetNames: { ...range, startColumn: 2, endColumn: 3, endRow: 47 },
+                    ...userColumns,
+                    ...(monitorColumns ? { monitors: monitorColumns } : {}),
                   },
                 })),
                 Match.when("correction", () => ({
@@ -507,6 +514,11 @@ const makeHarness = (
   };
   return {
     removed,
+    setPair: (monitor: boolean, rows: number) => {
+      const ids = { ...range, endRow: 7 + rows };
+      if (monitor) monitorColumns = { ids, names: userColumns.userSheetNames };
+      else userColumns.userIds = ids;
+    },
     advanceDraft: () => {
       draftVersion++;
     },
@@ -2644,7 +2656,8 @@ for (const [field, path] of [
   it.effect("stages only the reviewed Users field " + field, () =>
     Effect.gen(function* () {
       const { invoke, resume, h } = yield* editCommandHarness;
-      const a1 = field.startsWith("monitor") ? "'Day Two'!D3:D8" : "'Day Two'!D3:D42";
+      const a1 =
+        field.startsWith("monitor") || field === "oshis" ? "'Day Two'!D3:D8" : "'Day Two'!D3:D42";
       const review = yield* invoke("7001", [
         resume,
         usersGroup,
@@ -2652,6 +2665,7 @@ for (const [field, path] of [
         { ...proposal, value: a1 },
       ]);
       expect(review).toContain("Dependencies:");
+      if (field === "oshis") expect(review).toContain("independent");
       expect(review).toContain("save_to_draft:7001");
       yield* invoke("7002", [savePreview]);
       expect(h.queued).toMatchObject([{ edit: { path: "users." + path, entryId: null, a1 } }]);
@@ -2677,3 +2691,50 @@ it.effect("rejects explicit Users and Event conflicts without offering a save", 
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
 );
+
+for (const monitor of [false, true]) {
+  const ids = monitor ? "monitor_ids" : "ids";
+  const names = monitor ? "monitor_names" : "names";
+  it.effect("stages a longer " + ids + " column before repairing " + names, () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h, start } = yield* editCommandHarness;
+      h.setPair(monitor, 40);
+      const review = yield* invoke("7001", [
+        resume,
+        usersGroup,
+        { ...fillOption, value: ids },
+        { ...proposal, value: "'Day Two'!B8:B48" },
+      ]);
+      expect(review).toContain("Update " + names + " to 41 rows before activation");
+      expect(review).toContain("save_to_draft:7001");
+      yield* invoke("7002", [savePreview]);
+      expect(h.queued).toMatchObject([
+        {
+          expectedDraftVersion: 4,
+          edit: { path: monitor ? "users.monitors.ids" : "users.userIds", a1: "'Day Two'!B8:B48" },
+        },
+      ]);
+      h.setPair(monitor, 41);
+      h.advanceDraft();
+      const wrong = yield* invoke("7003", [
+        start[0]!,
+        usersGroup,
+        { ...fillOption, value: names },
+        { ...proposal, value: "'Day Two'!C8:C47" },
+      ]);
+      expect(wrong).toContain("Expected 41 × 1");
+      expect(wrong).not.toContain("save_to_draft");
+      const corrected = yield* invoke("7004", [resume, { ...proposal, value: "'Day Two'!C8:C48" }]);
+      expect(corrected).toContain("save_to_draft:7004");
+      yield* invoke("7005", [{ ...savePreview, value: "7004" }]);
+      expect(h.queued).toHaveLength(2);
+      expect(h.queued[1]).toMatchObject({
+        expectedDraftVersion: 5,
+        edit: {
+          path: monitor ? "users.monitors.names" : "users.userSheetNames",
+          a1: "'Day Two'!C8:C48",
+        },
+      });
+    }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
