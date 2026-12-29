@@ -51,6 +51,24 @@ const birth = (raw: string, boot: string, id: number) => {
   if (BigInt(ticks) > 18446744073709551615n) return undefined;
   return boot + ":" + ticks;
 };
+// Canonical order from ownedWorkflowHostApiProcessIdentityDigest.
+const identityDigest = (
+  { bindingDigest, processGroupId, processId }: Target,
+  processBirthIdentity: string,
+  processStartedAt: number,
+) =>
+  createHash("sha256")
+    .update(
+      JSON.stringify({
+        bindingDigest,
+        processBirthIdentity,
+        processGroupId,
+        processId,
+        processStartedAt,
+      }),
+    )
+    .digest("hex");
+
 const sample = (reader: Reader, target: Target) =>
   Effect.gen(function* () {
     const boot = yield* reader.boot();
@@ -62,32 +80,29 @@ const sample = (reader: Reader, target: Target) =>
   });
 const capture = (reader: Reader, target: Target) =>
   Effect.gen(function* () {
-    const { processId, processGroupId, bindingDigest } = target;
+    const { processId, processGroupId } = target;
     const processBirthIdentity = yield* sample(reader, target);
     const processStartedAt = yield* reader.startedAt(processId, processGroupId);
     if (!Number.isSafeInteger(processStartedAt) || processStartedAt <= 0) return yield* fail();
     if ((yield* sample(reader, target)) !== processBirthIdentity) return yield* fail();
-    // Fixed canonical key order from ownedWorkflowHostApiProcessIdentityDigest.
-    const encoded = JSON.stringify({
-      bindingDigest,
-      processBirthIdentity,
-      processGroupId,
-      processId,
-      processStartedAt,
-    });
     return {
       processId,
       processGroupId,
       processStartedAt,
       processBirthIdentity,
-      identityDigest: createHash("sha256").update(encoded).digest("hex"),
+      identityDigest: identityDigest(target, processBirthIdentity, processStartedAt),
     };
   });
 // Only for a leader independently known to belong to this binding. A missed
 // read is uncertainty, never evidence of group exit or permission to act.
 export const captureApiLeader = (input: Target, source: Reader = linux) => {
   const target = { ...input };
-  const reader = { ...source };
+  const reader = {
+    platform: source.platform,
+    boot: source.boot.bind(source),
+    stat: source.stat.bind(source),
+    startedAt: source.startedAt.bind(source),
+  };
   const observe = () =>
     Effect.gen(function* () {
       const first = yield* capture(reader, target);
@@ -120,4 +135,50 @@ export const captureApiLeader = (input: Target, source: Reader = linux) => {
       },
     };
   });
+};
+
+const recordedIdentity = Schema.Struct({
+  processId: pid,
+  processGroupId: pid,
+  processStartedAt: Schema.Int.check(Schema.isGreaterThan(0)),
+  processBirthIdentity: Schema.String,
+  identityDigest: digest,
+});
+const validBirth = (value: string) => {
+  const [boot, ticks, ...extra] = value.split(":");
+  return (
+    extra.length === 0 &&
+    boot !== undefined &&
+    uuid.test(boot) &&
+    ticks !== undefined &&
+    /^[1-9]\d{0,19}$/.test(ticks) &&
+    BigInt(ticks) <= 18446744073709551615n
+  );
+};
+
+// The host authenticates the stored record and target independently. The
+// digest checks consistency only. Only the trusted target selects a leader.
+export const recheckRecordedApiLeader = (input: Target, record: unknown, source: Reader) => {
+  try {
+    const target = { ...input };
+    const stored = Schema.decodeUnknownSync(recordedIdentity)(record, {
+      onExcessProperty: "error",
+    });
+    if (
+      !Schema.is(targetSchema)(target) ||
+      stored.processId !== target.processId ||
+      stored.processGroupId !== target.processGroupId ||
+      !validBirth(stored.processBirthIdentity) ||
+      stored.identityDigest !==
+        identityDigest(target, stored.processBirthIdentity, stored.processStartedAt)
+    )
+      return fail();
+    return captureApiLeader(target, source).pipe(
+      Effect.flatMap(({ identity }) =>
+        isDeepStrictEqual(identity, stored) ? Effect.succeed(identity) : fail(),
+      ),
+    );
+  } catch {
+    return fail();
+  }
 };

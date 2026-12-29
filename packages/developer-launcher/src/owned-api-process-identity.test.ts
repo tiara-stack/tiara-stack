@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { expect, it } from "@effect/vitest";
 import { Cause, Deferred, Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
-import { captureApiLeader } from "./owned-api-process-identity";
+import { captureApiLeader, recheckRecordedApiLeader } from "./owned-api-process-identity";
 
 const target = { processId: 42, processGroupId: 42, bindingDigest: "a".repeat(64) };
 const boot = "12345678-1234-4abc-8123-123456789abc";
@@ -202,5 +202,144 @@ it.effect("refuses inconsistent start samples and never follows a surviving memb
     expect(yield* Effect.isFailure(pinned.recheck(target))).toBe(true);
     expect(observed.every((id) => id === 42)).toBe(true);
     expect(members.has(43)).toBe(true);
+  }),
+);
+
+class LeaderReader {
+  platform = "linux";
+  #fixture = fixture();
+  boot() {
+    return this.#fixture.reader.boot();
+  }
+  stat(id: number) {
+    return this.#fixture.reader.stat(id);
+  }
+  startedAt(id: number, group: number) {
+    return this.#fixture.reader.startedAt(id, group);
+  }
+}
+it.effect("pins prototype readers and their private receiver", () =>
+  Effect.gen(function* () {
+    const reader = new LeaderReader();
+    const effect = captureApiLeader(target, reader);
+    Object.assign(reader, {
+      boot: () => Effect.die("substituted"),
+      stat: () => Effect.die("substituted"),
+      startedAt: () => Effect.die("substituted"),
+    });
+    const handle = yield* effect;
+    expect(yield* handle.recheck(target)).toEqual(handle.identity);
+  }),
+);
+const recorded = () =>
+  captureApiLeader(target, fixture().reader).pipe(
+    Effect.map(({ identity }) => structuredClone(identity)),
+  );
+it.effect("compares a copied record to a stable fresh leader after restart", () =>
+  Effect.gen(function* () {
+    const original = yield* recorded();
+    for (const patch of [
+      { started: 123001 },
+      { boot: "a" + boot.slice(1) },
+      { stat: stat("12346") },
+    ]) {
+      const { reader, data } = fixture();
+      Object.assign(data, patch);
+      expect(yield* Effect.isFailure(recheckRecordedApiLeader(target, original, reader))).toBe(
+        true,
+      );
+      expect(data.reads).toBe(4);
+    }
+    const reader = new LeaderReader();
+    const input = { ...target };
+    const saved = { ...original };
+    const check = recheckRecordedApiLeader(input, saved, reader);
+    Object.assign(reader, { boot: () => Effect.die("replaced") });
+    saved.processStartedAt++;
+    input.processId++;
+    expect(yield* check).toEqual(original);
+  }),
+);
+it.effect("rejects foreign and malformed records before any read", () =>
+  Effect.gen(function* () {
+    const original = yield* recorded();
+    const foreign = yield* captureApiLeader(
+      { ...target, bindingDigest: "b".repeat(64) },
+      fixture().reader,
+    );
+    const { reader, data } = fixture();
+    for (const value of [
+      undefined,
+      null,
+      {},
+      foreign.identity,
+      { ...original, extra: true },
+      ...[
+        { processId: 43 },
+        { processGroupId: 43 },
+        { identityDigest: "0".repeat(64) },
+        { processStartedAt: 0 },
+        { processStartedAt: 123001 },
+        { processBirthIdentity: boot + ":0" },
+        { processBirthIdentity: boot + ":12346" },
+        { processBirthIdentity: "private-invalid" },
+      ].map((patch) => ({ ...original, ...patch })),
+    ]) {
+      const error = yield* Effect.flip(recheckRecordedApiLeader(target, value, reader));
+      expect(error._tag).toBe("ApiLeaderUnproved");
+      expect(JSON.stringify(error)).not.toContain("private-invalid");
+    }
+    for (const patch of [
+      { processId: 43, processGroupId: 43 },
+      { bindingDigest: "b".repeat(64) },
+    ]) {
+      expect(
+        yield* Effect.isFailure(
+          recheckRecordedApiLeader({ ...target, ...patch }, original, reader),
+        ),
+      ).toBe(true);
+    }
+    expect(data.reads).toBe(0);
+  }),
+);
+it.effect("pins recorded evidence across a wait and bounds inaccessible observations", () =>
+  Effect.gen(function* () {
+    const original = yield* recorded();
+    const { reader } = fixture();
+    const gate = yield* Deferred.make<void>();
+    const entered = yield* Deferred.make<void>();
+    const record = { ...original };
+    const input = { ...target };
+    const delayed = {
+      ...reader,
+      boot: () =>
+        Deferred.succeed(entered, undefined).pipe(
+          Effect.andThen(Deferred.await(gate)),
+          Effect.as(boot),
+        ),
+    };
+    const fiber = yield* Effect.forkChild(recheckRecordedApiLeader(input, record, delayed));
+    yield* Deferred.await(entered);
+    record.processStartedAt++;
+    input.processId++;
+    Object.assign(delayed, { stat: () => Effect.die("changed") });
+    yield* Deferred.succeed(gate, undefined);
+    expect(yield* Fiber.join(fiber)).toEqual(original);
+    for (const failure of [
+      Effect.fail(new Error("private-marker")),
+      Effect.interrupt,
+      Effect.never,
+    ]) {
+      const pending = yield* Effect.forkChild(
+        recheckRecordedApiLeader(target, original, { ...reader, stat: () => failure }),
+      );
+      yield* TestClock.adjust("5 seconds");
+      const exit = yield* Fiber.await(pending);
+      expect(exit._tag).toBe("Failure");
+      if (exit._tag === "Failure") {
+        expect(Cause.hasInterruptsOnly(exit.cause)).toBe(failure === Effect.interrupt);
+        expect(Cause.pretty(exit.cause)).not.toContain("private-marker");
+      }
+    }
   }),
 );
