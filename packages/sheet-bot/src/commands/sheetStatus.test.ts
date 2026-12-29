@@ -182,6 +182,7 @@ const makeHarness = (
   capabilityWorkspace: string,
   storedDiagnostics?: ReadonlyArray<Record<string, string>>,
   previewEntry = longEntry,
+  savedRevisionId = "saved",
 ) => {
   const liveReference =
     mode === "chapter" || mode === "chapter-draft"
@@ -551,7 +552,7 @@ const makeHarness = (
           ? [
               {
                 ...row,
-                revisionId: "saved",
+                revisionId: savedRevisionId,
                 spreadsheetId: "next-sheet",
                 configuration: { ...candidate, spreadsheetId: "next-sheet" },
                 createdBy: "user",
@@ -3397,6 +3398,60 @@ it.effect("does not save an unchanged draft", () =>
     Effect.provide(Unstorage.memoryLayer),
   ),
 );
+const revisionLayer = (revisionId: string) =>
+  Layer.sync(Harness, () => makeHarness("pending", true, north, undefined, longEntry, revisionId));
+
+for (const revisionId of ["release.1", "revision-" + "a".repeat(300), "release_2**@everyone**"]) {
+  it.effect("copies the exact reviewed ID into activation for " + revisionId.slice(0, 12), () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("review");
+      const review = yield* invoke("9901", [
+        publicationServer,
+        namedOption("revision_id", revisionId),
+      ]);
+      const content = replyContent(review);
+      const command = /\/sheet activate revision_id:(\S+) approval:(\d+) server_id:(\d+)/u.exec(
+        content,
+      );
+      expect(command?.slice(1)).toEqual([revisionId, "9901", north]);
+      expect(content).toContain("```\n" + command?.[0] + "\n```");
+      expect(review).toContain('"allowed_mentions":{"parse":[]}');
+      const result = yield* invoke("9902", [
+        namedOption("revision_id", command![1]!),
+        namedOption("approval", command![2]!),
+        namedOption("server_id", command![3]!),
+      ]);
+      expect(result).toContain("activation queued");
+      expect(h.queued).toMatchObject([{ workspaceId: north, revisionId }]);
+    }).pipe(Effect.provide(revisionLayer(revisionId)), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const revisionId of [
+  "x".repeat(2000),
+  "release\n```@everyone",
+  "name approval:fake",
+  "rtl\u202eabc",
+]) {
+  it.effect("offers manual activation for an unsafe or oversized ID " + revisionId.length, () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("review");
+      const options = [publicationServer, namedOption("revision_id", revisionId)];
+      const content = replyContent(yield* invoke("9901", options));
+      expect(content.length).toBeLessThanOrEqual(2000);
+      expect(content).not.toContain(revisionId);
+      expect(content).not.toContain("/sheet activate revision_id:");
+      expect(content).toContain("exact revision_id");
+      expect(content).toContain("approval:9901");
+      expect(content).toContain("server_id:" + north);
+      expect(yield* invoke("9902", [...options, namedOption("approval", "9901")])).toContain(
+        "activation queued",
+      );
+      expect(h.queued).toMatchObject([{ workspaceId: north, revisionId }]);
+    }).pipe(Effect.provide(revisionLayer(revisionId)), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
 const reviewedRevision = [
   publicationServer,
   { type: Kind.String as const, name: "revision_id", value: "saved" },

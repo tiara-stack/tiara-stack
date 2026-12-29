@@ -2170,6 +2170,22 @@ const makeApprovals = Effect.gen(function* () {
 });
 type Approvals = Effect.Success<typeof makeApprovals>;
 
+const activationInstructions = (
+  summary: string,
+  revisionId: string,
+  approval: string,
+  workspaceId: string,
+) => {
+  const options = `approval:${approval} server_id:${workspaceId}`;
+  // Keep the ID a single literal option without letting it escape the Discord code block.
+  if (/^[^\s`\p{Cc}\p{Cf}\p{Cs}]+$/u.test(revisionId)) {
+    const command = `/sheet activate revision_id:${revisionId} ${options}`;
+    const content = [summary, "```", command, "```"].join("\n");
+    if (content.length <= 2000) return content;
+  }
+  return `${summary}\nThe command cannot be displayed safely here. Open /sheet activate and enter the exact revision_id from your review, then ${options}.`;
+};
+
 const makeReviewSubCommand = (approvals: Approvals) =>
   Effect.gen(function* () {
     const client = yield* SheetZeroClient;
@@ -2214,14 +2230,18 @@ const makeReviewSubCommand = (approvals: Approvals) =>
             return yield* response.editReply({
               payload: {
                 allowed_mentions: { parse: [] },
-                content: [
-                  `Server ${workspaceId} · Draft v${state.draftVersion} · Revision ${statusId(revisionId)}`,
-                  `Live: ${live ? statusId(live.spreadsheetId) : "none"} → ${statusId(candidate.spreadsheetId)}`,
-                  "Changed: " + changedSections(live, candidate).join(", "),
-                  formatSheetConfigurationSummary(candidate),
-                  "Live unchanged. To recheck and activate here within five minutes:",
-                  `/sheet activate revision_id:${statusId(revisionId)} approval:${id} server_id:${workspaceId}`,
-                ].join("\n"),
+                content: activationInstructions(
+                  [
+                    `Server ${workspaceId} · Draft v${state.draftVersion}`,
+                    `Live: ${live ? statusId(live.spreadsheetId) : "none"} → ${statusId(candidate.spreadsheetId)}`,
+                    "Changed: " + changedSections(live, candidate).join(", "),
+                    formatSheetConfigurationSummary(candidate),
+                    "Live unchanged. To recheck and activate here within five minutes:",
+                  ].join("\n"),
+                  revisionId,
+                  id,
+                  workspaceId,
+                ),
               },
             });
           }),
