@@ -489,7 +489,7 @@ const userRanges = (u: Users) => ({
 const userDisplay = (tabs: Tabs, range?: Users["userIds"]) => {
   if (!range) return "none";
   const tab = tabs.find((t) => t.sheetId === range.sheetId);
-  return tab ? formatSheetRange(tab.title, range) : "missing tab";
+  return tab ? (formatSheetRangeOption(tab.title, range) ?? "invalid") : "missing tab";
 };
 const userColumnHeight = (range: Users["userIds"] | undefined, tabs: Tabs) => {
   const tab = tabs.find((t) => t.sheetId === range?.sheetId);

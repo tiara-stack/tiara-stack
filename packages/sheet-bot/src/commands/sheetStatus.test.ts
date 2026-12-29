@@ -2738,3 +2738,36 @@ for (const monitor of [false, true]) {
     }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
   );
 }
+
+it.effect(
+  "privately corrects an empty stored Users range without accepting a malformed proposal",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      h.setPair(false, 0);
+      const invalid = yield* invoke("7000", [
+        resume,
+        usersGroup,
+        { ...fillOption, value: "ids" },
+        { ...proposal, value: "'Day Two'!D3:E42" },
+      ]);
+      expect(invalid).toContain("Pending: invalid");
+      expect(invalid).toContain("got 40 × 2");
+      expect(invalid).not.toContain("save_to_draft");
+      const a1 = "'Day Two'!D3:D42";
+      const review = yield* invoke("7001", [resume, { ...proposal, value: a1 }]);
+      expect(review).toContain("Live: 'Day Two'!B8:B");
+      expect(review).toContain("Pending: invalid");
+      expect(review).toContain("Proposed: " + a1);
+      expect(review).toContain("save_to_draft:7001");
+      expect(h.queued).toEqual([]);
+      yield* invoke("7002", [savePreview]);
+      expect(h.queued).toEqual([
+        {
+          workspaceId: north,
+          expectedDraftVersion: 4,
+          edit: { kind: "setRange", path: "users.userIds", entryId: null, a1 },
+        },
+      ]);
+    }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
+);
