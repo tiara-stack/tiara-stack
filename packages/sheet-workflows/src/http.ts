@@ -16,19 +16,16 @@ import { rolloutGateRoutesLayer } from "./handlers/rolloutGate";
 import { readOnlyWorkflowAuthorizationLayer } from "./workflows/readOnly";
 import { sheetWorkflowsRuntimePolicy } from "./config/runtimePolicy";
 
-const apiRoutesLayer = Layer.unwrap(
+export const apiHealthRoutesLayer = Layer.unwrap(
   Effect.gen(function* () {
-    const sheetWebBaseUrl = yield* config.sheetWebBaseUrl;
-    const sourceRevision = yield* config.workflowsSourceRevision;
-    const previewSessionId = yield* config.workflowsPreviewSessionId;
+    const policy = yield* sheetWorkflowsRuntimePolicy;
+    const { sourceRevision, previewSessionId } = policy;
     const previewApiEndpoint = yield* config.workflowsPreviewApiEndpoint;
-    const previewGeneration = yield* config.workflowsPreviewGeneration;
+    const previewGeneration = policy.boundGeneration ?? (yield* config.workflowsPreviewGeneration);
     const previewGroupTarget = yield* config.workflowsPreviewGroupTarget;
     const previewApiArtifactDigest = yield* config.workflowsPreviewApiArtifactDigest;
     const previewManifestDigest = yield* config.workflowsPreviewManifestDigest;
-    const policy = yield* sheetWorkflowsRuntimePolicy;
-    return workflowHttpRoutesLayer.pipe(
-      Layer.merge(HttpRouter.add("GET", "/live", HttpServerResponse.empty({ status: 200 }))),
+    return HttpRouter.add("GET", "/live", HttpServerResponse.empty({ status: 200 })).pipe(
       Layer.merge(
         HttpRouter.add(
           "GET",
@@ -65,6 +62,14 @@ const apiRoutesLayer = Layer.unwrap(
           ),
         ),
       ),
+    );
+  }),
+);
+const apiRoutesLayer = Layer.unwrap(
+  Effect.gen(function* () {
+    const sheetWebBaseUrl = yield* config.sheetWebBaseUrl;
+    return workflowHttpRoutesLayer.pipe(
+      Layer.merge(apiHealthRoutesLayer),
       Layer.provideMerge(HttpRouter.layer),
       Layer.provide(
         HttpRouter.cors({

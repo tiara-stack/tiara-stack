@@ -1,4 +1,5 @@
-import { Config, Effect, Schema } from "effect";
+import { OwnedPreviewRuntimeBindingsSchema } from "sheet-workflow-contracts";
+import { Config, ConfigProvider, Effect, Schema } from "effect";
 
 const positiveInt = Schema.Int.check(Schema.isGreaterThan(0));
 const boundedScreenshotBrowserConcurrency = positiveInt.check(Schema.isLessThanOrEqualTo(16));
@@ -173,3 +174,89 @@ export const config = {
     "SCREENSHOT_BROWSER_CONCURRENCY",
   ).pipe(Config.withDefault(2)),
 };
+
+// A Git ID identifies an owned attempt. It is never a release digest.
+const gitRevision = /^(?!0{40}$)[a-f0-9]{40}$/;
+const ownedSource = Config.string("WORKFLOWS_SOURCE_REVISION").pipe(Config.withDefault(""));
+const invalidRevision = () =>
+  Effect.fail(
+    new Config.ConfigError(
+      new ConfigProvider.SourceError({
+        message: "Owned source identity is missing or inconsistent",
+      }),
+    ),
+  );
+const validController = (raw: string) => {
+  if (!/^https:\/\/[^/@]+(?:\/|$)/u.test(raw) || /[?#\\\s]/u.test(raw)) return false;
+  const endpoint = URL.parse(raw);
+  return endpoint !== null && !endpoint.username && !endpoint.password;
+};
+const validateBinding = Effect.fnUntraced(function* (
+  raw: string,
+  revision: string,
+  session: string,
+  attempt: string,
+) {
+  const value = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(raw);
+  if (JSON.stringify(value) !== raw) return yield* invalidRevision();
+  const binding = yield* Schema.decodeUnknownEffect(OwnedPreviewRuntimeBindingsSchema)(value, {
+    onExcessProperty: "error",
+  });
+
+  const generation = yield* Config.string("WORKFLOWS_PREVIEW_GENERATION");
+  const controller = yield* Config.string("WORKFLOWS_TRIGGER_CONTROLLER_URL").pipe(
+    Config.withDefault(""),
+  );
+  if (
+    ![
+      session === binding.sessionId,
+      session === binding.owner,
+      binding.sourceRevision === revision,
+      attempt.trim() === attempt,
+      attempt === binding.attemptId,
+      generation === String(binding.generation),
+      binding.workflowClusterStorePrefix !== undefined,
+      controller === binding.controllerUrl,
+      controller === ""
+        ? !binding.smokeEnabled && !binding.triggers.length
+        : validController(controller),
+    ].every(Boolean)
+  )
+    return yield* invalidRevision();
+  return binding.generation;
+});
+const ownedRevisionRole = (role: typeof WorkflowRole.Type, policy: string) =>
+  policy === "owned-admission" && (role === "api" || role === "runner");
+export const runtimeSourceRevision = (
+  role: typeof WorkflowRole.Type,
+  policy: string,
+  session: string,
+) =>
+  Effect.gen(function* () {
+    if (!ownedRevisionRole(role, policy))
+      return { sourceRevision: yield* config.workflowsSourceRevision };
+    const sourceRevision = yield* ownedSource;
+    // #961 ignores inherited trigger declarations on an unconfigured restart.
+    // An explicit attempt still requires its own source and matching binding.
+    const attempt = yield* Config.string("WORKFLOWS_PREVIEW_ATTEMPT_ID").pipe(
+      Config.withDefault(""),
+    );
+    if (!sourceRevision && !attempt) return { sourceRevision };
+    const raw = yield* Config.string("WORKFLOWS_OWNED_PREVIEW_BINDINGS").pipe(
+      Config.withDefault(""),
+    );
+    if (!gitRevision.test(sourceRevision)) {
+      if (!/^(?:|sha256:(?!0{64}$)[a-f0-9]{64})$/.test(sourceRevision))
+        return yield* invalidRevision();
+      if (!raw && !attempt) return { sourceRevision };
+    }
+    const boundGeneration = yield* validateBinding(raw, sourceRevision, session, attempt).pipe(
+      Effect.mapError(
+        () =>
+          new Config.ConfigError(
+            new ConfigProvider.SourceError({ message: "Invalid owned source binding" }),
+          ),
+      ),
+    );
+    return { sourceRevision, boundGeneration };
+  });
