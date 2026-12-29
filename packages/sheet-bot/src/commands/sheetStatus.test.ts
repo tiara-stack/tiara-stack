@@ -2898,6 +2898,9 @@ it.effect("rejects a Users tab title reassigned before confirmation", () =>
   }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
 );
 
+const replyContent = (reply: string) =>
+  Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Struct({ content: Schema.String })))(reply)
+    .content;
 const namedOption = (name: string, value: string) => ({ type: Kind.String as const, name, value });
 for (const [group, from, name, detail] of [
   ["teams", "Blue", "Sky", "B8:B"],
@@ -3023,7 +3026,7 @@ it.effect("adds split mappings, edits tags and stops on access loss", () =>
       namedOption("rename", "Navy"),
     ]);
     expect(edit).toContain("Navy");
-    expect(edit).toContain("red, gold");
+    expect(replyContent(edit)).toContain('Tags ["red","gold"]');
     h.revoke();
     const denied = yield* invoke("7005", [{ ...savePreview, value: "7004" }]);
     expect(denied).toContain("allowed");
@@ -3203,4 +3206,28 @@ it.effect("includes same-tab unnamed teams at revision save", () =>
     expect(reply).not.toMatch(/Unnamed team 3|private-same-tab|private-other-tab/u);
     expect(h.queued).toHaveLength(1);
   }).pipe(Effect.provide(unnamedTeamsLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("reviews and stages literal team tags without interpreting reserved values", () =>
+  Effect.gen(function* () {
+    const { invoke, start, resume, h } = yield* editCommandHarness;
+    const options = [start[0]!, namedOption("group", "teams"), namedOption("name", "Blue")];
+    const values = ["none", "range:A1", "red, gold"];
+    const literal = namedOption("tags_json", JSON.stringify(values));
+    for (const invalid of [
+      [literal, namedOption("tags", "none")],
+      [namedOption("tags_json", '["broken"')],
+    ]) {
+      expect(yield* invoke("7000", [...options, ...invalid])).not.toContain("save_to_draft");
+    }
+    yield* invoke("7003", [...options, namedOption("tags", "range:D8:D")]);
+    const preview = yield* invoke("7001", [resume, literal]);
+    expect(replyContent(preview)).toContain("Tags " + JSON.stringify(values));
+    expect(preview).toContain("save_to_draft:7001");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("7002", [savePreview])).toContain("Save to draft queued");
+    expect(h.queued).toMatchObject([
+      { configuration: { teams: [{ name: "Blue", tags: { kind: "constants", values } }] } },
+    ]);
+  }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
 );

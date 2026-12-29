@@ -2275,57 +2275,64 @@ const saveEditPreview = (
   previous: EditInput | undefined,
   consume: () => Effect.Effect<boolean>,
 ) =>
-  Effect.gen(function* () {
-    if ("configuration" in result) {
-      if (
-        save.entrySheetId !== result.sheetId ||
-        save.entryPreview !== result.preview ||
-        !(yield* consume())
-      )
-        return yield* response.editReply({ payload: { content: stalePreview } });
-      return yield* enqueueAndReport(
-        response,
-        workspaceId,
-        "Save to draft",
-        "sheetConfiguration.saveDraft",
-        (options) =>
-          workflow.enqueueSheetConfigurationSaveDraft(
-            {
-              workspaceId,
-              expectedDraftVersion: save.version,
-              source: state.source,
-              legacyBinding: null,
-              baseRevisionId: state.baseRevisionId ?? state.activeRevisionId,
-              baselineDigest: state.baselineDigest,
-              configuration: result.configuration,
-              diagnostics: [],
-            },
-            options,
-          ),
-        [result.warning, "Live is unchanged. Check /sheet status."].filter(Boolean).join("\n"),
-      );
-    }
-    if (!("edit" in result) || !sameEditTarget(result.next, previous))
-      return yield* response.editReply({ payload: { content: stalePreview } });
-    const patch = yield* decodeCommandValue(
-      SheetConfigurationEditDraftInput,
-      {
-        workspaceId,
-        expectedDraftVersion: save.version,
-        edit: result.edit,
-      },
-      "edit",
-    );
-    if (!(yield* consume()))
-      return yield* response.editReply({ payload: { content: stalePreview } });
-    return yield* enqueueDraftEdit(
-      response,
-      workflow,
-      patch,
-      "Save to draft",
-      "Live is unchanged. Check /sheet status for pending changes and diagnostics.",
-    );
-  });
+  Match.value(result).pipe(
+    Match.when({ configuration: Predicate.isNotUndefined }, (result) =>
+      Effect.gen(function* () {
+        if (
+          save.entrySheetId !== result.sheetId ||
+          save.entryPreview !== result.preview ||
+          !(yield* consume())
+        )
+          return yield* response.editReply({ payload: { content: stalePreview } });
+        return yield* enqueueAndReport(
+          response,
+          workspaceId,
+          "Save to draft",
+          "sheetConfiguration.saveDraft",
+          (options) =>
+            workflow.enqueueSheetConfigurationSaveDraft(
+              {
+                workspaceId,
+                expectedDraftVersion: save.version,
+                source: state.source,
+                legacyBinding: null,
+                baseRevisionId: state.baseRevisionId ?? state.activeRevisionId,
+                baselineDigest: state.baselineDigest,
+                configuration: result.configuration,
+                diagnostics: [],
+              },
+              options,
+            ),
+          [result.warning, "Live is unchanged. Check /sheet status."].filter(Boolean).join("\n"),
+        );
+      }),
+    ),
+    Match.when({ edit: Predicate.isNotUndefined }, (result) =>
+      Effect.gen(function* () {
+        if (!sameEditTarget(result.next, previous))
+          return yield* response.editReply({ payload: { content: stalePreview } });
+        const patch = yield* decodeCommandValue(
+          SheetConfigurationEditDraftInput,
+          {
+            workspaceId,
+            expectedDraftVersion: save.version,
+            edit: result.edit,
+          },
+          "edit",
+        );
+        if (!(yield* consume()))
+          return yield* response.editReply({ payload: { content: stalePreview } });
+        return yield* enqueueDraftEdit(
+          response,
+          workflow,
+          patch,
+          "Save to draft",
+          "Live is unchanged. Check /sheet status for pending changes and diagnostics.",
+        );
+      }),
+    ),
+    Match.orElse(() => response.editReply({ payload: { content: stalePreview } })),
+  );
 
 const previewRepairLink = (workspaceId: string, result: EditPreview) => {
   if (!("grid" in result)) return Effect.succeed("");
@@ -2453,6 +2460,7 @@ const hasEntryOptions = (input: EditInput) =>
     input.isv,
     input.team_name,
     input.tags,
+    input.tags_json,
     input.oshi,
   ].some(Predicate.isNotUndefined);
 const editConflict = (input: EditInput, previous?: EditInput) => {
@@ -2462,6 +2470,17 @@ const editConflict = (input: EditInput, previous?: EditInput) => {
       next: previous ?? {},
       preview: "You cannot combine Event options with Schedules or Users. Choose one group.",
     };
+};
+const mergeEntryOptions = (group: string, input: EditInput, previous?: EditInput) => {
+  if (input.tags !== undefined && input.tags_json !== undefined) return;
+  const next: EditInput = {
+    ...(previous?.group === group ? previous : {}),
+    ...Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined)),
+    group,
+  };
+  if (input.tags !== undefined) delete next.tags_json;
+  if (input.tags_json !== undefined) delete next.tags;
+  return next;
 };
 const previewNamedGroup = (
   group: string,
@@ -2478,11 +2497,8 @@ const previewNamedGroup = (
       )
     )
       return { next: previous ?? {}, preview: "Choose one configuration group." };
-    const next = {
-      ...(previous?.group === group ? previous : {}),
-      ...Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined)),
-      group,
-    };
+    const next = mergeEntryOptions(group, input, previous);
+    if (!next) return { next: previous ?? {}, preview: "Choose either tags or tags_json." };
     return entryPreview(
       next,
       source,
@@ -2779,6 +2795,11 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
           .addStringOption((o) =>
             o.setName("tags").setDescription("Comma-separated tags, range:C8:C or none"),
           )
+          .addStringOption((o) =>
+            o
+              .setName("tags_json")
+              .setDescription('Literal tags instead of tags, e.g. ["none","range:A1","red, gold"]'),
+          )
           .addStringOption((o) => o.setName("oshi").setDescription("Oshi range or unset"))
           .addBooleanOption((o) =>
             o
@@ -2846,6 +2867,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
             team_name: Option.getOrUndefined(c.optionValueOptional("team_name")),
             isv: Option.getOrUndefined(c.optionValueOptional("isv")),
             tags: Option.getOrUndefined(c.optionValueOptional("tags")),
+            tags_json: Option.getOrUndefined(c.optionValueOptional("tags_json")),
             oshi: Option.getOrUndefined(c.optionValueOptional("oshi")),
             localStart: Option.getOrUndefined(c.optionValueOptional("local_start")),
             timeZone: Option.getOrUndefined(c.optionValueOptional("time_zone")),

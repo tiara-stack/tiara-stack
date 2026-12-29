@@ -41,6 +41,7 @@ export type EditInput = {
   team_name?: string | undefined;
   isv?: string | undefined;
   tags?: string | undefined;
+  tags_json?: string | undefined;
   oshi?: string | undefined;
   entryKey?: string | undefined;
   target?: { key: string; title?: string | undefined; room: string; day: number } | undefined;

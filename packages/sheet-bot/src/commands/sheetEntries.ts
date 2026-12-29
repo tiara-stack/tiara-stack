@@ -1,4 +1,4 @@
-import { Equal, Match, Predicate, Schema } from "effect";
+import { Equal, Match, Option, Predicate, Schema } from "effect";
 import {
   formatSheetRangeOption,
   parseSheetRange,
@@ -11,6 +11,7 @@ import {
 } from "sheet-domain";
 import type { EditInput, Tabs } from "./sheetPreview";
 
+const literalTags = Schema.fromJsonString(Schema.Array(Schema.Trimmed.check(Schema.isNonEmpty())));
 const mappings = (team: SheetTeamConfiguration) => ({
   "Team name": team.teamName,
   Users: team.userNames,
@@ -25,7 +26,9 @@ const mappings = (team: SheetTeamConfiguration) => ({
   ),
   Tags: Match.value(team.tags).pipe(
     Match.discriminator("kind")("ranges", ({ range }) => range),
-    Match.discriminator("kind")("constants", ({ values }) => values.join(", ") || "none"),
+    Match.discriminator("kind")("constants", ({ values }) =>
+      Schema.encodeSync(literalTags)(values),
+    ),
     Match.exhaustive,
   ),
   Oshi: team.oshiRange ?? "unset",
@@ -137,6 +140,11 @@ const teamEdit = (
       return { kind: "split", lead: parts[0], backline: parts[1], talent: parts[2] };
   };
   const parseTags = () => {
+    if (input.tags_json !== undefined) {
+      const parsed = Schema.decodeUnknownOption(literalTags)(input.tags_json);
+      if (Option.isNone(parsed)) return;
+      return { kind: "constants", values: parsed.value };
+    }
     if (input.tags === undefined) return old?.tags ?? { kind: "constants", values: [] };
     if (input.tags.startsWith("range:"))
       return { kind: "ranges", range: read(input.tags.slice(6)) };
@@ -145,6 +153,9 @@ const teamEdit = (
       values: input.tags === "none" ? [] : input.tags.split(",").map((s) => s.trim()),
     };
   };
+  const tags = parseTags();
+  if (!tags)
+    return 'Use tags_json with a JSON array of nonempty strings, for example ["none","range:A1","red, gold"].';
   const optional = optionalMappings(input, old, read);
   if (!optional) return;
   const team = {
@@ -154,7 +165,7 @@ const teamEdit = (
     ...optional,
     userNames: input.users === undefined ? old?.userNames : read(input.users),
     isv: parseIsv(),
-    tags: parseTags(),
+    tags,
   };
   return Schema.is(SheetTeamConfiguration)(team) ? team : undefined;
 };
@@ -188,7 +199,7 @@ const describeTeam = (team: SheetTeamConfiguration, tabs: Tabs) =>
   " · " +
   Object.entries(mappings(team))
     .map(
-      ([label, v]) => label + " " + (typeof v === "string" ? v : (a1(team, v, tabs) ?? "invalid")),
+      ([label, v]) => label + " " + (Predicate.isString(v) ? v : (a1(team, v, tabs) ?? "invalid")),
     )
     .join(" · ");
 // Drafts can contain duplicate IDs. Match the exact row selected by name.
@@ -223,6 +234,7 @@ const teamProposal = (
 ) => {
   const original = source.teams.find((t) => t === old);
   const team = teamEdit(next, original, tabs, name, entryId);
+  if (Predicate.isString(team)) return team;
   if (!team || next.hours !== undefined)
     return "Choose tab and enter users and isv as A1 ranges. Use one ISV range or lead,backline,talent.";
   const configuration = {
@@ -254,7 +266,7 @@ const runnerProposal = (
   const runner = runnerEdit(next, original, name, entryId);
   if (
     !runner ||
-    [next.tab, next.users, next.isv, next.team_name, next.tags, next.oshi].some(
+    [next.tab, next.users, next.isv, next.team_name, next.tags, next.tags_json, next.oshi].some(
       (v) => v !== undefined,
     )
   )
