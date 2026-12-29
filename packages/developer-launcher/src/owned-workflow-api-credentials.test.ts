@@ -1,4 +1,4 @@
-import { Cause, Effect, Fiber, Redacted, Schema } from "effect";
+import { Cause, Deferred, Effect, Fiber, Redacted, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect, it } from "@effect/vitest";
 import { OwnedPreviewRuntimeBindingsSchema } from "sheet-workflow-contracts";
@@ -467,6 +467,162 @@ it.effect("refuses a missing or replaced active grant during resolution", () =>
           f.resolve({ ...f.deps, readCurrent: () => Effect.succeed(replacement) }),
         ),
       ).toBe(true);
+    }
+  }),
+);
+
+it.effect("preserves class reader receivers during resolution and pre-use checks", () =>
+  Effect.gen(function* () {
+    const f = fixture();
+    class Reader {
+      #fixture = f;
+      now() {
+        return this.#fixture.state.time;
+      }
+      inspect() {
+        return Effect.succeed(this.#fixture.state.observation);
+      }
+      read() {
+        return Effect.succeed(this.#fixture.state.grant);
+      }
+      readCurrent() {
+        return Effect.succeed(this.#fixture.state.grant);
+      }
+    }
+    const reader = new Reader();
+    const operation = f.resolve(reader);
+    Object.assign(reader, {
+      now: () => 0,
+      inspect: () => Effect.die("substituted"),
+      read: () => Effect.die("substituted"),
+      readCurrent: () => Effect.die("substituted"),
+    });
+    const resolved = yield* operation;
+    yield* resolved.assertUsable();
+    f.state.grant.version++;
+    expect(yield* Effect.isFailure(resolved.assertUsable())).toBe(true);
+  }),
+);
+
+for (const key of ["inspect", "read", "readCurrent"]) {
+  it.effect("sanitizes a synchronous throw from " + key, () =>
+    Effect.gen(function* () {
+      const f = fixture();
+      const failure = yield* Effect.flip(
+        f.resolve({
+          ...f.deps,
+          [key]: () => {
+            throw new Error("synthetic-private-marker");
+          },
+        }),
+      );
+      expect(failure._tag).toBe("OwnedApiCredentialUnproved");
+      expect(Cause.pretty(Cause.fail(failure))).not.toContain("synthetic-private-marker");
+    }),
+  );
+}
+
+const throwingReader = (): never => {
+  throw new Error("synthetic-private-marker");
+};
+it.effect("refuses absent, noncallable and throwing accessors before any reads", () =>
+  Effect.gen(function* () {
+    for (const key of ["now", "inspect", "read", "readCurrent"]) {
+      for (const descriptor of [{ value: undefined }, { value: 42 }, { get: throwingReader }]) {
+        const f = fixture();
+        Object.defineProperty(f.deps, key, descriptor);
+        const error = yield* Effect.flip(f.resolve());
+        expect(error._tag).toBe("OwnedApiCredentialUnproved");
+        expect(Cause.pretty(Cause.fail(error))).not.toContain("synthetic-private-marker");
+        expect(f.events).toEqual([]);
+      }
+    }
+  }),
+);
+it.effect("sanitizes synchronous failures during assertUsable without retrying", () =>
+  Effect.gen(function* () {
+    for (const key of ["now", "inspect", "readCurrent"]) {
+      const f = fixture();
+      let armed = false,
+        calls = 0;
+      const check = () => {
+        if (armed) {
+          calls++;
+          throwingReader();
+        }
+      };
+      const resolved = yield* f.resolve({
+        ...f.deps,
+        now: () => {
+          if (key === "now") check();
+          return f.state.time;
+        },
+        inspect: () => {
+          if (key === "inspect") check();
+          f.events.push("inspect");
+          return Effect.succeed(f.state.observation);
+        },
+        readCurrent: () => {
+          if (key === "readCurrent") check();
+          f.events.push("current");
+          return Effect.succeed(f.state.grant);
+        },
+      });
+      armed = true;
+      const before = f.events.length;
+      const error = yield* Effect.flip(resolved.assertUsable());
+      expect(error._tag).toBe("OwnedApiCredentialUnproved");
+      expect(Cause.pretty(Cause.fail(error))).not.toContain("synthetic-private-marker");
+      expect(calls).toBe(1);
+      expect(f.events.slice(before)).toEqual(key === "inspect" ? [] : ["inspect"]);
+    }
+  }),
+);
+it.effect("keeps original callbacks during a wait and honors live grant rotation", () =>
+  Effect.gen(function* () {
+    const f = fixture();
+    const entered = yield* Deferred.make<void>();
+    const resume = yield* Deferred.make<void>();
+    const deps = {
+      ...f.deps,
+      inspect: () =>
+        Deferred.succeed(entered, undefined).pipe(
+          Effect.andThen(Deferred.await(resume)),
+          Effect.as(f.state.observation),
+        ),
+    };
+    const fiber = yield* Effect.forkChild(f.resolve(deps));
+    yield* Deferred.await(entered);
+    Object.assign(deps, {
+      now: throwingReader,
+      inspect: throwingReader,
+      read: throwingReader,
+      readCurrent: throwingReader,
+    });
+    yield* Deferred.succeed(resume, undefined);
+    const resolved = yield* Fiber.join(fiber);
+    yield* resolved.assertUsable();
+    f.state.grant.version++;
+    expect(yield* Effect.isFailure(resolved.assertUsable())).toBe(true);
+    expect(f.events).toEqual(["read", "current", "current", "current"]);
+  }),
+);
+it.effect("preserves interrupted and defective effects returned by the current reader", () =>
+  Effect.gen(function* () {
+    for (const outcome of [Effect.interrupt, Effect.die("test-defect")]) {
+      const f = fixture();
+      let armed = false;
+      const resolved = yield* f.resolve({
+        ...f.deps,
+        readCurrent: () => (armed ? outcome : Effect.succeed(f.state.grant)),
+      });
+      armed = true;
+      const exit = yield* Effect.exit(resolved.assertUsable());
+      expect(exit._tag).toBe("Failure");
+      if (exit._tag === "Failure") {
+        expect(Cause.hasInterruptsOnly(exit.cause)).toBe(outcome === Effect.interrupt);
+        expect(Cause.hasDies(exit.cause)).toBe(outcome !== Effect.interrupt);
+      }
     }
   }),
 );

@@ -166,21 +166,39 @@ const copy = (raw: unknown) => {
     return undefined;
   }
 };
-// Trusted host must independently pin the signed authority and owner, and
-// inspect a coherent current journal including fences and assignment. No
-// historical lookup is valid for readCurrent. No guarantee after return.
-export const resolveApiCredentials = (
-  input: unknown,
-  { now, inspect, read, readCurrent }: Dependencies,
-) => {
-  const pinned = copy(input);
-  return Effect.gen(function* () {
+const captureReaders = (deps: Dependencies) => {
+  try {
+    const { now, inspect, read, readCurrent } = deps;
     if (
+      typeof now !== "function" ||
       typeof inspect !== "function" ||
       typeof read !== "function" ||
       typeof readCurrent !== "function"
     )
-      return yield* fail();
+      return undefined;
+    return {
+      now: now.bind(deps),
+      inspect: inspect.bind(deps),
+      read: read.bind(deps),
+      readCurrent: readCurrent.bind(deps),
+    };
+  } catch {
+    return undefined;
+  }
+};
+
+const invoke = (operation: () => Effect.Effect<unknown, unknown>) =>
+  Effect.try({ try: operation, catch: deny }).pipe(Effect.flatten);
+
+// Trusted host must independently pin the signed authority and owner, and
+// inspect a coherent current journal including fences and assignment. No
+// historical lookup is valid for readCurrent. No guarantee after return.
+export const resolveApiCredentials = (input: unknown, deps: Dependencies) => {
+  const pinned = copy(input);
+  const readers = captureReaders(deps);
+  return Effect.gen(function* () {
+    if (!readers) return yield* fail();
+    const { now, inspect, read, readCurrent } = readers;
     const selected = yield* Schema.decodeUnknownEffect(request)(pinned, strict);
     const expected = selected.expected;
     const s = scopeFor(selected);
@@ -205,14 +223,14 @@ export const resolveApiCredentials = (
       });
     const check = () =>
       Effect.gen(function* () {
-        const value = yield* inspect({ ...s.attempt });
+        const value = yield* invoke(() => inspect({ ...s.attempt }));
         const current = yield* Schema.decodeUnknownEffect(evidence)(value, strict);
         if (!same(current, expected)) return yield* fail();
         return yield* clock();
       });
     const load = (reader: Material) =>
       Effect.gen(function* () {
-        const value = yield* reader(structuredClone(s));
+        const value = yield* invoke(() => reader(structuredClone(s)));
         const decoded = yield* Schema.decodeUnknownEffect(grant)(value, strict);
         // Do not retain a backend-owned Redacted handle that can be wiped later.
         const secret = yield* Effect.try({
