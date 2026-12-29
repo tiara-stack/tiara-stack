@@ -2368,17 +2368,20 @@ const rememberPreview = (
   Effect.gen(function* () {
     const { next } = result;
     const link = yield* previewRepairLink(server.id, result);
-    const review =
-      "edit" in result || "configuration" in result
-        ? {
-            ...("configuration" in result
-              ? { entryPreview: result.preview, entrySheetId: result.sheetId }
-              : {}),
-            id: (yield* Ix.Interaction).id,
-            version: state.draftVersion,
-            revision: state.source.revisionId,
-          }
-        : undefined;
+    const identity = {
+      id: (yield* Ix.Interaction).id,
+      version: state.draftVersion,
+      revision: state.source.revisionId,
+    };
+    const review = Match.value(result).pipe(
+      Match.when({ configuration: Predicate.isNotUndefined }, ({ preview, sheetId }) => ({
+        ...identity,
+        entryPreview: preview,
+        entrySheetId: sheetId,
+      })),
+      Match.when({ edit: Predicate.isNotUndefined }, () => identity),
+      Match.orElse(() => undefined),
+    );
     const content = formatPrivatePreview(previewHeading(server, pending), result, link, review);
     if (!(yield* remember(server, next, content ? review : undefined)))
       return "This prompt was cancelled, replaced or expired. Nothing was saved.";

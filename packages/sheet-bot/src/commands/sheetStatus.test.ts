@@ -2913,6 +2913,10 @@ for (const [group, from, name, detail] of [
         namedOption("name", name),
       ];
       const preview = yield* invoke("7000", options);
+      if (group === "runners") {
+        expect(preview).toContain("Mika · Schedule Hours 8–10");
+        expect(preview).toContain("Proposed: Kai · Schedule Hours 8–10");
+      }
       for (const value of [from, name, detail, "save_to_draft:7000"])
         expect(preview).toContain(value);
       expect(
@@ -2945,6 +2949,40 @@ for (const [group, from, name, detail] of [
 }
 
 const namedLayer = Layer.sync(Harness, () => makeHarness("named", true, north));
+it.effect("privately previews a new runner and stages only on explicit confirmation", () =>
+  Effect.gen(function* () {
+    const { invoke, start, h } = yield* editCommandHarness;
+    const preview = yield* invoke("7001", [
+      start[0]!,
+      namedOption("group", "runners"),
+      namedOption("name", "Kai"),
+      namedOption("hours", "8-10,12-14"),
+    ]);
+    expect(preview).toContain("Proposed: Kai · Schedule Hours 8–10, 12–14");
+    expect(preview).toContain("save_to_draft:7001");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("7002", [savePreview])).toContain("Save to draft queued");
+    expect(h.queued).toMatchObject([
+      {
+        expectedDraftVersion: 4,
+        configuration: {
+          runners: [
+            { entryId: "original", name: "Mika", hours: [{ start: 8, end: 10 }] },
+            {
+              entryId: expect.not.stringMatching("original"),
+              name: "Kai",
+              hours: [
+                { start: 8, end: 10 },
+                { start: 12, end: 14 },
+              ],
+            },
+          ],
+        },
+      },
+    ]);
+  }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
 it.effect("adds split mappings, edits tags and stops on access loss", () =>
   Effect.gen(function* () {
     const { invoke, start, h, resume } = yield* editCommandHarness;

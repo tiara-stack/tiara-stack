@@ -1,4 +1,4 @@
-import { Equal, Schema } from "effect";
+import { Equal, Match, Predicate, Schema } from "effect";
 import {
   formatSheetRangeOption,
   parseSheetRange,
@@ -14,10 +14,20 @@ import type { EditInput, Tabs } from "./sheetPreview";
 const mappings = (team: SheetTeamConfiguration) => ({
   "Team name": team.teamName,
   Users: team.userNames,
-  ...(team.isv.kind === "combined"
-    ? { ISV: team.isv.range }
-    : { Lead: team.isv.lead, Backline: team.isv.backline, Talent: team.isv.talent }),
-  Tags: team.tags.kind === "ranges" ? team.tags.range : team.tags.values.join(", ") || "none",
+  ...Match.value(team.isv).pipe(
+    Match.discriminator("kind")("combined", ({ range }) => ({ ISV: range })),
+    Match.discriminator("kind")("split", ({ lead, backline, talent }) => ({
+      Lead: lead,
+      Backline: backline,
+      Talent: talent,
+    })),
+    Match.exhaustive,
+  ),
+  Tags: Match.value(team.tags).pipe(
+    Match.discriminator("kind")("ranges", ({ range }) => range),
+    Match.discriminator("kind")("constants", ({ values }) => values.join(", ") || "none"),
+    Match.exhaustive,
+  ),
   Oshi: team.oshiRange ?? "unset",
 });
 const a1 = (team: SheetTeamConfiguration, cells: Cells, tabs: Tabs) => {
@@ -27,7 +37,7 @@ const a1 = (team: SheetTeamConfiguration, cells: Cells, tabs: Tabs) => {
 };
 const end = (r: Cells) => (r.endRow === "sheet-end" ? Infinity : r.endRow);
 const ranges = (team: SheetTeamConfiguration) =>
-  Object.values(mappings(team)).filter((v): v is Cells => typeof v === "object");
+  Object.values(mappings(team)).flatMap((value) => (Predicate.isString(value) ? [] : [value]));
 // Label the full draft before filtering peers. Never persist these display names.
 const warningTeams = (teams: WebSheetConfiguration["teams"]) =>
   teams.map((team, index) => (team.name ? team : { ...team, name: `Unnamed team ${index + 1}` }));
