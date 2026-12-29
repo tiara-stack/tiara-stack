@@ -2714,9 +2714,7 @@ const previewNamedGroup = (
   Effect.gen(function* () {
     if (
       hasEventOptions(input) ||
-      [input.room, input.choice, input.page, input.field, input.range, input.day].some(
-        Predicate.isNotUndefined,
-      )
+      [input.room, input.choice, input.page, input.day].some(Predicate.isNotUndefined)
     )
       return { next: previous ?? {}, preview: "Choose one configuration group." };
     const next = mergeEntryOptions(group, input, previous);
@@ -3061,16 +3059,24 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
           .addStringOption((o) =>
             o
               .setName("field")
-              .setDescription("Users or schedule field")
+              .setDescription(
+                "Users or schedule field, or before/after/remove for teams and runners",
+              )
               .addChoices(
-                ...[...fields.literals, ...userFields.literals].map((value) => ({
-                  name: value,
-                  value,
-                })),
+                ...[...fields.literals, ...userFields.literals, "before", "after", "remove"].map(
+                  (value) => ({
+                    name: value,
+                    value,
+                  }),
+                ),
               ),
           )
           .addStringOption((o) =>
-            o.setName("range").setDescription("Proposed range, for example 'Day Two'!D3:F5"),
+            o
+              .setName("range")
+              .setDescription(
+                "Proposed range, e.g. 'Day Two'!D3:F5, or the other name for before/after",
+              ),
           )
           .addStringOption((o) =>
             o

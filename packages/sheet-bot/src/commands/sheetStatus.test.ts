@@ -3601,3 +3601,103 @@ it.effect("expires approval while the activation check is running", () =>
     Effect.provide(Unstorage.memoryLayer),
   ),
 );
+
+for (const [field, name, anchor] of [
+  ["before", "Kai", "Mika"],
+  ["after", "Mika", "Kai"],
+  ["remove", "Mika", undefined],
+] as const) {
+  it.effect("reviews runner " + field + " privately and stages once", () =>
+    Effect.gen(function* () {
+      const { invoke, start, h } = yield* editCommandHarness;
+      const options = [
+        start[0]!,
+        namedOption("group", "runners"),
+        namedOption("name", name),
+        namedOption("field", field),
+        ...(anchor ? [namedOption("range", anchor)] : []),
+      ];
+      const review = yield* invoke("7001", options);
+      expect(review).toContain(anchor ? "Kai → Mika" : "Mika · Schedule Hours 8–10");
+      if (!anchor) expect(review).toContain("Spreadsheet data remains unchanged");
+      expect(review).toContain("save_to_draft:7001");
+      expect(h.queued).toEqual([]);
+      yield* invoke("7002", [savePreview]);
+      const runner = (name: string) => ({ name, entryId: "dup", hours: [{ start: 8, end: 10 }] });
+      expect(h.queued).toMatchObject([
+        {
+          expectedDraftVersion: 4,
+          configuration: { runners: anchor ? [runner("Kai"), runner("Mika")] : [runner("Kai")] },
+        },
+      ]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("duplicate-entries", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+it.effect("reviews lost team mappings, cancels and checks access again on removal", () =>
+  Effect.gen(function* () {
+    const { invoke, start, h } = yield* editCommandHarness;
+    const options = [
+      start[0]!,
+      namedOption("group", "teams"),
+      namedOption("name", "Blue"),
+      namedOption("field", "remove"),
+    ];
+    const review = yield* invoke("7001", options);
+    for (const detail of [
+      "Remove: Blue",
+      "Users",
+      "ISV",
+      "B8:B",
+      "Spreadsheet data remains unchanged",
+      "save_to_draft:7001",
+    ])
+      expect(review).toContain(detail);
+    yield* invoke("7002", [{ type: Kind.Boolean, name: "cancel", value: true }]);
+    expect(yield* invoke("7003", [savePreview])).toContain("start a new");
+    yield* invoke("7004", options);
+    h.revoke();
+    const denied = yield* invoke("7005", [{ ...savePreview, value: "7004" }]);
+    expect(denied).toContain("allowed");
+    expect(denied).not.toMatch(/Blue|B8:B|Day Two/u);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("reviews a team rename and move together without changing mappings", () =>
+  Effect.gen(function* () {
+    const { invoke, start, h, resume } = yield* editCommandHarness;
+    const options = [
+      start[0]!,
+      namedOption("group", "teams"),
+      namedOption("name", "Blue"),
+      namedOption("field", "after"),
+    ];
+    expect(yield* invoke("7000", [...options, namedOption("range", "Blue")])).not.toContain(
+      "save_to_draft",
+    );
+    const review = yield* invoke("7001", [
+      resume,
+      namedOption("range", "Sky"),
+      namedOption("rename", "Navy"),
+    ]);
+    expect(review).toContain("Sky → Navy");
+    yield* invoke("7002", [savePreview]);
+    expect(h.queued).toMatchObject([
+      {
+        configuration: {
+          teams: [
+            { ...team, name: "Sky", entryId: "sky" },
+            { ...team, name: "Navy" },
+          ],
+        },
+      },
+    ]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("shared-teams", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);

@@ -77,3 +77,14 @@ ends when the draft version, file or live revision changes. Repeat the flow
 after expiry. This records a value-free audit without changing the draft,
 trusted binding, live configuration or history. It cannot authorize staging
 or publication. Migration 0027 does not backfill trust from draft contents.
+
+### Moving and removing teams and runners
+
+Use `/sheet edit group:teams name:Blue field:after range:Sky` to preview Blue
+immediately after Sky. For `before` and `after`, enter the other entry's name
+in `range`. You can include changes such as a rename in the same preview.
+
+Use `/sheet edit group:runners name:Mika field:remove` to review the hours
+that would be lost. Removing a team shows its mappings. Neither operation
+deletes spreadsheet data. Use the private preview's `save_to_draft` number
+to stage the change, or `/sheet edit cancel:true` to discard the preview.
