@@ -105,7 +105,15 @@ const acquire = (fs: Fs, root: string) =>
   }).pipe(Effect.mapError(unknown));
 
 type Directory = Effect.Success<ReturnType<typeof acquire>>;
-const lifecycle = ({ verify, dispose }: Directory) => {
+const captureGuard = (guard: { readonly current: (checkout: string) => boolean }) => {
+  try {
+    const current = guard.current;
+    return typeof current === "function" ? current.bind(guard) : undefined;
+  } catch {
+    return undefined;
+  }
+};
+const lifecycle = ({ checkout, verify, dispose }: Directory) => {
   const lock = Semaphore.makeUnsafe(1);
   let state: "owned" | "discarded" | "transferred" | "uncertain" = "owned";
   const check = Effect.suspend(() =>
@@ -125,17 +133,30 @@ const lifecycle = ({ verify, dispose }: Directory) => {
         }),
       ),
     );
-  // Cancellation during a wait must leave disposal with the scope. Only the
-  // synchronous transfer below commits ownership to the recipient.
-  const handoff = lock.withPermit(
-    check.pipe(
-      Effect.andThen(
-        Effect.sync(() => {
-          state = "transferred";
-        }),
+  // The trusted host must synchronously check its live authority for this
+  // checkout. This cannot fence external changes or authorize a later launch.
+  const handoff = (guard: { readonly current: (checkout: string) => boolean }) => {
+    const current = captureGuard(guard);
+    if (!current) return deny();
+    return lock.withPermit(
+      check.pipe(
+        Effect.andThen(
+          Effect.try({
+            try: () => {
+              const decision: unknown = current(checkout);
+              if (decision !== true) {
+                // A malformed async callback may reject after the refusal.
+                if (decision instanceof Promise) void decision.catch(() => undefined);
+                throw unknown();
+              }
+              state = "transferred";
+            },
+            catch: unknown,
+          }),
+        ),
       ),
-    ),
-  );
+    );
+  };
   return {
     release: discard(true),
     publicControls: { discard: discard(false), handoff, verify: lock.withPermit(check) },

@@ -4378,7 +4378,9 @@ export const withPrivateApiCandidate = <A, E, R>(
     readonly dependencyClosureDigest: string;
     readonly verify: Effect.Effect<void, Error>;
     readonly discard: Effect.Effect<void, Error>;
-    readonly handoff: Effect.Effect<void, Error>;
+    readonly handoff: (guard: {
+      readonly current: (checkout: string) => boolean;
+    }) => Effect.Effect<void, Error>;
   }) => Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E | Error, R> =>
   Effect.gen(function* () {

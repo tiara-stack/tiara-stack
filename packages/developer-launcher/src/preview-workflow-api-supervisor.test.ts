@@ -6388,7 +6388,11 @@ it.live("private candidate stages the sealed tree and discards exactly once", ()
         return c;
       }),
     );
-    expect(yield* Effect.isFailure(stale.handoff)).toBe(true);
+    expect(
+      yield* Effect.isFailure(
+        stale.handoff({ current: (checkout) => checkout === stale.checkout }),
+      ),
+    ).toBe(true);
     expect(yield* Effect.isFailure(stale.verify)).toBe(true);
     expect(yield* fs.readFileString(sibling)).toBe("keep");
     expect(yield* fs.exists(fixture.authSource)).toBe(true);
@@ -6412,7 +6416,7 @@ it.live("private candidate handoff revokes disposal and releases directory pins"
     const stale = yield* stage(
       (c) =>
         Effect.gen(function* () {
-          yield* c.handoff;
+          yield* c.handoff({ current: (checkout) => checkout === c.checkout });
           expect(yield* Effect.isFailure(c.discard)).toBe(true);
           return c;
         }),
@@ -6444,7 +6448,11 @@ for (const mode of ["parent", "candidate", "symlink", "permissions", "missing"])
                 yield* fs.writeFileString(path.join(entry, "keep"), "untouched");
               }
             }
-            expect(yield* Effect.isFailure(c.handoff)).toBe(true);
+            expect(
+              yield* Effect.isFailure(
+                c.handoff({ current: (checkout) => checkout === c.checkout }),
+              ),
+            ).toBe(true);
           }),
         ),
       );

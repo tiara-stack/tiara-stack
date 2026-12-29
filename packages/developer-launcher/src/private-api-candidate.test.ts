@@ -37,7 +37,7 @@ it.live("cancels handoff during final verification before ownership transfers", 
             Effect.gen(function* () {
               candidate = c.checkout;
               pause = true;
-              yield* c.handoff;
+              yield* c.handoff({ current: (checkout) => checkout === c.checkout });
               accepted = true;
             }),
         ),
@@ -94,12 +94,20 @@ for (const action of ["cancel", "discard", "transfer"] as const) {
         const stale = yield* withPrivateDirectory(observed, root, stage, (c) =>
           Effect.gen(function* () {
             pause = c.checkout;
-            const operation = { cancel: c.verify, discard: c.discard, transfer: c.handoff }[action];
+            const operation = {
+              cancel: c.verify,
+              discard: c.discard,
+              transfer: c.handoff({ current: (checkout) => checkout === c.checkout }),
+            }[action];
             const first = yield* Effect.forkChild(operation);
             yield* Deferred.await(entered);
             const waiting = yield* Effect.forkChild(
               Deferred.succeed(queued, undefined).pipe(
-                Effect.andThen(action === "transfer" ? c.discard : c.handoff),
+                Effect.andThen(
+                  action === "transfer"
+                    ? c.discard
+                    : c.handoff({ current: (checkout) => checkout === c.checkout }),
+                ),
                 Effect.tap(() =>
                   Effect.sync(() => {
                     attempts++;
@@ -121,7 +129,11 @@ for (const action of ["cancel", "discard", "transfer"] as const) {
         );
         expect(attempts).toBe(0);
         expect(yield* fs.exists(stale.checkout)).toBe(action === "transfer");
-        expect(yield* Effect.isFailure(stale.handoff)).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            stale.handoff({ current: (checkout) => checkout === stale.checkout }),
+          ),
+        ).toBe(true);
         expect(yield* Effect.isFailure(stale.verify)).toBe(true);
         expect(handles.length).toBeGreaterThanOrEqual(3);
         for (const handle of handles) expect(yield* Effect.isFailure(handle.stat)).toBe(true);
@@ -141,7 +153,7 @@ it.live("retains the transferred candidate after caller interruption or failure"
         const fiber = yield* Effect.forkChild(
           withPrivateDirectory(fs, root, stage, (c) =>
             Effect.gen(function* () {
-              yield* c.handoff;
+              yield* c.handoff({ current: (checkout) => checkout === c.checkout });
               yield* Deferred.succeed(accepted, c.checkout);
               return yield* cancel ? Effect.never : Effect.fail("after-transfer");
             }),
@@ -154,6 +166,145 @@ it.live("retains the transferred candidate after caller interruption or failure"
         if (exit._tag === "Failure") expect(Cause.hasInterruptsOnly(exit.cause)).toBe(cancel);
         expect(yield* fs.exists(path)).toBe(true);
       }
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("checks the pinned live receiver only after the final directory wait", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const scratch = yield* fs.makeTempDirectoryScoped();
+      const root = join(scratch, "original");
+      yield* fs.makeDirectory(root);
+      for (const mode of ["current", "rotate", "expire", "revoke"]) {
+        const entered = yield* Deferred.make<void>(),
+          release = yield* Deferred.make<void>();
+        let candidate = "",
+          calls = 0;
+        const live = { version: 1, now: 9, active: true };
+        class Host {
+          #version = live.version;
+          current(path: string) {
+            calls++;
+            return (
+              path === candidate && live.version === this.#version && live.now < 10 && live.active
+            );
+          }
+        }
+        const host = new Host();
+        let pause = false;
+        const system = {
+          ...fs,
+          realPath: (p: string) =>
+            Effect.gen(function* () {
+              if (pause && p === candidate) {
+                pause = false;
+                yield* Deferred.succeed(entered, undefined);
+                yield* Deferred.await(release);
+              }
+              return yield* fs.realPath(p);
+            }),
+        };
+        const fiber = yield* Effect.forkChild(
+          withPrivateDirectory(system, root, stage, (c) => {
+            candidate = c.checkout;
+            pause = true;
+            return c.handoff(host);
+          }),
+        );
+        yield* Deferred.await(entered);
+        const prior = calls;
+        Object.assign(host, { current: () => true });
+        if (mode === "rotate") live.version++;
+        if (mode === "expire") live.now++;
+        if (mode === "revoke") live.active = false;
+        yield* Deferred.succeed(release, undefined);
+        const result = yield* Fiber.await(fiber);
+        expect(prior).toBe(0);
+        expect(calls).toBe(1);
+        expect(result._tag === "Success").toBe(mode === "current");
+        expect(yield* fs.exists(candidate)).toBe(mode === "current");
+      }
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+it.live("refuses missing, malformed, throwing and asynchronous guards without disclosure", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const scratch = yield* fs.makeTempDirectoryScoped();
+      const root = join(scratch, "original");
+      yield* fs.makeDirectory(root);
+      const thrown = () => {
+        throw new Error("private-marker");
+      };
+      for (const invalid of [
+        undefined,
+        {},
+        { current: 0 },
+        {
+          get current() {
+            return thrown();
+          },
+        },
+        { current: thrown },
+        { current: () => 1 },
+        { current: () => undefined },
+        { current: () => Promise.resolve(true) },
+        { current: () => Promise.reject(new Error("private-marker")) },
+      ]) {
+        let candidate = "";
+        const error = yield* Effect.flip(
+          withPrivateDirectory(fs, root, stage, (c) => {
+            candidate = c.checkout;
+            const runtime = { guard: { current: () => false } };
+            Object.assign(runtime, { guard: invalid });
+            return c.handoff(runtime.guard);
+          }),
+        );
+        expect(error.reason).toBe("unverified");
+        expect(Cause.pretty(Cause.fail(error))).not.toContain("private-marker");
+        expect(yield* fs.exists(candidate)).toBe(false);
+      }
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("retains guard denial and uncertain disposal without a second guard call", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const scratch = yield* fs.makeTempDirectoryScoped();
+      const root = join(scratch, "original");
+      yield* fs.makeDirectory(root);
+      let calls = 0,
+        candidate = "";
+      const wrapped = {
+        ...fs,
+        realPath: (entry: string) => fs.realPath(calls === 0 ? entry : join(scratch, "missing")),
+      };
+      const exit = yield* Effect.exit(
+        withPrivateDirectory(wrapped, root, stage, (c) => {
+          candidate = c.checkout;
+          return c.handoff({
+            current: () => {
+              calls++;
+              return false;
+            },
+          });
+        }),
+      );
+      expect(calls).toBe(1);
+      expect(exit._tag).toBe("Failure");
+      if (exit._tag === "Failure") {
+        const errors = exit.cause.reasons
+          .filter(Cause.isFailReason)
+          .map((reason) => reason.error.reason);
+        expect(errors).toContain("unverified");
+        expect(errors).toContain("discard-unconfirmed");
+      }
+      expect(yield* fs.exists(candidate)).toBe(true);
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
 );
