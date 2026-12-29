@@ -1,6 +1,13 @@
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { Ix } from "dfx";
-import { fields, eventPreview, schedulePreview, type Tabs, type EditInput } from "./sheetPreview";
+import {
+  fields,
+  eventPreview,
+  userFields,
+  rangePreview,
+  type Tabs,
+  type EditInput,
+} from "./sheetPreview";
 import { enqueueWithReceipt, type RequestRecord } from "../utils/requestReceipt";
 import {
   ApplicationIntegrationType,
@@ -2217,7 +2224,7 @@ const previewHeading = (server: EditServer, pending: boolean) => {
   return `${name} · ${pending ? "Shared draft" : "Live"} · Preview only. Nothing was saved.`;
 };
 
-type EditPreview = ReturnType<typeof schedulePreview | typeof eventPreview>;
+type EditPreview = ReturnType<typeof rangePreview | typeof eventPreview>;
 
 type ReviewedEdit = {
   id: string;
@@ -2241,7 +2248,11 @@ const saveEditPreview = (
   consume: () => Effect.Effect<boolean>,
 ) =>
   Effect.gen(function* () {
-    if (!("edit" in result) || result.next.target?.key !== previous?.target?.key)
+    if (
+      !("edit" in result) ||
+      result.next.target?.key !== previous?.target?.key ||
+      result.next.userKey !== previous?.userKey
+    )
       return yield* response.editReply({ payload: { content: stalePreview } });
     const patch = yield* decodeCommandValue(
       SheetConfigurationEditDraftInput,
@@ -2340,7 +2351,7 @@ const isEventEdit = (input: EditInput, previous?: EditInput) =>
   (input.group ?? previous?.group) === "event" || hasEventOptions(input);
 
 const conflictingEdit = (input: EditInput, previous?: EditInput) => {
-  if (input.group === "schedules") return hasEventOptions(input);
+  if (input.group === "schedules" || input.group === "users") return hasEventOptions(input);
   return (
     isEventEdit(input, previous) &&
     [
@@ -2411,7 +2422,7 @@ export const runSheetEdit = (
         if (conflictingEdit(input, previous))
           return {
             next: previous ?? {},
-            preview: "You cannot combine Schedules and Event options. Choose one group.",
+            preview: "You cannot combine Event options with Schedules or Users. Choose one group.",
           };
         if (isEventEdit(input, previous))
           return eventPreview(input, previous, hourOne(source, state.source, draft !== null));
@@ -2420,7 +2431,7 @@ export const runSheetEdit = (
           live && live.spreadsheetId !== source.spreadsheetId
             ? yield* describe(workspaceId, live.spreadsheetId)
             : tabs;
-        return schedulePreview(input, draft, live, tabs, liveTabs, previous);
+        return rangePreview(input, draft, live, tabs, liveTabs, previous);
       });
       // Metadata reads can outlive a permission change.
       yield* requireSheetConfigurationManageAccess(
@@ -2609,7 +2620,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
         b
           .setName("edit")
           .setDescription(
-            "Privately preview an Event or schedule change or save it to the shared draft.",
+            "Privately preview Event, Users or schedule changes or save them to the shared draft.",
           )
           .addStringOption((o) =>
             o.setName("server").setDescription("Choose a server").setAutocomplete(true),
@@ -2621,6 +2632,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
               .addChoices(
                 { name: "Schedules", value: "schedules" },
                 { name: "Event", value: "event" },
+                { name: "Users", value: "users" },
               ),
           )
           .addBooleanOption((o) =>
@@ -2659,8 +2671,13 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
           .addStringOption((o) =>
             o
               .setName("field")
-              .setDescription("Schedule field")
-              .addChoices(...fields.literals.map((value) => ({ name: value, value }))),
+              .setDescription("Users or schedule field")
+              .addChoices(
+                ...[...fields.literals, ...userFields.literals].map((value) => ({
+                  name: value,
+                  value,
+                })),
+              ),
           )
           .addStringOption((o) =>
             o.setName("range").setDescription("Proposed range, for example 'Day Two'!D3:F5"),

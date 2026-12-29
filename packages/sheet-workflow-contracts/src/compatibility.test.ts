@@ -10,6 +10,7 @@ import {
   ConversationsUpdateConfigAndDeliver,
   DiscordLoadWorkspaceChannels,
   RoomOrdersNavigate,
+  SheetConfigurationEditDraft,
   TeamSubmissionsDecide,
   WorkspacesFeatureFlagsSetAndDeliver,
 } from "./catalog";
@@ -28,6 +29,16 @@ const messageRef = (messageId: string) => ({
 });
 
 describe("sheet Workflow Contract schema compatibility", () => {
+  it("preserves reviewed tab IDs and accepts previously queued range edits", () => {
+    const schema = SheetConfigurationEditDraft.input;
+    const edit = { kind: "setRange", path: "users.userIds", entryId: null, a1: "Users!B8:B" };
+    for (const range of [edit, { ...edit, expectedSheetId: 0 }]) {
+      const input = { workspaceId: "workspace", expectedDraftVersion: 4, edit: range };
+      const decoded = Schema.decodeUnknownSync(schema)(input);
+      expect(Schema.encodeSync(schema)(decoded)).toEqual(input);
+    }
+  });
+
   it("publishes config-only hourly check-in message load and save values", () => {
     const binding = { eventStartEpochMs: 1_700_000_000_000, messageSetGeneration: 3 };
 

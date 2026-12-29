@@ -33,6 +33,7 @@ const paths = {
 } as const;
 type EditChoices = ReadonlyMap<number, string>;
 export type EditInput = {
+  userKey?: string;
   target?: { key: string; title?: string | undefined; room: string; day: number } | undefined;
   choice?: number | undefined;
   choices?: EditChoices | undefined;
@@ -417,6 +418,7 @@ const renderSchedule = (
     edit: {
       kind: "setRange",
       path: `schedules.${path}`,
+      expectedSheetId: row.sheetId,
       entryId: row.entryId,
       a1: proposal.a1,
     } as const,
@@ -460,25 +462,219 @@ const gridTarget = (
   return { field: `schedules[${source.schedules.indexOf(row)}].${path}`, entryId: row.entryId };
 };
 
-export const schedulePreview = (
-  supplied: EditInput,
+export const userFields = Schema.Literals([
+  "ids",
+  "names",
+  "notes",
+  "monitor_ids",
+  "monitor_names",
+  "oshis",
+]);
+const userPaths = {
+  ids: "users.userIds",
+  names: "users.userSheetNames",
+  notes: "users.userNotes",
+  monitor_ids: "users.monitors.ids",
+  monitor_names: "users.monitors.names",
+  oshis: "users.oshis",
+} as const;
+type Users = WebSheetConfiguration["users"];
+const userRanges = (u: Users) => ({
+  ids: u.userIds,
+  names: u.userSheetNames,
+  notes: u.userNotes,
+  monitor_ids: u.monitors?.ids,
+  monitor_names: u.monitors?.names,
+  oshis: u.oshis,
+});
+const userDisplay = (tabs: Tabs, range?: Users["userIds"]) => {
+  if (!range) return "none";
+  const tab = tabs.find((t) => t.sheetId === range.sheetId);
+  return tab ? (formatSheetRangeOption(tab.title, range) ?? "invalid") : "missing tab";
+};
+const userColumnHeight = (range: Users["userIds"] | undefined, tabs: Tabs) => {
+  const tab = tabs.find((t) => t.sheetId === range?.sheetId);
+  return range &&
+    tab &&
+    range.endColumn - range.startColumn === 1 &&
+    !outsideGrid(range, tab) &&
+    !emptyRectangle(range)
+    ? height(range, tab)
+    : undefined;
+};
+
+const userDependency = (
+  field: typeof userFields.Type,
+  ranges: ReturnType<typeof userRanges>,
+  tabs: Tabs,
+) => {
+  if (field === "oshis")
+    return { rows: undefined, guidance: "independent list of choices.", peers: [] };
+  if (field === "ids" || field === "monitor_ids") {
+    const linked: Array<typeof userFields.Type> = [
+      field === "monitor_ids" ? "monitor_names" : "names",
+    ];
+    if (field === "ids" && ranges.notes) linked.push("notes");
+    return {
+      rows: undefined,
+      guidance: "Sets the row count for " + linked.join(" and ") + ".",
+      peers: linked.map((name) => ({ name, rows: userColumnHeight(ranges[name], tabs) })),
+    };
+  }
+  const anchor = field === "monitor_names" ? "monitor_ids" : "ids";
+  const rows = userColumnHeight(ranges[anchor], tabs);
+  return {
+    rows,
+    guidance: rows
+      ? "match " + anchor + " rows."
+      : "configure or repair " + anchor + " before activation. Use one ID column.",
+    peers: [],
+  };
+};
+const resizeWarnings = (dependency: ReturnType<typeof userDependency>, count: number) =>
+  dependency.peers
+    .filter((peer) => peer.rows !== count)
+    .map((peer) => "\nUpdate " + peer.name + " to " + count + " rows before activation.")
+    .join("");
+
+const mergeUserInput = (input: EditInput, previous?: EditInput): EditInput => {
+  const field = input.field ?? previous?.field;
+  return {
+    group: "users",
+    field,
+    range: input.range ?? (previous && previous.field === field ? previous.range : undefined),
+  };
+};
+
+const usersPreview = (
+  input: EditInput,
+  source: WebSheetConfiguration,
   draft: WebSheetConfiguration | null,
   live: WebSheetConfiguration | null,
   tabs: Tabs,
   liveTabs: Tabs,
   previous?: EditInput,
 ) => {
+  const next = mergeUserInput(input, previous);
+  const { field } = next;
+  const prompt = (preview: string) => ({ next, preview });
+  if (!Schema.is(userFields)(field))
+    return prompt("Choose a Users field: " + userFields.literals.join(", "));
+  if (
+    [input.room, input.day, input.choice, input.page, input.hours, input.tab].some(
+      (v) => v !== undefined,
+    )
+  )
+    return prompt("Omit schedule filters for Users.");
+  const ranges = userRanges(source.users);
+  const dependency = userDependency(field, ranges, tabs);
+  const lines = [
+    "Users · " +
+      field +
+      " · workspace-wide. Activation changes lookups across the workspace. Schedule Hours will not move.",
+    "Expected " + (dependency.rows ?? "one or more") + " × 1 (rows × columns).",
+    "Live: " + userDisplay(liveTabs, live ? userRanges(live.users)[field] : undefined),
+    "Pending: " + userDisplay(tabs, draft ? ranges[field] : undefined),
+    "Proposed: " + (next.range?.trim() || "Enter a tab-qualified range, e.g. Users!C8:C."),
+    "Dependencies: " + dependency.guidance,
+    workspaceCheck,
+  ];
+  const preview = lines.join("\n");
+  return reviewUserRange(next, field, source.spreadsheetId, tabs, dependency, preview);
+};
+
+const reviewUserRange = (
+  next: EditInput,
+  field: typeof userFields.Type,
+  spreadsheetId: string,
+  tabs: Tabs,
+  dependency: ReturnType<typeof userDependency>,
+  preview: string,
+) => {
+  const prompt = (preview: string) => ({ next, preview });
+  if (!next.range?.trim()) return prompt(preview);
+  const title = sheetTitleFromRange(next.range.trim());
+  const target = tabs.find((t) => t.title === title);
+  if (!target) return prompt(preview + "\nInvalid range or missing tab. Check the tab name.");
+  const proposal = proposedRange(next, target.title, target.sheetId);
+  if (typeof proposal === "string") return prompt(preview + "\n" + proposal);
+  const { parsed, a1 } = proposal;
+  if (emptyRectangle(parsed) || outsideGrid(parsed, target))
+    return prompt(preview + "\nUse a non-empty range inside the grid.");
+  const count = height(parsed, target);
+  const { rows } = dependency;
+  const width = parsed.endColumn - parsed.startColumn;
+  if (width !== 1 || (rows !== undefined && count !== rows))
+    return prompt(preview + "\nWrong dimensions: got " + count + " × " + width + ".");
+  next.userKey = JSON.stringify([spreadsheetId, target.sheetId, field, a1, count, dependency]);
+  return {
+    next,
+    preview: preview + resizeWarnings(dependency, count),
+    edit: {
+      kind: "setRange",
+      path: userPaths[field],
+      entryId: null,
+      expectedSheetId: target.sheetId,
+      a1,
+    } as const,
+  };
+};
+
+export const rangePreview = (
+  supplied: EditInput,
+  draft: WebSheetConfiguration | null,
+  live: WebSheetConfiguration | null,
+  tabs: Tabs,
+  liveTabs: Tabs,
+  previous?: EditInput,
+): ReturnType<typeof usersPreview | typeof schedulePreview> => {
   const source = draft ?? live;
   if (!source) return { preview: "No schedules available.", next: supplied };
+  const group = supplied.group ?? previous?.group;
+  if (group === "users")
+    return usersPreview(
+      supplied,
+      source,
+      draft,
+      live,
+      tabs,
+      liveTabs,
+      previous?.group === "users" ? previous : undefined,
+    );
+  if (group !== undefined && group !== "schedules")
+    return { preview: "Choose Schedules or Users as the configuration group.", next: supplied };
+  return schedulePreview(
+    supplied,
+    source,
+    draft,
+    live,
+    tabs,
+    liveTabs,
+    previous?.group === "users" || previous?.group === "event" ? undefined : previous,
+  );
+};
+
+const lostSelection = (input: EditInput, count: number) =>
+  (input.target !== undefined || input.choice !== undefined) && count !== 1;
+
+const schedulePreview = (
+  supplied: EditInput,
+  source: WebSheetConfiguration,
+  draft: WebSheetConfiguration | null,
+  live: WebSheetConfiguration | null,
+  tabs: Tabs,
+  liveTabs: Tabs,
+  previous?: EditInput,
+) => {
   const input = mergeEditInput(previous, supplied, source);
   const prompt = (preview: string) => ({ preview, next: input });
-  if (input.group !== undefined && input.group !== "schedules")
-    return prompt("Choose Schedules as the configuration group.");
   if (!Object.values(input).some(Boolean))
-    return prompt("Choose group:Schedules or enter a schedule room and day directly.");
+    return prompt(
+      "Choose group:Schedules or group:Users, or enter a schedule room and day directly.",
+    );
   const { matches, needsSelection } = findSchedules(input, source, tabs);
   const row = matches[0];
-  if ((input.target || input.choice !== undefined) && matches.length !== 1)
+  if (lostSelection(input, matches.length))
     return {
       preview: "This choice is unavailable. Start a new /sheet edit.",
       next: previous ?? input,

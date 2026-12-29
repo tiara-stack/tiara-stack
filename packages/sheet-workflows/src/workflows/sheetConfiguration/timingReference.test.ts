@@ -1333,7 +1333,20 @@ for (const pending of [false, true]) {
               a1: "Schedule!D3:F500",
             },
           } as const;
-          const saved = yield* operations.editDraft(input, attribution);
+          const stale = yield* Effect.exit(
+            operations.editDraft(
+              { ...input, edit: { ...input.edit, expectedSheetId: 0 } },
+              attribution,
+            ),
+          );
+          expect(Exit.findErrorOption(stale)).toMatchObject({
+            value: { _tag: "InvalidRequest", code: "InvalidDraftEdit" },
+          });
+          expect((yield* ScheduleTimeReferenceTestState).draftWriteVersions).toEqual([]);
+          const saved = yield* operations.editDraft(
+            { ...input, edit: { ...input.edit, expectedSheetId: scheduleSheetId } },
+            attribution,
+          );
           expect(saved.draftVersion).toBe(5);
           expect(saved.baseRevisionId).toBe("live");
           expect(saved.configuration.event).toEqual((draft ?? configuration).event);
@@ -1593,3 +1606,72 @@ for (const value of [chapterReferenceInstant - 48 * 3600000, chapterReferenceIns
     );
   });
 }
+
+it.effect(
+  "stages the first monitor column with a dependency diagnostic and keeps unrelated edits",
+  () => {
+    const draft = {
+      ...makeOwnedConfiguration(),
+      schedules: makeOwnedLegacyConfiguration().schedules,
+    };
+    const row = {
+      ...makeSheetRow({ kind: "owned", revisionId: "live" }),
+      baseRevisionId: "live",
+      draft,
+    };
+    return runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const input = {
+          workspaceId,
+          expectedDraftVersion: 4,
+          edit: {
+            kind: "setRange",
+            path: "users.monitors.ids",
+            entryId: null,
+            a1: "Users!E1:E6",
+            expectedSheetId: 2,
+          },
+        } as const;
+        // The queued title now resolves to tab 2 instead of the reviewed tab 0.
+        const stale = yield* Effect.exit(
+          operations.editDraft(
+            { ...input, edit: { ...input.edit, expectedSheetId: 0 } },
+            attribution,
+          ),
+        );
+        expect(Exit.findErrorOption(stale)).toMatchObject({
+          value: { _tag: "InvalidRequest", code: "InvalidDraftEdit" },
+        });
+        const state = yield* ScheduleTimeReferenceTestState;
+        expect(state.draftWriteVersions).toEqual([]);
+        const saved = yield* operations.editDraft(input, attribution);
+        expect(state.draftWriteVersions).toEqual([4]);
+        expect(saved.configuration.users.monitors?.ids).toMatchObject({
+          sheetId: 2,
+          endRow: 6,
+          startColumn: 4,
+        });
+        expect(saved.configuration.schedules).toEqual(draft.schedules);
+        expect(saved.configuration.event).toEqual(draft.event);
+        expect(saved.diagnostics).toContainEqual(
+          expect.objectContaining({ path: "users.monitors" }),
+        );
+      }),
+      makePersistence({
+        row,
+        revision: {
+          workspaceId,
+          revisionId: "live",
+          spreadsheetId,
+          configuration: makeOwnedConfiguration(),
+          createdBy: "user-1",
+          createdAt: 0,
+          updatedAt: 0,
+          deletedAt: null,
+        },
+      }),
+      makeSnapshotProvider(),
+    );
+  },
+);

@@ -306,6 +306,8 @@ export const SheetConfigurationRangePath = Schema.Literals([
 export type SheetConfigurationRangePath = Schema.Schema.Type<typeof SheetConfigurationRangePath>;
 
 export const SheetConfigurationRangeEdit = Schema.Struct({
+  // Older durable requests and direct range commands have no reviewed tab.
+  expectedSheetId: Schema.optional(NonNegativeInt),
   kind: Schema.Literal("setRange"),
   path: SheetConfigurationRangePath,
   entryId: Schema.NullOr(Identifier),

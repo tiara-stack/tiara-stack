@@ -136,6 +136,7 @@ type Mode =
   | "chapter"
   | "chapter-draft"
   | "correction"
+  | "users"
   | "candidate"
   | "initial"
   | "pending"
@@ -180,6 +181,14 @@ const makeHarness = (
       : candidate.event.scheduleTimeReference;
   const removed = new Set<string>();
   let draftVersion = 4;
+  const userColumns = {
+    userNotes: { ...range, startColumn: 3, endColumn: 4, endRow: 47 },
+    userIds: { ...range, endRow: 47 },
+    userSheetNames: { ...range, startColumn: 2, endColumn: 3, endRow: 47 },
+  };
+  let monitorColumns:
+    | { ids: typeof userColumns.userIds; names: typeof userColumns.userSheetNames }
+    | undefined;
   const incomplete = mode === "invalid" || mode === "initial";
   let revisionId = mode === "initial" ? null : "r1";
   const done = Deferred.makeUnsafe<void>();
@@ -427,6 +436,13 @@ const makeHarness = (
                     hourRange: index === 0 ? { ...localRange, endColumn: 1 } : localRange,
                   })),
                 })),
+                Match.when("users", () => ({
+                  ...live,
+                  users: {
+                    ...userColumns,
+                    ...(monitorColumns ? { monitors: monitorColumns } : {}),
+                  },
+                })),
                 Match.when("correction", () => ({
                   ...live,
                   schedules: [{ ...schedule, fillRange: { ...localRange, startRow: 8 } }],
@@ -499,6 +515,11 @@ const makeHarness = (
   };
   return {
     removed,
+    setPair: (monitor: boolean, rows: number, columns = 1) => {
+      const ids = { ...range, endRow: 7 + rows, endColumn: range.startColumn + columns };
+      if (monitor) monitorColumns = { ids, names: userColumns.userSheetNames };
+      else userColumns.userIds = ids;
+    },
     advanceDraft: () => {
       draftVersion++;
     },
@@ -2327,6 +2348,7 @@ for (const [mode, a1] of [
           edit: {
             kind: "setRange",
             path: "schedules.fillRange",
+            expectedSheetId: 0,
             entryId: "schedule",
             a1,
           },
@@ -2339,6 +2361,8 @@ for (const [mode, a1] of [
   );
 }
 
+const usersGroup = { type: Kind.String as const, name: "group", value: "users" };
+const usersLayer = Layer.sync(Harness, () => makeHarness("users", true, north));
 const correctionLayer = Layer.sync(Harness, () => makeHarness("correction", true, north));
 it.effect("rejects malformed, replaced and stale previews without writing", () =>
   Effect.gen(function* () {
@@ -2362,23 +2386,39 @@ it.effect("rejects malformed, replaced and stale previews without writing", () =
   }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
 );
 
-it.effect("stops privately when access is lost during save", () =>
-  Effect.gen(function* () {
-    const { invoke, resume, h, started, release } = yield* editCommandHarness;
-    yield* invoke("7001", [resume, fillOption, proposal]);
-    h.blockNextSubmission = true;
-    const pending = yield* invoke("7002", [savePreview]).pipe(Effect.forkChild);
-    yield* Deferred.await(started);
-    h.revoke();
-    yield* Deferred.succeed(release, undefined);
-    const denied = yield* Fiber.join(pending);
-    expect(denied).toContain("allowed");
-    for (const detail of ["North", "Room A", "Day Two", north])
-      expect(denied).not.toContain(detail);
-    expect(h.queued).toEqual([]);
-  }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
-);
-
+for (const users of [false, true]) {
+  it.effect(
+    "stops privately when access is lost during " + (users ? "Users" : "schedule") + " save",
+    () =>
+      Effect.gen(function* () {
+        const { invoke, resume, h, started, release } = yield* editCommandHarness;
+        yield* invoke(
+          "7001",
+          users
+            ? [
+                resume,
+                usersGroup,
+                { ...fillOption, value: "names" },
+                { ...proposal, value: "'Day Two'!D3:D42" },
+              ]
+            : [resume, fillOption, proposal],
+        );
+        h.blockNextSubmission = true;
+        const pending = yield* invoke("7002", [savePreview]).pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        h.revoke();
+        yield* Deferred.succeed(release, undefined);
+        const denied = yield* Fiber.join(pending);
+        expect(denied).toContain("allowed");
+        for (const detail of ["North", "Room A", "Day Two", north])
+          expect(denied).not.toContain(detail);
+        expect(h.queued).toEqual([]);
+      }).pipe(
+        Effect.provide(users ? usersLayer : correctionLayer),
+        Effect.provide(Unstorage.memoryLayer),
+      ),
+  );
+}
 const replacementDiagnostics = [
   {
     severity: "error",
@@ -2573,3 +2613,213 @@ for (const mode of ["chapter", "chapter-draft"] as const) {
     ),
   );
 }
+
+it.effect("reviews private Users dimensions and saves only the corrected names once", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    expect(yield* invoke("6998", [resume, usersGroup])).toContain("Choose a Users field");
+    const prompt = yield* invoke("6999", [resume, usersGroup, { ...fillOption, value: "names" }]);
+    expect(prompt).toContain("Expected 40 × 1");
+    const invalid = yield* invoke("7000", [resume, { ...proposal, value: "'Day Two'!D3:E42" }]);
+    expect(invalid).toContain("got 40 × 2");
+    expect(invalid).not.toContain("save_to_draft");
+    const a1 = "'Day Two'!D3:D42";
+    const review = yield* invoke("7001", [resume, { ...proposal, value: a1 }]);
+    for (const line of [
+      "Expected 40 × 1",
+      "Live: 'Day Two'!B8:B",
+      "Pending: 'Day Two'!C8:C47",
+      "Proposed: " + a1,
+      "workspace-wide",
+      "Schedule Hours",
+      "save_to_draft:7001",
+    ])
+      expect(review).toContain(line);
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("7002", [savePreview])).toContain("Live is unchanged.");
+    expect(yield* invoke("7003", [savePreview])).toContain("start a new /sheet edit.");
+    expect(h.queued).toEqual([
+      {
+        workspaceId: north,
+        expectedDraftVersion: 4,
+        edit: {
+          kind: "setRange",
+          path: "users.userSheetNames",
+          entryId: null,
+          expectedSheetId: 0,
+          a1,
+        },
+      },
+    ]);
+  }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const [field, path, rows, a1] of [
+  ["ids", "userIds", "one or more", "'Day Two'!E8:E47"],
+  ["notes", "userNotes", "40", "'Day Two'!E3:E42"],
+  ["monitor_ids", "monitors.ids", "one or more", "'Day Two'!D3:D8"],
+  ["monitor_names", "monitors.names", "6", "'Day Two'!E3:E8"],
+  ["oshis", "oshis", "one or more", "'Day Two'!E3:E8"],
+] as const) {
+  it.effect("stages only the reviewed Users field " + field, () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      if (field === "monitor_names") h.setPair(true, 6);
+      const dimensions = "Expected " + rows + " × 1";
+      const prompt = yield* invoke("7000", [resume, usersGroup, { ...fillOption, value: field }]);
+      expect(prompt).toContain(dimensions);
+      expect(prompt).not.toContain("save_to_draft");
+      const review = yield* invoke("7001", [resume, { ...proposal, value: a1 }]);
+      expect(review).toContain(dimensions);
+      expect(review).toContain("Dependencies:");
+      if (field === "oshis") expect(review).toContain("independent");
+      expect(review).toContain("save_to_draft:7001");
+      yield* invoke("7002", [savePreview]);
+      expect(h.queued).toMatchObject([{ edit: { path: "users." + path, entryId: null, a1 } }]);
+    }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("rejects explicit Users and Event conflicts without offering a save", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    const zone = { ...fillOption, name: "time_zone", value: "Asia/Bangkok" };
+    for (const options of [
+      [usersGroup, zone],
+      [
+        { ...usersGroup, value: "event" },
+        { ...fillOption, value: "names" },
+      ],
+    ]) {
+      const reply = yield* invoke("7101", [resume, ...options]);
+      expect(reply).toContain("cannot combine");
+      expect(reply).not.toContain("save_to_draft");
+    }
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const [dependent, path, column] of [
+  ["names", "users.userSheetNames", "C"],
+  ["notes", "users.userNotes", "D"],
+  ["monitor_names", "users.monitors.names", "C"],
+] as const) {
+  const monitor = dependent === "monitor_names";
+  const ids = monitor ? "monitor_ids" : "ids";
+  const prefix = "'Day Two'!" + column + "8:" + column;
+  it.effect("stages a longer " + ids + " column before repairing " + dependent, () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h, start } = yield* editCommandHarness;
+      h.setPair(monitor, 40);
+      const review = yield* invoke("7001", [
+        resume,
+        usersGroup,
+        { ...fillOption, value: ids },
+        { ...proposal, value: "'Day Two'!B8:B48" },
+      ]);
+      expect(review).toContain("Update " + dependent + " to 41 rows before activation");
+      expect(review).toContain("save_to_draft:7001");
+      yield* invoke("7002", [savePreview]);
+      expect(h.queued).toMatchObject([
+        {
+          expectedDraftVersion: 4,
+          edit: { path: monitor ? "users.monitors.ids" : "users.userIds", a1: "'Day Two'!B8:B48" },
+        },
+      ]);
+      h.setPair(monitor, 41);
+      h.advanceDraft();
+      const wrong = yield* invoke("7003", [
+        start[0]!,
+        usersGroup,
+        { ...fillOption, value: dependent },
+        { ...proposal, value: prefix + "47" },
+      ]);
+      expect(wrong).toContain("Expected 41 × 1");
+      expect(wrong).toContain("got 40 × 1");
+      expect(wrong).not.toContain("save_to_draft");
+      expect(h.queued).toHaveLength(1);
+      const corrected = yield* invoke("7004", [resume, { ...proposal, value: prefix + "48" }]);
+      expect(corrected).toContain("Expected 41 × 1");
+      expect(corrected).toContain("save_to_draft:7004");
+      yield* invoke("7005", [{ ...savePreview, value: "7004" }]);
+      expect(h.queued).toHaveLength(2);
+      expect(h.queued[1]).toMatchObject({
+        expectedDraftVersion: 5,
+        edit: {
+          path,
+          a1: prefix + "48",
+        },
+      });
+    }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect(
+  "privately corrects an empty stored Users range without accepting a malformed proposal",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      h.setPair(false, 0);
+      const invalid = yield* invoke("7000", [
+        resume,
+        usersGroup,
+        { ...fillOption, value: "ids" },
+        { ...proposal, value: "'Day Two'!D3:E42" },
+      ]);
+      expect(invalid).toContain("Pending: invalid");
+      expect(invalid).toContain("got 40 × 2");
+      expect(invalid).not.toContain("save_to_draft");
+      const a1 = "'Day Two'!D3:D42";
+      const review = yield* invoke("7001", [resume, { ...proposal, value: a1 }]);
+      expect(review).toContain("Live: 'Day Two'!B8:B");
+      expect(review).toContain("Pending: invalid");
+      expect(review).toContain("Proposed: " + a1);
+      expect(review).toContain("save_to_draft:7001");
+      expect(h.queued).toEqual([]);
+      yield* invoke("7002", [savePreview]);
+      expect(h.queued).toEqual([
+        {
+          workspaceId: north,
+          expectedDraftVersion: 4,
+          edit: { kind: "setRange", path: "users.userIds", entryId: null, expectedSheetId: 0, a1 },
+        },
+      ]);
+    }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const field of ["names", "notes", "monitor_names"] as const) {
+  it.effect("warns about a two-column ID dependency when editing " + field, () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      const monitor = field === "monitor_names";
+      h.setPair(monitor, 40, 2);
+      const anchor = monitor ? "monitor_ids" : "ids";
+      const warning = "repair " + anchor + " before activation";
+      const prompt = yield* invoke("7000", [resume, usersGroup, { ...fillOption, value: field }]);
+      const review = yield* invoke("7001", [resume, { ...proposal, value: "'Day Two'!E3:E42" }]);
+      for (const reply of [prompt, review]) {
+        expect(reply).toContain(warning);
+        expect(reply).toContain("Use one ID column.");
+        expect(reply).not.toContain("Expected 40 × 1");
+      }
+      expect(review).toContain("Proposed: 'Day Two'!E3:E42");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("rejects a Users tab title reassigned before confirmation", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    const review = yield* invoke("7001", [
+      resume,
+      usersGroup,
+      { ...fillOption, value: "names" },
+      { ...proposal, value: "'Day Two'!D3:D42" },
+    ]);
+    expect(review).toContain("save_to_draft:7001");
+    h.tabId = 42;
+    expect(yield* invoke("7002", [savePreview])).toContain("changed or expired");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
+);
