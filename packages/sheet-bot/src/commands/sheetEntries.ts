@@ -12,6 +12,11 @@ import {
 import type { EditInput, Tabs } from "./sheetPreview";
 
 const literalTags = Schema.fromJsonString(Schema.Array(Schema.Trimmed.check(Schema.isNonEmpty())));
+// Match draft normalization without filtering empty tags before schema validation.
+const constantTags = (values: readonly string[]) => ({
+  kind: "constants" as const,
+  values: [...new Set(values)],
+});
 const mappings = (team: SheetTeamConfiguration) => ({
   "Team name": team.teamName,
   Users: team.userNames,
@@ -143,15 +148,12 @@ const teamEdit = (
     if (input.tags_json !== undefined) {
       const parsed = Schema.decodeUnknownOption(literalTags)(input.tags_json);
       if (Option.isNone(parsed)) return;
-      return { kind: "constants", values: parsed.value };
+      return constantTags(parsed.value);
     }
     if (input.tags === undefined) return old?.tags ?? { kind: "constants", values: [] };
     if (input.tags.startsWith("range:"))
       return { kind: "ranges", range: read(input.tags.slice(6)) };
-    return {
-      kind: "constants",
-      values: input.tags === "none" ? [] : input.tags.split(",").map((s) => s.trim()),
-    };
+    return constantTags(input.tags === "none" ? [] : input.tags.split(",").map((s) => s.trim()));
   };
   const tags = parseTags();
   if (!tags)

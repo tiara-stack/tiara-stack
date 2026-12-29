@@ -138,6 +138,7 @@ type Mode =
   | "unnamed-teams"
   | "overflow-teams"
   | "duplicate-entries"
+  | "tagged-team"
   | "many-unrelated"
   | "many-related"
   | "chapter"
@@ -340,6 +341,12 @@ const makeHarness = (
                       { ...team, name: "Blue" },
                       { ...team, entryId: "private-same-tab" },
                       { ...team, entryId: "private-other-tab", sheetId: 1 },
+                    ],
+                  })),
+                  Match.when("tagged-team", () => ({
+                    ...live,
+                    teams: [
+                      { ...team, name: "Blue", tags: { kind: "constants", values: ["red"] } },
                     ],
                   })),
                   Match.when("duplicate-entries", () => ({
@@ -3231,3 +3238,41 @@ it.effect("reviews and stages literal team tags without interpreting reserved va
     ]);
   }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
 );
+
+for (const [option, unchanged, changed, invalid] of [
+  ["tags", "red, red", "gold, red, gold, blue, red", "red,,red"],
+  ["tags_json", '["red","red"]', '["gold","red","gold","blue","red"]', '["red","","red"]'],
+] as const) {
+  it.effect("previews and stages distinct team tags in first occurrence order with " + option, () =>
+    Effect.gen(function* () {
+      const { invoke, start, h } = yield* editCommandHarness;
+      const edit = (id: string, value: string) =>
+        invoke(id, [
+          start[0]!,
+          namedOption("group", "teams"),
+          namedOption("name", "Blue"),
+          namedOption(option, value),
+        ]);
+      expect(yield* edit("6999", invalid)).not.toContain("save_to_draft");
+      const same = yield* edit("7000", unchanged);
+      expect(same).toContain("No changes");
+      expect(same).not.toContain("save_to_draft");
+      expect(yield* invoke("7010", [{ ...savePreview, value: "7000" }])).toContain("start a new");
+      const preview = yield* edit("7001", changed);
+      expect(replyContent(preview)).toContain('Tags ["gold","red","blue"]');
+      expect(preview).toContain("save_to_draft:7001");
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("7002", [savePreview])).toContain("Save to draft queued");
+      expect(h.queued).toMatchObject([
+        {
+          configuration: {
+            teams: [{ name: "Blue", tags: { kind: "constants", values: ["gold", "red", "blue"] } }],
+          },
+        },
+      ]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("tagged-team", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
