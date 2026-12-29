@@ -2475,3 +2475,41 @@ for (const action of ["save", "cancel", "revoked", "equivalent", "earlier", "inv
     ),
   );
 }
+
+for (const [currentZone, timeZone, localStart, valid] of [
+  ["UTC", "+99:99", "2026-01-01 09:00", false],
+  ["+99:99", "UTC", "2026-01-01 09:00", false],
+  ["UTC", "GMTgarbage+07:30", "2026-01-01 09:00", false],
+  ["GMTgarbage+07:30", "UTC", "2026-01-01 09:00", false],
+  ["UTC", "+07:00", "2026-01-01 09:00", false],
+  ["-05:00", "UTC", "2026-01-01 09:00", false],
+  ["UTC", "America/New_York", "2026-03-08 02:30", false],
+  ["UTC", "America/New_York", "2026-11-01 01:30", false],
+  ["UTC", "US/Eastern", "2026-01-01 09:00", true],
+  ["US/Eastern", "UTC", "2026-01-01 14:00", true],
+] as const) {
+  it.effect(`checks Event zones ${currentZone} to ${timeZone} at ${localStart}`, () =>
+    Effect.gen(function* () {
+      const { invoke, h, start } = yield* sheetCommandHarness("edit");
+      const preview = yield* invoke("7001", [
+        start[0]!,
+        { type: Kind.String, name: "group", value: "event" },
+        { type: Kind.String, name: "current_zone", value: currentZone },
+        { type: Kind.String, name: "time_zone", value: timeZone },
+        { type: Kind.String, name: "local_start", value: localStart },
+      ]);
+      if (valid) {
+        expect(preview).toContain("2026-01-01T14:00:00.000Z");
+        expect(preview).toContain("save_to_draft:7001");
+      } else {
+        expect(preview).toContain("IANA");
+        expect(preview).not.toContain("save_to_draft");
+        expect(yield* invoke("7002", [savePreview])).toContain("start a new");
+      }
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}

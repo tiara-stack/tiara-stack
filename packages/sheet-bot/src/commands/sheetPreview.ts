@@ -521,6 +521,10 @@ export const schedulePreview = (
   };
 };
 
+// Intl also accepts signed offsets. Require a named zone before resolving aliases.
+const namedEventZone = (id: string | undefined) =>
+  id && /^[A-Za-z]/.test(id) ? DateTime.zoneMakeNamed(id) : Option.none<DateTime.TimeZone.Named>();
+
 export const eventPreview = (
   input: EditInput,
   previous: EditInput | undefined,
@@ -533,22 +537,24 @@ export const eventPreview = (
     timeZone: input.timeZone ?? prior?.timeZone,
     currentZone: input.currentZone ?? prior?.currentZone,
   };
-  const { localStart, timeZone, currentZone = timeZone } = next;
+  const { localStart } = next;
+  const timeZone = namedEventZone(next.timeZone);
+  const currentZone = namedEventZone(next.currentZone ?? next.timeZone);
   const invalid = {
     next,
     preview:
-      "Enter local_start as YYYY-MM-DD HH:mm and time_zone as an IANA zone such as Asia/Bangkok. Choose an unambiguous, valid local time.",
+      "Enter local_start as YYYY-MM-DD HH:mm and use IANA names such as Asia/Bangkok for time_zone and optional current_zone. Choose an unambiguous, valid local time.",
   };
   if (
-    !timeZone ||
-    !currentZone ||
+    Option.isNone(timeZone) ||
+    Option.isNone(currentZone) ||
     !localStart ||
     !/^\d{4}-\d{2}-\d{2} ([01]\d|2[0-3]):[0-5]\d$/.test(localStart)
   )
     return invalid;
-  const current = DateTime.makeZoned(currentMs, { timeZone: currentZone });
+  const current = DateTime.makeZoned(currentMs, { timeZone: currentZone.value });
   const proposed = DateTime.makeZoned(localStart.replace(" ", "T") + ":00Z", {
-    timeZone,
+    timeZone: timeZone.value,
     adjustForTimeZone: true,
     disambiguation: "reject",
   });
