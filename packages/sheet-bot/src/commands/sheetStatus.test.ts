@@ -135,6 +135,7 @@ type Mode =
   | "live-only"
   | "named"
   | "shared-teams"
+  | "unnamed-teams"
   | "overflow-teams"
   | "duplicate-entries"
   | "many-unrelated"
@@ -331,6 +332,14 @@ const makeHarness = (
                           endRow: kind === "tall-visibility" ? 9 : 8,
                         },
                       },
+                    ],
+                  })),
+                  Match.when("unnamed-teams", () => ({
+                    ...live,
+                    teams: [
+                      { ...team, name: "Blue" },
+                      { ...team, entryId: "private-same-tab" },
+                      { ...team, entryId: "private-other-tab", sheetId: 1 },
                     ],
                   })),
                   Match.when("duplicate-entries", () => ({
@@ -3118,3 +3127,42 @@ for (const mode of ["many-unrelated", "many-related"] as const) {
     ),
   );
 }
+
+const unnamedTeamsLayer = Layer.sync(Harness, () => makeHarness("unnamed-teams", true, north, []));
+it.effect("labels unnamed teams by draft position in focused warnings without renaming them", () =>
+  Effect.gen(function* () {
+    const { invoke, start, h } = yield* editCommandHarness;
+    const preview = yield* invoke("7001", [
+      start[0]!,
+      namedOption("group", "teams"),
+      namedOption("name", "Blue"),
+      namedOption("rename", "Sky"),
+    ]);
+    expect(preview).toContain("Unnamed team 2 and Sky share cells 'Day Two'!B8:B");
+    expect(preview).not.toMatch(/Unnamed team 3|private-same-tab|private-other-tab/u);
+    const receipt = yield* invoke("7002", [savePreview]);
+    expect(receipt).toContain("Unnamed team 2 and Sky share cells");
+    expect(h.queued).toMatchObject([
+      {
+        configuration: {
+          teams: [
+            { name: "Sky" },
+            { entryId: "private-same-tab" },
+            { entryId: "private-other-tab" },
+          ],
+        },
+      },
+    ]);
+    expect(h.queued[0]).not.toHaveProperty("configuration.teams.1.name");
+  }).pipe(Effect.provide(unnamedTeamsLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("includes same-tab unnamed teams at revision save", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("save");
+    const reply = yield* invoke("7020", [namedOption("server_id", north)]);
+    expect(reply).toContain("Blue and Unnamed team 2 share cells B8:B");
+    expect(reply).not.toMatch(/Unnamed team 3|private-same-tab|private-other-tab/u);
+    expect(h.queued).toHaveLength(1);
+  }).pipe(Effect.provide(unnamedTeamsLayer), Effect.provide(Unstorage.memoryLayer)),
+);

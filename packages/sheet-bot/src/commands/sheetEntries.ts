@@ -28,8 +28,11 @@ const a1 = (team: SheetTeamConfiguration, cells: Cells, tabs: Tabs) => {
 const end = (r: Cells) => (r.endRow === "sheet-end" ? Infinity : r.endRow);
 const ranges = (team: SheetTeamConfiguration) =>
   Object.values(mappings(team)).filter((v): v is Cells => typeof v === "object");
+// Label the full draft before filtering peers. Never persist these display names.
+const warningTeams = (teams: WebSheetConfiguration["teams"]) =>
+  teams.map((team, index) => (team.name ? team : { ...team, name: `Unnamed team ${index + 1}` }));
 const overlapLine = (left: SheetTeamConfiguration, right: SheetTeamConfiguration, tabs: Tabs) => {
-  if (!right.name || !left.name || left.sheetId !== right.sheetId) return;
+  if (left.sheetId !== right.sheetId) return;
   const shared = new Set<string>();
   for (const a of ranges(left))
     for (const b of ranges(right)) {
@@ -77,8 +80,9 @@ const overlapReport = (
   }
   return { complete: true, text: warnings.join("\n") };
 };
-export const sharedCells = (teams: WebSheetConfiguration["teams"], tabs: Tabs = []) =>
-  overlapReport(teams, tabs);
+// Only focused previews include provider tab titles.
+export const sharedCells = (teams: WebSheetConfiguration["teams"]) =>
+  overlapReport(warningTeams(teams), []);
 type ReadCells = (value: string) => Cells | undefined;
 const readTeamName = (
   value: string | undefined,
@@ -216,7 +220,7 @@ const teamProposal = (
     teams: replace(source.teams, team, adding ? undefined : original),
   };
 
-  const peers = configuration.teams.filter((t) => t !== team && t !== original);
+  const peers = warningTeams(configuration.teams).filter((t) => t !== team && t !== original);
   if (adding && original) peers.unshift(original);
   const report = overlapReport(peers, tabs, team);
   const warning = report.text;

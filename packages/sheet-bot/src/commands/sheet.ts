@@ -1387,11 +1387,8 @@ const formatCheckReport = ({
     .join("\n");
 };
 
-const checkWarnings = (
-  stale: boolean,
-  configuration: typeof WebSheetConfiguration.Type,
-  tabs?: Tabs,
-) => (stale ? "" : sharedCells(configuration.teams, tabs).text);
+const checkWarnings = (stale: boolean, configuration: typeof WebSheetConfiguration.Type) =>
+  stale ? "" : sharedCells(configuration.teams).text;
 export const runSheetCheck = (
   server: Option.Option<string>,
   liveOnly: boolean,
@@ -1447,7 +1444,7 @@ export const runSheetCheck = (
         stale,
         draft,
       });
-      const warning = checkWarnings(stale, configuration, metadata?.tabs);
+      const warning = checkWarnings(stale, configuration);
       return yield* reply([report, warning].filter(Boolean).join("\n"));
     }),
   );
