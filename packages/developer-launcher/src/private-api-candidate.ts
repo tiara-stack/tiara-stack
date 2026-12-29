@@ -125,14 +125,14 @@ const lifecycle = ({ verify, dispose }: Directory) => {
         }),
       ),
     );
-  const handoff = Effect.uninterruptible(
-    lock.withPermit(
-      check.pipe(
-        Effect.andThen(
-          Effect.sync(() => {
-            state = "transferred";
-          }),
-        ),
+  // Cancellation during a wait must leave disposal with the scope. Only the
+  // synchronous transfer below commits ownership to the recipient.
+  const handoff = lock.withPermit(
+    check.pipe(
+      Effect.andThen(
+        Effect.sync(() => {
+          state = "transferred";
+        }),
       ),
     ),
   );
