@@ -292,9 +292,27 @@ const normalize = Effect.fnUntraced(function* (
 });
 // UID pins and the recorded current digest must come from a separate trusted
 // snapshot. Sequential GET observations confer neither readiness nor stop rights.
-export const checkRunnerManifest = (
+// Check raw status before the inventory observer defaults missing counts.
+// Total replicas may be omitted, but an explicit total must agree. Missing
+// terminatingReplicas (feature gated) is not evidence of pod termination.
+const oneReady = Schema.is(
+  Schema.Struct({
+    status: Schema.Struct({
+      replicas: Schema.optionalKey(Schema.Literal(1)),
+      updatedReplicas: Schema.Literal(1),
+      readyReplicas: Schema.Literal(1),
+      availableReplicas: Schema.Literal(1),
+      unavailableReplicas: Schema.optionalKey(Schema.Literal(0)),
+      terminatingReplicas: Schema.optionalKey(Schema.Literal(0)),
+    }),
+  }),
+);
+
+type Pins = { manifestDigest: string; serviceUid: string; deploymentUid: string };
+const observeCurrent = (
+  requireReady: boolean,
   input: Inputs,
-  expected: { manifestDigest: string; serviceUid: string; deploymentUid: string },
+  expected: Pins,
   read: Read,
   now: () => number,
 ) =>
@@ -310,6 +328,7 @@ export const checkRunnerManifest = (
         const response = yield* read(method, path);
         const body = yield* copy(response.body);
         if (path.endsWith("/deployments/" + registration.serviceName)) {
+          if (requireReady && !oneReady(body)) return yield* deny();
           yield* normalize(body, pinned.input, env).pipe(Effect.mapError(() => new Invalid({})));
         }
         return { status: response.status, body };
@@ -330,3 +349,20 @@ export const checkRunnerManifest = (
     if (!result.completeEnumeration || result.matchingHpaCount !== 0) return yield* deny();
     return { manifestDigest: manifest.manifestDigest, observedAt: result.observedAt };
   }).pipe(Effect.mapError(() => new Invalid({})));
+
+export const checkRunnerManifest = (input: Inputs, expected: Pins, read: Read, now: () => number) =>
+  observeCurrent(false, input, expected, read, now);
+
+// One bounded controller sample, not a routing, serving or lifecycle grant.
+// The shared observer checks desired replicas and observedGeneration on this GET.
+export const observeReadyRunnerDeployment = (
+  input: Inputs,
+  expected: Pins,
+  read: Read,
+  now: () => number,
+) =>
+  observeCurrent(true, input, expected, read, now).pipe(
+    Effect.map((sample) => ({ ...sample, oneReadyReplicaObserved: true as const })),
+    Effect.timeout("30 seconds"),
+    Effect.mapError(() => new Invalid({})),
+  );

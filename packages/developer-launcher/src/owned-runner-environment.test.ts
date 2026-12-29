@@ -1,6 +1,11 @@
-import { renderRunnerManifest, checkRunnerManifest } from "./owned-runner-manifest";
+import { TestClock } from "effect/testing";
+import {
+  renderRunnerManifest,
+  checkRunnerManifest,
+  observeReadyRunnerDeployment,
+} from "./owned-runner-manifest";
 import { expect, it } from "@effect/vitest";
-import { Effect } from "effect";
+import { Effect, Cause, Fiber, Deferred } from "effect";
 import { workflowExecutionGroupDigest as digest } from "./owned-workflow-execution";
 import { protectedRunnerNamespace as namespace } from "./owned-runner-hpa-admission";
 import { checkRunnerEnvironment, renderRunnerEnvironment } from "./owned-runner-environment";
@@ -297,10 +302,8 @@ const manifestInput = {
   ownerTokenDigest: "d".repeat(64),
 };
 type Manifest = Effect.Success<ReturnType<typeof renderRunnerManifest>>;
-const observe = (
+const resources = (
   m: Manifest,
-  source = manifestInput,
-  override: Record<string, string> = {},
   change?: (pod: Manifest["deployment"]["spec"]["template"]["spec"]) => void,
 ) => {
   const dep = structuredClone(m.deployment);
@@ -337,6 +340,15 @@ const observe = (
       items: [],
     })),
   ];
+  return bodies;
+};
+const observe = (
+  m: Manifest,
+  source = manifestInput,
+  override: Record<string, string> = {},
+  change?: (pod: Manifest["deployment"]["spec"]["template"]["spec"]) => void,
+) => {
+  const bodies = resources(m, change);
   return checkRunnerManifest(
     source,
     {
@@ -519,4 +531,208 @@ it.effect(
       expect(yield* Effect.isFailure(operation)).toBe(true);
       expect(calls).toBe(0);
     }),
+);
+
+const readyStatus = {
+  observedGeneration: 1,
+  updatedReplicas: 1,
+  readyReplicas: 1,
+  availableReplicas: 1,
+};
+const sample = (
+  m: Manifest,
+  status: unknown,
+  options: {
+    change?: (rows: unknown[]) => void;
+    pins?: Record<string, string>;
+    calls?: string[];
+    onInventory?: () => void;
+  } = {},
+) => {
+  const bodies = resources(m);
+  const dep = bodies[2];
+  if (typeof dep !== "object" || !dep) throw new Error("missing fixture");
+  Object.assign(dep, { status });
+  options.change?.(bodies);
+  return observeReadyRunnerDeployment(
+    manifestInput,
+    {
+      manifestDigest: m.manifestDigest,
+      serviceUid: "service",
+      deploymentUid: "workload",
+      ...options.pins,
+    },
+    (method, path) => {
+      expect(method).toBe("GET");
+      options.calls?.push(path);
+      if (path.includes("/replicasets")) options.onInventory?.();
+      return Effect.succeed({ status: 200, body: bodies.shift() });
+    },
+    () => 100,
+  );
+};
+it.effect("distinguishes exact manifest identity from one ready controller sample", () =>
+  Effect.gen(function* () {
+    const m = yield* renderRunnerManifest(manifestInput);
+    yield* observe(m);
+    for (const status of [
+      readyStatus,
+      { ...readyStatus, replicas: 1, unavailableReplicas: 0, terminatingReplicas: 0 },
+    ]) {
+      const calls: string[] = [];
+      expect(yield* sample(m, status, { calls })).toEqual({
+        manifestDigest: m.manifestDigest,
+        observedAt: 100,
+        oneReadyReplicaObserved: true,
+      });
+      expect(calls.filter((path) => path.includes("/deployments/"))).toHaveLength(1);
+    }
+    for (const status of [
+      undefined,
+      null,
+      { observedGeneration: 1 },
+      { ...readyStatus, observedGeneration: 2 },
+    ]) {
+      expect(yield* Effect.isFailure(sample(m, status))).toBe(true);
+    }
+    for (const field of [
+      "updatedReplicas",
+      "readyReplicas",
+      "availableReplicas",
+      "replicas",
+      "unavailableReplicas",
+      "terminatingReplicas",
+    ]) {
+      const zero = field === "unavailableReplicas" || field === "terminatingReplicas";
+      for (const value of [zero ? 1 : 0, 2, -1, null, "1", 0.5]) {
+        expect(yield* Effect.isFailure(sample(m, { ...readyStatus, [field]: value })), field).toBe(
+          true,
+        );
+      }
+    }
+  }),
+);
+it.effect("rejects unrelated or ambiguous evidence even with ready counts", () =>
+  Effect.gen(function* () {
+    const m = yield* renderRunnerManifest(manifestInput);
+    for (const pins of [
+      { serviceUid: "other" },
+      { deploymentUid: "other" },
+      { manifestDigest: "e".repeat(64) },
+    ]) {
+      expect(yield* Effect.isFailure(sample(m, readyStatus, { pins }))).toBe(true);
+    }
+    const meta = {
+      namespace,
+      name: "other",
+      uid: "foreign",
+      resourceVersion: "4",
+      labels: m.deployment.metadata.labels,
+    };
+    const page = (kind: string, item: unknown) => ({
+      kind: kind + "List",
+      apiVersion: kind === "Pod" ? "v1" : "autoscaling/v2",
+      metadata: { resourceVersion: "4" },
+      items: [item],
+    });
+    const hpa = {
+      kind: "HorizontalPodAutoscaler",
+      apiVersion: "autoscaling/v2",
+      metadata: meta,
+      spec: {
+        scaleTargetRef: { kind: "Deployment", apiVersion: "apps/v1", name: record.serviceName },
+      },
+    };
+    const foreign = { kind: "Pod", apiVersion: "v1", metadata: meta, status: { phase: "Running" } };
+    for (const [index, value] of [
+      [
+        2,
+        {
+          ...m.deployment,
+          metadata: {
+            ...m.deployment.metadata,
+            uid: "workload",
+            generation: 1,
+            resourceVersion: "3",
+            deletionTimestamp: "now",
+          },
+          status: readyStatus,
+        },
+      ],
+      [4, undefined],
+      [4, page("Pod", foreign)],
+      [5, page("HorizontalPodAutoscaler", hpa)],
+    ] as const) {
+      expect(
+        yield* Effect.isFailure(
+          sample(m, readyStatus, {
+            change: (rows) => {
+              rows[index] = value;
+            },
+          }),
+        ),
+      ).toBe(true);
+    }
+    const drift = structuredClone(m);
+    drift.deployment.spec.replicas = 2;
+    expect(yield* Effect.isFailure(sample(drift, readyStatus))).toBe(true);
+    const status = { ...readyStatus };
+    yield* sample(m, status, {
+      onInventory: () => {
+        status.readyReplicas = 0;
+      },
+    });
+    expect(status.readyReplicas).toBe(0);
+  }),
+);
+it.effect("bounds the whole observation and preserves interruption without retry", () =>
+  Effect.gen(function* () {
+    const m = yield* renderRunnerManifest(manifestInput);
+    const pins = {
+      manifestDigest: m.manifestDigest,
+      serviceUid: "service",
+      deploymentUid: "workload",
+    };
+    const error = yield* Effect.flip(
+      observeReadyRunnerDeployment(
+        manifestInput,
+        pins,
+        () => Effect.fail(new Error("private")),
+        () => 100,
+      ),
+    );
+    expect(JSON.stringify(error)).not.toContain("private");
+    const rows = resources(m);
+    let calls = 0;
+    const gate = yield* Deferred.make<void>();
+    const slow = observeReadyRunnerDeployment(
+      manifestInput,
+      pins,
+      () => {
+        calls++;
+        return calls === 1
+          ? Deferred.await(gate).pipe(Effect.as({ status: 200, body: rows.shift() }))
+          : Effect.never;
+      },
+      () => 100,
+    );
+    const fiber = yield* Effect.forkChild(slow);
+    yield* TestClock.adjust(20000);
+    yield* Deferred.succeed(gate, undefined);
+    yield* TestClock.adjust(10000);
+    expect((yield* Fiber.await(fiber))._tag).toBe("Failure");
+    expect(calls).toBe(2);
+    const blocked = yield* Effect.forkChild(
+      observeReadyRunnerDeployment(
+        manifestInput,
+        pins,
+        () => Effect.never,
+        () => 100,
+      ),
+    );
+    yield* TestClock.adjust(1);
+    yield* Fiber.interrupt(blocked);
+    const exit = yield* Fiber.await(blocked);
+    expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+  }),
 );
