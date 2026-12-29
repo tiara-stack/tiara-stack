@@ -26,6 +26,7 @@ const OwnedWorkflowClusterReplyCensusRowSchema = Schema.Struct({
   request_payload: NullableText,
   request_headers: NullableText,
   terminal_reply_count: Count,
+  ack_link_count: Count,
   acknowledged_chunk_message_count: Count,
 });
 type OwnedWorkflowClusterReplyCensusRow = typeof OwnedWorkflowClusterReplyCensusRowSchema.Type;
@@ -102,6 +103,7 @@ const terminalReplyRowIsBound = (row: OwnedWorkflowClusterReplyCensusRow) =>
   row.request_processed === true &&
   row.request_last_reply_id === row.id &&
   row.terminal_reply_count === 1 &&
+  row.ack_link_count === 0 &&
   row.acknowledged_chunk_message_count === 0 &&
   exitPayloadIsValid(row.payload) &&
   requestRowIsBound(row);
@@ -115,6 +117,7 @@ const chunk = (row: Row, index: number) => {
     row.kind === null &&
     row.sequence === index &&
     row.acked === true &&
+    row.ack_link_count === 1 &&
     row.acknowledged_chunk_message_count === 1 &&
     Array.isArray(payload) &&
     payload.length > 0
@@ -226,6 +229,8 @@ export const inspectClusterReplies = (sql: SqlClient, clusterStore: string) =>
       (SELECT COUNT(*)::int FROM ${replies} AS terminal_reply
         WHERE terminal_reply.request_id=replies.request_id
           AND terminal_reply.kind=0) AS terminal_reply_count,
+      (SELECT COUNT(*)::int FROM ${messages} AS link
+        WHERE link.kind=1 AND link.reply_id=replies.id) AS ack_link_count,
       (SELECT COUNT(*)::int FROM ${messages} AS acknowledgement
         WHERE acknowledgement.kind=1
           AND acknowledgement.request_id=replies.request_id

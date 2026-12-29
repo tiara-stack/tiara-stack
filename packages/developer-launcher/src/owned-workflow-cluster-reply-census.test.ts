@@ -1,3 +1,4 @@
+import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
 import { Cause, Effect, Stream } from "effect";
 import { Reactivity } from "effect/unstable/reactivity";
@@ -27,6 +28,7 @@ const terminal = {
   request_payload: JSON.stringify({ value: "input" }),
   request_headers: "{}",
   terminal_reply_count: 1,
+  ack_link_count: 0,
   acknowledged_chunk_message_count: 0,
 };
 const chunk = {
@@ -35,6 +37,7 @@ const chunk = {
   sequence: 0,
   acked: true,
   payload: "[1]",
+  ack_link_count: 1,
   acknowledged_chunk_message_count: 1,
   terminal_reply_count: 0,
   request_processed: false,
@@ -191,4 +194,52 @@ it.effect(
       const exit = yield* Effect.exit((yield* fixture([], "interrupt")).read);
       expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
     }),
+);
+
+it.effect("requires a single processed acknowledgement across all links to a reply", () =>
+  Effect.gen(function* () {
+    const db = yield* SqlClient.SqlClient;
+    const f = yield* fixture([]);
+    yield* f.read;
+    const [query] = f.commands;
+    if (!query) return yield* Effect.die("missing census query");
+    // Execute the generated projection with SQLite VALUES tables. The SQLite
+    // compiler already supplies ? placeholders. Only remove PostgreSQL int casts.
+    const select = query.replaceAll("::int", "");
+    const read = (extra: string, processed = 1) =>
+      db.unsafe<{ acked: number; request_processed: number }>(
+        `
+      WITH ${store}_messages(id,request_id,kind,processed,last_reply_id,message_id,shard_id,entity_type,entity_id,tag,payload,headers,reply_id) AS (
+        VALUES (101,101,0,1,202,NULL,'s','t','e','run','{}','{}',NULL),
+        (301,101,1,?,202,NULL,'s','t','e',NULL,NULL,NULL,201)
+        ${extra}
+      ), ${store}_replies(rowid,id,kind,request_id,payload,sequence,acked) AS (
+        VALUES (1,201,NULL,101,'[1]',0,1),(2,202,0,101,'{"_tag":"Success","value":1}',NULL,0)
+      ) ${select}`,
+        [processed, 4097],
+      );
+    const second = (state: number, shard = "s", reply = 201) =>
+      `,(302,101,1,${state},NULL,NULL,'${shard}','t','e',NULL,NULL,NULL,${reply})`;
+    for (const [extra, state, complete] of [
+      ["", 1, true],
+      ["", 0, false],
+      [second(0), 1, false],
+      [second(1), 0, false],
+      [second(1), 1, false],
+      [second(1, "other"), 1, false],
+      [second(0, "s", 202), 1, false],
+      [second(1, "s", 999), 1, true],
+    ] as const) {
+      const rows = yield* read(extra, state);
+      expect(rows).toHaveLength(2);
+      const result = yield* inspect(
+        rows.map((row) => ({
+          ...row,
+          acked: row.acked === 1,
+          request_processed: row.request_processed === 1,
+        })),
+      );
+      expect(result.complete).toBe(complete);
+    }
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );
