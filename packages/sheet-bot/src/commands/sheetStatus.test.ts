@@ -3787,3 +3787,36 @@ it.effect("keeps a private edit after rejecting removal of that same runner", ()
     ]);
   }).pipe(Effect.provide(distinctLayer), Effect.provide(Unstorage.memoryLayer)),
 );
+
+it.effect("retains Blue's tag edit when a private runner removal is saved", () =>
+  Effect.gen(function* () {
+    const { invoke, start, resume, h } = yield* editCommandHarness;
+    const edit = yield* invoke("7000", [
+      start[0]!,
+      namedOption("group", "teams"),
+      namedOption("name", "Blue"),
+      namedOption("tags", "red"),
+    ]);
+    expect(replyContent(edit)).toContain('Tags ["red"]');
+    const combined = replyContent(
+      yield* invoke("7001", [resume, ...namedAction("runners", "Kai", "remove")]),
+    );
+    expect(combined).toMatch(/Proposed: Blue.*Tags \["red"\]/u);
+    expect(combined).toContain("Remove: Kai · Schedule Hours 12–14");
+    expect(combined).toContain("save_to_draft:7001");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("7002", [savePreview])).toContain("Save to draft queued");
+    expect(h.queued).toMatchObject([
+      {
+        expectedDraftVersion: 4,
+        configuration: {
+          teams: [
+            { ...team, name: "Blue", tags: { kind: "constants", values: ["red"] } },
+            { ...team, name: "Sky", entryId: "sky" },
+          ],
+          runners: [mika],
+        },
+      },
+    ]);
+  }).pipe(Effect.provide(distinctLayer), Effect.provide(Unstorage.memoryLayer)),
+);
