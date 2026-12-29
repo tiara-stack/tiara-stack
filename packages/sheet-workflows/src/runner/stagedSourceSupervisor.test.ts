@@ -1,3 +1,4 @@
+import { ownedRunnerHealthRoutesWithSource, runnerHealthRoutes } from "./sourceHttp";
 import { NodeFileSystem, NodePath } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { createHash, randomUUID } from "node:crypto";
@@ -5,6 +6,7 @@ import { join, relative } from "node:path";
 import {
   Cause,
   Clock,
+  ConfigProvider,
   Deferred,
   Duration,
   Effect,
@@ -16,7 +18,12 @@ import {
 } from "effect";
 import { TestClock as TestClockService } from "effect/testing";
 import { ChildProcessSpawner } from "effect/unstable/process";
-import { HttpIncomingMessage, HttpRouter, HttpServerRequest } from "effect/unstable/http";
+import {
+  HttpIncomingMessage,
+  HttpRouter,
+  HttpServerResponse,
+  HttpServerRequest,
+} from "effect/unstable/http";
 import { describe, expect } from "vitest";
 import {
   stagedSourceDigestInput,
@@ -2544,3 +2551,333 @@ describe("runner staged-source supervisor", () => {
     }).pipe(Effect.provide(Layer.mergeAll(TestClockService.layer(), HttpRouter.layer)));
   });
 });
+
+const ownedIdentity = {
+  ...sourceIdentity,
+  sessionId: "11111111-1111-4111-8111-111111111111",
+  generation: 7,
+};
+const ownedEnv = {
+  SHEET_WORKFLOWS_ROLE: "runner",
+  WORKFLOWS_STATE_PLANE_POLICY: "owned-admission",
+  WORKFLOWS_PREVIEW_SESSION_ID: ownedIdentity.sessionId,
+  WORKFLOWS_PREVIEW_GENERATION: "7",
+};
+const ownedFixture = (workspaceRoot: string) => {
+  const events: string[] = [];
+  const state = { token: ownedIdentity, allow: false, interrupt: false };
+  const options = {
+    workspaceRoot,
+    stagedRoot: join(workspaceRoot, "staged"),
+    activeRoot: join(workspaceRoot, "active"),
+    runtime: {
+      ...runtimeStorageDefaults,
+      prepareSnapshot: () =>
+        Effect.sync(() => {
+          events.push("prepare");
+        }),
+      restart: () =>
+        Effect.sync(() => {
+          events.push("restart");
+        }),
+      verifyReadiness: () => Effect.succeed(true),
+    },
+    authorizer: {
+      authorize: (): Effect.Effect<StagedRunnerSnapshotIdentity, RunnerSourceSupervisorError> =>
+        state.interrupt ? Effect.interrupt : Effect.succeed(state.token),
+    },
+    authorizeActivation: (({ identity, previous, proposed }) => {
+      expect(identity).toEqual(ownedIdentity);
+      expect(previous).toEqual(
+        events.length === 0
+          ? null
+          : { revision: "one", digest: snapshot("one").completion.filesDigest },
+      );
+      events.push("authorize:" + proposed.revision + ":" + proposed.completion.filesDigest);
+      if (previous && !state.allow)
+        return Effect.fail(new RunnerSourceSupervisorError({ reason: "denied" }));
+      return Effect.void;
+    }) satisfies RunnerSourceSnapshotActivationAuthorityApi["authorizeActivation"],
+    identity: browserIdentity,
+    runtimeRole: "browser-runner",
+    statePlanePolicy: "shared-admission",
+  };
+  return { options, state, events };
+};
+const activationPath = "/_internal/runner-source/v1/activate";
+const webRequest = (path: string, body?: unknown) =>
+  HttpServerRequest.fromWeb(
+    new Request(
+      "http://localhost" + path,
+      body === undefined
+        ? {}
+        : {
+            method: "POST",
+            headers: { authorization: "Bearer synthetic", "content-type": "application/json" },
+            body: JSON.stringify(body),
+          },
+    ),
+  );
+const ownedEnvironment = (env: Record<string, unknown>) =>
+  Layer.mergeAll(
+    testFileSystemLayer,
+    HttpRouter.layer,
+    ConfigProvider.layer(ConfigProvider.fromUnknown(env)),
+  );
+
+it.live(
+  "pins owned receiver configuration, verifier and durable authority through replacement",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspace = yield* fs.makeTempDirectoryScoped();
+        const { options, state, events } = ownedFixture(workspace);
+        const routes = ownedRunnerHealthRoutesWithSource(Effect.succeed(true), options);
+        options.authorizer.authorize = () => Effect.succeed(ownedIdentity);
+        options.authorizeActivation = () => Effect.void;
+        const handler = yield* HttpRouter.toHttpEffect(routes);
+        const send = (request: HttpServerRequest.HttpServerRequest) =>
+          handler.pipe(Effect.provideService(HttpServerRequest.HttpServerRequest, request));
+        const post = (revision: string, identity: StagedRunnerSnapshotIdentity = ownedIdentity) =>
+          send(webRequest(activationPath, { identity, snapshot: snapshot(revision) }));
+        expect((yield* send(webRequest("/live"))).status).toBe(200);
+        expect((yield* send(webRequest("/ready"))).status).toBe(200);
+        for (const foreign of [
+          { ...ownedIdentity, generation: 8 },
+          { ...ownedIdentity, sessionId: randomUUID() },
+          { ...ownedIdentity, role: browserIdentity.role },
+        ]) {
+          state.token = foreign;
+          expect((yield* post("one", foreign)).status).toBe(401);
+          expect((yield* post("one")).status).toBe(401);
+          state.token = ownedIdentity;
+          expect((yield* post("one", foreign)).status).toBe(401);
+        }
+        state.interrupt = true;
+        const interrupted = yield* Effect.exit(post("one"));
+        expect(interrupted._tag === "Failure" && Cause.hasInterruptsOnly(interrupted.cause)).toBe(
+          true,
+        );
+        state.interrupt = false;
+        expect(events).toEqual([]);
+        expect(yield* fs.readDirectory(workspace)).toEqual([]);
+        const activate = (revision: string) =>
+          Effect.gen(function* () {
+            const response = yield* post(revision);
+            expect(response.status).toBe(200);
+            return yield* Effect.promise(() => HttpServerResponse.toWeb(response).json());
+          });
+        expect(yield* activate("one")).toMatchObject({ activeRevision: "one", failure: null });
+        const denied = yield* activate("two");
+        expect(denied).toMatchObject({
+          requestedRevision: "two",
+          activeRevision: "one",
+          failure: "snapshot-activation-authority-rejected",
+        });
+        const one = "authorize:one:" + snapshot("one").completion.filesDigest;
+        const two = "authorize:two:" + snapshot("two").completion.filesDigest;
+        expect(events).toEqual([one, "prepare", "restart", two]);
+        state.allow = true;
+        expect(yield* activate("two")).toMatchObject({ activeRevision: "two", failure: null });
+        expect(events).toEqual([one, "prepare", "restart", two, two, "prepare", "restart"]);
+      }),
+    ).pipe(Effect.provide(ownedEnvironment(ownedEnv))),
+);
+
+it.live("requires explicit owned runner session, generation and authorization", () =>
+  Effect.gen(function* () {
+    const { options, events } = ownedFixture("/tmp/synthetic-unused");
+    const rejection = (candidate: typeof options, env: Record<string, unknown> = ownedEnv) =>
+      Effect.flip(
+        Effect.scoped(
+          HttpRouter.toHttpEffect(
+            ownedRunnerHealthRoutesWithSource(Effect.succeed(false), candidate),
+          ),
+        ).pipe(Effect.provide(ownedEnvironment(env))),
+      );
+    for (const patch of [
+      { WORKFLOWS_PREVIEW_GENERATION: undefined },
+      { WORKFLOWS_PREVIEW_GENERATION: "0" },
+      { WORKFLOWS_PREVIEW_GENERATION: "1.5" },
+      { WORKFLOWS_PREVIEW_SESSION_ID: "invalid" },
+    ]) {
+      expect(yield* rejection(options, { ...ownedEnv, ...patch })).toMatchObject({
+        _tag: "ConfigError",
+      });
+    }
+    for (const key of [
+      "SHEET_WORKFLOWS_ROLE",
+      "WORKFLOWS_PREVIEW_SESSION_ID",
+      "WORKFLOWS_PREVIEW_GENERATION",
+    ]) {
+      const failure = yield* rejection(options, { ...ownedEnv, [key]: "private-fixture-value" });
+      expect(failure._tag, key).toBe("ConfigError");
+      expect(String(failure)).toContain(key);
+      expect(String(failure)).not.toContain("private-fixture-value");
+      expect(JSON.stringify(failure)).not.toContain("private-fixture-value");
+    }
+    const invalid = (field: string) => ({
+      _tag: "RunnerSourceSupervisorError",
+      reason: "owned-runner-source-config-invalid:" + field,
+    });
+    for (const [patch, field] of [
+      [{ WORKFLOWS_PREVIEW_SESSION_ID: undefined }, "sessionId"],
+      [{ WORKFLOWS_PREVIEW_SESSION_ID: "" }, "sessionId"],
+      [{ SHEET_WORKFLOWS_ROLE: "browser-runner" }, "role"],
+      [{ SHEET_WORKFLOWS_ROLE: "api" }, "role"],
+      [{ SHEET_WORKFLOWS_ROLE: undefined }, "role"],
+      [{ WORKFLOWS_STATE_PLANE_POLICY: "shared-admission" }, "policy"],
+      [{ WORKFLOWS_STATE_PLANE_POLICY: "private-fixture-value" }, "policy"],
+      [{ WORKFLOWS_STATE_PLANE_POLICY: undefined }, "policy"],
+    ] as const) {
+      expect(yield* rejection(options, { ...ownedEnv, ...patch })).toMatchObject(invalid(field));
+    }
+    for (const key of ["authorizeActivation", "authorizer", "runtime"]) {
+      expect(yield* rejection({ ...options, [key]: undefined })).toMatchObject(invalid(key));
+    }
+    for (const key of ["stagedRoot", "activeRoot", "workspaceRoot"]) {
+      for (const value of [undefined, "  "]) {
+        expect(yield* rejection({ ...options, [key]: value })).toMatchObject(invalid(key));
+      }
+    }
+    expect(events).toEqual([]);
+  }),
+);
+it.live("identifies each malformed runtime method before invoking it", () =>
+  Effect.gen(function* () {
+    const { options, events } = ownedFixture("/tmp/synthetic-unused");
+    for (const name of Object.keys(options.runtime)) {
+      for (const value of [null, undefined, "private-fixture-value"]) {
+        if (name === "isRevisionSafelyReclaimable" && value === undefined) continue;
+        const runtime = { ...options.runtime, [name]: value };
+        const failure = yield* Effect.flip(
+          Effect.scoped(
+            HttpRouter.toHttpEffect(
+              ownedRunnerHealthRoutesWithSource(Effect.succeed(false), { ...options, runtime }),
+            ),
+          ).pipe(Effect.provide(ownedEnvironment(ownedEnv))),
+        );
+        expect(failure).toMatchObject({
+          _tag: "RunnerSourceSupervisorError",
+          reason: "owned-runner-source-config-invalid:runtime." + name,
+        });
+      }
+    }
+    expect(events).toEqual([]);
+  }),
+);
+
+it.live("keeps default and shared runner health routes free of activation", () =>
+  Effect.gen(function* () {
+    for (const env of [{}, { WORKFLOWS_STATE_PLANE_POLICY: "shared-admission" }]) {
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const handler = yield* HttpRouter.toHttpEffect(runnerHealthRoutes(Effect.succeed(false)));
+          const send = (request: HttpServerRequest.HttpServerRequest) =>
+            handler.pipe(Effect.provideService(HttpServerRequest.HttpServerRequest, request));
+          expect((yield* send(webRequest("/live"))).status).toBe(200);
+          expect((yield* send(webRequest("/ready"))).status).toBe(503);
+          expect(yield* Effect.flip(send(webRequest(activationPath, {})))).toMatchObject({
+            reason: { _tag: "RouteNotFound" },
+          });
+        }),
+      ).pipe(Effect.provide(ownedEnvironment(env)));
+    }
+  }),
+);
+
+for (const implementation of ["authorizer", "runtime", "without reclaim"] as const) {
+  it.live("preserves the original class receiver for " + implementation, () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { options } = ownedFixture(yield* fs.makeTempDirectoryScoped());
+        class Authorizer {
+          #identity = ownedIdentity;
+          authorize() {
+            return Effect.succeed(this.#identity);
+          }
+        }
+        class Runtime {
+          #calls: string[] = [];
+          get calls() {
+            return this.#calls;
+          }
+          estimatePreparedSnapshotBytes() {
+            this.#calls.push("estimate");
+            return Effect.succeed(1000);
+          }
+          prepareSnapshot() {
+            this.#calls.push("prepare");
+            return Effect.void;
+          }
+          restart() {
+            this.#calls.push("restart");
+            return Effect.void;
+          }
+          verifyReadiness() {
+            this.#calls.push("ready");
+            return Effect.succeed(true);
+          }
+          isRevisionSafelyReclaimable() {
+            this.#calls.push("reclaim");
+            return Effect.succeed(true);
+          }
+        }
+        const authorizer = new Authorizer();
+        const runtime = new Runtime();
+        const captured = {
+          ...options,
+          authorizer: implementation === "authorizer" ? authorizer : options.authorizer,
+          runtime:
+            implementation === "runtime"
+              ? runtime
+              : {
+                  ...options.runtime,
+                  isRevisionSafelyReclaimable:
+                    implementation === "without reclaim"
+                      ? undefined
+                      : options.runtime.isRevisionSafelyReclaimable,
+                },
+          authorizeActivation: () => Effect.void,
+          maxStagedStorageBytes: 2 * (4096 + 1000),
+        };
+        const routes = ownedRunnerHealthRoutesWithSource(Effect.succeed(true), captured);
+        Object.assign(captured, {
+          authorizer: null,
+          runtime: null,
+          authorizeActivation: () => Effect.die("replaced authority"),
+        });
+        authorizer.authorize = () => Effect.die("replaced authorizer");
+        runtime.estimatePreparedSnapshotBytes = () => Effect.die("replaced estimate");
+        runtime.restart = () => Effect.die("replaced restart");
+        runtime.verifyReadiness = () => Effect.die("replaced readiness");
+        runtime.prepareSnapshot = () => Effect.die("replaced runtime");
+        runtime.isRevisionSafelyReclaimable = () => Effect.die("replaced reclaim");
+        const handler = yield* HttpRouter.toHttpEffect(routes);
+        for (const revision of ["one", "two", "three"]) {
+          const request = webRequest(activationPath, {
+            identity: ownedIdentity,
+            snapshot: snapshot(revision),
+          });
+          const response = yield* handler.pipe(
+            Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+          );
+          expect(response.status).toBe(200);
+          const result = yield* Effect.promise(() => HttpServerResponse.toWeb(response).json());
+          if (implementation === "without reclaim" && revision === "three") {
+            expect(result).toMatchObject({
+              activeRevision: "two",
+              failure: "staged-storage-capacity-exceeded",
+            });
+          } else expect(result).toMatchObject({ activeRevision: revision, failure: null });
+        }
+        if (implementation === "runtime") {
+          expect(runtime.calls).toContain("reclaim");
+          expect(runtime.calls.filter((call) => call === "ready")).toHaveLength(3);
+        }
+      }),
+    ).pipe(Effect.provide(ownedEnvironment(ownedEnv))),
+  );
+}
