@@ -15,6 +15,9 @@ import {
 import { getBearerToken } from "sheet-auth/oauth-resource-authorization";
 import type { VerifiedOAuthResourceToken } from "sheet-auth/oauth-resource-authorization";
 import {
+  RunnerSourceProof,
+  RunnerSourceRequest,
+  type makeRunnerSourceController,
   PreviewSessionController,
   PreviewWorkloadAdmissionSchema,
   PreviewSessionSchema,
@@ -412,70 +415,7 @@ export const makePreviewSessionControllerHttpClient = (options: {
   ) {
     throw new Error("Preview controller administration and workload tokens must be configured");
   }
-  const base = new URL(options.controllerUrl);
-  if (base.protocol !== "https:") throw new Error("Preview session controller URL must use HTTPS");
-  const root = `${base.origin}/_internal/preview/v1`;
-  const post = <I, O>(input: {
-    readonly path: string;
-    readonly token: Redacted.Redacted<string>;
-    readonly requestSchema: Schema.Codec<I, unknown, never, never>;
-    readonly responseSchema: Schema.Decoder<O, never>;
-    readonly body: I;
-  }): Effect.Effect<O, PreviewSessionControllerHttpClientError> =>
-    Effect.gen(function* () {
-      const responseOperation = Effect.gen(function* () {
-        const initial = HttpClientRequest.post(`${root}${input.path}`).pipe(
-          HttpClientRequest.bearerToken(input.token),
-        );
-        const request = yield* HttpClientRequest.schemaBodyJson(input.requestSchema)(input.body)(
-          initial,
-        ).pipe(
-          Effect.mapError(
-            () =>
-              new PreviewSessionControllerHttpClientError({ reason: "request-encoding-failed" }),
-          ),
-        );
-        const response = yield* options.httpClient.execute(request).pipe(
-          Effect.mapError(
-            () =>
-              new PreviewSessionControllerHttpClientError({
-                reason: "controller-request-failed",
-              }),
-          ),
-        );
-        const ok = yield* HttpClientResponse.filterStatusOk(response).pipe(
-          Effect.catchCause((cause) =>
-            Cause.hasInterrupts(cause)
-              ? Effect.interrupt
-              : closeUnreadHttpClientResponseBodyDetached(response).pipe(
-                  Effect.andThen(Effect.failCause(cause)),
-                ),
-          ),
-          Effect.mapError(
-            () =>
-              new PreviewSessionControllerHttpClientError({ reason: "controller-request-denied" }),
-          ),
-        );
-        return yield* HttpClientResponse.schemaBodyJson(input.responseSchema)(
-          withCancellableHttpClientResponseJson(ok),
-        ).pipe(
-          Effect.mapError(
-            () =>
-              new PreviewSessionControllerHttpClientError({
-                reason: "invalid-controller-response",
-              }),
-          ),
-        );
-      });
-      return yield* responseOperation.pipe(
-        Effect.timeout("5 seconds"),
-        Effect.mapError((error) =>
-          error instanceof PreviewSessionControllerHttpClientError
-            ? error
-            : new PreviewSessionControllerHttpClientError({ reason: "controller-request-failed" }),
-        ),
-      );
-    });
+  const post = controllerPost(options);
   const admin = options.administrationToken;
   const workload = options.workloadToken;
   return {
@@ -553,4 +493,146 @@ export const makePreviewSessionControllerHttpClient = (options: {
         body: admission,
       }).pipe(Effect.asVoid),
   };
+};
+
+const controllerPost = (options: {
+  readonly controllerUrl: string;
+  readonly httpClient: HttpClient.HttpClient;
+}) => {
+  const base = new URL(options.controllerUrl);
+  if (base.protocol !== "https:") throw new Error("Preview session controller URL must use HTTPS");
+  const root = `${base.origin}/_internal/preview/v1`;
+  const post = <I, O>(input: {
+    readonly path: string;
+    readonly token: Redacted.Redacted<string>;
+    readonly requestSchema: Schema.Codec<I, unknown, never, never>;
+    readonly responseSchema: Schema.Decoder<O, never>;
+    readonly body: I;
+  }): Effect.Effect<O, PreviewSessionControllerHttpClientError> =>
+    Effect.gen(function* () {
+      const responseOperation = Effect.gen(function* () {
+        const initial = HttpClientRequest.post(`${root}${input.path}`).pipe(
+          HttpClientRequest.bearerToken(input.token),
+        );
+        const request = yield* HttpClientRequest.schemaBodyJson(input.requestSchema)(input.body)(
+          initial,
+        ).pipe(
+          Effect.mapError(
+            () =>
+              new PreviewSessionControllerHttpClientError({ reason: "request-encoding-failed" }),
+          ),
+        );
+        const response = yield* options.httpClient.execute(request).pipe(
+          Effect.mapError(
+            () =>
+              new PreviewSessionControllerHttpClientError({
+                reason: "controller-request-failed",
+              }),
+          ),
+        );
+        const ok = yield* HttpClientResponse.filterStatusOk(response).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterrupts(cause)
+              ? Effect.interrupt
+              : closeUnreadHttpClientResponseBodyDetached(response).pipe(
+                  Effect.andThen(Effect.failCause(cause)),
+                ),
+          ),
+          Effect.mapError(
+            () =>
+              new PreviewSessionControllerHttpClientError({ reason: "controller-request-denied" }),
+          ),
+        );
+        return yield* HttpClientResponse.schemaBodyJson(input.responseSchema)(
+          withCancellableHttpClientResponseJson(ok),
+        ).pipe(
+          Effect.mapError(
+            () =>
+              new PreviewSessionControllerHttpClientError({
+                reason: "invalid-controller-response",
+              }),
+          ),
+        );
+      });
+      return yield* responseOperation.pipe(
+        Effect.timeout("5 seconds"),
+        Effect.mapError((error) =>
+          error instanceof PreviewSessionControllerHttpClientError
+            ? error
+            : new PreviewSessionControllerHttpClientError({ reason: "controller-request-failed" }),
+        ),
+      );
+    });
+  return post;
+};
+
+const sourcePath = "/workload/runner-source/authorize";
+// Opt in separately. The verifier must validate a live workload token even
+// during replacement, without granting ordinary work in starting phase.
+export const runnerSourceRoutes = (
+  authorize: Effect.Success<
+    ReturnType<typeof makeRunnerSourceController>
+  >["authorizeRunnerSourceActivation"],
+  authenticate: PreviewSessionControllerHttpOptions["authenticateWorkload"],
+) =>
+  HttpRouter.add(
+    "POST",
+    `/_internal/preview/v1${sourcePath}` as const,
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const auth = yield* Effect.result(authenticate(request.headers));
+      if (auth._tag === "Failure") return yield* unauthorized();
+      const { role, sessionId, generation, oauthClientId } = auth.success;
+      if (role !== "sheet-workflows-runner") return yield* forbidden();
+      const decoded = yield* Effect.result(
+        HttpServerRequest.schemaBodyJson(RunnerSourceRequest, { onExcessProperty: "error" }),
+      );
+      if (decoded._tag === "Failure") return yield* badRequest();
+      const decision = yield* Effect.result(
+        authorize({ ...decoded.success, role, sessionId, generation, oauthClientId }),
+      );
+      if (decision._tag === "Failure") return yield* forbidden();
+      return yield* HttpServerResponse.json(decision.success);
+    }),
+  );
+
+export const runnerSourceClient = (options: {
+  readonly controllerUrl: string;
+  readonly httpClient: HttpClient.HttpClient;
+  readonly workloadToken: Redacted.Redacted<string>;
+  readonly sessionId: string;
+  readonly generation: number;
+}) => {
+  const { workloadToken, sessionId, generation } = options;
+  if (!Redacted.value(workloadToken).trim()) throw new Error("Workload token required");
+  const post = controllerPost(options);
+  return (candidate: typeof RunnerSourceRequest.Type) =>
+    Effect.gen(function* () {
+      const body = { ...candidate };
+      const proof = yield* post({
+        path: sourcePath,
+        token: workloadToken,
+        requestSchema: RunnerSourceRequest,
+        responseSchema: RunnerSourceProof,
+        body,
+      });
+      const previous = proof.phase === "active" ? body.revision : body.previousRevision;
+      if (
+        ![
+          proof.sessionId === sessionId,
+          proof.generation === generation,
+          proof.requestedRevision === body.revision,
+          proof.runnerArtifactDigest === body.runnerArtifactDigest,
+          proof.deployedManifestDigest === body.deployedManifestDigest,
+          proof.previousRevision === previous,
+          proof.phase === "active"
+            ? body.previousRevision === null || body.previousRevision === body.revision
+            : previous !== null && previous !== body.revision,
+        ].every(Boolean)
+      )
+        return yield* Effect.fail(
+          new PreviewSessionControllerHttpClientError({ reason: "invalid-controller-response" }),
+        );
+      return proof;
+    });
 };
