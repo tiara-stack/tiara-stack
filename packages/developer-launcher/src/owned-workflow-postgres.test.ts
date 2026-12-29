@@ -1,3 +1,5 @@
+import { SqliteClient } from "@effect/sql-sqlite-node";
+import { inspectClusterActivity } from "./owned-workflow-cluster-activity-census";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import {
@@ -2182,4 +2184,196 @@ it.effect("holds expiry at writer admission and interruption after confirmation"
     expect(f.journal.oidBinding?.boundAt).toBe(12000);
     expect(f.writes).toHaveLength(1);
   }),
+);
+
+const activityPrefix = expectedIdentity.clusterStore;
+const activityColumns: Record<string, string> = {
+  locks: "shard_id:varchar address:varchar acquired_at:timestamp",
+  runners: "machine_id:int4 address:varchar runner:text healthy:bool last_heartbeat:timestamp",
+  messages:
+    "id:int8 rowid:int8 message_id:varchar shard_id:varchar entity_type:varchar entity_id:varchar kind:int4 tag:varchar payload:text headers:text processed:bool request_id:int8 reply_id:int8 last_reply_id:int8 deliver_at:int8",
+  replies: "id:int8 rowid:int8 kind:int4 request_id:int8 payload:text sequence:int4 acked:bool",
+  migrations: "migration_id:int4 name:text",
+};
+const activityFixture = Effect.fnUntraced(function* (
+  options: {
+    connection?: object;
+    fields?: string;
+    missing?: boolean;
+    rows?: ReadonlyArray<Record<string, unknown>>;
+    totals?: object;
+    now?: () => number;
+    stall?: boolean;
+    wrongVersion?: boolean;
+  } = {},
+) {
+  const rows = options.rows ?? [];
+  const f = yield* fixture(
+    (query, args) => {
+      if (query.includes("current_database()"))
+        return [
+          {
+            db: database,
+            principal: expectedIdentity.apiRole,
+            login: expectedIdentity.apiRole,
+            namespace: "workflow_state",
+            oid: "42",
+            owner: expectedIdentity.migrationRole,
+            marker: expectedIdentity.ownerMarker,
+            isolation: "repeatable read",
+            ro: "on",
+            ...options.connection,
+          },
+        ];
+      if (query.includes("pg_catalog.pg_class")) {
+        if (options.missing) return [];
+        expect(query).toContain("pg_table_is_visible");
+        expect(query).toContain("NOT c.relrowsecurity");
+        return [
+          {
+            fields:
+              options.fields ??
+              activityColumns[String(args[0]).slice(activityPrefix.length + 1)]?.split(" "),
+          },
+        ];
+      }
+      if (query.includes("migration_id,name"))
+        return [
+          { migration_id: 1, name: "create_tables" },
+          { migration_id: 2, name: options.wrongVersion ? "private" : "entity_type_size" },
+        ];
+      if (query.includes("AS locks"))
+        return [{ locks: 0, runners: 0, messages: rows.length, ...options.totals }];
+      if (query.includes("AS linked")) return rows;
+      return [];
+    },
+    {
+      afterStatement: (q) =>
+        options.stall && q.includes("AS linked") ? Effect.never : Effect.void,
+    },
+  );
+  const input = {
+    configuration: config,
+    plan,
+    databaseOid: "42",
+    connect: () => Effect.succeed(f.sql),
+    now: options.now ?? (() => 100),
+  };
+  return { ...f, input, read: inspectClusterActivity(input) };
+});
+it.effect("checks the cluster snapshot, scope, migration and complete projections", () =>
+  Effect.gen(function* () {
+    const f = yield* activityFixture();
+    expect(yield* f.read).toEqual({
+      locks: 0,
+      runners: 0,
+      messages: 0,
+      pendingMessages: 0,
+      observedAt: 100,
+      providerCessationProven: false,
+    });
+    expect(f.commands[1]?.query).toContain("REPEATABLE READ, READ ONLY");
+    expect(f.commands.at(-1)?.query.toLowerCase()).toBe("commit");
+    for (const patch of [
+      { oid: "43" },
+      { marker: "private" },
+      { namespace: "public" },
+      { login: "wrong" },
+      { principal: "wrong" },
+      { isolation: "read committed" },
+      { ro: "off" },
+    ]) {
+      const bad = yield* activityFixture({ connection: patch });
+      const error = yield* Effect.flip(bad.read);
+      expect(JSON.stringify(error)).not.toContain("private");
+      expect(bad.commands.at(-1)?.query.toLowerCase()).toBe("rollback");
+    }
+    for (const options of [
+      { fields: "" },
+      { missing: true },
+      { wrongVersion: true },
+      { totals: { messages: 1 } },
+      { totals: { messages: 4097 } },
+      { totals: { locks: -1 } },
+      { now: () => NaN },
+    ]) {
+      expect(yield* Effect.isFailure((yield* activityFixture(options)).read)).toBe(true);
+    }
+    expect(yield* Effect.isFailure(f.sql.withTransaction(f.read))).toBe(true);
+    for (const end of [99, 5101]) {
+      const times = [100, end];
+      expect(
+        yield* Effect.isFailure((yield* activityFixture({ now: () => times.shift() ?? 0 })).read),
+      ).toBe(true);
+    }
+    const timed = yield* activityFixture({ stall: true });
+    const waiting = yield* Effect.forkChild(timed.read);
+    yield* TestClock.adjust(Duration.seconds(5));
+    expect((yield* Fiber.await(waiting))._tag).toBe("Failure");
+    expect(timed.commands.at(-1)?.query.toLowerCase()).toBe("rollback");
+    const stalled = yield* activityFixture({ stall: true });
+    const fiber = yield* Effect.forkChild(stalled.read);
+    yield* TestClock.adjust(Duration.millis(1));
+    yield* Fiber.interrupt(fiber);
+    const stopped = yield* Fiber.await(fiber);
+    expect(stopped._tag === "Failure" && Cause.hasInterruptsOnly(stopped.cause)).toBe(true);
+    expect(stalled.commands.at(-1)?.query.toLowerCase()).toBe("rollback");
+  }),
+);
+const requestRow = "(1,101,0,1,101,NULL,202,100,'s','t','e','run','{}','{}')";
+const ackRow = "(2,102,1,1,101,201,202,NULL,'s','t','e',NULL,NULL,NULL)";
+const interruptRow = "(3,103,2,1,101,NULL,202,NULL,'s','t','e',NULL,NULL,NULL)";
+const exitRow = "(202,0,101,NULL,0)";
+const chunkRow = "(201,NULL,101,0,1)";
+it.effect(
+  "executes the cluster projection against synthetic Effect links and all registrations",
+  () =>
+    Effect.gen(function* () {
+      const db = yield* SqlClient.SqlClient;
+      const f = yield* activityFixture();
+      yield* f.read;
+      const query = f.commands.find((c) => c.query.includes("AS linked"));
+      const totals = f.commands.find((c) => c.query.includes("AS locks"));
+      if (!query || !totals) return yield* Effect.die("missing projection");
+      const check = Effect.fnUntraced(function* (
+        messages: string[],
+        replies: string[],
+        pending: number,
+      ) {
+        const cte = `WITH ${activityPrefix}_locks(shard_id) AS (VALUES ('s')),
+ ${activityPrefix}_runners(last_heartbeat,healthy) AS (VALUES (1,0),(100,1)),
+ ${activityPrefix}_messages(rowid,id,kind,processed,request_id,reply_id,last_reply_id,deliver_at,shard_id,entity_type,entity_id,tag,payload,headers) AS (VALUES ${messages.join(",")}),
+ ${activityPrefix}_replies(id,kind,request_id,sequence,acked) AS (${replies.length ? "VALUES " + replies.join(",") : "SELECT NULL,NULL,NULL,NULL,NULL WHERE 0"}) `;
+        const [counts] = yield* db.unsafe<Record<string, unknown>>(
+          cte + totals.query.replaceAll("::int", ""),
+        );
+        const raw = yield* db.unsafe<Record<string, unknown>>(cte + query.query, query.parameters);
+        const rows = raw.map((r) => ({ ...r, linked: r.linked === 1 }));
+        const result = yield* (yield* activityFixture({ rows, totals: counts ?? {} })).read;
+        expect(result).toMatchObject({ locks: 1, runners: 2, pendingMessages: pending });
+      });
+      const replies = [exitRow, chunkRow];
+      yield* check([requestRow, ackRow, interruptRow], replies, 0);
+      yield* check([requestRow], [], 1);
+      yield* check([requestRow.replace(",100,", ",99,")], replies, 0);
+      yield* check([requestRow, ackRow], [exitRow, chunkRow.replace(",0,1)", ",0,0)")], 1);
+      yield* check([requestRow, ackRow.replace(",1,1,", ",1,0,")], replies, 1);
+      yield* check([ackRow, interruptRow], replies, 2);
+      for (const changed of [
+        requestRow.replace(",100,", ",101,"),
+        requestRow.replace(",0,1,", ",0,0,"),
+        requestRow.replace("'{}'", "'broken'"),
+        requestRow.replace(",0,1,", ",9,1,"),
+      ])
+        yield* check([changed], replies, 1);
+      for (const changed of [
+        ackRow.replace("'e'", "'x'"),
+        ackRow.replace("201", "999"),
+        interruptRow.replace("'s'", "'x'"),
+      ])
+        yield* check([requestRow, changed], replies, 1);
+      yield* check([requestRow, ackRow, ackRow.replace("2,102,1,1", "4,104,1,0")], replies, 2);
+      yield* check([requestRow, interruptRow, interruptRow.replace("3,103", "4,104")], replies, 2);
+      yield* check([requestRow], [exitRow, exitRow.replace("202", "203")], 1);
+    }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );
