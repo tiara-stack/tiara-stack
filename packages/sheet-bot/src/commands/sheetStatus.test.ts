@@ -136,6 +136,7 @@ type Mode =
   | "chapter"
   | "chapter-draft"
   | "correction"
+  | "users"
   | "candidate"
   | "initial"
   | "pending"
@@ -426,6 +427,13 @@ const makeHarness = (
                     screenshotRange: { ...localRange, endRow: 10 },
                     hourRange: index === 0 ? { ...localRange, endColumn: 1 } : localRange,
                   })),
+                })),
+                Match.when("users", () => ({
+                  ...live,
+                  users: {
+                    userIds: { ...range, endRow: 47 },
+                    userSheetNames: { ...range, startColumn: 2, endColumn: 3, endRow: 47 },
+                  },
                 })),
                 Match.when("correction", () => ({
                   ...live,
@@ -2339,6 +2347,8 @@ for (const [mode, a1] of [
   );
 }
 
+const usersGroup = { type: Kind.String as const, name: "group", value: "users" };
+const usersLayer = Layer.sync(Harness, () => makeHarness("users", true, north));
 const correctionLayer = Layer.sync(Harness, () => makeHarness("correction", true, north));
 it.effect("rejects malformed, replaced and stale previews without writing", () =>
   Effect.gen(function* () {
@@ -2362,23 +2372,39 @@ it.effect("rejects malformed, replaced and stale previews without writing", () =
   }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
 );
 
-it.effect("stops privately when access is lost during save", () =>
-  Effect.gen(function* () {
-    const { invoke, resume, h, started, release } = yield* editCommandHarness;
-    yield* invoke("7001", [resume, fillOption, proposal]);
-    h.blockNextSubmission = true;
-    const pending = yield* invoke("7002", [savePreview]).pipe(Effect.forkChild);
-    yield* Deferred.await(started);
-    h.revoke();
-    yield* Deferred.succeed(release, undefined);
-    const denied = yield* Fiber.join(pending);
-    expect(denied).toContain("allowed");
-    for (const detail of ["North", "Room A", "Day Two", north])
-      expect(denied).not.toContain(detail);
-    expect(h.queued).toEqual([]);
-  }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
-);
-
+for (const users of [false, true]) {
+  it.effect(
+    "stops privately when access is lost during " + (users ? "Users" : "schedule") + " save",
+    () =>
+      Effect.gen(function* () {
+        const { invoke, resume, h, started, release } = yield* editCommandHarness;
+        yield* invoke(
+          "7001",
+          users
+            ? [
+                resume,
+                usersGroup,
+                { ...fillOption, value: "names" },
+                { ...proposal, value: "'Day Two'!D3:D42" },
+              ]
+            : [resume, fillOption, proposal],
+        );
+        h.blockNextSubmission = true;
+        const pending = yield* invoke("7002", [savePreview]).pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        h.revoke();
+        yield* Deferred.succeed(release, undefined);
+        const denied = yield* Fiber.join(pending);
+        expect(denied).toContain("allowed");
+        for (const detail of ["North", "Room A", "Day Two", north])
+          expect(denied).not.toContain(detail);
+        expect(h.queued).toEqual([]);
+      }).pipe(
+        Effect.provide(users ? usersLayer : correctionLayer),
+        Effect.provide(Unstorage.memoryLayer),
+      ),
+  );
+}
 const replacementDiagnostics = [
   {
     severity: "error",
@@ -2573,3 +2599,81 @@ for (const mode of ["chapter", "chapter-draft"] as const) {
     ),
   );
 }
+
+it.effect("reviews private Users dimensions and saves only the corrected names once", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    expect(yield* invoke("6998", [resume, usersGroup])).toContain("Choose a Users field");
+    const prompt = yield* invoke("6999", [resume, usersGroup, { ...fillOption, value: "names" }]);
+    expect(prompt).toContain("Expected 40 × 1");
+    const invalid = yield* invoke("7000", [resume, { ...proposal, value: "'Day Two'!D3:E42" }]);
+    expect(invalid).toContain("got 40 × 2");
+    expect(invalid).not.toContain("save_to_draft");
+    const a1 = "'Day Two'!D3:D42";
+    const review = yield* invoke("7001", [resume, { ...proposal, value: a1 }]);
+    for (const line of [
+      "Expected 40 × 1",
+      "Live: 'Day Two'!B8:B",
+      "Pending: 'Day Two'!C8:C47",
+      "Proposed: " + a1,
+      "workspace-wide",
+      "Schedule Hours",
+      "save_to_draft:7001",
+    ])
+      expect(review).toContain(line);
+    expect(h.queued).toEqual([]);
+    yield* invoke("7002", [savePreview]);
+    yield* invoke("7003", [savePreview]);
+    expect(h.queued).toEqual([
+      {
+        workspaceId: north,
+        expectedDraftVersion: 4,
+        edit: { kind: "setRange", path: "users.userSheetNames", entryId: null, a1 },
+      },
+    ]);
+  }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const [field, path] of [
+  ["ids", "userIds"],
+  ["notes", "userNotes"],
+  ["monitor_ids", "monitors.ids"],
+  ["monitor_names", "monitors.names"],
+  ["oshis", "oshis"],
+] as const) {
+  it.effect("stages only the reviewed Users field " + field, () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      const a1 = field.startsWith("monitor") ? "'Day Two'!D3:D8" : "'Day Two'!D3:D42";
+      const review = yield* invoke("7001", [
+        resume,
+        usersGroup,
+        { ...fillOption, value: field },
+        { ...proposal, value: a1 },
+      ]);
+      expect(review).toContain("Dependencies:");
+      expect(review).toContain("save_to_draft:7001");
+      yield* invoke("7002", [savePreview]);
+      expect(h.queued).toMatchObject([{ edit: { path: "users." + path, entryId: null, a1 } }]);
+    }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("rejects explicit Users and Event conflicts without offering a save", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    const zone = { ...fillOption, name: "time_zone", value: "Asia/Bangkok" };
+    for (const options of [
+      [usersGroup, zone],
+      [
+        { ...usersGroup, value: "event" },
+        { ...fillOption, value: "names" },
+      ],
+    ]) {
+      const reply = yield* invoke("7101", [resume, ...options]);
+      expect(reply).toContain("cannot combine");
+      expect(reply).not.toContain("save_to_draft");
+    }
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
+);

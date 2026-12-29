@@ -1137,11 +1137,7 @@ const applyDraftEdit = (options: {
         if (edit.path === "users.oshis") {
           return { ...configuration, users: { ...configuration.users, oshis: parsedRange } };
         }
-        if (configuration.users.monitors === undefined) {
-          return yield* Effect.fail(
-            invalidDraftEdit("Configure both monitor ranges before editing either monitor range."),
-          );
-        }
+        // A draft may contain one half of the pair until the second edit.
         const monitors = configuration.users.monitors;
         return {
           ...configuration,
