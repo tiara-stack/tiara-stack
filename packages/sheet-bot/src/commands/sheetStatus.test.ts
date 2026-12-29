@@ -114,7 +114,10 @@ const selectableRooms = [
   roomPrefix + " West",
   literalRoom,
 ];
+const longEntry = "界".repeat(96);
+const beyondGrid = { ...localRange, endRow: 101 };
 type Mode =
+  | "long-preview"
   | "rectangles"
   | "grid-rooms"
   | "selectable"
@@ -368,6 +371,22 @@ const makeHarness = (
                 Match.when("multiple", () => ({
                   ...live,
                   schedules: [schedule, { ...schedule, entryId: "second", sheetId: 1 }],
+                })),
+                Match.when("long-preview", () => ({
+                  ...live,
+                  schedules: [
+                    {
+                      ...schedule,
+                      entryId: longEntry,
+                      hourRange: beyondGrid,
+                      breakRange: beyondGrid,
+                      monitorRange: beyondGrid,
+                      fillRange: beyondGrid,
+                      overfillRange: beyondGrid,
+                      standbyRange: beyondGrid,
+                      noteRange: beyondGrid,
+                    },
+                  ],
                 })),
                 Match.when("rectangles", () => ({
                   ...live,
@@ -1616,6 +1635,47 @@ it.effect("does not inherit a range from an unresolved schedule list", () =>
     expect(yield* invoke("9401", [resume, firstChoice])).not.toContain("Proposed:");
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("reserves the private repair URL and all actions for long renamed previews", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    const hours = { ...fillOption, value: "hours" };
+    for (const save of [false, true]) {
+      const id = save ? "123456789012345791" : "123456789012345790";
+      h.tabName = (save ? "🕑" : "🕐") + "'".repeat(96) + "X";
+      const value = "'" + h.tabName.replaceAll("'", "''") + "'!A1:B100";
+      const reply = yield* invoke(id, [resume, hours, ...(save ? [{ ...proposal, value }] : [])]);
+      const { content } = Schema.decodeUnknownSync(
+        Schema.fromJsonString(Schema.Struct({ content: Schema.String })),
+      )(reply);
+      expect(content.length).toBeLessThanOrEqual(2000);
+      expect(content).toContain("North · Shared draft · Preview only. Nothing was saved.");
+      expect(content).toContain("Tab renamed");
+      expect(content).toContain("Room A · Day 2");
+      expect(content).toContain(save ? "Expected 1 hours column" : "hours is outside");
+      expect(content).toContain("note is outside");
+      expect(content).toContain(
+        `[Select cells in SheetWeb](https://example.org/dashboard/guilds/${north}/settings/sheet?sheetSection=schedules&sheetField=schedules%5B0%5D.fillRange&sheetEntry=entry%3A${encodeURIComponent(longEntry)})`,
+      );
+      if (save) {
+        expect(content).toContain("Proposed: " + value);
+        expect(content).toContain("Save to draft with /sheet edit save_to_draft:" + id + ".");
+      } else expect(content).not.toContain("save_to_draft");
+      expect(content).toContain(
+        "Use /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.",
+      );
+    }
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("long-preview", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+    Effect.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+      ),
+    ),
+  ),
 );
 
 it.effect("only resumes displayed choices and follows stable tab IDs", () =>

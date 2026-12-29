@@ -2268,6 +2268,28 @@ const previewRepairLink = (workspaceId: string, result: ReturnType<typeof schedu
   );
 };
 
+const formatPrivatePreview = (
+  heading: string,
+  result: ReturnType<typeof schedulePreview>,
+  link: string,
+  review?: ReviewedEdit,
+) => {
+  const save = review ? `Save to draft with /sheet edit save_to_draft:${review.id}.\n` : "";
+  const actions =
+    save +
+    "Use /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.";
+  const budget = 2000 - heading.length - actions.length - 2;
+  // Drop whole optional details before sacrificing a link. Never slice a URL, A1 value or command.
+  const compact = "compact" in result ? result.compact : undefined;
+  for (const body of [result.preview, compact]) {
+    if (body && body.length + link.length <= budget)
+      return `${heading}\n${body}${link}\n${actions}`;
+  }
+  const body = compact ?? result.preview;
+  if (body.length <= budget) return `${heading}\n${body}\n${actions}`;
+  return undefined;
+};
+
 const rememberPreview = (
   server: EditServer,
   state: OwnedSheetConfigurationState,
@@ -2276,7 +2298,7 @@ const rememberPreview = (
   remember: RememberEdit,
 ) =>
   Effect.gen(function* () {
-    const { preview, next } = result;
+    const { next } = result;
     const link = yield* previewRepairLink(server.id, result);
     const review =
       "edit" in result
@@ -2286,11 +2308,12 @@ const rememberPreview = (
             revision: state.source.revisionId,
           }
         : undefined;
-    if (!(yield* remember(server, next, review)))
+    const content = formatPrivatePreview(previewHeading(server, pending), result, link, review);
+    if (!(yield* remember(server, next, content ? review : undefined)))
       return "This prompt was cancelled, replaced or expired. Nothing was saved.";
-    return `${previewHeading(server, pending)}\n${preview}${link}\n${review ? `Save to draft with /sheet edit save_to_draft:${review.id}.\n` : ""}Use /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.`.slice(
-      0,
-      2000,
+    return (
+      content ??
+      "Preview too long. Nothing was saved. Use /sheet edit resume:true to narrow your selection or cancel:true to clear it."
     );
   });
 

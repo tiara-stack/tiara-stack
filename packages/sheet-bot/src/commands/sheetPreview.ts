@@ -309,7 +309,7 @@ const dimensionError = (name: Field, rows: number, columns: number, expected: nu
 const rectangleError = (name: Field, range: GridRange, tab: Tabs[number]) => {
   if (emptyRectangle(range)) return name + " must be a non-empty rectangle. Check both endpoints.";
   if (outsideGrid(range, tab))
-    return `${name} is outside the ${tab.rowCount} × ${tab.columnCount} grid. Move it inside or expand the tab.`;
+    return `${name} is outside the ${tab.rowCount} × ${tab.columnCount} grid.`;
   if (name === "visible" && range.endRow === "sheet-end")
     return "Use explicit bounds for exactly one visible cell.";
   return undefined;
@@ -343,13 +343,16 @@ const focusedCheck = (row: SheetScheduleConfiguration, tab: Tabs[number], field?
   const report = first
     ? "Focused check: " +
       findings.map((f) => f.message).join(" ") +
-      " Use /sheet edit resume:true with field and range."
+      " Use /sheet edit resume:true with field and range inside the grid."
     : "Focused check passed for this selection only.";
   return { report: report + "\n" + workspaceCheck, repair: first?.name };
 };
 
 const rangePrompt = (field: Field, range: string | undefined) =>
   range?.trim() === "" && requiredField(field) ? field + " is required. " : "";
+const compactSummary = (input: EditInput, change: string, report: string) =>
+  [input.field, input.range === undefined ? undefined : change, report].filter(Boolean).join("\n");
+
 const renderSchedule = (
   row: SheetScheduleConfiguration,
   label: string,
@@ -374,6 +377,7 @@ const renderSchedule = (
     return {
       preview: label + "\n" + report + "\nChoose a field in /sheet edit, for example fill.",
       repair,
+      summary: report,
     };
   }
   const path = paths[input.field];
@@ -384,18 +388,23 @@ const renderSchedule = (
   const { report, repair } = invalidProposal
     ? { report: workspaceCheck, repair: input.field }
     : focusedCheck(needsRange ? row : { ...row, [path]: proposal.parsed }, tab, input.field);
+  const change = needsRange
+    ? rangePrompt(input.field, input.range) + proposal
+    : "Proposed: " + proposal.a1;
   const lines = [
     label + " · " + input.field,
     "Live: " + display(liveTabs, current, path),
     "Pending: " + display(tabs, draft ? row : undefined, path),
-    needsRange ? rangePrompt(input.field, input.range) + proposal : "Proposed: " + proposal.a1,
+    change,
     report,
   ];
   const preview = lines.join("\n");
-  if (needsRange) return { preview, repair };
+  const summary = compactSummary(input, change, report);
+  if (needsRange) return { preview, repair, summary };
   return {
     preview,
     repair,
+    summary,
     edit: {
       kind: "setRange",
       path: `schedules.${path}`,
@@ -471,8 +480,9 @@ export const schedulePreview = (
       "No match. Correct the room, day, tab or hours in /sheet edit. Nothing was created.",
     );
   const labelForRoom = roomLabels(source.schedules);
+  const context = (r: SheetScheduleConfiguration) => `${labelForRoom(r.channel)} · Day ${r.day}`;
   const label = (r: SheetScheduleConfiguration) =>
-    `${labelForRoom(r.channel)} · Day ${r.day} · hours ${display(tabs, r, "hourRange")}`;
+    `${context(r)} · hours ${display(tabs, r, "hourRange")}`;
   if (needsSelection) {
     const choices = new Map<number, string>();
     input.choices = choices;
@@ -492,10 +502,12 @@ export const schedulePreview = (
     tabTitle(tabs, row),
   );
   const result = renderSchedule(row, label(row), input, draft, live, tabs, liveTabs);
+  const notice = renamed ? "Tab renamed. Same tab ID.\n" : "";
   return {
     ...result,
     grid: gridTarget(source, row, result.repair),
-    preview: (renamed ? "Tab renamed. Same tab ID.\n" : "") + result.preview,
+    preview: notice + result.preview,
+    compact: result.summary ? notice + context(row) + " · " + result.summary : undefined,
     next: input,
   };
 };
