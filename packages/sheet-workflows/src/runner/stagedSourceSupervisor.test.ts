@@ -2722,6 +2722,22 @@ it.live("requires explicit owned runner session, generation and authorization", 
         ),
       ).toBe(true);
     }
+    for (const name of Object.keys(options.runtime)) {
+      for (const value of [null, undefined]) {
+        if (name === "isRevisionSafelyReclaimable" && value === undefined) continue;
+        const runtime = { ...options.runtime, [name]: value };
+        const routes = ownedRunnerHealthRoutesWithSource(Effect.succeed(false), {
+          ...options,
+          runtime,
+        });
+        const failure = yield* Effect.flip(
+          Effect.scoped(HttpRouter.toHttpEffect(routes)).pipe(
+            Effect.provide(ownedEnvironment(ownedEnv)),
+          ),
+        );
+        expect(failure).toMatchObject({ reason: "owned-runner-source-identity-required" });
+      }
+    }
     expect(events).toEqual([]);
   }),
 );
@@ -2744,3 +2760,98 @@ it.live("keeps default and shared runner health routes free of activation", () =
     }
   }),
 );
+
+for (const implementation of ["authorizer", "runtime", "without reclaim"] as const) {
+  it.live("preserves the original class receiver for " + implementation, () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { options } = ownedFixture(yield* fs.makeTempDirectoryScoped());
+        class Authorizer {
+          #identity = ownedIdentity;
+          authorize() {
+            return Effect.succeed(this.#identity);
+          }
+        }
+        class Runtime {
+          #calls: string[] = [];
+          get calls() {
+            return this.#calls;
+          }
+          estimatePreparedSnapshotBytes() {
+            this.#calls.push("estimate");
+            return Effect.succeed(1000);
+          }
+          prepareSnapshot() {
+            this.#calls.push("prepare");
+            return Effect.void;
+          }
+          restart() {
+            this.#calls.push("restart");
+            return Effect.void;
+          }
+          verifyReadiness() {
+            this.#calls.push("ready");
+            return Effect.succeed(true);
+          }
+          isRevisionSafelyReclaimable() {
+            this.#calls.push("reclaim");
+            return Effect.succeed(true);
+          }
+        }
+        const authorizer = new Authorizer();
+        const runtime = new Runtime();
+        const captured = {
+          ...options,
+          authorizer: implementation === "authorizer" ? authorizer : options.authorizer,
+          runtime:
+            implementation === "runtime"
+              ? runtime
+              : {
+                  ...options.runtime,
+                  isRevisionSafelyReclaimable:
+                    implementation === "without reclaim"
+                      ? undefined
+                      : options.runtime.isRevisionSafelyReclaimable,
+                },
+          authorizeActivation: () => Effect.void,
+          maxStagedStorageBytes: 2 * (4096 + 1000),
+        };
+        const routes = ownedRunnerHealthRoutesWithSource(Effect.succeed(true), captured);
+        Object.assign(captured, {
+          authorizer: null,
+          runtime: null,
+          authorizeActivation: () => Effect.die("replaced authority"),
+        });
+        authorizer.authorize = () => Effect.die("replaced authorizer");
+        runtime.estimatePreparedSnapshotBytes = () => Effect.die("replaced estimate");
+        runtime.restart = () => Effect.die("replaced restart");
+        runtime.verifyReadiness = () => Effect.die("replaced readiness");
+        runtime.prepareSnapshot = () => Effect.die("replaced runtime");
+        runtime.isRevisionSafelyReclaimable = () => Effect.die("replaced reclaim");
+        const handler = yield* HttpRouter.toHttpEffect(routes);
+        for (const revision of ["one", "two", "three"]) {
+          const request = webRequest(activationPath, {
+            identity: ownedIdentity,
+            snapshot: snapshot(revision),
+          });
+          const response = yield* handler.pipe(
+            Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+          );
+          expect(response.status).toBe(200);
+          const result = yield* Effect.promise(() => HttpServerResponse.toWeb(response).json());
+          if (implementation === "without reclaim" && revision === "three") {
+            expect(result).toMatchObject({
+              activeRevision: "two",
+              failure: "staged-storage-capacity-exceeded",
+            });
+          } else expect(result).toMatchObject({ activeRevision: revision, failure: null });
+        }
+        if (implementation === "runtime") {
+          expect(runtime.calls).toContain("reclaim");
+          expect(runtime.calls.filter((call) => call === "ready")).toHaveLength(3);
+        }
+      }),
+    ).pipe(Effect.provide(ownedEnvironment(ownedEnv))),
+  );
+}

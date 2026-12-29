@@ -44,8 +44,13 @@ export const ownedRunnerHealthRoutesWithSource = <R>(
 ) => {
   const { stagedRoot, activeRoot, workspaceRoot, maxStagedStorageBytes, authorizeActivation } =
     options;
-  const authorize = options.authorizer?.authorize;
-  const runtime = { ...options.runtime };
+  const { authorizer, runtime } = options;
+  const authorize = authorizer?.authorize;
+  const estimate = runtime?.estimatePreparedSnapshotBytes;
+  const prepare = runtime?.prepareSnapshot;
+  const restart = runtime?.restart;
+  const readyForRevision = runtime?.verifyReadiness;
+  const reclaim = runtime?.isRevisionSafelyReclaimable;
   const source = Layer.unwrap(
     Effect.gen(function* () {
       const runtimeRole = yield* config.sheetWorkflowsRole;
@@ -66,27 +71,35 @@ export const ownedRunnerHealthRoutesWithSource = <R>(
           [stagedRoot, activeRoot, workspaceRoot].every(
             (root) => typeof root === "string" && root.trim().length > 0,
           ),
-          [
-            runtime.estimatePreparedSnapshotBytes,
-            runtime.prepareSnapshot,
-            runtime.restart,
-            runtime.verifyReadiness,
-          ].every((fn) => typeof fn === "function"),
-        ].every(Boolean)
+        ].every(Boolean) ||
+        typeof estimate !== "function" ||
+        typeof prepare !== "function" ||
+        typeof restart !== "function" ||
+        typeof readyForRevision !== "function" ||
+        (reclaim !== undefined && typeof reclaim !== "function")
       )
         return yield* Effect.fail(denied());
+      const boundRuntime: RunnerSourceRuntimeApi = {
+        estimatePreparedSnapshotBytes: estimate.bind(runtime),
+        prepareSnapshot: prepare.bind(runtime),
+        restart: restart.bind(runtime),
+        verifyReadiness: readyForRevision.bind(runtime),
+        isRevisionSafelyReclaimable: reclaim?.bind(runtime),
+      };
       const identity = { sessionId, generation, role: "ordinary-runner" } as const;
       const bound: RunnerSourceSnapshotAuthorizerApi = {
         authorize: ({ headers }) =>
-          authorize({ headers }).pipe(
-            Effect.flatMap((actual) =>
-              actual.sessionId === sessionId &&
-              actual.generation === generation &&
-              actual.role === identity.role
-                ? Effect.succeed(identity)
-                : Effect.fail(denied()),
+          authorize
+            .call(authorizer, { headers })
+            .pipe(
+              Effect.flatMap((actual) =>
+                actual.sessionId === sessionId &&
+                actual.generation === generation &&
+                actual.role === identity.role
+                  ? Effect.succeed(identity)
+                  : Effect.fail(denied()),
+              ),
             ),
-          ),
       };
       const supervisor = RunnerSourceSupervisorLive({
         stagedRoot,
@@ -94,7 +107,7 @@ export const ownedRunnerHealthRoutesWithSource = <R>(
         workspaceRoot,
         ...(maxStagedStorageBytes === undefined ? {} : { maxStagedStorageBytes }),
         authorizeActivation: (request) => authorizeActivation(structuredClone(request)),
-      }).pipe(Layer.provide(Layer.succeed(RunnerSourceRuntime, runtime)));
+      }).pipe(Layer.provide(Layer.succeed(RunnerSourceRuntime, boundRuntime)));
       return runnerSourceSnapshotRoutesLayer.pipe(
         Layer.provide(supervisor),
         Layer.provide(Layer.succeed(RunnerSourceSnapshotAuthorizer, bound)),
