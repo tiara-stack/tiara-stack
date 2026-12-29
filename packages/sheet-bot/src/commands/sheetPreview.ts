@@ -418,6 +418,7 @@ const renderSchedule = (
     edit: {
       kind: "setRange",
       path: `schedules.${path}`,
+      expectedSheetId: row.sheetId,
       entryId: row.entryId,
       a1: proposal.a1,
     } as const,
@@ -609,7 +610,13 @@ const reviewUserRange = (
   return {
     next,
     preview: preview + resizeWarnings(dependency, count),
-    edit: { kind: "setRange", path: userPaths[field], entryId: null, a1 } as const,
+    edit: {
+      kind: "setRange",
+      path: userPaths[field],
+      entryId: null,
+      expectedSheetId: target.sheetId,
+      a1,
+    } as const,
   };
 };
 

@@ -2348,6 +2348,7 @@ for (const [mode, a1] of [
           edit: {
             kind: "setRange",
             path: "schedules.fillRange",
+            expectedSheetId: 0,
             entryId: "schedule",
             a1,
           },
@@ -2641,7 +2642,13 @@ it.effect("reviews private Users dimensions and saves only the corrected names o
       {
         workspaceId: north,
         expectedDraftVersion: 4,
-        edit: { kind: "setRange", path: "users.userSheetNames", entryId: null, a1 },
+        edit: {
+          kind: "setRange",
+          path: "users.userSheetNames",
+          entryId: null,
+          expectedSheetId: 0,
+          a1,
+        },
       },
     ]);
   }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
@@ -2774,7 +2781,7 @@ it.effect(
         {
           workspaceId: north,
           expectedDraftVersion: 4,
-          edit: { kind: "setRange", path: "users.userIds", entryId: null, a1 },
+          edit: { kind: "setRange", path: "users.userIds", entryId: null, expectedSheetId: 0, a1 },
         },
       ]);
     }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
@@ -2800,3 +2807,19 @@ for (const field of ["names", "notes", "monitor_names"] as const) {
     }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
   );
 }
+
+it.effect("rejects a Users tab title reassigned before confirmation", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    const review = yield* invoke("7001", [
+      resume,
+      usersGroup,
+      { ...fillOption, value: "names" },
+      { ...proposal, value: "'Day Two'!D3:D42" },
+    ]);
+    expect(review).toContain("save_to_draft:7001");
+    h.tabId = 42;
+    expect(yield* invoke("7002", [savePreview])).toContain("changed or expired");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
+);

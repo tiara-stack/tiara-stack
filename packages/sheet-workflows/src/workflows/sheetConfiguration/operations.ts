@@ -1117,6 +1117,10 @@ const applyDraftEdit = (options: {
     }
     if (edit.kind === "setRange") {
       const parsedRange = yield* options.resolveRange(edit.a1);
+      if (edit.expectedSheetId !== undefined && parsedRange.sheetId !== edit.expectedSheetId)
+        return yield* Effect.fail(
+          invalidDraftEdit("The reviewed tab changed. Preview the range again before saving."),
+        );
       const localRange = localRangeFrom(parsedRange);
       if (edit.path.startsWith("users.")) {
         if (edit.entryId !== null) {

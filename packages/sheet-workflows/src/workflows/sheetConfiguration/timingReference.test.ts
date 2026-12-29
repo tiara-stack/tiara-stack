@@ -1333,7 +1333,20 @@ for (const pending of [false, true]) {
               a1: "Schedule!D3:F500",
             },
           } as const;
-          const saved = yield* operations.editDraft(input, attribution);
+          const stale = yield* Effect.exit(
+            operations.editDraft(
+              { ...input, edit: { ...input.edit, expectedSheetId: 0 } },
+              attribution,
+            ),
+          );
+          expect(Exit.findErrorOption(stale)).toMatchObject({
+            value: { _tag: "InvalidRequest", code: "InvalidDraftEdit" },
+          });
+          expect((yield* ScheduleTimeReferenceTestState).draftWriteVersions).toEqual([]);
+          const saved = yield* operations.editDraft(
+            { ...input, edit: { ...input.edit, expectedSheetId: scheduleSheetId } },
+            attribution,
+          );
           expect(saved.draftVersion).toBe(5);
           expect(saved.baseRevisionId).toBe("live");
           expect(saved.configuration.event).toEqual((draft ?? configuration).event);
@@ -1609,19 +1622,31 @@ it.effect(
     return runWith(
       Effect.gen(function* () {
         const operations = yield* SheetConfigurationWorkflowOperations;
-        const saved = yield* operations.editDraft(
-          {
-            workspaceId,
-            expectedDraftVersion: 4,
-            edit: {
-              kind: "setRange",
-              path: "users.monitors.ids",
-              entryId: null,
-              a1: "Users!E1:E6",
-            },
+        const input = {
+          workspaceId,
+          expectedDraftVersion: 4,
+          edit: {
+            kind: "setRange",
+            path: "users.monitors.ids",
+            entryId: null,
+            a1: "Users!E1:E6",
+            expectedSheetId: 2,
           },
-          attribution,
+        } as const;
+        // The queued title now resolves to tab 2 instead of the reviewed tab 0.
+        const stale = yield* Effect.exit(
+          operations.editDraft(
+            { ...input, edit: { ...input.edit, expectedSheetId: 0 } },
+            attribution,
+          ),
         );
+        expect(Exit.findErrorOption(stale)).toMatchObject({
+          value: { _tag: "InvalidRequest", code: "InvalidDraftEdit" },
+        });
+        const state = yield* ScheduleTimeReferenceTestState;
+        expect(state.draftWriteVersions).toEqual([]);
+        const saved = yield* operations.editDraft(input, attribution);
+        expect(state.draftWriteVersions).toEqual([4]);
         expect(saved.configuration.users.monitors?.ids).toMatchObject({
           sheetId: 2,
           endRow: 6,
