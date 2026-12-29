@@ -182,7 +182,7 @@ const makeHarness = (
   capabilityWorkspace: string,
   storedDiagnostics?: ReadonlyArray<Record<string, string>>,
   previewEntry = longEntry,
-  savedRevisionId = "saved",
+  savedRevisionIds: readonly string[] = ["saved"],
 ) => {
   const liveReference =
     mode === "chapter" || mode === "chapter-draft"
@@ -549,15 +549,13 @@ const makeHarness = (
       reads.push(id);
       return Effect.succeed([
         ...(mode === "pending"
-          ? [
-              {
-                ...row,
-                revisionId: savedRevisionId,
-                spreadsheetId: "next-sheet",
-                configuration: { ...candidate, spreadsheetId: "next-sheet" },
-                createdBy: "user",
-              },
-            ]
+          ? savedRevisionIds.map((revisionId) => ({
+              ...row,
+              revisionId,
+              spreadsheetId: "next-sheet",
+              configuration: { ...candidate, spreadsheetId: "next-sheet" },
+              createdBy: "user",
+            }))
           : []),
         {
           ...row,
@@ -3398,8 +3396,8 @@ it.effect("does not save an unchanged draft", () =>
     Effect.provide(Unstorage.memoryLayer),
   ),
 );
-const revisionLayer = (revisionId: string) =>
-  Layer.sync(Harness, () => makeHarness("pending", true, north, undefined, longEntry, revisionId));
+const revisionLayer = (...revisionIds: string[]) =>
+  Layer.sync(Harness, () => makeHarness("pending", true, north, undefined, longEntry, revisionIds));
 
 for (const revisionId of ["release.1", "revision-" + "a".repeat(300), "release_2**@everyone**"]) {
   it.effect("copies the exact reviewed ID into activation for " + revisionId.slice(0, 12), () =>
@@ -3460,6 +3458,36 @@ const approval = [
   ...reviewedRevision,
   { type: Kind.String as const, name: "approval", value: "9901" },
 ];
+
+it.effect(
+  "rejects a different revision ID with an identical snapshot and the original approval",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h, requests } = yield* sheetCommandHarness("review");
+      const other = namedOption("revision_id", "other");
+      expect(yield* invoke("9900", [publicationServer, other])).toContain("approval:9900");
+      expect(yield* invoke("9901", reviewedRevision)).toContain("approval:9901");
+
+      const substituted = approval.map((option) =>
+        option.name === "revision_id" ? other : option,
+      );
+      const rejected = yield* invoke("9902", substituted);
+      expect(replyContent(rejected)).toBe("Review changed or expired. Run /sheet review again.");
+      expect(requests).toEqual([]);
+      expect(h.queued).toEqual([]);
+
+      expect(yield* invoke("9903", approval)).toContain("activation queued");
+      expect(h.queued).toEqual([
+        {
+          workspaceId: north,
+          revisionId: "saved",
+          expectedDraftVersion: 4,
+          expectedBaselineDigest: null,
+        },
+      ]);
+    }).pipe(Effect.provide(revisionLayer("saved", "other")), Effect.provide(Unstorage.memoryLayer)),
+);
+
 for (const scenario of [
   "success",
   "expired",
