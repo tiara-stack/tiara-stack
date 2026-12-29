@@ -34,6 +34,15 @@ const paths = {
 type EditChoices = ReadonlyMap<number, string>;
 export type EditInput = {
   userKey?: string;
+  name?: string | undefined;
+  copy_from?: string | undefined;
+  rename?: string | undefined;
+  users?: string | undefined;
+  team_name?: string | undefined;
+  isv?: string | undefined;
+  tags?: string | undefined;
+  oshi?: string | undefined;
+  entryKey?: string | undefined;
   target?: { key: string; title?: string | undefined; room: string; day: number } | undefined;
   choice?: number | undefined;
   choices?: EditChoices | undefined;

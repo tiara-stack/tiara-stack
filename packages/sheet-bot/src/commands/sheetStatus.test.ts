@@ -133,6 +133,8 @@ type Mode =
   | "historical"
   | "historical-only"
   | "live-only"
+  | "named"
+  | "shared-teams"
   | "chapter"
   | "chapter-draft"
   | "correction"
@@ -326,6 +328,18 @@ const makeHarness = (
                     },
                   ],
                 })),
+                Match.when("shared-teams", () => ({
+                  ...live,
+                  teams: [
+                    { ...team, name: "Blue" },
+                    { ...team, name: "Sky", entryId: "sky" },
+                  ],
+                })),
+                Match.when("named", () => ({
+                  ...live,
+                  teams: [{ ...team, name: "Blue" }],
+                  runners: [{ entryId: "original", name: "Mika", hours: [{ start: 8, end: 10 }] }],
+                })),
                 Match.when("historical", () => historical),
                 Match.when("chapter", () => null),
                 Match.when("chapter-draft", () => ({
@@ -489,7 +503,14 @@ const makeHarness = (
     },
   };
   const queued: unknown[] = [];
-  const workflow: Parameters<typeof runSheetRange>[2] & Parameters<typeof runSheetActivation>[2] = {
+  const workflow: Parameters<typeof runSheetEdit>[2] & Parameters<typeof runSheetActivation>[2] = {
+    enqueueSheetConfigurationSaveDraft: (input) => {
+      queued.push(input);
+      return Effect.succeed({
+        ...reference,
+        contractIdentity: "sheetConfiguration.saveDraft" as const,
+      });
+    },
     enqueueSheetConfigurationEditDraft: (input) => {
       queued.push(input);
       return Effect.succeed({
@@ -2822,4 +2843,145 @@ it.effect("rejects a Users tab title reassigned before confirmation", () =>
     expect(yield* invoke("7002", [savePreview])).toContain("changed or expired");
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+const namedOption = (name: string, value: string) => ({ type: Kind.String as const, name, value });
+for (const [group, from, name, detail] of [
+  ["teams", "Blue", "Sky", "B8:B"],
+  ["runners", "Mika", "Kai", "Schedule Hours 8–10"],
+] as const) {
+  it.effect("privately copies and stages " + group, () =>
+    Effect.gen(function* () {
+      const { invoke, start, h } = yield* editCommandHarness;
+      const options = [
+        start[0]!,
+        namedOption("group", group),
+        namedOption("copy_from", from),
+        namedOption("name", name),
+      ];
+      const preview = yield* invoke("7000", options);
+      for (const value of [from, name, detail, "save_to_draft:7000"])
+        expect(preview).toContain(value);
+      expect(
+        yield* invoke("7010", [{ type: Kind.Boolean, name: "cancel", value: true }]),
+      ).toContain("Cancelled");
+      expect(yield* invoke("7011", [{ ...savePreview, value: "7000" }])).toContain("start a new");
+      yield* invoke("7001", options);
+      expect(h.queued).toEqual([]);
+      const receipt = yield* invoke("7002", [savePreview]);
+      expect(receipt).toContain("Save to draft queued");
+      if (group === "teams") expect(receipt).toContain("B8:B");
+      const original =
+        group === "teams" ? team : { entryId: "original", hours: [{ start: 8, end: 10 }] };
+      expect(h.queued).toMatchObject([
+        {
+          expectedDraftVersion: 4,
+          configuration: {
+            [group]: [
+              { ...original, name: from },
+              { ...original, name, entryId: expect.not.stringMatching(original.entryId) },
+            ],
+          },
+        },
+      ]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("named", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+const namedLayer = Layer.sync(Harness, () => makeHarness("named", true, north));
+it.effect("adds split mappings, edits tags and stops on access loss", () =>
+  Effect.gen(function* () {
+    const { invoke, start, h, resume } = yield* editCommandHarness;
+    const teams = [start[0]!, namedOption("group", "teams")];
+    const preview = yield* invoke("7001", [
+      ...teams,
+      namedOption("name", "Green"),
+      namedOption("tab", "Day Two"),
+      namedOption("users", "C8:C"),
+      namedOption("team_name", "A1"),
+      namedOption("isv", "D8:D,E8:E,F8:F"),
+      namedOption("tags", "range:G8:G"),
+      namedOption("oshi", "H8:H"),
+    ]);
+    for (const text of ["Green", "Lead", "Backline", "Talent", "G8:G", "H8:H", "save_to_draft"])
+      expect(preview).toContain(text);
+    expect(preview).not.toContain("share cells");
+    yield* invoke("7002", [savePreview]);
+    expect(h.queued).toMatchObject([
+      {
+        configuration: {
+          teams: [
+            { name: "Blue" },
+            {
+              name: "Green",
+              isv: { kind: "split" },
+              tags: { kind: "ranges" },
+              oshiRange: { startColumn: 7 },
+            },
+          ],
+        },
+      },
+    ]);
+    yield* invoke("7003", [...teams, namedOption("name", "Blue")]);
+    const edit = yield* invoke("7004", [
+      resume,
+      namedOption("tags", "red, gold"),
+      namedOption("rename", "Navy"),
+    ]);
+    expect(edit).toContain("Navy");
+    expect(edit).toContain("red, gold");
+    h.revoke();
+    const denied = yield* invoke("7005", [{ ...savePreview, value: "7004" }]);
+    expect(denied).toContain("allowed");
+    expect(denied).not.toMatch(/Blue|Navy|gold|Day Two/u);
+    expect(h.queued).toHaveLength(1);
+  }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("rejects reversed hours and stages multiple intervals by runner name", () =>
+  Effect.gen(function* () {
+    const { invoke, start, h } = yield* editCommandHarness;
+    const runners = [start[0]!, namedOption("group", "runners")];
+    expect(
+      yield* invoke("7000", [...runners, namedOption("name", "New"), namedOption("hours", "10-8")]),
+    ).not.toContain("save_to_draft");
+    expect(
+      yield* invoke("7001", [
+        ...runners,
+        namedOption("name", "Mika"),
+        namedOption("hours", "3-4,8-10"),
+      ]),
+    ).toContain("3–4, 8–10");
+    yield* invoke("7002", [savePreview]);
+    expect(h.queued).toMatchObject([
+      {
+        configuration: {
+          runners: [
+            {
+              entryId: "original",
+              hours: [
+                { start: 3, end: 4 },
+                { start: 8, end: 10 },
+              ],
+            },
+          ],
+        },
+      },
+    ]);
+  }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("names shared cells at revision save", () =>
+  Effect.gen(function* () {
+    const { invoke } = yield* sheetCommandHarness("save");
+    expect(yield* invoke("7020", [namedOption("server_id", north)])).toContain(
+      "Blue and Sky share cells B8:B",
+    );
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("shared-teams", true, north, []))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
 );
