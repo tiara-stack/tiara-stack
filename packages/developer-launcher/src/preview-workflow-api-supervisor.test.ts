@@ -46,6 +46,7 @@ import {
   previewWorkflowApiSourceSnapshot,
   previewWorkflowApiSourceRoots,
   stagePreviewWorkflowApiCandidate,
+  withPrivateApiCandidate,
   type PreviewWorkflowApiRuntimeArtifactAttestations,
   type PreviewWorkflowApiRouteRemovalInput,
 } from "./preview-workflow-api-host";
@@ -6337,4 +6338,241 @@ it.live("stale supervisor cleanup cannot stop a newer resumed generation", () =>
       expect(afterStaleCleanup.phase).toBe("pending");
     }),
   ),
+);
+
+const privateFixture = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const root = yield* fs.makeTempDirectoryScoped();
+  const isolated = {
+    ...fs,
+    makeTempDirectoryScoped: (options?: Parameters<typeof fs.makeTempDirectoryScoped>[0]) =>
+      fs.makeTempDirectoryScoped({ ...options, directory: root }),
+  };
+  const fixture = yield* makeWorkflowApiSourceFixture(isolated);
+  const snapshot = yield* previewWorkflowApiFixtureSourceSnapshot(fs, fixture);
+  const parent = path.join(root, ".tiara-workflow-api-candidates", path.basename(fixture.checkout));
+  const stage = <A, E, R>(
+    use: (
+      c: Parameters<Parameters<typeof withPrivateApiCandidate>[5]>[0],
+    ) => Effect.Effect<A, E, R>,
+    system = fs,
+  ) =>
+    withPrivateApiCandidate(
+      system,
+      fixture.checkout,
+      snapshot.revision,
+      snapshot.schemaArtifactDigest,
+      fixture.trustedRuntimeArtifactAttestations,
+      use,
+    );
+  return { fs, fixture, snapshot, parent, stage };
+});
+it.live("private candidate stages the sealed tree and discards exactly once", () =>
+  Effect.gen(function* () {
+    const { fs, fixture, snapshot, parent, stage } = yield* privateFixture;
+    const sibling = path.join(parent, "sibling");
+    const stale = yield* stage((c) =>
+      Effect.gen(function* () {
+        expect(c.revision).toBe(snapshot.revision);
+        expect(c.schemaArtifactDigest).toBe(snapshot.schemaArtifactDigest);
+        expect(c.dependencyClosureDigest).toBe(snapshot.dependencyClosureDigest);
+        expect(
+          yield* fs.readFileString(
+            path.join(c.checkout, path.relative(fixture.checkout, fixture.authSource)),
+          ),
+        ).toBe(yield* fs.readFileString(fixture.authSource));
+        yield* fs.writeFileString(sibling, "keep");
+        yield* c.verify;
+        yield* Effect.all([c.discard, c.discard], { concurrency: 2 });
+        expect(yield* fs.exists(c.checkout)).toBe(false);
+        return c;
+      }),
+    );
+    expect(yield* Effect.isFailure(stale.handoff)).toBe(true);
+    expect(yield* Effect.isFailure(stale.verify)).toBe(true);
+    expect(yield* fs.readFileString(sibling)).toBe("keep");
+    expect(yield* fs.exists(fixture.authSource)).toBe(true);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+it.live("private candidate handoff revokes disposal and releases directory pins", () =>
+  Effect.gen(function* () {
+    const { fs, stage } = yield* privateFixture;
+    const handles: FileSystem.File[] = [];
+    const observed = {
+      ...fs,
+      open: (...args: Parameters<typeof fs.open>) =>
+        fs.open(...args).pipe(
+          Effect.tap((handle) =>
+            Effect.sync(() => {
+              handles.push(handle);
+            }),
+          ),
+        ),
+    };
+    const stale = yield* stage(
+      (c) =>
+        Effect.gen(function* () {
+          yield* c.handoff;
+          expect(yield* Effect.isFailure(c.discard)).toBe(true);
+          return c;
+        }),
+      observed,
+    );
+    expect(handles.length).toBeGreaterThanOrEqual(3);
+    for (const handle of handles) expect(yield* Effect.isFailure(handle.stat)).toBe(true);
+    expect(yield* Effect.isFailure(stale.discard)).toBe(true);
+    expect(yield* Effect.isFailure(stale.verify)).toBe(true);
+    expect(yield* fs.exists(stale.checkout)).toBe(true);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+for (const mode of ["parent", "candidate", "symlink", "permissions", "missing"]) {
+  it.live("private candidate retains uncertain entries: " + mode, () =>
+    Effect.gen(function* () {
+      const { fs, stage, parent } = yield* privateFixture;
+      let entry = "";
+      const result = yield* Effect.exit(
+        stage((c) =>
+          Effect.gen(function* () {
+            entry = mode === "parent" ? parent : c.checkout;
+            if (mode === "permissions") yield* fs.chmod(entry, 0o755);
+            else {
+              yield* fs.rename(entry, entry + ".original");
+              if (mode === "symlink") yield* fs.symlink(entry + ".original", entry);
+              else if (mode !== "missing") {
+                yield* fs.makeDirectory(entry, { mode: 0o700 });
+                if (mode === "parent") yield* fs.makeDirectory(c.checkout, { mode: 0o700 });
+                yield* fs.writeFileString(path.join(entry, "keep"), "untouched");
+              }
+            }
+            expect(yield* Effect.isFailure(c.handoff)).toBe(true);
+          }),
+        ),
+      );
+      expect(result._tag).toBe("Failure");
+      expect(yield* fs.exists(mode === "permissions" ? entry : entry + ".original")).toBe(true);
+      if (mode === "candidate" || mode === "parent")
+        expect(yield* fs.readFileString(path.join(entry, "keep"))).toBe("untouched");
+      if (mode === "symlink") expect(yield* fs.readLink(entry)).toBe(entry + ".original");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+}
+it.live("private candidate refuses a wrong revision or schema and cleans partial staging", () =>
+  Effect.gen(function* () {
+    const { fs, fixture, snapshot, parent, stage } = yield* privateFixture;
+    for (const [revision, schema] of [
+      ["other", snapshot.schemaArtifactDigest],
+      [snapshot.revision, "other"],
+    ] as const) {
+      expect(
+        yield* Effect.isFailure(
+          withPrivateApiCandidate(
+            fs,
+            fixture.checkout,
+            revision,
+            schema,
+            fixture.trustedRuntimeArtifactAttestations,
+            () => Effect.die("unexpected handoff"),
+          ),
+        ),
+      ).toBe(true);
+    }
+    let copies = 0;
+    const fault = {
+      ...fs,
+      copyFile: (from: string, to: string) =>
+        fs.copyFile(++copies === 2 ? from + ".missing" : from, to),
+    };
+    expect(yield* Effect.isFailure(stage(() => Effect.die("unexpected handoff"), fault))).toBe(
+      true,
+    );
+    expect(copies).toBe(2);
+    expect(yield* fs.readDirectory(parent)).toEqual([]);
+    const failed = yield* Effect.exit(
+      stage(() => Effect.fail(new Error("primary")), {
+        ...fs,
+        rename: () => fs.rename(path.join(parent, "absent"), path.join(parent, "absent")),
+      }),
+    );
+    expect(failed._tag).toBe("Failure");
+    if (failed._tag === "Failure") expect(failed.cause.reasons.length).toBeGreaterThanOrEqual(2);
+    expect(yield* fs.exists(fixture.authSource)).toBe(true);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("private candidate drains an interrupted write before disposal", () =>
+  Effect.gen(function* () {
+    const { stage, fs, parent } = yield* privateFixture;
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    let drained = false;
+    const paused = {
+      ...fs,
+      writeFile: (...args: Parameters<typeof fs.writeFile>) =>
+        Effect.gen(function* () {
+          yield* Deferred.succeed(entered, undefined);
+          yield* Deferred.await(release);
+          yield* fs.writeFile(...args);
+          drained = true;
+        }),
+    };
+    const fiber = yield* Effect.forkChild(
+      stage(() => Effect.die("unexpected publication"), paused),
+    );
+    yield* Deferred.await(entered);
+    fiber.interruptUnsafe();
+    yield* Effect.yieldNow;
+    expect(fiber.pollUnsafe()).toBeUndefined();
+    yield* Deferred.succeed(release, undefined);
+    const exit = yield* Fiber.await(fiber);
+    expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+    expect(drained).toBe(true);
+    expect(yield* fs.readDirectory(parent)).toEqual([]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+it.live("private candidate retains a replacement crossing the isolation rename", () =>
+  Effect.gen(function* () {
+    const { stage, fs } = yield* privateFixture;
+    let displaced = "";
+    const swapped = {
+      ...fs,
+      rename: (from: string, to: string) =>
+        Effect.gen(function* () {
+          yield* fs.rename(from, from + ".held");
+          yield* fs.makeDirectory(from, { mode: 0o700 });
+          yield* fs.writeFileString(path.join(from, "marker"), "replacement");
+          displaced = to;
+          yield* fs.rename(from, to);
+        }),
+    };
+    expect(yield* Effect.isFailure(stage(() => Effect.void, swapped))).toBe(true);
+    expect(yield* fs.readFileString(path.join(displaced, "marker"))).toBe("replacement");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("private candidate refuses insecure and linked parents without repairing them", () =>
+  Effect.gen(function* () {
+    const { fs, stage, parent } = yield* privateFixture;
+    const base = path.dirname(parent);
+    yield* fs.makeDirectory(base, { mode: 0o700 });
+    yield* fs.makeDirectory(parent, { mode: 0o700 });
+    yield* fs.chmod(parent, 0o755);
+    expect(yield* Effect.isFailure(stage(() => Effect.die("unexpected staging")))).toBe(true);
+    expect((yield* fs.stat(parent)).mode & 0o777).toBe(0o755);
+    yield* fs.rename(parent, parent + ".other");
+    yield* fs.symlink(parent + ".other", parent);
+    expect(yield* Effect.isFailure(stage(() => Effect.die("unexpected staging")))).toBe(true);
+    expect(yield* fs.readDirectory(parent + ".other")).toEqual([]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("private candidate stale discard cannot remove a recreated entry", () =>
+  Effect.gen(function* () {
+    const { fs, stage } = yield* privateFixture;
+    const stale = yield* stage((c) => Effect.succeed(c));
+    expect(yield* fs.exists(stale.checkout)).toBe(false);
+    yield* fs.makeDirectory(stale.checkout, { mode: 0o700 });
+    yield* stale.discard;
+    expect(yield* Effect.isFailure(stale.verify)).toBe(true);
+    expect(yield* fs.exists(stale.checkout)).toBe(true);
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
