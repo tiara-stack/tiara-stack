@@ -3,7 +3,7 @@ import { expect, it } from "@effect/vitest";
 import { Cause, Deferred, Effect, Fiber, Redacted, Option } from "effect";
 import { TestClock } from "effect/testing";
 import { HttpClient, HttpClientResponse, FetchHttpClient } from "effect/unstable/http";
-import { dispatchRunnerSource } from "./runner-source-dispatch";
+import { dispatchRunnerSource, dispatchManagedRunnerSource } from "./runner-source-dispatch";
 import { sealStagedSourceSnapshot } from "./staged-source";
 const token = Redacted.make("synthetic-private");
 const snapshot = sealStagedSourceSnapshot(
@@ -315,5 +315,183 @@ it.effect("charges actual request encoding to the original grant deadline", () =
     expect(encoded).toBe(true);
     expect(result._tag).toBe("Failure");
     expect(f.state.sends).toBe(0);
+  }),
+);
+
+const managed = (previous: string | null = null) => {
+  const f = fixture(previous);
+  const common = {
+    sessionId: "session",
+    generation: 3,
+    credentialName: "workload-identity",
+    serviceAccount: "tiara-owned-preview-runners/runner",
+    oauthClientId: "client",
+  };
+  const grant = {
+    ...common,
+    source: "launcher-managed-oauth",
+    role: "sheet-workflows-runner",
+    audience: "sheet-workflows-http",
+    scopes: ["workflow.observe"],
+    issuedAt: 9000,
+    expiresAt: 15000,
+    accessToken: token,
+  };
+  const physical = {
+    ...common,
+    resource: "workflow-execution",
+    providerResourceId: "resource",
+    namespace: "tiara-owned-preview-runners",
+    namespaceUid: "ns",
+    serviceName: "runner-session-g3",
+    ownerTokenDigest: target.ownerDigest,
+    workloadManifestDigest: "d".repeat(64),
+    serviceAccountUid: "sa",
+    workloadUid: "pod",
+  };
+  const record = {
+    ...physical,
+    attemptId: "attempt",
+    sourceRevision: "new",
+    serviceUid: "service",
+  };
+  const receipt = {
+    ...physical,
+    schemaVersion: 1,
+    recordedByAttemptId: "attempt",
+    recordedSourceRevision: "new",
+    providerUid: "service",
+    servicePort: 34431,
+    observedAt: 100,
+  };
+  return {
+    ...f,
+    grant,
+    record,
+    receipt,
+    dispatch: (deps = f.deps) => dispatchManagedRunnerSource(f.input, grant, record, receipt, deps),
+  };
+};
+it.effect("binds initial, retry and replacement grants to independent physical evidence", () =>
+  Effect.gen(function* () {
+    for (const previous of [null, "new", "old"]) {
+      const f = managed(previous);
+      expect(yield* f.dispatch()).toEqual(status);
+      expect(f.state).toMatchObject({ sends: 1, reads: 3, auth: 2 });
+    }
+    for (const patch of [
+      { source: "other" },
+      { role: "ordinary-runner" },
+      { credentialName: "other" },
+      { sessionId: "foreign" },
+      { generation: 4 },
+      { serviceAccount: "foreign" },
+      { oauthClientId: "other" },
+      { audience: "other" },
+      { scopes: [] },
+      { scopes: ["workflow.observe", "extra"] },
+      { scopes: ["other"] },
+      { issuedAt: 11001 },
+      { expiresAt: 309001 },
+      { expiresAt: 10000 },
+      { expiresAt: NaN },
+      { issuedAt: 1.5 },
+      { accessToken: "invalid" },
+      { accessToken: Redacted.make("") },
+      { accessToken: Redacted.make("synthetic-private") },
+    ]) {
+      const f = managed();
+      Object.assign(f.grant, patch);
+      const exit = yield* Effect.exit(f.dispatch());
+      expect(exit._tag).toBe("Failure");
+      if (exit._tag === "Failure")
+        expect(Cause.pretty(exit.cause)).not.toContain("synthetic-private");
+      expect(f.state.sends).toBe(0);
+    }
+    for (const patch of [
+      { providerUid: "other" },
+      { workloadUid: "other" },
+      { ownerTokenDigest: "a".repeat(64) },
+      { recordedSourceRevision: "old" },
+      { serviceAccountUid: "changed" },
+      { recordedByAttemptId: "other" },
+    ]) {
+      const f = managed();
+      Object.assign(f.receipt, patch);
+      expect(yield* Effect.isFailure(f.dispatch())).toBe(true);
+      expect(f.state.reads).toBe(0);
+    }
+  }),
+);
+it.effect("holds original grant expiry through the final observation", () =>
+  Effect.gen(function* () {
+    for (const time of [9999, 14999, 15000, 15001, Infinity]) {
+      const f = managed();
+      class Host {
+        #base = f.deps;
+        http = f.deps.http;
+        now() {
+          return this.#base.now();
+        }
+        current(t: typeof target, k: typeof token) {
+          return this.#base.current(t, k);
+        }
+        authorize = f.deps.authorize;
+        observe() {
+          return this.#base.observe().pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                if (f.state.reads === 3) f.state.time = time;
+              }),
+            ),
+          );
+        }
+      }
+      const host = new Host();
+      const effect = f.dispatch(host);
+      host.observe = () => Effect.die("substituted");
+      f.grant.expiresAt = 30000;
+      f.grant.accessToken = Redacted.make("other");
+      f.input.validUntil = 30000;
+      expect(yield* Effect.isSuccess(effect)).toBe(time === 14999);
+      expect(f.state.sends).toBe(Number(time === 14999));
+    }
+  }),
+);
+it.effect("keeps caller deadline, drift, refusal, interruption and revocation gates", () =>
+  Effect.gen(function* () {
+    for (const mode of ["deadline", "rotate", "deny", "interrupt", "revoke"]) {
+      const f = managed();
+      f.input.validUntil = 12000;
+      const exit = yield* Effect.exit(
+        f.dispatch({
+          ...f.deps,
+          authorize: (r, t) => {
+            if (mode === "deny") return Effect.fail("denied");
+            if (mode === "interrupt") return Effect.interrupt;
+            return f.deps.authorize(r, t).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  if (mode === "deadline") f.state.time = 12000;
+                  if (mode === "revoke") f.state.live = false;
+                }),
+              ),
+            );
+          },
+          observe: () =>
+            f.deps
+              .observe()
+              .pipe(
+                Effect.map((t) =>
+                  mode === "rotate" && f.state.auth > 0 ? { ...t, attemptId: "other" } : t,
+                ),
+              ),
+        }),
+      );
+      expect(exit._tag).toBe("Failure");
+      if (exit._tag === "Failure")
+        expect(Cause.hasInterruptsOnly(exit.cause)).toBe(mode === "interrupt");
+      expect(f.state.sends).toBe(0);
+    }
   }),
 );

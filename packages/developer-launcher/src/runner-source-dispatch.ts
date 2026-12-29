@@ -147,3 +147,149 @@ export const dispatchRunnerSource = (
     return status;
   }).pipe(Effect.timeout(stagedSourceActivationTimeouts.transportRequest), Effect.mapError(denied));
 };
+
+const managedGrant = Schema.Struct({
+  source: Schema.Literal("launcher-managed-oauth"),
+  sessionId: text,
+  generation: identity.fields.generation,
+  role: Schema.Literal("sheet-workflows-runner"),
+  credentialName: Schema.Literal("workload-identity"),
+  serviceAccount: text,
+  oauthClientId: text,
+  audience: Schema.Literal("sheet-workflows-http"),
+  scopes: Schema.Tuple([Schema.Literal("workflow.observe")]),
+  issuedAt: Schema.Int,
+  expiresAt: Schema.Int,
+  accessToken: Schema.declare<Token>(
+    (v): v is Token => Redacted.isRedacted(v) && Schema.is(text)(Redacted.value(v)),
+  ),
+});
+const dns = Schema.String.check(Schema.isPattern(/^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/));
+const physical = Schema.Struct({
+  sessionId: text,
+  generation: identity.fields.generation,
+  resource: Schema.Literal("workflow-execution"),
+  providerResourceId: text,
+  namespace: Schema.Literal(protectedRunnerNamespace),
+  namespaceUid: text,
+  serviceName: text,
+  ownerTokenDigest: destination.fields.ownerDigest,
+  credentialName: managedGrant.fields.credentialName,
+  serviceAccount: text,
+  oauthClientId: text,
+  workloadManifestDigest: destination.fields.ownerDigest,
+  serviceAccountUid: text,
+  workloadUid: text,
+});
+const registration = Schema.Struct({
+  ...physical.fields,
+  attemptId: text,
+  sourceRevision: text,
+  serviceUid: text,
+});
+const receipt = Schema.Struct({
+  ...physical.fields,
+  schemaVersion: Schema.Literal(1),
+  recordedByAttemptId: text,
+  recordedSourceRevision: text,
+  providerUid: text,
+  servicePort: Schema.Literal(34431),
+  observedAt: Schema.Int,
+});
+const strict = { onExcessProperty: "error" } as const;
+const bindingMismatch = (
+  request: typeof inputSchema.Type,
+  r: typeof registration.Type,
+  proof: typeof receipt.Type,
+) => {
+  const { attemptId, sourceRevision, serviceUid, ...common } = r;
+  const { observedAt, ...actual } = proof;
+  const { target } = request;
+  return [
+    !same(actual, {
+      ...common,
+      schemaVersion: 1,
+      recordedByAttemptId: attemptId,
+      recordedSourceRevision: sourceRevision,
+      providerUid: serviceUid,
+      servicePort: 34431,
+    }),
+    observedAt <= 0,
+    new Set([serviceUid, r.namespaceUid, r.workloadUid, r.serviceAccountUid]).size !== 4,
+    r.sessionId !== target.identity.sessionId,
+    r.generation !== target.identity.generation,
+    r.serviceName !== `runner-${r.sessionId}-g${r.generation}`,
+    !r.serviceAccount.startsWith(r.namespace + "/"),
+    r.serviceAccount.split("/").length !== 2,
+    !Schema.is(dns)(r.serviceAccount.split("/")[1]),
+    !Schema.is(dns)(r.attemptId),
+    !Schema.is(dns)(r.sessionId),
+    attemptId !== target.attemptId,
+    sourceRevision !== request.transition.revision,
+    serviceUid !== target.providerUid,
+    r.providerResourceId !== target.providerResourceId,
+    r.ownerTokenDigest !== target.ownerDigest,
+  ].some(Boolean);
+};
+const prepareManaged = (
+  input: typeof inputSchema.Type,
+  grant: unknown,
+  record: unknown,
+  evidence: unknown,
+  deps: Dependencies,
+) => {
+  try {
+    const request = copyInput(input);
+    if (!request) return;
+    const r = Schema.decodeUnknownSync(registration)(record, strict);
+    const proof = Schema.decodeUnknownSync(receipt)(evidence, strict);
+    const credential = Schema.decodeUnknownSync(managedGrant)(grant, strict);
+    const { issuedAt, expiresAt, accessToken } = credential;
+    if (
+      [
+        bindingMismatch(request, r, proof),
+        credential.sessionId !== r.sessionId,
+        credential.generation !== r.generation,
+        credential.serviceAccount !== r.serviceAccount,
+        credential.oauthClientId !== r.oauthClientId,
+        issuedAt < 0,
+        expiresAt <= issuedAt,
+        expiresAt - issuedAt > 300_000,
+        !Redacted.value(accessToken).trim(),
+      ].some(Boolean)
+    )
+      return;
+    const now = deps.now.bind(deps);
+    const current = deps.current.bind(deps);
+    const observe = deps.observe.bind(deps);
+    const authorize = deps.authorize.bind(deps);
+    const http = deps.http;
+    const deadline = Math.min(request.validUntil, expiresAt);
+    return Effect.suspend(() => {
+      const start = now();
+      if (!Number.isSafeInteger(start) || start < 0 || start >= deadline || issuedAt > start + 1000)
+        return fail();
+      return dispatchRunnerSource({ ...request, validUntil: deadline }, accessToken, {
+        http,
+        observe,
+        authorize,
+        current,
+        now: () => {
+          const time = now();
+          return time < start ? Number.NaN : time;
+        },
+      });
+    });
+  } catch {
+    return undefined;
+  }
+};
+// The host authenticates the grant independently, supplies trusted registration
+// and physical receipt pins, and retains responsibility for live revocation.
+export const dispatchManagedRunnerSource = (
+  input: typeof inputSchema.Type,
+  grant: unknown,
+  record: unknown,
+  evidence: unknown,
+  deps: Dependencies,
+) => prepareManaged(input, grant, record, evidence, deps) ?? fail();
