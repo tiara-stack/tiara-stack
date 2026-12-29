@@ -88,3 +88,9 @@ Use `/sheet edit group:runners name:Mika field:remove` to review the hours
 that would be lost. Removing a team shows its mappings. Neither operation
 deletes spreadsheet data. Use the private preview's `save_to_draft` number
 to stage the change, or `/sheet edit cancel:true` to discard the preview.
+
+To combine changes, preview an edit to an entry you want to keep, such as
+`/sheet edit group:runners name:Kai hours:16-18`. Then use
+`/sheet edit resume:true group:teams name:Blue field:remove`. Review both
+changes and use the latest preview number once. You cannot edit and remove
+the same entry. Cancel the private edit first if you only want to remove it.

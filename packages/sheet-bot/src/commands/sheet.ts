@@ -1,4 +1,4 @@
-import { entryPreview, sharedCells } from "./sheetEntries";
+import { entryPreview, namedActions, sharedCells } from "./sheetEntries";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { Ix } from "dfx";
 import {
@@ -2693,8 +2693,15 @@ const editConflict = (input: EditInput, previous?: EditInput) => {
       preview: "You cannot combine Event options with Schedules or Users. Choose one group.",
     };
 };
+const retainedForRemoval = (input: EditInput, previous?: EditInput) => {
+  if (input.field !== "remove" || !previous) return;
+  if (previous.entryKey) return previous;
+  if (input.group && previous.group !== input.group) return previous.retainedEdit;
+};
 const mergeEntryOptions = (group: string, input: EditInput, previous?: EditInput) => {
   if (input.tags !== undefined && input.tags_json !== undefined) return;
+  const retainedEdit = retainedForRemoval(input, previous);
+  if (retainedEdit) return { ...input, group, retainedEdit };
   const next: EditInput = {
     ...(previous?.group === group ? previous : {}),
     ...Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined)),
@@ -2704,6 +2711,8 @@ const mergeEntryOptions = (group: string, input: EditInput, previous?: EditInput
   if (input.tags_json !== undefined) delete next.tags;
   return next;
 };
+const needsEntryTabs = (next: EditInput) =>
+  next.group === "teams" || next.retainedEdit?.group === "teams";
 const previewNamedGroup = (
   group: string,
   input: EditInput,
@@ -2722,7 +2731,7 @@ const previewNamedGroup = (
     return entryPreview(
       next,
       source,
-      group === "teams" ? yield* describe() : [],
+      needsEntryTabs(next) ? yield* describe() : [],
       previous?.entryKey ?? (yield* Random.nextUUIDv4),
     );
   });
@@ -3063,7 +3072,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
                 "Users or schedule field, or before/after/remove for teams and runners",
               )
               .addChoices(
-                ...[...fields.literals, ...userFields.literals, "before", "after", "remove"].map(
+                ...[...fields.literals, ...userFields.literals, ...namedActions.literals].map(
                   (value) => ({
                     name: value,
                     value,

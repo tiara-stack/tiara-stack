@@ -137,6 +137,7 @@ type Mode =
   | "shared-teams"
   | "unnamed-teams"
   | "overflow-teams"
+  | "distinct-entries"
   | "duplicate-entries"
   | "tagged-team"
   | "many-unrelated"
@@ -349,6 +350,14 @@ const makeHarness = (
                     teams: [
                       { ...team, name: "Blue", tags: { kind: "constants", values: ["red"] } },
                     ],
+                  })),
+                  Match.when("distinct-entries", () => ({
+                    ...live,
+                    teams: [
+                      { ...team, name: "Blue" },
+                      { ...team, name: "Sky", entryId: "sky" },
+                    ],
+                    runners: [mika, kai],
                   })),
                   Match.when("duplicate-entries", () => ({
                     ...live,
@@ -3602,6 +3611,15 @@ it.effect("expires approval while the activation check is running", () =>
   ),
 );
 
+const mika = { name: "Mika", entryId: "mika-id", hours: [{ start: 8, end: 10 }] };
+const kai = { name: "Kai", entryId: "kai-id", hours: [{ start: 12, end: 14 }] };
+const distinctLayer = Layer.sync(Harness, () => makeHarness("distinct-entries", true, north));
+const namedAction = (group: string, name: string, field: string) => [
+  namedOption("group", group),
+  namedOption("name", name),
+  namedOption("field", field),
+];
+
 for (const [field, name, anchor] of [
   ["before", "Kai", "Mika"],
   ["after", "Mika", "Kai"],
@@ -3612,9 +3630,7 @@ for (const [field, name, anchor] of [
       const { invoke, start, h } = yield* editCommandHarness;
       const options = [
         start[0]!,
-        namedOption("group", "runners"),
-        namedOption("name", name),
-        namedOption("field", field),
+        ...namedAction("runners", name, field),
         ...(anchor ? [namedOption("range", anchor)] : []),
       ];
       const review = yield* invoke("7001", options);
@@ -3622,18 +3638,14 @@ for (const [field, name, anchor] of [
       if (!anchor) expect(review).toContain("Spreadsheet data remains unchanged");
       expect(review).toContain("save_to_draft:7001");
       expect(h.queued).toEqual([]);
-      yield* invoke("7002", [savePreview]);
-      const runner = (name: string) => ({ name, entryId: "dup", hours: [{ start: 8, end: 10 }] });
+      expect(yield* invoke("7002", [savePreview])).toContain("Save to draft queued");
       expect(h.queued).toMatchObject([
         {
           expectedDraftVersion: 4,
-          configuration: { runners: anchor ? [runner("Kai"), runner("Mika")] : [runner("Kai")] },
+          configuration: { runners: anchor ? [kai, mika] : [kai] },
         },
       ]);
-    }).pipe(
-      Effect.provide(Layer.sync(Harness, () => makeHarness("duplicate-entries", true, north))),
-      Effect.provide(Unstorage.memoryLayer),
-    ),
+    }).pipe(Effect.provide(distinctLayer), Effect.provide(Unstorage.memoryLayer)),
   );
 }
 
@@ -3700,4 +3712,68 @@ it.effect("reviews a team rename and move together without changing mappings", (
     Effect.provide(Layer.sync(Harness, () => makeHarness("shared-teams", true, north))),
     Effect.provide(Unstorage.memoryLayer),
   ),
+);
+
+it.effect("previews a retained runner edit and team removal together before one private save", () =>
+  Effect.gen(function* () {
+    const { invoke, start, resume, h } = yield* editCommandHarness;
+    const edit = [
+      start[0]!,
+      namedOption("group", "runners"),
+      namedOption("name", "Kai"),
+      namedOption("hours", "16-18"),
+    ];
+    const remove = [resume, ...namedAction("teams", "Blue", "remove")];
+    yield* invoke("6998", edit);
+    const preview = yield* invoke("6999", remove);
+    for (const detail of [
+      "Proposed: Kai · Schedule Hours 16–18",
+      "Remove: Blue",
+      "B8:B",
+      "Spreadsheet data remains unchanged",
+      "save_to_draft:6999",
+    ])
+      expect(preview).toContain(detail);
+    expect(yield* invoke("7010", [{ type: Kind.Boolean, name: "cancel", value: true }])).toContain(
+      "Cancelled",
+    );
+    expect(h.queued).toEqual([]);
+    yield* invoke("7000", edit);
+    expect(yield* invoke("7001", remove)).toContain("save_to_draft:7001");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("7002", [savePreview])).toContain("Save to draft queued");
+    expect(h.queued).toMatchObject([
+      {
+        expectedDraftVersion: 4,
+        configuration: {
+          teams: [{ ...team, name: "Sky", entryId: "sky" }],
+          runners: [mika, { ...kai, hours: [{ start: 16, end: 18 }] }],
+        },
+      },
+    ]);
+  }).pipe(Effect.provide(distinctLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("keeps a private edit after rejecting removal of that same runner", () =>
+  Effect.gen(function* () {
+    const { invoke, start, resume, h } = yield* editCommandHarness;
+    yield* invoke("6999", [
+      start[0]!,
+      namedOption("group", "runners"),
+      namedOption("name", "Kai"),
+      namedOption("rename", "Kay"),
+    ]);
+    const conflict = yield* invoke("7000", [resume, namedOption("field", "remove")]);
+    expect(conflict).not.toContain("save_to_draft");
+    expect(conflict).toContain("same entry");
+    const preview = yield* invoke("7001", [
+      resume,
+      namedOption("name", "Mika"),
+      namedOption("field", "remove"),
+    ]);
+    expect(preview).toContain("Proposed: Kay");
+    expect(preview).toContain("Remove: Mika");
+    expect(yield* invoke("7002", [savePreview])).toContain("Save to draft queued");
+    expect(h.queued).toMatchObject([{ configuration: { runners: [{ ...kai, name: "Kay" }] } }]);
+  }).pipe(Effect.provide(distinctLayer), Effect.provide(Unstorage.memoryLayer)),
 );
