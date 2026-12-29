@@ -416,3 +416,79 @@ describe("sheet-workflows config", () => {
     }),
   );
 });
+
+const inheritedTriggers = {
+  WORKFLOWS_AUTONOMOUS_TRIGGER_NAMES: "autoCheckin,autoRoleCleanup",
+  WORKFLOWS_TRIGGER_TARGET_OWNER: "session:inherited",
+  WORKFLOWS_TRIGGER_TARGET_IDS: "sheet-a",
+  WORKFLOWS_TRIGGER_CONTROLLER_URL: "https://untrusted.invalid",
+  WORKFLOWS_OWNED_PREVIEW_BINDINGS: '{"smokeEnabled":true}',
+  WORKFLOWS_SMOKE_WORKFLOW_ENABLED: "true",
+};
+const runtimeFor = (env: Record<string, unknown>) =>
+  sheetWorkflowsRuntimePolicy.pipe(
+    Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env))),
+  );
+for (const role of ["api", "runner", "combined", "browser-runner"]) {
+  it.effect("keeps owned triggers inert on restart for " + role, () =>
+    Effect.gen(function* () {
+      for (const settings of [
+        {},
+        { WORKFLOWS_AUTONOMOUS_TRIGGER_NAMES: "" },
+        inheritedTriggers,
+        {
+          ...inheritedTriggers,
+          WORKFLOWS_AUTONOMOUS_TRIGGER_NAMES: "unsupported",
+          WORKFLOWS_SMOKE_WORKFLOW_ENABLED: "malformed",
+        },
+      ]) {
+        const env = {
+          SHEET_WORKFLOWS_ROLE: role,
+          WORKFLOWS_STATE_PLANE_POLICY: "owned-admission",
+          ...settings,
+        };
+        for (const session of [
+          {},
+          { WORKFLOWS_PREVIEW_SESSION_ID: "11111111-1111-4111-8111-111111111111" },
+        ]) {
+          const policy = yield* runtimeFor({ ...env, ...session });
+          expect(policy.autonomousTriggerNames).toEqual([]);
+          expect(policy.smokeEnqueue).toBe(false);
+          expect(Option.isNone(policy.triggerTargetOwner)).toBe(true);
+          expect(yield* runtimeFor({ ...env, ...session })).toEqual(policy);
+        }
+      }
+    }),
+  );
+}
+it.effect("keeps shared producers inert and preserves shared API selection", () =>
+  Effect.gen(function* () {
+    const env = { ...inheritedTriggers, WORKFLOWS_STATE_PLANE_POLICY: "shared-admission" };
+    const producer = {
+      ...env,
+      SHEET_WORKFLOWS_ROLE: "producer",
+      WORKFLOWS_PREVIEW_CATALOG_DIGEST: sheetWorkflowContractCatalogDigest,
+      WORKFLOWS_PREVIEW_SCHEMA_ARTIFACT_DIGEST: sheetDbMigrationArtifactDigest,
+    };
+    expect(yield* runtimeFor(producer)).toMatchObject({
+      autonomousTriggerNames: [],
+      smokeEnqueue: false,
+      triggerTargetOwner: Option.none(),
+    });
+    expect(
+      yield* Effect.isFailure(
+        runtimeFor({ ...producer, WORKFLOWS_STATE_PLANE_POLICY: "owned-admission" }),
+      ),
+    ).toBe(true);
+    expect(yield* runtimeFor({ ...env, SHEET_WORKFLOWS_ROLE: "api" })).toMatchObject({
+      autonomousTriggerNames: ["autoCheckin", "autoRoleCleanup"],
+      smokeEnqueue: true,
+      triggerTargetOwner: Option.some("session:inherited"),
+    });
+    expect(
+      yield* Effect.isFailure(
+        runtimeFor({ ...env, WORKFLOWS_AUTONOMOUS_TRIGGER_NAMES: "unsupported" }),
+      ),
+    ).toBe(true);
+  }),
+);
