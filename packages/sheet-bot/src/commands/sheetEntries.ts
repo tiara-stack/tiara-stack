@@ -78,7 +78,7 @@ const overlapReport = (
   return { complete: true, text: warnings.join("\n") };
 };
 export const sharedCells = (teams: WebSheetConfiguration["teams"], tabs: Tabs = []) =>
-  overlapReport(teams, tabs).text;
+  overlapReport(teams, tabs);
 type ReadCells = (value: string) => Cells | undefined;
 const readTeamName = (
   value: string | undefined,

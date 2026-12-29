@@ -135,6 +135,7 @@ type Mode =
   | "live-only"
   | "named"
   | "shared-teams"
+  | "overflow-teams"
   | "duplicate-entries"
   | "many-unrelated"
   | "many-related"
@@ -358,11 +359,21 @@ const makeHarness = (
                   })),
                 )
                 .pipe(
-                  Match.when("shared-teams", () => ({
+                  Match.whenOr("shared-teams", "overflow-teams", (kind) => ({
                     ...live,
                     teams: [
                       { ...team, name: "Blue" },
                       { ...team, name: "Sky", entryId: "sky" },
+                      ...Array.from({ length: kind === "overflow-teams" ? 8 : 0 }, (_, i) => {
+                        const other = { ...localRange, startColumn: 3, endColumn: 4 };
+                        return {
+                          ...team,
+                          entryId: "later" + i,
+                          name: "Later team " + i,
+                          userNames: other,
+                          isv: { kind: "combined", range: other },
+                        };
+                      }),
                     ],
                   })),
                   Match.when("named", () => ({
@@ -3007,12 +3018,32 @@ it.effect("rejects reversed hours and stages multiple intervals by runner name",
   }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
 );
 
+it.effect("blocks revision save when later overlaps hide Blue and Sky", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("save");
+    const reply = yield* invoke("7021", [namedOption("server_id", north)]);
+    expect(h.queued).toEqual([]);
+    expect(reply).toContain("Nothing was saved");
+    expect(reply).toContain("shared cells");
+    expect(reply).toContain("/dashboard/guilds/" + north + "/settings/sheet?sheetSection=teams");
+  }).pipe(
+    Effect.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+      ),
+    ),
+    Effect.provide(Layer.sync(Harness, () => makeHarness("overflow-teams", true, north, []))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
 it.effect("names shared cells at revision save", () =>
   Effect.gen(function* () {
-    const { invoke } = yield* sheetCommandHarness("save");
+    const { invoke, h } = yield* sheetCommandHarness("save");
     expect(yield* invoke("7020", [namedOption("server_id", north)])).toContain(
       "Blue and Sky share cells B8:B",
     );
+    expect(h.queued).toHaveLength(1);
   }).pipe(
     Effect.provide(Layer.sync(Harness, () => makeHarness("shared-teams", true, north, []))),
     Effect.provide(Unstorage.memoryLayer),

@@ -853,7 +853,7 @@ const draftErrorHint = (state: SheetConfigurationState) =>
   replacementBlocker(state.diagnostics) ?? "Resolve draft errors before activation.";
 
 const draftWarnings = (legacy: boolean, draft: typeof WebSheetConfiguration.Type) =>
-  legacy ? [] : [sharedCells(draft.teams)].filter(Boolean);
+  legacy ? [] : [sharedCells(draft.teams).text].filter(Boolean);
 const pendingStatus = (context: StatusContext) => {
   const { state, live, editor } = context;
   const draft = state.configuration;
@@ -1391,7 +1391,7 @@ const checkWarnings = (
   stale: boolean,
   configuration: typeof WebSheetConfiguration.Type,
   tabs?: Tabs,
-) => (stale ? "" : sharedCells(configuration.teams, tabs));
+) => (stale ? "" : sharedCells(configuration.teams, tabs).text);
 export const runSheetCheck = (
   server: Option.Option<string>,
   liveOnly: boolean,
@@ -2033,6 +2033,19 @@ const makeSaveSubCommand = Effect.gen(function* () {
           const blocker = publicationBlocker(state.diagnostics);
           if (blocker) return yield* Effect.fail(new SheetCommandError({ message: blocker }));
           const configuration = state.configuration;
+          const overlaps = sharedCells(configuration.teams);
+          if (!overlaps.complete) {
+            const review = yield* editorUrl(workspaceId, "teams").pipe(
+              Effect.map((url) => `[Review all team mappings in SheetWeb](${url})`),
+              Effect.catch(() => Effect.succeed("Review all team mappings in SheetWeb")),
+            );
+            return yield* response.editReply({
+              payload: {
+                content: `Too many shared cells to review here. Nothing was saved. ${review} and save there, or reduce the overlaps and retry /sheet save.`,
+                allowed_mentions: { parse: [] },
+              },
+            });
+          }
           const revisionId = yield* Random.nextUUIDv4;
           return yield* enqueueAndReport(
             response,
@@ -2049,7 +2062,7 @@ const makeSaveSubCommand = Effect.gen(function* () {
                 },
                 options,
               ),
-            sharedCells(configuration.teams),
+            overlaps.text,
           );
         }),
         "publication",
