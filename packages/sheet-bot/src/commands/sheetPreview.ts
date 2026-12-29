@@ -345,7 +345,9 @@ const focusedCheck = (row: SheetScheduleConfiguration, tab: Tabs[number], field?
       findings.map((f) => f.message).join(" ") +
       " Use /sheet edit resume:true with field and range inside the grid."
     : "Focused check passed for this selection only.";
-  return { report: report + "\n" + workspaceCheck, repair: first?.name };
+  const full = report + "\n" + workspaceCheck;
+  const summaries = first ? [full, first.message + " Check workspace with /sheet check."] : [full];
+  return { report: full, summaries, repair: first?.name };
 };
 
 const rangePrompt = (field: Field, range: string | undefined) =>
@@ -373,11 +375,11 @@ const renderSchedule = (
     };
   const title = tab.title;
   if (!Schema.is(fields)(input.field)) {
-    const { report, repair } = focusedCheck(row, tab);
+    const { report, repair, summaries } = focusedCheck(row, tab);
     return {
       preview: label + "\n" + report + "\nChoose a field in /sheet edit, for example fill.",
       repair,
-      summary: report,
+      summaries,
     };
   }
   const path = paths[input.field];
@@ -385,8 +387,12 @@ const renderSchedule = (
   const proposal = proposedRange(input, title, row.sheetId);
   const needsRange = typeof proposal === "string";
   const invalidProposal = needsRange && input.range !== undefined;
-  const { report, repair } = invalidProposal
-    ? { report: workspaceCheck, repair: input.field }
+  const {
+    report,
+    repair,
+    summaries: reports,
+  } = invalidProposal
+    ? { report: workspaceCheck, repair: input.field, summaries: [workspaceCheck] }
     : focusedCheck(needsRange ? row : { ...row, [path]: proposal.parsed }, tab, input.field);
   const change = needsRange
     ? rangePrompt(input.field, input.range) + proposal
@@ -399,12 +405,12 @@ const renderSchedule = (
     report,
   ];
   const preview = lines.join("\n");
-  const summary = compactSummary(input, change, report);
-  if (needsRange) return { preview, repair, summary };
+  const summaries = reports.map((detail) => compactSummary(input, change, detail));
+  if (needsRange) return { preview, repair, summaries };
   return {
     preview,
     repair,
-    summary,
+    summaries,
     edit: {
       kind: "setRange",
       path: `schedules.${path}`,
@@ -507,7 +513,7 @@ export const schedulePreview = (
     ...result,
     grid: gridTarget(source, row, result.repair),
     preview: notice + result.preview,
-    compact: result.summary ? notice + context(row) + " · " + result.summary : undefined,
+    compact: result.summaries?.map((summary) => notice + context(row) + " · " + summary) ?? [],
     next: input,
   };
 };

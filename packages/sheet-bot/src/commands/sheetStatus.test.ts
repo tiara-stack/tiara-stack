@@ -168,6 +168,7 @@ const makeHarness = (
   manage: boolean,
   capabilityWorkspace: string,
   storedDiagnostics?: ReadonlyArray<Record<string, string>>,
+  previewEntry = longEntry,
 ) => {
   const removed = new Set<string>();
   let draftVersion = 4;
@@ -377,7 +378,7 @@ const makeHarness = (
                   schedules: [
                     {
                       ...schedule,
-                      entryId: longEntry,
+                      entryId: previewEntry,
                       hourRange: beyondGrid,
                       breakRange: beyondGrid,
                       monitorRange: beyondGrid,
@@ -479,6 +480,7 @@ const makeHarness = (
     advanceDraft: () => {
       draftVersion++;
     },
+    serverName: "North",
     tabName: "Day Two",
     tabId: 0,
     columnCount: 20,
@@ -1217,7 +1219,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
   const started = yield* Deferred.make<void>();
   const release = yield* Deferred.make<void>();
   const command = yield* makeSheetCommand((choice) =>
-    Effect.succeed(choice === "north-choice" ? { id: north, name: "North" } : undefined),
+    Effect.succeed(choice === "north-choice" ? { id: north, name: h.serverName } : undefined),
   ).pipe(
     Effect.provideService(
       HttpClient.HttpClient,
@@ -1677,6 +1679,59 @@ it.effect("reserves the private repair URL and all actions for long renamed prev
     ),
   ),
 );
+
+for (const size of [140, 256]) {
+  const entry = "界".repeat(size);
+  it.effect(
+    `retains the primary diagnosis and safe actions for a ${size}-character repair ID`,
+    () =>
+      Effect.gen(function* () {
+        const { invoke, resume, h } = yield* editCommandHarness;
+        const options = [
+          resume,
+          { ...fillOption, value: "hours" },
+          { ...proposal, value: "'Day Two'!A1:B100" },
+        ];
+        const reply = yield* invoke("8131", options);
+        const { content } = Schema.decodeUnknownSync(
+          Schema.fromJsonString(Schema.Struct({ content: Schema.String })),
+        )(reply);
+        expect(content.length).toBeLessThanOrEqual(2000);
+        expect(content).toContain("Room A · Day 2 · hours");
+        expect(content).toContain("Proposed: 'Day Two'!A1:B100");
+        expect(content).toContain("fill is outside the 100 × 20 grid");
+        expect(content).toContain("/sheet edit save_to_draft:8131.");
+        expect(content).toContain("/sheet edit resume:true");
+        expect(content).toContain("cancel:true to clear it.");
+        if (size === 140) {
+          expect(content).toContain(
+            `[Select cells in SheetWeb](https://example.org/dashboard/guilds/${north}/settings/sheet?sheetSection=schedules&sheetField=schedules%5B0%5D.fillRange&sheetEntry=entry%3A${encodeURIComponent(entry)})`,
+          );
+        } else {
+          expect(content).not.toContain("[Select cells");
+          expect(content).not.toContain("https://");
+        }
+        // Simulate an oversized heading so even a minimal proposal cannot be displayed.
+        h.serverName = "🕐".repeat(1001);
+        const fallback = yield* invoke("8132", options);
+        expect(fallback).toContain("Preview too long");
+        expect(fallback).not.toContain("save_to_draft");
+        for (const value of ["8132", "8131"])
+          expect(yield* invoke("8133", [{ ...savePreview, value }])).toContain("start a new");
+        expect(h.queued).toEqual([]);
+      }).pipe(
+        Effect.provide(
+          Layer.sync(Harness, () => makeHarness("long-preview", true, north, undefined, entry)),
+        ),
+        Effect.provide(Unstorage.memoryLayer),
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+          ),
+        ),
+      ),
+  );
+}
 
 it.effect("only resumes displayed choices and follows stable tab IDs", () =>
   Effect.gen(function* () {

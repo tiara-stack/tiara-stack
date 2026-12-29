@@ -2280,13 +2280,11 @@ const formatPrivatePreview = (
     "Use /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.";
   const budget = 2000 - heading.length - actions.length - 2;
   // Drop whole optional details before sacrificing a link. Never slice a URL, A1 value or command.
-  const compact = "compact" in result ? result.compact : undefined;
-  for (const body of [result.preview, compact]) {
-    if (body && body.length + link.length <= budget)
-      return `${heading}\n${body}${link}\n${actions}`;
+  const variants = "compact" in result ? [result.preview, ...result.compact] : [result.preview];
+  for (const destination of [link, ""]) {
+    const body = variants.find((candidate) => candidate.length + destination.length <= budget);
+    if (body) return `${heading}\n${body}${destination}\n${actions}`;
   }
-  const body = compact ?? result.preview;
-  if (body.length <= budget) return `${heading}\n${body}\n${actions}`;
   return undefined;
 };
 
