@@ -83,6 +83,8 @@ or publication. Migration 0027 does not backfill trust from draft contents.
 Use `/sheet edit group:teams name:Blue field:after range:Sky` to preview Blue
 immediately after Sky. For `before` and `after`, enter the other entry's name
 in `range`. You can include changes such as a rename in the same preview.
+To position a copy, use `/sheet edit group:runners copy_from:Mika name:New field:before range:Kai`.
+Mika stays in place and New gets a separate entry with Mika’s hours.
 
 Use `/sheet edit group:runners name:Mika field:remove` to review the hours
 that would be lost. Removing a team shows its mappings. Neither operation

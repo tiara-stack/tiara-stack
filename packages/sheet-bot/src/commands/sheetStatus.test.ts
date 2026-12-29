@@ -137,6 +137,7 @@ type Mode =
   | "shared-teams"
   | "unnamed-teams"
   | "overflow-teams"
+  | "ambiguous-runners"
   | "distinct-entries"
   | "duplicate-entries"
   | "tagged-team"
@@ -350,6 +351,10 @@ const makeHarness = (
                     teams: [
                       { ...team, name: "Blue", tags: { kind: "constants", values: ["red"] } },
                     ],
+                  })),
+                  Match.when("ambiguous-runners", () => ({
+                    ...live,
+                    runners: [mika, { ...mika, name: "MIKA", entryId: "second-mika" }, kai],
                   })),
                   Match.when("distinct-entries", () => ({
                     ...live,
@@ -3847,4 +3852,70 @@ for (const direction of ["before", "after"]) {
       }).pipe(Effect.provide(distinctLayer), Effect.provide(Unstorage.memoryLayer)),
     );
   }
+}
+
+for (const [group, source, anchor, direction, order] of [
+  ["teams", "Blue", "Blue", "after", "Blue → New → Sky"],
+  ["runners", "Mika", "Kai", "before", "Mika → New → Kai"],
+] as const) {
+  it.effect(
+    `places an explicit copy in ${group} ${direction} ${anchor} without moving its source`,
+    () =>
+      Effect.gen(function* () {
+        const { invoke, start, h } = yield* editCommandHarness;
+        const preview = yield* invoke("7001", [
+          start[0]!,
+          ...namedAction(group, "New", direction),
+          namedOption("copy_from", source),
+          namedOption("range", anchor),
+        ]);
+        expect(preview).toContain("Resulting order: " + order);
+        expect(preview).toContain("save_to_draft:7001");
+        expect(preview).toContain(
+          group === "teams" ? "Blue and New share cells" : "Proposed: New · Schedule Hours 8–10",
+        );
+        expect(h.queued).toEqual([]);
+        const receipt = yield* invoke("7002", [savePreview]);
+        expect(receipt).toContain("Save to draft queued");
+        if (group === "teams") expect(receipt).toContain("Blue and New share cells");
+        const original = group === "teams" ? { ...team, name: "Blue" } : mika;
+        const other = group === "teams" ? { ...team, name: "Sky", entryId: "sky" } : kai;
+        expect(h.queued).toMatchObject([
+          {
+            expectedDraftVersion: 4,
+            configuration: {
+              [group]: [
+                original,
+                { ...original, name: "New", entryId: expect.stringMatching(/^[0-9a-f-]{36}$/iu) },
+                other,
+              ],
+            },
+          },
+        ]);
+      }).pipe(Effect.provide(distinctLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const [mode, source, action] of [
+  ["distinct-entries", "Missing", "before"],
+  ["ambiguous-runners", "Mika", "after"],
+  ["distinct-entries", "Mika", "remove"],
+] as const) {
+  it.effect(`rejects invalid copy from ${source} with ${action}`, () =>
+    Effect.gen(function* () {
+      const { invoke, start, h } = yield* editCommandHarness;
+      const preview = yield* invoke("7001", [
+        start[0]!,
+        ...namedAction("runners", "New", action),
+        namedOption("copy_from", source),
+        ...(action === "remove" ? [] : [namedOption("range", "Kai")]),
+      ]);
+      expect(preview).not.toContain("save_to_draft");
+      expect(yield* invoke("7002", [savePreview])).toContain("start a new");
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness(mode, true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
 }
