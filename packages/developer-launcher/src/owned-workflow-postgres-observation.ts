@@ -38,16 +38,28 @@ const row = Schema.Struct({
   rolcanlogin: Schema.Literal(true),
   rolinherit: Schema.Literal(false),
   rolbypassrls: Schema.Literal(false),
+  member_of_owner: Schema.Literal(false),
 });
 // One statement snapshot. Resolve the database owner by OID against the
 // independently identified migration role, never by a display name alone.
+// Follow every membership edge, even for NOINHERIT roles. UNION visits each
+// reachable OID once. The owner itself needs no membership to own the database.
 const query = `SELECT current_database() AS control_database, current_user AS control_role,
  d.datname AS database, d.oid::text AS database_oid, d.datdba::text AS owner_oid,
  pg_catalog.shobj_description(d.oid, 'pg_database') AS database_marker,
  d.datallowconn AS allow_connections, r.rolname, r.oid::text AS role_oid,
  pg_catalog.shobj_description(r.oid, 'pg_authid') AS role_marker,
  r.rolsuper, r.rolcreatedb, r.rolcreaterole, r.rolreplication, r.rolcanlogin,
- r.rolinherit, r.rolbypassrls
+ r.rolinherit, r.rolbypassrls,
+ EXISTS (
+   WITH RECURSIVE memberships(roleid) AS (
+     SELECT m.roleid FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid
+     UNION
+     SELECT m.roleid FROM pg_catalog.pg_auth_members m
+     JOIN memberships parent ON parent.roleid = m.member
+   )
+   SELECT 1 FROM memberships WHERE roleid = d.datdba
+ ) AS member_of_owner
  FROM pg_catalog.pg_database d CROSS JOIN pg_catalog.pg_roles r
  WHERE d.datname = $1 AND r.rolname IN ($2, $3, $4)`;
 type Read = (input: {

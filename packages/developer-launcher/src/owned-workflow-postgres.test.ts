@@ -1,3 +1,4 @@
+import { SqliteClient } from "@effect/sql-sqlite-node";
 import { ownedDatabaseObserver } from "./owned-workflow-postgres-observation";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
@@ -2219,10 +2220,11 @@ const catalogRows = () =>
     rolcanlogin: true,
     rolinherit: false,
     rolbypassrls: false,
+    member_of_owner: false,
   }));
 type Observation = Parameters<typeof ownedDatabaseObserver>[2];
 const observedFixture = (
-  result: (call: number) => Effect.Effect<unknown, Error>,
+  result: (call: number, statement: string) => Effect.Effect<unknown, Error>,
   authority: Observation["inspectAuthority"] = Effect.sync(() => ({ ...catalogPin })),
 ) => {
   const f = oidFixture();
@@ -2249,7 +2251,7 @@ const observedFixture = (
             stats.released++;
           }),
         );
-        return yield* result(++stats.reads);
+        return yield* result(++stats.reads, statement);
       }),
   });
   return {
@@ -2282,6 +2284,43 @@ const refuseRows = (rows: unknown) =>
     expect(f.calls()).toBe(0);
     expect(f.stats).toEqual({ reads: 1, released: 1 });
   });
+// Exercise the observer's actual predicate against a tiny synthetic catalog.
+// Only the PostgreSQL relation name and the boolean representation are adapted.
+it.effect("refuses direct and transitive runtime membership in the database owner", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const read = (member: number, via: number) => (_call: number, statement: string) =>
+      Effect.gen(function* () {
+        const predicate = statement.match(/EXISTS \(.*?\) AS member_of_owner/s)?.[0];
+        if (!predicate) return yield* Effect.die("missing membership predicate");
+        const rows = yield* sql.unsafe<{ oid: number; member_of_owner: number }>(
+          `WITH edges(member, roleid) AS (VALUES (?, ?), (999, 103)),
+                roles(oid) AS (VALUES (101), (102), (103))
+           SELECT r.oid, ${predicate.replaceAll("pg_catalog.pg_auth_members", "edges")}
+           FROM roles r CROSS JOIN (SELECT 103 AS datdba) d`,
+          [member, via],
+        );
+        const members = rows.filter((r) => r.member_of_owner === 1).map((r) => r.oid);
+        expect(members).toEqual(via === 888 ? [] : [member]);
+        return catalogRows().map((role) => ({
+          ...role,
+          member_of_owner: members.includes(Number(role.role_oid)),
+        }));
+      });
+    // An unrelated membership and the migration role itself must still pass.
+    const clean = observedFixture(read(101, 888));
+    expect(yield* clean.observeOwnedDatabase()).toEqual(clean.ownership);
+    for (const member of [101, 102]) {
+      for (const via of [103, 999]) {
+        const f = observedFixture(read(member, via));
+        expect(yield* Effect.isFailure(f.run())).toBe(true);
+        expect(f.writes).toHaveLength(0);
+        expect(f.calls()).toBe(0);
+        expect(f.stats).toEqual({ reads: 1, released: 1 });
+      }
+    }
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
 it.effect("refuses partial, malformed or ambiguous catalog ownership before binding", () =>
   Effect.gen(function* () {
     const rows = catalogRows();
@@ -2306,6 +2345,9 @@ it.effect("refuses partial, malformed or ambiguous catalog ownership before bind
       { rolreplication: true },
       { rolinherit: true },
       { rolbypassrls: true },
+      { member_of_owner: true },
+      { member_of_owner: null },
+      { member_of_owner: undefined },
       { rolcanlogin: false },
       { rolsuper: null },
       { role_marker: undefined },
@@ -2333,16 +2375,18 @@ it.effect("refuses partial, malformed or ambiguous catalog ownership before bind
 it.effect("rejects ownership changes across grant, write and confirmation waits", () =>
   Effect.gen(function* () {
     for (const changedAt of [2, 3, 4]) {
-      for (const patch of [
-        { role_oid: "104" },
-        { database_oid: "43" },
-        { owner_oid: "101" },
-        { role_marker: "changed" },
-      ]) {
+      for (const [role, patch] of [
+        [catalogPin.apiOid, { member_of_owner: true }],
+        [catalogPin.runnerOid, { member_of_owner: true }],
+        [catalogPin.migrationOid, { role_oid: "104" }],
+        [catalogPin.migrationOid, { database_oid: "43" }],
+        [catalogPin.migrationOid, { owner_oid: "101" }],
+        [catalogPin.migrationOid, { role_marker: "changed" }],
+      ] as const) {
         const f = observedFixture((call) =>
           Effect.succeed(
-            catalogRows().map((row, i) =>
-              call === changedAt && i === 2 ? { ...row, ...patch } : row,
+            catalogRows().map((row) =>
+              call === changedAt && row.role_oid === role ? { ...row, ...patch } : row,
             ),
           ),
         );
@@ -2378,10 +2422,17 @@ it.effect("bounds catalog waits and releases the reader on uncertainty and inter
     expect((yield* Fiber.await(fiber))._tag).toBe("Failure");
     expect(f.stats.released).toBe(1);
     expect(f.writes).toHaveLength(0);
-    const interrupted = observedFixture(() => Effect.interrupt);
-    const exit = yield* Effect.exit(interrupted.run());
-    expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
-    expect(interrupted.stats.released).toBe(1);
+    for (const at of [1, 2, 3, 4]) {
+      const interrupted = observedFixture((call) =>
+        call === at ? Effect.interrupt : Effect.succeed(catalogRows()),
+      );
+      const exit = yield* Effect.exit(interrupted.run());
+      expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+      expect(interrupted.stats).toEqual({ reads: at, released: at });
+      expect(interrupted.writes).toHaveLength(at > 2 ? 1 : 0);
+      expect(interrupted.calls()).toBe(at === 4 ? 1 : 0);
+      expect(interrupted.journal.oidBinding !== null).toBe(at > 2);
+    }
     const failed = observedFixture(() => Effect.fail(new Error("synthetic-private")));
     const error = yield* Effect.flip(failed.observeOwnedDatabase());
     expect(JSON.stringify(error)).not.toContain("synthetic-private");
