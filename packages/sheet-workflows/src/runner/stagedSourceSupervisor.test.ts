@@ -2688,54 +2688,80 @@ it.live(
 it.live("requires explicit owned runner session, generation and authorization", () =>
   Effect.gen(function* () {
     const { options, events } = ownedFixture("/tmp/synthetic-unused");
+    const rejection = (candidate: typeof options, env: Record<string, unknown> = ownedEnv) =>
+      Effect.flip(
+        Effect.scoped(
+          HttpRouter.toHttpEffect(
+            ownedRunnerHealthRoutesWithSource(Effect.succeed(false), candidate),
+          ),
+        ).pipe(Effect.provide(ownedEnvironment(env))),
+      );
     for (const patch of [
       { WORKFLOWS_PREVIEW_GENERATION: undefined },
       { WORKFLOWS_PREVIEW_GENERATION: "0" },
       { WORKFLOWS_PREVIEW_GENERATION: "1.5" },
-      { WORKFLOWS_PREVIEW_SESSION_ID: undefined },
       { WORKFLOWS_PREVIEW_SESSION_ID: "invalid" },
-      { SHEET_WORKFLOWS_ROLE: "browser-runner" },
-      { SHEET_WORKFLOWS_ROLE: "api" },
-      { SHEET_WORKFLOWS_ROLE: undefined },
-      { WORKFLOWS_STATE_PLANE_POLICY: "shared-admission" },
-      { WORKFLOWS_STATE_PLANE_POLICY: undefined },
     ]) {
-      const routes = ownedRunnerHealthRoutesWithSource(Effect.succeed(false), options);
-      expect(
-        yield* Effect.isFailure(
-          Effect.scoped(HttpRouter.toHttpEffect(routes)).pipe(
-            Effect.provide(ownedEnvironment({ ...ownedEnv, ...patch })),
-          ),
-        ),
-      ).toBe(true);
-    }
-    for (const key of ["authorizeActivation", "authorizer", "runtime", "workspaceRoot"]) {
-      const routes = ownedRunnerHealthRoutesWithSource(Effect.succeed(false), {
-        ...options,
-        [key]: undefined,
+      expect(yield* rejection(options, { ...ownedEnv, ...patch })).toMatchObject({
+        _tag: "ConfigError",
       });
-      expect(
-        yield* Effect.isFailure(
-          Effect.scoped(HttpRouter.toHttpEffect(routes)).pipe(
-            Effect.provide(ownedEnvironment(ownedEnv)),
-          ),
-        ),
-      ).toBe(true);
     }
+    for (const key of [
+      "SHEET_WORKFLOWS_ROLE",
+      "WORKFLOWS_PREVIEW_SESSION_ID",
+      "WORKFLOWS_PREVIEW_GENERATION",
+    ]) {
+      const failure = yield* rejection(options, { ...ownedEnv, [key]: "private-fixture-value" });
+      expect(failure._tag, key).toBe("ConfigError");
+      expect(String(failure)).toContain(key);
+      expect(String(failure)).not.toContain("private-fixture-value");
+      expect(JSON.stringify(failure)).not.toContain("private-fixture-value");
+    }
+    const invalid = (field: string) => ({
+      _tag: "RunnerSourceSupervisorError",
+      reason: "owned-runner-source-config-invalid:" + field,
+    });
+    for (const [patch, field] of [
+      [{ WORKFLOWS_PREVIEW_SESSION_ID: undefined }, "sessionId"],
+      [{ WORKFLOWS_PREVIEW_SESSION_ID: "" }, "sessionId"],
+      [{ SHEET_WORKFLOWS_ROLE: "browser-runner" }, "role"],
+      [{ SHEET_WORKFLOWS_ROLE: "api" }, "role"],
+      [{ SHEET_WORKFLOWS_ROLE: undefined }, "role"],
+      [{ WORKFLOWS_STATE_PLANE_POLICY: "shared-admission" }, "policy"],
+      [{ WORKFLOWS_STATE_PLANE_POLICY: "private-fixture-value" }, "policy"],
+      [{ WORKFLOWS_STATE_PLANE_POLICY: undefined }, "policy"],
+    ] as const) {
+      expect(yield* rejection(options, { ...ownedEnv, ...patch })).toMatchObject(invalid(field));
+    }
+    for (const key of ["authorizeActivation", "authorizer", "runtime"]) {
+      expect(yield* rejection({ ...options, [key]: undefined })).toMatchObject(invalid(key));
+    }
+    for (const key of ["stagedRoot", "activeRoot", "workspaceRoot"]) {
+      for (const value of [undefined, "  "]) {
+        expect(yield* rejection({ ...options, [key]: value })).toMatchObject(invalid(key));
+      }
+    }
+    expect(events).toEqual([]);
+  }),
+);
+it.live("identifies each malformed runtime method before invoking it", () =>
+  Effect.gen(function* () {
+    const { options, events } = ownedFixture("/tmp/synthetic-unused");
     for (const name of Object.keys(options.runtime)) {
-      for (const value of [null, undefined]) {
+      for (const value of [null, undefined, "private-fixture-value"]) {
         if (name === "isRevisionSafelyReclaimable" && value === undefined) continue;
         const runtime = { ...options.runtime, [name]: value };
-        const routes = ownedRunnerHealthRoutesWithSource(Effect.succeed(false), {
-          ...options,
-          runtime,
-        });
         const failure = yield* Effect.flip(
-          Effect.scoped(HttpRouter.toHttpEffect(routes)).pipe(
-            Effect.provide(ownedEnvironment(ownedEnv)),
-          ),
+          Effect.scoped(
+            HttpRouter.toHttpEffect(
+              ownedRunnerHealthRoutesWithSource(Effect.succeed(false), { ...options, runtime }),
+            ),
+          ).pipe(Effect.provide(ownedEnvironment(ownedEnv))),
         );
-        expect(failure).toMatchObject({ reason: "owned-runner-source-identity-required" });
+        expect(failure).toMatchObject({
+          _tag: "RunnerSourceSupervisorError",
+          reason: "owned-runner-source-config-invalid:runtime." + name,
+        });
       }
     }
     expect(events).toEqual([]);
