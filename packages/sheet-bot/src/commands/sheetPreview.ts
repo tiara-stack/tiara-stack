@@ -493,7 +493,11 @@ const userDisplay = (tabs: Tabs, range?: Users["userIds"]) => {
 };
 const userColumnHeight = (range: Users["userIds"] | undefined, tabs: Tabs) => {
   const tab = tabs.find((t) => t.sheetId === range?.sheetId);
-  return range && tab && !outsideGrid(range, tab) && !emptyRectangle(range)
+  return range &&
+    tab &&
+    range.endColumn - range.startColumn === 1 &&
+    !outsideGrid(range, tab) &&
+    !emptyRectangle(range)
     ? height(range, tab)
     : undefined;
 };
@@ -522,7 +526,7 @@ const userDependency = (
     rows,
     guidance: rows
       ? "match " + anchor + " rows."
-      : "configure or repair " + anchor + " before activation.",
+      : "configure or repair " + anchor + " before activation. Use one ID column.",
     peers: [],
   };
 };

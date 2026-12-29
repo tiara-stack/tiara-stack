@@ -515,8 +515,8 @@ const makeHarness = (
   };
   return {
     removed,
-    setPair: (monitor: boolean, rows: number) => {
-      const ids = { ...range, endRow: 7 + rows };
+    setPair: (monitor: boolean, rows: number, columns = 1) => {
+      const ids = { ...range, endRow: 7 + rows, endColumn: range.startColumn + columns };
       if (monitor) monitorColumns = { ids, names: userColumns.userSheetNames };
       else userColumns.userIds = ids;
     },
@@ -2779,3 +2779,24 @@ it.effect(
       ]);
     }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
 );
+
+for (const field of ["names", "notes", "monitor_names"] as const) {
+  it.effect("warns about a two-column ID dependency when editing " + field, () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      const monitor = field === "monitor_names";
+      h.setPair(monitor, 40, 2);
+      const anchor = monitor ? "monitor_ids" : "ids";
+      const warning = "repair " + anchor + " before activation";
+      const prompt = yield* invoke("7000", [resume, usersGroup, { ...fillOption, value: field }]);
+      const review = yield* invoke("7001", [resume, { ...proposal, value: "'Day Two'!E3:E42" }]);
+      for (const reply of [prompt, review]) {
+        expect(reply).toContain(warning);
+        expect(reply).toContain("Use one ID column.");
+        expect(reply).not.toContain("Expected 40 × 1");
+      }
+      expect(review).toContain("Proposed: 'Day Two'!E3:E42");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
