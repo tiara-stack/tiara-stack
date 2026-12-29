@@ -1,3 +1,4 @@
+import { OwnedWorkflowProviderResourceBindingsSchema } from "./owned-workflow-provider-evidence";
 import { createHash } from "node:crypto";
 import { isIP, BlockList } from "node:net";
 import { isDeepStrictEqual as same } from "node:util";
@@ -169,4 +170,132 @@ export const recheckRunnerService = (read: Read, trusted: Plan, candidate: unkno
       endpoint: `https://${p.expected.serviceName}.${namespace}.svc.cluster.local:${p.servicePort}`,
     };
   });
+};
+
+// Unlike a Service-only recheck, a source destination needs every physical pin.
+const targetPlan = Schema.Struct({
+  ...plan.fields,
+  expected: Schema.Struct({ ...registration.fields, serviceAccountUid: token, workloadUid: token }),
+  role: Schema.Literal("ordinary-runner"),
+  checkout: Schema.NonEmptyString.check(Schema.isTrimmed()),
+  resources: OwnedWorkflowProviderResourceBindingsSchema,
+});
+const strict = { onExcessProperty: "error" } as const;
+type TargetPlan = typeof targetPlan.Type;
+type Reader = {
+  current: (sessionId: string) => Effect.Effect<unknown, Error>;
+  read: Read;
+};
+
+const snapshotFor = (p: TargetPlan) => {
+  const { attemptId, sourceRevision, serviceUid, ...common } = p.expected;
+  const resources = p.resources.map(({ resource, providerResourceId }) => ({
+    resource,
+    providerResourceId,
+  }));
+  const names = new Set(resources.map((x) => x.resource));
+  const ids = resources.flatMap((x) =>
+    x.providerResourceId === null ? [] : [x.providerResourceId],
+  );
+  if (
+    names.size !== resources.length ||
+    new Set(ids).size !== ids.length ||
+    !resources.some(
+      (x) => x.resource === common.resource && x.providerResourceId === common.providerResourceId,
+    )
+  )
+    return undefined;
+  resources.sort((a, b) => (a.resource < b.resource ? -1 : 1));
+  return {
+    attempt: {
+      sessionId: common.sessionId,
+      generation: common.generation,
+      attemptId,
+      sourceRevision,
+      checkout: p.checkout,
+      resourceBindings: JSON.stringify(resources),
+    },
+    registration: p.expected,
+    receipt: {
+      schemaVersion: 1,
+      ...common,
+      recordedByAttemptId: attemptId,
+      recordedSourceRevision: sourceRevision,
+      providerUid: serviceUid,
+      servicePort: p.servicePort,
+    },
+  };
+};
+const recordSchema = Schema.Record(Schema.String, Schema.Unknown);
+const ledgerShape = Schema.Struct({
+  attempt: recordSchema,
+  registration: recordSchema,
+  receipt: recordSchema,
+});
+const sampleLedger = Effect.fnUntraced(function* (
+  current: Reader["current"],
+  expected: NonNullable<ReturnType<typeof snapshotFor>>,
+) {
+  const raw = yield* Schema.decodeUnknownEffect(ledgerShape)(
+    safeCopy(yield* current(expected.attempt.sessionId)),
+    strict,
+  );
+  const { state, ...attempt } = raw.attempt;
+  const { observedAt, ...receipt } = raw.receipt;
+  if (
+    (state !== "starting" && state !== "ready") ||
+    !Schema.is(Schema.Int.check(Schema.isGreaterThan(0)))(observedAt) ||
+    !same({ attempt, registration: raw.registration, receipt }, expected)
+  )
+    return yield* Effect.fail(failure("binding"));
+  return raw;
+});
+
+// The host supplies independent authenticated pins and coherent, current
+// ledger samples, including the latest attempt and its own registration and
+// receipt. Sequential reads cannot rule out ABA or authorize a later send.
+export const observeRunnerSourceTarget = (trusted: TargetPlan, reader: Reader) => {
+  const pinned = safeCopy(trusted);
+  const current = reader.current.bind(reader);
+  const read = reader.read.bind(reader);
+  return Effect.gen(function* () {
+    const p = yield* Schema.decodeUnknownEffect(targetPlan)(pinned, strict);
+    const {
+      role,
+      expected: registrationPin,
+      authorityId,
+      runnerImageDigest,
+      sourceSnapshotDigest,
+      groupDigest,
+      servicePort,
+    } = p;
+    const servicePlan = {
+      expected: registrationPin,
+      authorityId,
+      runnerImageDigest,
+      sourceSnapshotDigest,
+      groupDigest,
+      servicePort,
+    };
+    const expected = snapshotFor(p);
+    if (!expected || !validBinding(p)) return yield* Effect.fail(failure("binding"));
+    const before = yield* sampleLedger(current, expected);
+    const { endpoint } = yield* recheckRunnerService(read, servicePlan, before.registration);
+    const after = yield* sampleLedger(current, expected);
+    if (!same(before, after)) return yield* Effect.fail(failure("changed"));
+    const { sessionId, generation, attemptId, providerResourceId, serviceUid, ownerTokenDigest } =
+      p.expected;
+    return {
+      identity: { sessionId, generation, role },
+      endpoint,
+      attemptId,
+      providerResourceId,
+      providerUid: serviceUid,
+      ownerDigest: ownerTokenDigest,
+      sourceSnapshotDigest: p.sourceSnapshotDigest,
+    };
+  }).pipe(
+    Effect.timeout("15 seconds"),
+    Effect.mapError(() => failure("binding")),
+  );
 };

@@ -1,7 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import { Cause, Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
-import { recheckRunnerService } from "./owned-runner-service";
+import { recheckRunnerService, observeRunnerSourceTarget } from "./owned-runner-service";
 import type { Read } from "./owned-runner-list";
 const namespace = "tiara-owned-preview-runners";
 const registration = {
@@ -225,5 +225,178 @@ it.effect("bounds reads and keeps raw failures private without swallowing interr
     expect((yield* Fiber.join(stalled)).reason).toBe("timeout");
     const exit = yield* Effect.exit(check(() => Effect.interrupt));
     expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+  }),
+);
+
+const physical = { ...registration, serviceAccountUid: "account", workloadUid: "workload" };
+const resources = [
+  { resource: physical.resource, providerResourceId: physical.providerResourceId },
+];
+const trusted = {
+  ...plan,
+  expected: physical,
+  role: "ordinary-runner",
+  checkout: "/fixture",
+  resources,
+} as const;
+const sample = () => {
+  const { attemptId, sourceRevision, serviceUid, ...common } = physical;
+  return {
+    attempt: {
+      sessionId: physical.sessionId,
+      generation: 3,
+      attemptId,
+      sourceRevision,
+      checkout: trusted.checkout,
+      state: "starting",
+      resourceBindings: JSON.stringify(resources),
+    },
+    registration: { ...physical },
+    receipt: {
+      ...common,
+      schemaVersion: 1,
+      recordedByAttemptId: attemptId,
+      recordedSourceRevision: sourceRevision,
+      providerUid: serviceUid,
+      servicePort: 34431,
+      observedAt: 100,
+    },
+  };
+};
+class Reader {
+  #samples: unknown[];
+  #service = fixture();
+  reads = 0;
+  constructor(...samples: unknown[]) {
+    this.#samples = samples;
+  }
+  current(session: string) {
+    expect(session).toBe("session");
+    this.reads++;
+    return Effect.succeed(this.#samples.shift());
+  }
+  read(method: "GET", path: string) {
+    return this.#service.read(method, path);
+  }
+  get service() {
+    return this.#service;
+  }
+}
+it.effect("returns only the dispatch destination for a stable complete attempt", () =>
+  Effect.gen(function* () {
+    for (const state of ["starting", "ready"]) {
+      const row = sample();
+      row.attempt.state = state;
+      const reader = new Reader(row, row);
+      const pins = structuredClone(trusted);
+      const effect = observeRunnerSourceTarget(pins, reader);
+      Object.assign(pins.expected, { serviceUid: "changed" });
+      reader.current = () => Effect.die("replaced");
+      reader.read = () => Effect.die("replaced");
+      expect(yield* effect).toEqual({
+        identity: { sessionId: "session", generation: 3, role: "ordinary-runner" },
+        endpoint: "https://runner-session-g3.tiara-owned-preview-runners.svc.cluster.local:34431",
+        attemptId: "attempt",
+        providerResourceId: "resource",
+        providerUid: "service",
+        ownerDigest: physical.ownerTokenDigest,
+        sourceSnapshotDigest: plan.sourceSnapshotDigest,
+      });
+      expect(reader.reads).toBe(2);
+      expect(reader.service.calls).toHaveLength(4);
+    }
+  }),
+);
+it.effect("fails before GET for missing, incomplete or foreign ledger evidence", () =>
+  Effect.gen(function* () {
+    const original = sample();
+    const denied = Effect.fnUntraced(function* (candidate: unknown) {
+      const reader = new Reader(candidate, original);
+      expect(yield* Effect.isFailure(observeRunnerSourceTarget(trusted, reader))).toBe(true);
+      expect(reader.service.calls).toHaveLength(0);
+    });
+    for (const value of [undefined, null, {}, { ...original, extra: true }]) yield* denied(value);
+    for (const part of ["attempt", "registration", "receipt"] as const) {
+      for (const key of Object.keys(original[part])) {
+        for (const value of [undefined, "foreign"]) {
+          yield* denied({ ...original, [part]: { ...original[part], [key]: value } });
+        }
+      }
+    }
+    for (const key of ["serviceAccountUid", "workloadUid"]) {
+      const pins = structuredClone(trusted);
+      Reflect.deleteProperty(pins.expected, key);
+      expect(
+        yield* Effect.isFailure(observeRunnerSourceTarget(pins, new Reader(original, original))),
+      ).toBe(true);
+    }
+    const foreign = structuredClone(original);
+    Object.assign(foreign.registration, { oauthClientId: "other" });
+    Object.assign(foreign.receipt, { oauthClientId: "other" });
+    yield* denied(foreign);
+  }),
+);
+it.effect("rechecks after Service verification and rejects rotation and mutable aliases", () =>
+  Effect.gen(function* () {
+    const successor = sample();
+    Object.assign(successor.attempt, { attemptId: "next" });
+    Object.assign(successor.registration, { attemptId: "next" });
+    Object.assign(successor.receipt, { recordedByAttemptId: "next" });
+    for (const next of [
+      successor,
+      undefined,
+      { ...sample(), receipt: { ...sample().receipt, observedAt: 101 } },
+    ]) {
+      const reader = new Reader(sample(), next);
+      expect(yield* Effect.isFailure(observeRunnerSourceTarget(trusted, reader))).toBe(true);
+      expect(reader.service.calls).toHaveLength(4);
+      expect(reader.reads).toBe(2);
+    }
+    const shared = sample();
+    const f = fixture();
+    const effect = observeRunnerSourceTarget(trusted, {
+      current: () => Effect.succeed(shared),
+      read: (method, path) =>
+        f.read(method, path).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              shared.receipt.observedAt = 200;
+            }),
+          ),
+        ),
+    });
+    expect(yield* Effect.isFailure(effect)).toBe(true);
+    for (const change of [{ ports: [] }, { selector: {} }, { clusterIP: "None" }]) {
+      const reader = new Reader(sample(), sample());
+      reader.service.bodies[3] = { ...svc, spec: { ...svc.spec, ...change } };
+      expect(yield* Effect.isFailure(observeRunnerSourceTarget(trusted, reader))).toBe(true);
+    }
+  }),
+);
+it.effect("bounds withheld ledger evidence and preserves interruption without retries", () =>
+  Effect.gen(function* () {
+    for (const failure of [
+      Effect.fail(new Error("private-marker")),
+      Effect.interrupt,
+      Effect.never,
+    ]) {
+      let calls = 0;
+      const f = fixture();
+      const fiber = yield* Effect.forkChild(
+        observeRunnerSourceTarget(trusted, {
+          read: f.read,
+          current: () => (++calls === 1 ? Effect.succeed(sample()) : failure),
+        }),
+      );
+      yield* TestClock.adjust("15 seconds");
+      const exit = yield* Fiber.await(fiber);
+      expect(exit._tag).toBe("Failure");
+      if (exit._tag === "Failure") {
+        expect(Cause.hasInterruptsOnly(exit.cause)).toBe(failure === Effect.interrupt);
+        expect(Cause.pretty(exit.cause)).not.toContain("private-marker");
+      }
+      expect(calls).toBe(2);
+      expect(f.calls).toHaveLength(4);
+    }
   }),
 );
