@@ -2334,7 +2334,7 @@ const previewSource = (
 };
 
 const hasEventOptions = (input: EditInput) =>
-  [input.localStart, input.timeZone, input.currentZone].some((value) => value !== undefined);
+  [input.localStart, input.timeZone, input.currentZone].some(Predicate.isNotUndefined);
 
 const isEventEdit = (input: EditInput, previous?: EditInput) =>
   (input.group ?? previous?.group) === "event" || hasEventOptions(input);
@@ -2352,7 +2352,7 @@ const conflictingEdit = (input: EditInput, previous?: EditInput) => {
       input.range,
       input.tab,
       input.hours,
-    ].some((value) => value !== undefined)
+    ].some(Predicate.isNotUndefined)
   );
 };
 

@@ -2461,9 +2461,11 @@ for (const action of ["save", "cancel", "revoked", "equivalent", "earlier", "inv
         expect(preview).toContain("Current: 1970-01-01T09:00:00.000+09:00[Asia/Tokyo]");
         expect(preview).toContain("1970-01-01T00:00:00.000Z");
         expect(preview).toContain("Event Start Instant anchors Hour 1");
-        if (action === "earlier") expect(preview).toContain("30 minutes earlier");
+        expect(preview).toContain("Schedule Hours keep their numbers across all rooms.");
+        if (action === "earlier")
+          expect(preview).toContain("All hours in all rooms move 30 minutes earlier");
         else if (action === "equivalent") expect(preview).toContain("No hours move");
-        else expect(preview).toContain("30 minutes later");
+        else expect(preview).toContain("All hours in all rooms move 30 minutes later");
         if (action === "equivalent") expect(preview).not.toContain("save_to_draft");
         else if (action === "save") {
           expect(preview).toContain("Proposed: 1970-01-01T07:30:00.000+07:00[Asia/Bangkok]");

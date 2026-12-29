@@ -521,9 +521,14 @@ export const schedulePreview = (
   };
 };
 
+const isLocalStart = Schema.is(
+  Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2} ([01]\d|2[0-3]):[0-5]\d$/)),
+);
+
 // Intl also accepts signed offsets. Require a named zone before resolving aliases.
+const startsWithZoneName = Schema.is(Schema.String.check(Schema.isPattern(/^[A-Za-z]/)));
 const namedEventZone = (id: string | undefined) =>
-  id && /^[A-Za-z]/.test(id) ? DateTime.zoneMakeNamed(id) : Option.none<DateTime.TimeZone.Named>();
+  startsWithZoneName(id) ? DateTime.zoneMakeNamed(id) : Option.none<DateTime.TimeZone.Named>();
 
 export const eventPreview = (
   input: EditInput,
@@ -545,12 +550,7 @@ export const eventPreview = (
     preview:
       "Enter local_start as YYYY-MM-DD HH:mm and use IANA names such as Asia/Bangkok for time_zone and optional current_zone. Choose an unambiguous, valid local time.",
   };
-  if (
-    Option.isNone(timeZone) ||
-    Option.isNone(currentZone) ||
-    !localStart ||
-    !/^\d{4}-\d{2}-\d{2} ([01]\d|2[0-3]):[0-5]\d$/.test(localStart)
-  )
+  if (Option.isNone(timeZone) || Option.isNone(currentZone) || !isLocalStart(localStart))
     return invalid;
   const current = DateTime.makeZoned(currentMs, { timeZone: currentZone.value });
   const proposed = DateTime.makeZoned(localStart.replace(" ", "T") + ":00Z", {
