@@ -200,6 +200,18 @@ const publication = (operation, diagnostics, context = workflow, version = 4) =>
 };
 
 for (const operation of ["saveRevision", "activate"]) {
+  it(`${operation} keeps explicit Hour 1 at the previous Hour 49 anchor`, async () => {
+    const { current, run, writes, audits } = publication(operation, []);
+    current.source.scheduleTimeReference = { kind: "chapter-start", instantEpochMs: 0, hour: 49 };
+    await run();
+    const reference =
+      operation === "activate"
+        ? writes[0].source.scheduleTimeReference
+        : writes[0].configuration.event.scheduleTimeReference;
+    expect(reference).toEqual({ kind: "event-start", instantEpochMs: 0, hour: 1 });
+    expect(JSON.stringify(audits)).not.toContain("instantEpochMs");
+  });
+
   it(`${operation} accepts only the lossless visibility warning and verified provider recovery`, async () => {
     for (const diagnostics of [[warning], [rejected], [warning, rejected]]) {
       const { run, writes, audits } = publication(operation, diagnostics);

@@ -97,6 +97,8 @@ const historical = {
   ...live,
   schedules: [{ ...schedule, visibleCell: { ...localRange, endColumn: 4 } }],
 };
+const chapter = { ...live, event: { startTimeEpochMs: 172800000 } };
+const chapterReference = { kind: "chapter-start", instantEpochMs: 172800000, hour: 49 } as const;
 const candidate = {
   ...live,
   schemaVersion: 2,
@@ -131,6 +133,8 @@ type Mode =
   | "historical"
   | "historical-only"
   | "live-only"
+  | "chapter"
+  | "chapter-draft"
   | "correction"
   | "candidate"
   | "initial"
@@ -170,6 +174,10 @@ const makeHarness = (
   storedDiagnostics?: ReadonlyArray<Record<string, string>>,
   previewEntry = longEntry,
 ) => {
+  const liveReference =
+    mode === "chapter" || mode === "chapter-draft"
+      ? chapterReference
+      : candidate.event.scheduleTimeReference;
   const removed = new Set<string>();
   let draftVersion = 4;
   const incomplete = mode === "invalid" || mode === "initial";
@@ -286,7 +294,7 @@ const makeHarness = (
               source: {
                 kind: "owned",
                 revisionId,
-                scheduleTimeReference: candidate.event.scheduleTimeReference,
+                scheduleTimeReference: liveReference,
               },
               activeRevisionId: revisionId,
               draftVersion,
@@ -310,6 +318,19 @@ const makeHarness = (
                   ],
                 })),
                 Match.when("historical", () => historical),
+                Match.when("chapter", () => null),
+                Match.when("chapter-draft", () => ({
+                  ...chapter,
+                  schemaVersion: 2,
+                  event: {
+                    ...chapter.event,
+                    scheduleTimeReference: {
+                      kind: "event-start",
+                      instantEpochMs: 172800000,
+                      hour: 1,
+                    },
+                  },
+                })),
                 Match.whenOr("live-only", "historical-only", () => null),
                 Match.whenOr("long-rooms", "middle-rooms", (kind) => ({
                   ...live,
@@ -441,6 +462,7 @@ const makeHarness = (
           revisionId: "r1",
           spreadsheetId: live.spreadsheetId,
           configuration: Match.value(mode).pipe(
+            Match.whenOr("chapter", "chapter-draft", () => chapter),
             Match.when("candidate", () => candidate),
             Match.whenOr("historical", "historical-only", () => historical),
             Match.orElse(() => live),
@@ -2509,6 +2531,42 @@ for (const [currentZone, timeZone, localStart, valid] of [
       expect(h.queued).toEqual([]);
     }).pipe(
       Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+for (const mode of ["chapter", "chapter-draft"] as const) {
+  it.effect("compares Hour 1 for " + mode, () =>
+    Effect.gen(function* () {
+      const { invoke, start, resume, h } = yield* sheetCommandHarness("edit");
+      const option = (name: string, value: string) => ({ type: Kind.String as const, name, value });
+      const zone = option("time_zone", "UTC");
+      const anchor = option("local_start", "1970-01-03 00:00");
+      const conflict = yield* invoke("7001", [
+        ...start,
+        zone,
+        option("local_start", "1970-01-02 00:00"),
+      ]);
+      expect(conflict).toContain("cannot combine");
+      expect(conflict).not.toContain("save_to_draft");
+      expect(yield* invoke("7002", [savePreview])).toContain("start a new");
+      const equivalent = yield* invoke("7003", [
+        start[0]!,
+        zone,
+        mode === "chapter" ? option("local_start", "1970-01-01 00:00") : anchor,
+      ]);
+      expect(equivalent).toContain("No hours move");
+      expect(equivalent).not.toContain("save_to_draft");
+      expect(h.queued).toEqual([]);
+      if (mode === "chapter") {
+        const preview = yield* invoke("7001", [resume, anchor]);
+        expect(preview).toContain("2880 minutes later");
+        expect(yield* invoke("7004", [savePreview])).toContain("Live is unchanged");
+        expect(h.queued).toMatchObject([{ edit: { kind: "setEventStartTime", value: 172800000 } }]);
+      }
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness(mode, true, north))),
       Effect.provide(Unstorage.memoryLayer),
     ),
   );

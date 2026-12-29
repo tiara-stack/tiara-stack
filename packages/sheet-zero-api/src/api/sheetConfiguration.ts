@@ -19,7 +19,7 @@ import {
   SheetConfigurationSource,
   ScheduleTimeReferenceMetadata,
   scheduleTimeReferenceBaselineDigestForSource,
-  scheduleTimeReferenceMetadataForEventFromSource,
+  scheduleTimeReferenceForDraft,
   scheduleTimeReferenceMetadataForEventIfAnchored,
   scheduleTimeReferenceMetadataForSource,
   validateDecodedWebSheetConfiguration,
@@ -706,11 +706,7 @@ export const makeSheetConfigurationGroup = <
         } catch {
           throw makeArgumentError("The current Sheet Configuration source is not valid");
         }
-        const sourceScheduleTimeReference = scheduleTimeReferenceMetadataForSource(source);
-        const scheduleTimeReference = scheduleTimeReferenceMetadataForEventFromSource(
-          configuration.event,
-          sourceScheduleTimeReference,
-        );
+        const scheduleTimeReference = scheduleTimeReferenceForDraft(configuration.event, source);
         if (scheduleTimeReference === undefined) {
           throw makeArgumentError(
             "Establish the Sheet Configuration Schedule Time Reference before saving",
@@ -724,10 +720,7 @@ export const makeSheetConfigurationGroup = <
             scheduleTimeReference,
           },
         };
-        const draftScheduleTimeReference = scheduleTimeReferenceMetadataForEventFromSource(
-          draft.event,
-          sourceScheduleTimeReference,
-        );
+        const draftScheduleTimeReference = scheduleTimeReferenceForDraft(draft.event, source);
         const draftForComparison =
           draftScheduleTimeReference === undefined
             ? draft
@@ -843,10 +836,7 @@ export const makeSheetConfigurationGroup = <
         ) {
           throw makeArgumentError("The Sheet Configuration activation revision is not valid");
         }
-        const scheduleTimeReference = scheduleTimeReferenceMetadataForEventFromSource(
-          draft.event,
-          scheduleTimeReferenceMetadataForSource(source),
-        );
+        const scheduleTimeReference = scheduleTimeReferenceForDraft(draft.event, source);
         if (scheduleTimeReference === undefined) {
           throw makeArgumentError(
             "Establish the Sheet Configuration Schedule Time Reference before activating",

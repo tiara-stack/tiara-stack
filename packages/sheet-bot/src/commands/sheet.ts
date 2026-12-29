@@ -18,6 +18,7 @@ import {
   Cause,
   Clock,
   Data,
+  DateTime,
   Duration,
   Effect,
   Equal,
@@ -38,6 +39,9 @@ import {
   HttpClientResponse,
 } from "effect/unstable/http";
 import {
+  normalizeScheduleTimeReference,
+  scheduleTimeReferenceFromMetadata,
+  scheduleTimeReferenceForDraft,
   scheduleTimeReferenceMetadataForEventFromSource,
   scheduleTimeReferenceMetadataForSource,
   inspectSheetConfigurationFileText,
@@ -2329,11 +2333,46 @@ const previewSource = (
   return { draft, source: draft ?? live };
 };
 
+const hasEventOptions = (input: EditInput) =>
+  [input.localStart, input.timeZone, input.currentZone].some((value) => value !== undefined);
+
 const isEventEdit = (input: EditInput, previous?: EditInput) =>
-  (input.group ?? previous?.group) === "event" ||
-  input.localStart !== undefined ||
-  input.timeZone !== undefined ||
-  input.currentZone !== undefined;
+  (input.group ?? previous?.group) === "event" || hasEventOptions(input);
+
+const conflictingEdit = (input: EditInput, previous?: EditInput) => {
+  if (input.group === "schedules") return hasEventOptions(input);
+  return (
+    isEventEdit(input, previous) &&
+    [
+      input.choice,
+      input.page,
+      input.room,
+      input.day,
+      input.field,
+      input.range,
+      input.tab,
+      input.hours,
+    ].some((value) => value !== undefined)
+  );
+};
+
+const hourOne = (
+  configuration: typeof WebSheetConfiguration.Type,
+  source: OwnedSheetConfigurationState["source"],
+  draft: boolean,
+) => {
+  const reference = draft
+    ? scheduleTimeReferenceForDraft(configuration.event, source)
+    : scheduleTimeReferenceMetadataForEventFromSource(
+        configuration.event,
+        scheduleTimeReferenceMetadataForSource(source),
+      );
+  return reference
+    ? DateTime.toEpochMillis(
+        normalizeScheduleTimeReference(scheduleTimeReferenceFromMetadata(reference)).instant,
+      )
+    : configuration.event.startTimeEpochMs;
+};
 
 export const runSheetEdit = (
   target: Target,
@@ -2369,8 +2408,13 @@ export const runSheetEdit = (
           `Start a new setup in [SheetWeb](${yield* editorUrl(workspaceId)}). Nothing was created.`,
         );
       const result = yield* Effect.gen(function* () {
+        if (conflictingEdit(input, previous))
+          return {
+            next: previous ?? {},
+            preview: "You cannot combine Schedules and Event options. Choose one group.",
+          };
         if (isEventEdit(input, previous))
-          return eventPreview(input, previous, source.event.startTimeEpochMs);
+          return eventPreview(input, previous, hourOne(source, state.source, draft !== null));
         const tabs = yield* describe(workspaceId, source.spreadsheetId);
         const liveTabs =
           live && live.spreadsheetId !== source.spreadsheetId

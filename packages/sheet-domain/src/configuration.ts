@@ -1,5 +1,9 @@
 import { Effect, Match, Option, Predicate, Schema } from "effect";
-import { ScheduleTimeReferenceMetadata } from "./scheduleTime";
+import {
+  ScheduleTimeReferenceMetadata,
+  scheduleTimeReferenceMetadataForEventFromSource,
+  type ScheduleTimeReferenceEvent,
+} from "./scheduleTime";
 
 /** The current persisted representation of the web-native Sheet Configuration. */
 export const sheetConfigurationSchemaVersion = 2 as const;
@@ -135,6 +139,24 @@ export const scheduleTimeReferenceMetadataForSource = (
     Match.when({ kind: "owned" }, ({ scheduleTimeReference }) => scheduleTimeReference),
     Match.exhaustive,
   );
+
+/** An owned draft can deliberately move Hour 1 to the live chapter anchor. */
+export const scheduleTimeReferenceForDraft = (
+  event: ScheduleTimeReferenceEvent,
+  source: SheetConfigurationSource,
+) => {
+  const explicit = event.scheduleTimeReference;
+  if (
+    source.kind === "owned" &&
+    explicit?.kind === "event-start" &&
+    explicit.instantEpochMs === event.startTimeEpochMs
+  )
+    return explicit;
+  return scheduleTimeReferenceMetadataForEventFromSource(
+    event,
+    scheduleTimeReferenceMetadataForSource(source),
+  );
+};
 
 /** Returns the fresh-observation digest captured with an established source reference. */
 export const scheduleTimeReferenceBaselineDigestForSource = (
