@@ -240,7 +240,7 @@ const prepareManaged = (
 ) => {
   try {
     const request = copyInput(input);
-    if (!request) return;
+    if (!request || !Schema.is(inputSchema.fields.validUntil)(request.validUntil)) return;
     const r = Schema.decodeUnknownSync(registration)(record, strict);
     const proof = Schema.decodeUnknownSync(receipt)(evidence, strict);
     const credential = Schema.decodeUnknownSync(managedGrant)(grant, strict);

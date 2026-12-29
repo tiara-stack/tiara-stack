@@ -495,3 +495,28 @@ it.effect("keeps caller deadline, drift, refusal, interruption and revocation ga
     }
   }),
 );
+
+for (const validUntil of [Infinity, 20000.5, Number.MAX_SAFE_INTEGER + 1, "20000", NaN]) {
+  it.effect(
+    "rejects invalid caller deadline " + String(validUntil) + " before applying grant expiry",
+    () =>
+      Effect.gen(function* () {
+        const f = managed();
+        Object.assign(f.input, { validUntil });
+        const error = yield* Effect.flip(f.dispatch());
+        expect(f.state).toMatchObject({ sends: 0, reads: 0, auth: 0 });
+        expect(error.reason).toBe("runner-source-unproved");
+      }),
+  );
+}
+
+it.effect("accepts valid caller deadlines on either side of grant expiry", () =>
+  Effect.gen(function* () {
+    for (const validUntil of [10001, 15000, 20000]) {
+      const f = managed();
+      f.input.validUntil = validUntil;
+      expect(yield* f.dispatch()).toEqual(status);
+      expect(f.state.sends).toBe(1);
+    }
+  }),
+);
