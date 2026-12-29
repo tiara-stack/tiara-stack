@@ -2257,6 +2257,37 @@ const saveSchedulePreview = (
     );
   });
 
+const previewRepairLink = (workspaceId: string, result: ReturnType<typeof schedulePreview>) => {
+  if (!("grid" in result)) return Effect.succeed("");
+  const { grid, missingTab } = result;
+  if (!grid && !missingTab) return Effect.succeed("");
+  const label = missingTab ? "Open schedule settings in SheetWeb" : "Select cells in SheetWeb";
+  return editorUrl(workspaceId, "schedules", grid?.field, grid?.entryId).pipe(
+    Effect.map((url) => "\n[" + label + "](" + url + ")"),
+    Effect.catch(() => Effect.succeed("")),
+  );
+};
+
+const formatPrivatePreview = (
+  heading: string,
+  result: ReturnType<typeof schedulePreview>,
+  link: string,
+  review?: ReviewedEdit,
+) => {
+  const save = review ? `Save to draft with /sheet edit save_to_draft:${review.id}.\n` : "";
+  const actions =
+    save +
+    "Use /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.";
+  const budget = 2000 - heading.length - actions.length - 2;
+  // Drop whole optional details before sacrificing a link. Never slice a URL, A1 value or command.
+  const variants = "compact" in result ? [result.preview, ...result.compact] : [result.preview];
+  for (const destination of [link, ""]) {
+    const body = variants.find((candidate) => candidate.length + destination.length <= budget);
+    if (body) return `${heading}\n${body}${destination}\n${actions}`;
+  }
+  return undefined;
+};
+
 const rememberPreview = (
   server: EditServer,
   state: OwnedSheetConfigurationState,
@@ -2265,7 +2296,8 @@ const rememberPreview = (
   remember: RememberEdit,
 ) =>
   Effect.gen(function* () {
-    const { preview, next } = result;
+    const { next } = result;
+    const link = yield* previewRepairLink(server.id, result);
     const review =
       "edit" in result
         ? {
@@ -2274,11 +2306,12 @@ const rememberPreview = (
             revision: state.source.revisionId,
           }
         : undefined;
-    if (!(yield* remember(server, next, review)))
+    const content = formatPrivatePreview(previewHeading(server, pending), result, link, review);
+    if (!(yield* remember(server, next, content ? review : undefined)))
       return "This prompt was cancelled, replaced or expired. Nothing was saved.";
-    return `${previewHeading(server, pending)}\n${preview}\n${review ? `Save to draft with /sheet edit save_to_draft:${review.id}.\n` : ""}Use /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.`.slice(
-      0,
-      2000,
+    return (
+      content ??
+      "Preview too long. Nothing was saved. Use /sheet edit resume:true to narrow your selection or cancel:true to clear it."
     );
   });
 

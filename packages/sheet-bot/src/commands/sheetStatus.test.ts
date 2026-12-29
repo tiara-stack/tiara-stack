@@ -114,7 +114,11 @@ const selectableRooms = [
   roomPrefix + " West",
   literalRoom,
 ];
+const longEntry = "界".repeat(96);
+const beyondGrid = { ...localRange, endRow: 101 };
 type Mode =
+  | "long-preview"
+  | "rectangles"
   | "grid-rooms"
   | "selectable"
   | "wide-visibility"
@@ -164,6 +168,7 @@ const makeHarness = (
   manage: boolean,
   capabilityWorkspace: string,
   storedDiagnostics?: ReadonlyArray<Record<string, string>>,
+  previewEntry = longEntry,
 ) => {
   const removed = new Set<string>();
   let draftVersion = 4;
@@ -333,6 +338,7 @@ const makeHarness = (
                     channel,
                     day,
                     entryId: "grid-" + index,
+                    fillRange: channel === "Room B" ? { ...localRange, startRow: 8 } : localRange,
                   })),
                 })),
                 Match.when("selectable", () => ({
@@ -366,6 +372,39 @@ const makeHarness = (
                 Match.when("multiple", () => ({
                   ...live,
                   schedules: [schedule, { ...schedule, entryId: "second", sheetId: 1 }],
+                })),
+                Match.when("long-preview", () => ({
+                  ...live,
+                  schedules: [
+                    {
+                      ...schedule,
+                      entryId: previewEntry,
+                      hourRange: beyondGrid,
+                      breakRange: beyondGrid,
+                      monitorRange: beyondGrid,
+                      fillRange: beyondGrid,
+                      overfillRange: beyondGrid,
+                      standbyRange: beyondGrid,
+                      noteRange: beyondGrid,
+                    },
+                  ],
+                })),
+                Match.when("rectangles", () => ({
+                  ...live,
+                  schedules: [
+                    { endColumn: 1 },
+                    { startColumn: 3 },
+                    { endRow: 7 },
+                    { endRow: 6 },
+                    {},
+                  ].map((override, index) => ({
+                    ...schedule,
+                    entryId: "shape-" + index,
+                    day: index + 1,
+                    fillRange: { ...localRange, ...override },
+                    screenshotRange: { ...localRange, endRow: 10 },
+                    hourRange: index === 0 ? { ...localRange, endColumn: 1 } : localRange,
+                  })),
                 })),
                 Match.when("correction", () => ({
                   ...live,
@@ -441,7 +480,9 @@ const makeHarness = (
     advanceDraft: () => {
       draftVersion++;
     },
+    serverName: "North",
     tabName: "Day Two",
+    tabId: 0,
     columnCount: 20,
     blockNextSubmission: false,
     metadata: { submissions: 0, observations: 0 },
@@ -1014,8 +1055,8 @@ const preview = (
         expect(workspace).toBe(north);
         if (revokeDuringRead) h.revoke();
         return Effect.succeed([
-          { sheetId: 0, title: "Day Two" },
-          { sheetId: 1, title: "Evening" },
+          { sheetId: 0, title: "Day Two", rowCount: 31, columnCount: 20 },
+          { sheetId: 1, title: "Evening", rowCount: 31, columnCount: 20 },
         ]);
       },
       input,
@@ -1036,6 +1077,47 @@ const preview = (
     if (!manage) expect(h.reads).toEqual([]);
     return JSON.stringify(h.replies[1]);
   }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness(mode, manage, north))));
+it.effect("validates screenshot rectangles independently from hour rows", () =>
+  Effect.gen(function* () {
+    const shot = { room: "Room A", day: 1, field: "screenshot" };
+    expect(yield* preview(shot, "rectangles")).toContain("Focused check passed");
+    const proposed = (range: string) =>
+      preview({ ...shot, range: "'Day Two'!" + range }, "rectangles");
+    expect(yield* proposed("A1:F12")).toContain("Focused check passed");
+    const outside = yield* proposed("A1:F32");
+    expect(outside).toContain("screenshot is outside");
+    expect(outside).toContain("schedules%5B0%5D.screenshotRange&sheetEntry=entry%3Ashape-0");
+    expect(yield* preview({ room: "Room A", day: 5 }, "rectangles")).toContain(
+      "Focused check passed",
+    );
+  }),
+);
+it.effect("rejects empty and inverted stored rectangles and keeps open-ended fill ranges", () =>
+  Effect.gen(function* () {
+    const check = (day: number) => preview({ room: "Room A", day, field: "fill" }, "rectangles");
+    for (const day of [1, 2, 3, 4]) {
+      const reply = yield* check(day);
+      expect(reply).toContain("fill must be a non-empty rectangle");
+      expect(reply).not.toContain("Focused check passed");
+      expect(reply).toContain(
+        `schedules%5B${day - 1}%5D.fillRange&sheetEntry=entry%3Ashape-${day - 1}`,
+      );
+    }
+    expect(yield* check(5)).toContain("Focused check passed");
+  }),
+);
+it.effect("checks proposed fill against hours privately", () =>
+  Effect.gen(function* () {
+    const input = { room: "Room A", day: 2, field: "fill" };
+    const check = (range: string) =>
+      preview({ ...input, range: "'Day Two'!" + range }, "correction");
+    expect(yield* check("C1:C23")).toContain("Expected 24 hour rows, got 23 fill rows");
+    expect(yield* check("C1:C32")).toContain("outside");
+    const passed = yield* check("C1:C24");
+    expect(passed).toContain("Focused check passed");
+    expect(passed).toContain("Check workspace");
+  }),
+);
 it.effect("privately previews a schedule from South and checks access again on retry", () =>
   Effect.gen(function* () {
     const input = { room: "Room A", day: 2, field: "fill" as const, range: "'Day Two'!D3:F5" };
@@ -1137,7 +1219,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
   const started = yield* Deferred.make<void>();
   const release = yield* Deferred.make<void>();
   const command = yield* makeSheetCommand((choice) =>
-    Effect.succeed(choice === "north-choice" ? { id: north, name: "North" } : undefined),
+    Effect.succeed(choice === "north-choice" ? { id: north, name: h.serverName } : undefined),
   ).pipe(
     Effect.provideService(
       HttpClient.HttpClient,
@@ -1206,7 +1288,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                     metadataFetchedAtEpochMs: 1,
                     tabs: [
                       {
-                        sheetId: 0,
+                        sheetId: h.tabId,
                         title: h.tabName,
                         hidden: false,
                         sheetType: "GRID",
@@ -1377,6 +1459,53 @@ it.effect("allows a different displayed choice after the selected entry disappea
   }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
 );
 
+it.effect("links private repairs to the selected schedule and ignores absent optional ranges", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    const a = yield* invoke("7210", [resume, firstChoice]);
+    expect(a).toContain("Room A · Day 2");
+    expect(a).toContain("Focused check passed");
+    expect(a).toContain("Check workspace");
+    expect(a).not.toContain("sheetField");
+    const valid = yield* invoke("7214", [resume, fillOption]);
+    expect(valid).toContain("Focused check passed");
+    expect(valid).not.toContain("fill is required");
+    expect(valid).toContain("Enter a tab-qualified range");
+    const blank = yield* invoke("7215", [resume, { ...proposal, value: "   " }]);
+    expect(blank).toContain("fill is required");
+    expect(blank).toContain("Room A · Day 2");
+    expect(blank).not.toContain("Focused check passed");
+    expect(blank).not.toContain("save_to_draft");
+    const b = yield* invoke("7211", [resume, roomOption("Room B"), fillOption]);
+    expect(b).toContain("Room B · Day 2");
+    expect(b).not.toContain("fill is required");
+    expect(b).toContain("Expected 93 hour rows, got 92 fill rows");
+    const base = `https://example.org/dashboard/guilds/${north}/settings/sheet?sheetSection=schedules&sheetField=schedules%5B2%5D.`;
+    expect(b).toContain(base + "fillRange&sheetEntry=entry%3Agrid-2");
+    const visible = (value: string) => [
+      resume,
+      { ...fillOption, value: "visible" },
+      { ...proposal, value: "'Day Two'!" + value },
+    ];
+    const open = yield* invoke("7212", visible("A100:A"));
+    expect(open).toContain("explicit");
+    expect(open).not.toContain("Focused check passed");
+    expect(open).toContain(base + "visibleCell&sheetEntry=entry%3Agrid-2");
+    const fixed = yield* invoke("7213", visible("A100:A100"));
+    expect(fixed).toContain("Room B · Day 2");
+    expect(fixed).toContain("Focused check passed");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("grid-rooms", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+    Effect.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+      ),
+    ),
+  ),
+);
+
 it.effect("keeps the other resolved dimension when correcting a numbered selection", () =>
   Effect.gen(function* () {
     const { invoke, start, resume, h } = yield* editCommandHarness;
@@ -1510,7 +1639,101 @@ it.effect("does not inherit a range from an unresolved schedule list", () =>
   }).pipe(Effect.provide(selectableLayer), Effect.provide(Unstorage.memoryLayer)),
 );
 
-it.effect("only resumes choices displayed on the latest page and rejects stale tabs", () =>
+it.effect("reserves the private repair URL and all actions for long renamed previews", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    const hours = { ...fillOption, value: "hours" };
+    for (const save of [false, true]) {
+      const id = save ? "123456789012345791" : "123456789012345790";
+      h.tabName = (save ? "🕑" : "🕐") + "'".repeat(96) + "X";
+      const value = "'" + h.tabName.replaceAll("'", "''") + "'!A1:B100";
+      const reply = yield* invoke(id, [resume, hours, ...(save ? [{ ...proposal, value }] : [])]);
+      const { content } = Schema.decodeUnknownSync(
+        Schema.fromJsonString(Schema.Struct({ content: Schema.String })),
+      )(reply);
+      expect(content.length).toBeLessThanOrEqual(2000);
+      expect(content).toContain("North · Shared draft · Preview only. Nothing was saved.");
+      expect(content).toContain("Tab renamed");
+      expect(content).toContain("Room A · Day 2");
+      expect(content).toContain(save ? "Expected 1 hours column" : "hours is outside");
+      expect(content).toContain("note is outside");
+      expect(content).toContain(
+        `[Select cells in SheetWeb](https://example.org/dashboard/guilds/${north}/settings/sheet?sheetSection=schedules&sheetField=schedules%5B0%5D.fillRange&sheetEntry=entry%3A${encodeURIComponent(longEntry)})`,
+      );
+      if (save) {
+        expect(content).toContain("Proposed: " + value);
+        expect(content).toContain("Save to draft with /sheet edit save_to_draft:" + id + ".");
+      } else expect(content).not.toContain("save_to_draft");
+      expect(content).toContain(
+        "Use /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.",
+      );
+    }
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("long-preview", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+    Effect.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+      ),
+    ),
+  ),
+);
+
+for (const size of [140, 256]) {
+  const entry = "界".repeat(size);
+  it.effect(
+    `retains the primary diagnosis and safe actions for a ${size}-character repair ID`,
+    () =>
+      Effect.gen(function* () {
+        const { invoke, resume, h } = yield* editCommandHarness;
+        const options = [
+          resume,
+          { ...fillOption, value: "hours" },
+          { ...proposal, value: "'Day Two'!A1:B100" },
+        ];
+        const reply = yield* invoke("8131", options);
+        const { content } = Schema.decodeUnknownSync(
+          Schema.fromJsonString(Schema.Struct({ content: Schema.String })),
+        )(reply);
+        expect(content.length).toBeLessThanOrEqual(2000);
+        expect(content).toContain("Room A · Day 2 · hours");
+        expect(content).toContain("Proposed: 'Day Two'!A1:B100");
+        expect(content).toContain("fill is outside the 100 × 20 grid");
+        expect(content).toContain("/sheet edit save_to_draft:8131.");
+        expect(content).toContain("/sheet edit resume:true");
+        expect(content).toContain("cancel:true to clear it.");
+        if (size === 140) {
+          expect(content).toContain(
+            `[Select cells in SheetWeb](https://example.org/dashboard/guilds/${north}/settings/sheet?sheetSection=schedules&sheetField=schedules%5B0%5D.fillRange&sheetEntry=entry%3A${encodeURIComponent(entry)})`,
+          );
+        } else {
+          expect(content).not.toContain("[Select cells");
+          expect(content).not.toContain("https://");
+        }
+        // Simulate an oversized heading so even a minimal proposal cannot be displayed.
+        h.serverName = "🕐".repeat(1001);
+        const fallback = yield* invoke("8132", options);
+        expect(fallback).toContain("Preview too long");
+        expect(fallback).not.toContain("save_to_draft");
+        for (const value of ["8132", "8131"])
+          expect(yield* invoke("8133", [{ ...savePreview, value }])).toContain("start a new");
+        expect(h.queued).toEqual([]);
+      }).pipe(
+        Effect.provide(
+          Layer.sync(Harness, () => makeHarness("long-preview", true, north, undefined, entry)),
+        ),
+        Effect.provide(Unstorage.memoryLayer),
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+          ),
+        ),
+      ),
+  );
+}
+
+it.effect("only resumes displayed choices and follows stable tab IDs", () =>
   Effect.gen(function* () {
     const { prompt, invoke, resume, h } = yield* editCommandHarness;
     expect(prompt).toContain("choice:5");
@@ -1524,15 +1747,41 @@ it.effect("only resumes choices displayed on the latest page and rejects stale t
     expect(yield* invoke("5002", pick(1))).toContain("unavailable");
     expect(yield* invoke("5003", pick(6))).toContain("Day 6");
     h.tabName = "Renamed";
-    const stale = yield* invoke("5004", [
+    const renamed = yield* invoke("5004", [
       resume,
       { type: Kind.String, name: "field", value: "fill" },
     ]);
-    expect(stale).toContain("unavailable");
-    expect(stale).not.toContain("Pending:");
+    expect(renamed).toContain("renamed");
+    expect(renamed).toContain("Renamed");
+    const repair = (id: string, value: string) =>
+      invoke(id, [resume, { type: Kind.String, name: "range", value }]);
+    expect(yield* repair("5005", "Renamed!D1:D92")).toContain(
+      "Expected 93 hour rows, got 92 fill rows",
+    );
+    const fixed = yield* repair("5006", "Renamed!D1:D93");
+    expect(fixed).toContain("Day 6");
+    expect(fixed).toContain("Focused check passed");
+    h.tabName = "New";
+    const carried = yield* invoke("5008", [resume]);
+    expect(carried).toContain("Proposed: New!D1:D93");
+    h.tabId = 42;
+    const replaced = yield* invoke("5007", [resume]);
+    expect(replaced).toContain("Replace the missing tab");
+    expect(replaced).toContain(
+      `[Open schedule settings in SheetWeb](https://example.org/dashboard/guilds/${north}/settings/sheet?sheetSection=schedules)`,
+    );
+    expect(replaced).toContain("Day 6");
+    expect(replaced).not.toContain("sheetEntry");
+    expect(replaced).not.toContain("sheetField");
+    expect(replaced).not.toContain("save_to_draft");
     expect(h.queued).toEqual([]);
   }).pipe(
     Effect.provide(Layer.sync(Harness, () => makeHarness("paged", true, north))),
+    Effect.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+      ),
+    ),
     Effect.provide(Unstorage.memoryLayer),
   ),
 );
