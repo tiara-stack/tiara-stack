@@ -852,6 +852,8 @@ const replacementBlocker = (diagnostics: SheetConfigurationState["diagnostics"])
 const draftErrorHint = (state: SheetConfigurationState) =>
   replacementBlocker(state.diagnostics) ?? "Resolve draft errors before activation.";
 
+const draftWarnings = (legacy: boolean, draft: typeof WebSheetConfiguration.Type) =>
+  legacy ? [] : [sharedCells(draft.teams)].filter(Boolean);
 const pendingStatus = (context: StatusContext) => {
   const { state, live, editor } = context;
   const draft = state.configuration;
@@ -865,7 +867,7 @@ const pendingStatus = (context: StatusContext) => {
   const lines = [
     `Pending · Draft v${state.draftVersion} · Spreadsheet: ${statusId(draft.spreadsheetId)}`,
     summary,
-    ...(legacy ? [] : [sharedCells(draft.teams)].filter(Boolean)),
+    ...draftWarnings(legacy, draft),
     `Resume in SheetWeb · [Review all changes](${editor})`,
   ];
   if (hasConfigurationErrors(state.diagnostics)) {
@@ -1385,6 +1387,11 @@ const formatCheckReport = ({
     .join("\n");
 };
 
+const checkWarnings = (
+  stale: boolean,
+  configuration: typeof WebSheetConfiguration.Type,
+  tabs?: Tabs,
+) => (stale ? "" : sharedCells(configuration.teams, tabs));
 export const runSheetCheck = (
   server: Option.Option<string>,
   liveOnly: boolean,
@@ -1440,7 +1447,7 @@ export const runSheetCheck = (
         stale,
         draft,
       });
-      const warning = stale ? "" : sharedCells(configuration.teams, metadata?.tabs);
+      const warning = checkWarnings(stale, configuration, metadata?.tabs);
       return yield* reply([report, warning].filter(Boolean).join("\n"));
     }),
   );
@@ -2231,6 +2238,7 @@ type EditPreview = ReturnType<typeof entryPreview | typeof rangePreview | typeof
 
 type ReviewedEdit = {
   entryPreview?: string | undefined;
+  entrySheetId?: number | undefined;
   id: string;
   version: number;
   revision: string | null;
@@ -2242,6 +2250,8 @@ type RememberEdit = (
 ) => Effect.Effect<boolean>;
 
 const stalePreview = "This preview changed or expired. Start a new /sheet edit. Nothing was saved.";
+const sameEditTarget = (next: EditInput, previous?: EditInput) =>
+  next.target?.key === previous?.target?.key && next.userKey === previous?.userKey;
 const saveEditPreview = (
   response: Pick<CommandInteractionResponseContext, "editReply">,
   workflow: Pick<
@@ -2257,7 +2267,11 @@ const saveEditPreview = (
 ) =>
   Effect.gen(function* () {
     if ("configuration" in result) {
-      if (save.entryPreview !== result.preview || !(yield* consume()))
+      if (
+        save.entrySheetId !== result.sheetId ||
+        save.entryPreview !== result.preview ||
+        !(yield* consume())
+      )
         return yield* response.editReply({ payload: { content: stalePreview } });
       return yield* enqueueAndReport(
         response,
@@ -2278,16 +2292,10 @@ const saveEditPreview = (
             },
             options,
           ),
-        [sharedCells(result.configuration.teams), "Live is unchanged. Check /sheet status."]
-          .filter(Boolean)
-          .join("\n"),
+        [result.warning, "Live is unchanged. Check /sheet status."].filter(Boolean).join("\n"),
       );
     }
-    if (
-      !("edit" in result) ||
-      result.next.target?.key !== previous?.target?.key ||
-      result.next.userKey !== previous?.userKey
-    )
+    if (!("edit" in result) || !sameEditTarget(result.next, previous))
       return yield* response.editReply({ payload: { content: stalePreview } });
     const patch = yield* decodeCommandValue(
       SheetConfigurationEditDraftInput,
@@ -2353,7 +2361,9 @@ const rememberPreview = (
     const review =
       "edit" in result || "configuration" in result
         ? {
-            ...("configuration" in result ? { entryPreview: result.preview } : {}),
+            ...("configuration" in result
+              ? { entryPreview: result.preview, entrySheetId: result.sheetId }
+              : {}),
             id: (yield* Ix.Interaction).id,
             version: state.draftVersion,
             revision: state.source.revisionId,
@@ -2421,6 +2431,52 @@ const hourOne = (
     : configuration.event.startTimeEpochMs;
 };
 
+const hasEntryOptions = (input: EditInput) =>
+  [
+    input.name,
+    input.rename,
+    input.copy_from,
+    input.users,
+    input.isv,
+    input.team_name,
+    input.tags,
+    input.oshi,
+  ].some(Predicate.isNotUndefined);
+const editConflict = (input: EditInput, previous?: EditInput) => {
+  if (hasEntryOptions(input)) return { next: previous ?? {}, preview: "Choose Teams or Runners." };
+  if (conflictingEdit(input, previous))
+    return {
+      next: previous ?? {},
+      preview: "You cannot combine Event options with Schedules or Users. Choose one group.",
+    };
+};
+const previewNamedGroup = (
+  group: string,
+  input: EditInput,
+  previous: EditInput | undefined,
+  source: typeof WebSheetConfiguration.Type,
+  describe: () => Effect.Effect<Tabs, unknown, Ix.Interaction>,
+) =>
+  Effect.gen(function* () {
+    if (
+      hasEventOptions(input) ||
+      [input.room, input.choice, input.page, input.field, input.range, input.day].some(
+        Predicate.isNotUndefined,
+      )
+    )
+      return { next: previous ?? {}, preview: "Choose one configuration group." };
+    const next = {
+      ...(previous?.group === group ? previous : {}),
+      ...Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined)),
+      group,
+    };
+    return entryPreview(
+      next,
+      source,
+      group === "teams" ? yield* describe() : [],
+      previous?.entryKey ?? (yield* Random.nextUUIDv4),
+    );
+  });
 export const runSheetEdit = (
   target: Target,
   client: StatusClient,
@@ -2459,44 +2515,12 @@ export const runSheetEdit = (
         );
       const result = yield* Effect.gen(function* () {
         const group = input.group ?? previous?.group;
-        if (group === "teams" || group === "runners") {
-          if (
-            hasEventOptions(input) ||
-            [input.room, input.choice, input.page, input.field, input.range, input.day].some(
-              Predicate.isNotUndefined,
-            )
-          )
-            return { next: previous ?? {}, preview: "Choose one configuration group." };
-          const next = {
-            ...(previous?.group === group ? previous : {}),
-            ...Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined)),
-            group,
-          };
-          return entryPreview(
-            next,
-            source,
-            group === "teams" ? yield* describe(workspaceId, source.spreadsheetId) : [],
-            previous?.entryKey ?? (yield* Random.nextUUIDv4),
+        if (group === "teams" || group === "runners")
+          return yield* previewNamedGroup(group, input, previous, source, () =>
+            describe(workspaceId, source.spreadsheetId),
           );
-        }
-        if (
-          [
-            input.name,
-            input.rename,
-            input.copy_from,
-            input.users,
-            input.isv,
-            input.team_name,
-            input.tags,
-            input.oshi,
-          ].some(Predicate.isNotUndefined)
-        )
-          return { next: previous ?? {}, preview: "Choose Teams or Runners." };
-        if (conflictingEdit(input, previous))
-          return {
-            next: previous ?? {},
-            preview: "You cannot combine Event options with Schedules or Users. Choose one group.",
-          };
+        const conflict = editConflict(input, previous);
+        if (conflict) return conflict;
         if (isEventEdit(input, previous))
           return eventPreview(input, previous, hourOne(source, state.source, draft !== null));
         const tabs = yield* describe(workspaceId, source.spreadsheetId);

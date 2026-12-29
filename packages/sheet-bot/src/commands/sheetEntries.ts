@@ -28,37 +28,77 @@ const a1 = (team: SheetTeamConfiguration, cells: Cells, tabs: Tabs) => {
 const end = (r: Cells) => (r.endRow === "sheet-end" ? Infinity : r.endRow);
 const ranges = (team: SheetTeamConfiguration) =>
   Object.values(mappings(team)).filter((v): v is Cells => typeof v === "object");
-export const sharedCells = (teams: WebSheetConfiguration["teams"], tabs: Tabs = []) => {
-  const warnings: string[] = [];
-  for (const [index, left] of teams.entries()) {
-    if (!left.name) continue;
-    for (const right of teams.slice(index + 1)) {
-      if (!right.name || left.sheetId !== right.sheetId) continue;
-      const shared = new Set<string>();
-      for (const a of ranges(left))
-        for (const b of ranges(right)) {
-          const bottom = Math.min(end(a), end(b));
-          const value = a1(
-            left,
-            {
-              startColumn: Math.max(a.startColumn, b.startColumn),
-              endColumn: Math.min(a.endColumn, b.endColumn),
-              startRow: Math.max(a.startRow, b.startRow),
-              endRow: bottom === Infinity ? "sheet-end" : bottom,
-            },
-            tabs,
-          );
-          if (value) shared.add(value);
-        }
-      if (shared.size)
-        warnings.push(
-          "Warning: " + left.name + " and " + right.name + " share cells " + [...shared].join(", "),
-        );
-      if (warnings.join("\n").length > 900)
-        return warnings.join("\n").slice(0, 900) + "… Review all mappings in SheetWeb.";
+const overlapLine = (left: SheetTeamConfiguration, right: SheetTeamConfiguration, tabs: Tabs) => {
+  if (!right.name || !left.name || left.sheetId !== right.sheetId) return;
+  const shared = new Set<string>();
+  for (const a of ranges(left))
+    for (const b of ranges(right)) {
+      const bottom = Math.min(end(a), end(b));
+      const value = a1(
+        left,
+        {
+          startColumn: Math.max(a.startColumn, b.startColumn),
+          endColumn: Math.min(a.endColumn, b.endColumn),
+          startRow: Math.max(a.startRow, b.startRow),
+          endRow: bottom === Infinity ? "sheet-end" : bottom,
+        },
+        tabs,
+      );
+      if (value) shared.add(value);
     }
+  if (!shared.size) return;
+  return "Warning: " + left.name + " and " + right.name + " share cells " + [...shared].join(", ");
+};
+function* teamPairs(teams: WebSheetConfiguration["teams"], focus?: SheetTeamConfiguration) {
+  if (focus) {
+    for (const peer of teams) yield [peer, focus] as const;
+    return;
   }
-  return warnings.join("\n");
+  // Check recently appended copies before earlier pairs in draft summaries.
+  for (let i = teams.length - 1; i > 0; i--) {
+    for (let j = i - 1; j >= 0; j--) yield [teams[j]!, teams[i]!] as const;
+  }
+}
+const overlapReport = (
+  teams: WebSheetConfiguration["teams"],
+  tabs: Tabs,
+  focus?: SheetTeamConfiguration,
+) => {
+  const warnings: string[] = [];
+  for (const [left, right] of teamPairs(teams, focus)) {
+    const line = overlapLine(left, right, tabs);
+    if (!line) continue;
+    if ([...warnings, line].join("\n").length > 900)
+      return {
+        complete: false,
+        text: [...warnings, "More shared cells. Review all mappings in SheetWeb."].join("\n"),
+      };
+    warnings.push(line);
+  }
+  return { complete: true, text: warnings.join("\n") };
+};
+export const sharedCells = (teams: WebSheetConfiguration["teams"], tabs: Tabs = []) =>
+  overlapReport(teams, tabs).text;
+type ReadCells = (value: string) => Cells | undefined;
+const readTeamName = (
+  value: string | undefined,
+  old: SheetTeamConfiguration | undefined,
+  read: ReadCells,
+) => {
+  if (value === undefined) return old?.teamName ?? "auto";
+  return value === "auto" ? "auto" : read(value);
+};
+const optionalMappings = (
+  input: EditInput,
+  old: SheetTeamConfiguration | undefined,
+  read: ReadCells,
+) => {
+  let oshiRange = old?.oshiRange;
+  if (input.oshi !== undefined) oshiRange = input.oshi === "unset" ? undefined : read(input.oshi);
+  const teamName = readTeamName(input.team_name, old, read);
+  if (!teamName) return;
+  if (input.oshi !== undefined && input.oshi !== "unset" && !oshiRange) return;
+  return { teamName, ...(oshiRange ? { oshiRange } : {}) };
 };
 const teamEdit = (
   input: EditInput,
@@ -91,24 +131,16 @@ const teamEdit = (
       values: input.tags === "none" ? [] : input.tags.split(",").map((s) => s.trim()),
     };
   };
-  let oshiRange = old?.oshiRange;
-  if (input.oshi !== undefined) oshiRange = input.oshi === "unset" ? undefined : read(input.oshi);
-  let teamName = old?.teamName ?? "auto";
-  if (input.team_name !== undefined) {
-    const value = input.team_name === "auto" ? "auto" : read(input.team_name);
-    if (!value) return;
-    teamName = value;
-  }
-  if (input.oshi !== undefined && input.oshi !== "unset" && !oshiRange) return;
+  const optional = optionalMappings(input, old, read);
+  if (!optional) return;
   const team = {
     name,
     entryId,
     sheetId: tab.sheetId,
-    teamName,
+    ...optional,
     userNames: input.users === undefined ? old?.userNames : read(input.users),
     isv: parseIsv(),
     tags: parseTags(),
-    ...(oshiRange ? { oshiRange } : {}),
   };
   return Schema.is(SheetTeamConfiguration)(team) ? team : undefined;
 };
@@ -145,14 +177,98 @@ const describeTeam = (team: SheetTeamConfiguration, tabs: Tabs) =>
       ([label, v]) => label + " " + (typeof v === "string" ? v : (a1(team, v, tabs) ?? "invalid")),
     )
     .join(" · ");
-const replace = <T extends { entryId: string }>(rows: readonly T[], row: T, adding: boolean) =>
-  adding ? [...rows, row] : rows.map((r) => (r.entryId === row.entryId ? row : r));
+// Drafts can contain duplicate IDs. Match the exact row selected by name.
+const replace = <T>(rows: readonly T[], row: T, original: T | undefined) =>
+  original === undefined ? [...rows, row] : rows.map((r) => (r === original ? row : r));
+type Entry = SheetTeamConfiguration | SheetRunnerConfiguration;
+const hasName = (rows: readonly Entry[], name: string, except?: Entry) =>
+  rows.some((row) => row !== except && row.name?.toLowerCase() === name.toLowerCase());
+const selectEntry = (rows: readonly Entry[], next: EditInput, target: string, key: string) => {
+  const lookup = (next.copy_from ?? target).trim().toLowerCase();
+  const matches = rows.filter((r) => r.name?.toLowerCase() === lookup);
+  const old = matches[0];
+  if (matches.length > 1) return;
+  if (next.copy_from !== undefined && !old) return;
+  if (!old || next.copy_from !== undefined) {
+    if (next.rename !== undefined || hasName(rows, target)) return;
+    return { old, adding: true, name: target, entryId: key };
+  }
+  return selectExisting(rows, old, next, target);
+};
+const selectExisting = (rows: readonly Entry[], old: Entry, next: EditInput, target: string) => {
+  const name = next.rename?.trim() ?? old.name ?? target;
+  if (hasName(rows, name, old)) return;
+  return { old, adding: false, name, entryId: old.entryId };
+};
+type Selected = NonNullable<ReturnType<typeof selectEntry>>;
+const teamProposal = (
+  next: EditInput,
+  source: WebSheetConfiguration,
+  tabs: Tabs,
+  { old, adding, name, entryId }: Selected,
+) => {
+  const original = source.teams.find((t) => t === old);
+  const team = teamEdit(next, original, tabs, name, entryId);
+  if (!team || next.hours !== undefined)
+    return "Choose tab and enter users and isv as A1 ranges. Use one ISV range or lead,backline,talent.";
+  const configuration = {
+    ...source,
+    teams: replace(source.teams, team, adding ? undefined : original),
+  };
+
+  const peers = configuration.teams.filter((t) => t !== team && t !== original);
+  if (adding && original) peers.unshift(original);
+  const report = overlapReport(peers, tabs, team);
+  const warning = report.text;
+  if (!report.complete) return warning + "\nCannot save until all shared cells can be reviewed.";
+  const preview = [
+    original && describeTeam(original, tabs),
+    "Proposed: " + describeTeam(team, tabs),
+    warning,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  return { configuration, preview, sheetId: team.sheetId, warning };
+};
+const runnerProposal = (
+  next: EditInput,
+  source: WebSheetConfiguration,
+  { old, adding, name, entryId }: Selected,
+) => {
+  const original = source.runners.find((r) => r === old);
+  const runner = runnerEdit(next, original, name, entryId);
+  if (
+    !runner ||
+    [next.tab, next.users, next.isv, next.team_name, next.tags, next.oshi].some(
+      (v) => v !== undefined,
+    )
+  )
+    return "Enter runner Schedule Hours as 8-10,12-14 or none.";
+  const configuration = {
+    ...source,
+    runners: replace(source.runners, runner, adding ? undefined : original),
+  };
+  const preview = [original && describeRunner(original), "Proposed: " + describeRunner(runner)]
+    .filter(Boolean)
+    .join("\n");
+
+  return { configuration, preview, sheetId: undefined, warning: "" };
+};
 export const entryPreview = (
   next: EditInput,
   source: WebSheetConfiguration,
   tabs: Tabs,
   key: string,
-) => {
+):
+  | { next: EditInput; preview: string }
+  | {
+      next: EditInput;
+      preview: string;
+      configuration: WebSheetConfiguration;
+      sheetId: number | undefined;
+      warning: string;
+    } => {
   const fail = (preview: string) => ({ next, preview });
   const teams = next.group === "teams";
   const rows = teams ? source.teams : source.runners;
@@ -165,52 +281,13 @@ export const entryPreview = (
           .filter(Boolean)
           .join(", "),
     );
-  const lookup = (next.copy_from ?? target).trim().toLowerCase();
-  const matches = rows.filter((r) => r.name?.toLowerCase() === lookup);
-  const old = matches[0];
-  const adding = !old || next.copy_from !== undefined;
-  const name = next.rename?.trim() ?? (adding ? target : (old.name ?? target));
-  if (
-    matches.length > 1 ||
-    (!old && next.copy_from !== undefined) ||
-    (adding && next.rename !== undefined) ||
-    rows.some((r) => (adding || r !== old) && r.name?.toLowerCase() === name.toLowerCase())
-  )
-    return fail("Choose one existing source and a unique destination name.");
-  const entryId = adding ? key : old.entryId;
-  let configuration: WebSheetConfiguration;
-  let preview: string;
-  if (teams) {
-    const original = source.teams.find((t) => t === old);
-    const team = teamEdit(next, original, tabs, name, entryId);
-    if (!team || next.hours !== undefined)
-      return fail(
-        "Choose tab and enter users and isv as A1 ranges. Use one ISV range or lead,backline,talent.",
-      );
-    configuration = { ...source, teams: replace(source.teams, team, adding) };
-    preview = [
-      original && describeTeam(original, tabs),
-      "Proposed: " + describeTeam(team, tabs),
-      sharedCells(configuration.teams, tabs),
-    ]
-      .filter(Boolean)
-      .join("\n");
-  } else {
-    const original = source.runners.find((r) => r === old);
-    const runner = runnerEdit(next, original, name, entryId);
-    if (
-      !runner ||
-      [next.tab, next.users, next.isv, next.team_name, next.tags, next.oshi].some(
-        (v) => v !== undefined,
-      )
-    )
-      return fail("Enter runner Schedule Hours as 8-10,12-14 or none.");
-    configuration = { ...source, runners: replace(source.runners, runner, adding) };
-    preview = [original && describeRunner(original), "Proposed: " + describeRunner(runner)]
-      .filter(Boolean)
-      .join("\n");
-  }
-  if (!adding && Equal.equals(source, configuration))
-    return fail(preview + "\nNo changes. Resume with new values.");
-  return { next: { ...next, entryKey: key }, preview, configuration };
+  const selected = selectEntry(rows, next, target, key);
+  if (!selected) return fail("Choose one existing source and a unique destination name.");
+  const proposal = teams
+    ? teamProposal(next, source, tabs, selected)
+    : runnerProposal(next, source, selected);
+  if (typeof proposal === "string") return fail(proposal);
+  if (!selected.adding && Equal.equals(source, proposal.configuration))
+    return fail(proposal.preview + "\nNo changes. Resume with new values.");
+  return { next: { ...next, entryKey: key }, ...proposal };
 };

@@ -135,6 +135,9 @@ type Mode =
   | "live-only"
   | "named"
   | "shared-teams"
+  | "duplicate-entries"
+  | "many-unrelated"
+  | "many-related"
   | "chapter"
   | "chapter-draft"
   | "correction"
@@ -314,161 +317,191 @@ const makeHarness = (
               legacyBinding: null,
               updatedBy: null,
               diagnostics: storedDiagnostics ?? draftDiagnostics(mode, incomplete),
-              draft: Match.value(mode).pipe(
-                Match.whenOr("wide-visibility", "tall-visibility", (kind) => ({
-                  ...live,
-                  schedules: [
-                    {
-                      ...schedule,
-                      visibleCell: {
-                        ...schedule.visibleCell,
-                        endColumn: kind === "wide-visibility" ? 3 : 2,
-                        endRow: kind === "tall-visibility" ? 9 : 8,
+              draft: Match.value(mode)
+                .pipe(
+                  Match.whenOr("wide-visibility", "tall-visibility", (kind) => ({
+                    ...live,
+                    schedules: [
+                      {
+                        ...schedule,
+                        visibleCell: {
+                          ...schedule.visibleCell,
+                          endColumn: kind === "wide-visibility" ? 3 : 2,
+                          endRow: kind === "tall-visibility" ? 9 : 8,
+                        },
+                      },
+                    ],
+                  })),
+                  Match.when("duplicate-entries", () => ({
+                    ...live,
+                    teams: [
+                      { ...team, name: "Blue" },
+                      { ...team, name: "Sky" },
+                    ],
+                    runners: ["Mika", "Kai"].map((name) => ({
+                      name,
+                      entryId: "dup",
+                      hours: [{ start: 8, end: 10 }],
+                    })),
+                  })),
+                  Match.whenOr("many-unrelated", "many-related", (kind) => ({
+                    ...live,
+                    teams: [
+                      ...Array.from({ length: 40 }, (_, i) => ({
+                        ...team,
+                        name: "Existing team " + i,
+                        entryId: "existing" + i,
+                        sheetId: kind === "many-related" ? 0 : 1,
+                      })),
+                      { ...team, name: "Blue" },
+                    ],
+                  })),
+                )
+                .pipe(
+                  Match.when("shared-teams", () => ({
+                    ...live,
+                    teams: [
+                      { ...team, name: "Blue" },
+                      { ...team, name: "Sky", entryId: "sky" },
+                    ],
+                  })),
+                  Match.when("named", () => ({
+                    ...live,
+                    teams: [{ ...team, name: "Blue" }],
+                    runners: [
+                      { entryId: "original", name: "Mika", hours: [{ start: 8, end: 10 }] },
+                    ],
+                  })),
+                  Match.when("historical", () => historical),
+                  Match.when("chapter", () => null),
+                  Match.when("chapter-draft", () => ({
+                    ...chapter,
+                    schemaVersion: 2,
+                    event: {
+                      ...chapter.event,
+                      scheduleTimeReference: {
+                        kind: "event-start",
+                        instantEpochMs: 172800000,
+                        hour: 1,
                       },
                     },
-                  ],
-                })),
-                Match.when("shared-teams", () => ({
-                  ...live,
-                  teams: [
-                    { ...team, name: "Blue" },
-                    { ...team, name: "Sky", entryId: "sky" },
-                  ],
-                })),
-                Match.when("named", () => ({
-                  ...live,
-                  teams: [{ ...team, name: "Blue" }],
-                  runners: [{ entryId: "original", name: "Mika", hours: [{ start: 8, end: 10 }] }],
-                })),
-                Match.when("historical", () => historical),
-                Match.when("chapter", () => null),
-                Match.when("chapter-draft", () => ({
-                  ...chapter,
-                  schemaVersion: 2,
-                  event: {
-                    ...chapter.event,
-                    scheduleTimeReference: {
-                      kind: "event-start",
-                      instantEpochMs: 172800000,
-                      hour: 1,
-                    },
-                  },
-                })),
-                Match.whenOr("live-only", "historical-only", () => null),
-                Match.whenOr("long-rooms", "middle-rooms", (kind) => ({
-                  ...live,
-                  schedules: ["East", "West"].map((direction) => ({
-                    ...schedule,
-                    entryId: direction,
-                    channel:
-                      roomPrefix +
-                      " " +
-                      direction +
-                      (kind === "middle-rooms" ? " " + roomPrefix : ""),
                   })),
-                })),
-                Match.when("grid-rooms", () => ({
-                  ...live,
-                  schedules: (
-                    [
-                      ["Room A", 2],
-                      ["Room A", 3],
-                      ["Room B", 2],
-                      ["Room B", 3],
-                      ["Room C", 4],
-                    ] as const
-                  ).map(([channel, day], index) => ({
-                    ...schedule,
-                    channel,
-                    day,
-                    entryId: "grid-" + index,
-                    fillRange: channel === "Room B" ? { ...localRange, startRow: 8 } : localRange,
+                  Match.whenOr("live-only", "historical-only", () => null),
+                  Match.whenOr("long-rooms", "middle-rooms", (kind) => ({
+                    ...live,
+                    schedules: ["East", "West"].map((direction) => ({
+                      ...schedule,
+                      entryId: direction,
+                      channel:
+                        roomPrefix +
+                        " " +
+                        direction +
+                        (kind === "middle-rooms" ? " " + roomPrefix : ""),
+                    })),
                   })),
-                })),
-                Match.when("selectable", () => ({
-                  ...live,
-                  schedules: selectableRooms
-                    .map((channel, index) => ({
+                  Match.when("grid-rooms", () => ({
+                    ...live,
+                    schedules: (
+                      [
+                        ["Room A", 2],
+                        ["Room A", 3],
+                        ["Room B", 2],
+                        ["Room B", 3],
+                        ["Room C", 4],
+                      ] as const
+                    ).map(([channel, day], index) => ({
                       ...schedule,
                       channel,
-                      entryId: "private-" + index,
-                      fillRange: { ...localRange, startRow: 8 + index },
-                    }))
-                    .filter((row) => !removed.has(row.channel)),
-                })),
-                Match.when("collision-groups", () => ({
-                  ...live,
-                  schedules: ["East 1", "West 1", "East 2", "West 2"].map((key) => ({
-                    ...schedule,
-                    entryId: key.replace(" ", "-"),
-                    channel: roomPrefix + " " + key.slice(0, 4) + " " + roomPrefix + key.slice(-1),
+                      day,
+                      entryId: "grid-" + index,
+                      fillRange: channel === "Room B" ? { ...localRange, startRow: 8 } : localRange,
+                    })),
                   })),
-                })),
-                Match.when("paged", () => ({
-                  ...live,
-                  schedules: Array.from({ length: 6 }, (_, index) => ({
-                    ...schedule,
-                    channel: "A".repeat(2100),
-                    entryId: String(index),
-                    day: index + 1,
+                  Match.when("selectable", () => ({
+                    ...live,
+                    schedules: selectableRooms
+                      .map((channel, index) => ({
+                        ...schedule,
+                        channel,
+                        entryId: "private-" + index,
+                        fillRange: { ...localRange, startRow: 8 + index },
+                      }))
+                      .filter((row) => !removed.has(row.channel)),
                   })),
-                })),
-                Match.when("multiple", () => ({
-                  ...live,
-                  schedules: [schedule, { ...schedule, entryId: "second", sheetId: 1 }],
-                })),
-                Match.when("long-preview", () => ({
-                  ...live,
-                  schedules: [
-                    {
+                  Match.when("collision-groups", () => ({
+                    ...live,
+                    schedules: ["East 1", "West 1", "East 2", "West 2"].map((key) => ({
                       ...schedule,
-                      entryId: previewEntry,
-                      hourRange: beyondGrid,
-                      breakRange: beyondGrid,
-                      monitorRange: beyondGrid,
-                      fillRange: beyondGrid,
-                      overfillRange: beyondGrid,
-                      standbyRange: beyondGrid,
-                      noteRange: beyondGrid,
-                    },
-                  ],
-                })),
-                Match.when("rectangles", () => ({
-                  ...live,
-                  schedules: [
-                    { endColumn: 1 },
-                    { startColumn: 3 },
-                    { endRow: 7 },
-                    { endRow: 6 },
-                    {},
-                  ].map((override, index) => ({
-                    ...schedule,
-                    entryId: "shape-" + index,
-                    day: index + 1,
-                    fillRange: { ...localRange, ...override },
-                    screenshotRange: { ...localRange, endRow: 10 },
-                    hourRange: index === 0 ? { ...localRange, endColumn: 1 } : localRange,
+                      entryId: key.replace(" ", "-"),
+                      channel:
+                        roomPrefix + " " + key.slice(0, 4) + " " + roomPrefix + key.slice(-1),
+                    })),
                   })),
-                })),
-                Match.when("users", () => ({
-                  ...live,
-                  users: {
-                    ...userColumns,
-                    ...(monitorColumns ? { monitors: monitorColumns } : {}),
-                  },
-                })),
-                Match.when("correction", () => ({
-                  ...live,
-                  schedules: [{ ...schedule, fillRange: { ...localRange, startRow: 8 } }],
-                })),
-                Match.when("invalid", () => ({
-                  ...live,
-                  spreadsheetId: "next-sheet",
-                  users: { ...live.users, userIds: { ...range, endColumn: 1 } },
-                })),
-                Match.when("active", () => live),
-                Match.orElse(() => ({ ...live, spreadsheetId: "next-sheet" })),
-              ),
+                  Match.when("paged", () => ({
+                    ...live,
+                    schedules: Array.from({ length: 6 }, (_, index) => ({
+                      ...schedule,
+                      channel: "A".repeat(2100),
+                      entryId: String(index),
+                      day: index + 1,
+                    })),
+                  })),
+                  Match.when("multiple", () => ({
+                    ...live,
+                    schedules: [schedule, { ...schedule, entryId: "second", sheetId: 1 }],
+                  })),
+                  Match.when("long-preview", () => ({
+                    ...live,
+                    schedules: [
+                      {
+                        ...schedule,
+                        entryId: previewEntry,
+                        hourRange: beyondGrid,
+                        breakRange: beyondGrid,
+                        monitorRange: beyondGrid,
+                        fillRange: beyondGrid,
+                        overfillRange: beyondGrid,
+                        standbyRange: beyondGrid,
+                        noteRange: beyondGrid,
+                      },
+                    ],
+                  })),
+                  Match.when("rectangles", () => ({
+                    ...live,
+                    schedules: [
+                      { endColumn: 1 },
+                      { startColumn: 3 },
+                      { endRow: 7 },
+                      { endRow: 6 },
+                      {},
+                    ].map((override, index) => ({
+                      ...schedule,
+                      entryId: "shape-" + index,
+                      day: index + 1,
+                      fillRange: { ...localRange, ...override },
+                      screenshotRange: { ...localRange, endRow: 10 },
+                      hourRange: index === 0 ? { ...localRange, endColumn: 1 } : localRange,
+                    })),
+                  })),
+                  Match.when("users", () => ({
+                    ...live,
+                    users: {
+                      ...userColumns,
+                      ...(monitorColumns ? { monitors: monitorColumns } : {}),
+                    },
+                  })),
+                  Match.when("correction", () => ({
+                    ...live,
+                    schedules: [{ ...schedule, fillRange: { ...localRange, startRow: 8 } }],
+                  })),
+                  Match.when("invalid", () => ({
+                    ...live,
+                    spreadsheetId: "next-sheet",
+                    users: { ...live.users, userIds: { ...range, endColumn: 1 } },
+                  })),
+                  Match.when("active", () => live),
+                  Match.orElse(() => ({ ...live, spreadsheetId: "next-sheet" })),
+                ),
             }),
       );
     },
@@ -2985,3 +3018,72 @@ it.effect("names shared cells at revision save", () =>
     Effect.provide(Unstorage.memoryLayer),
   ),
 );
+
+it.effect("rejects a recreated team tab with the same title", () =>
+  Effect.gen(function* () {
+    const { invoke, start, h } = yield* editCommandHarness;
+    expect(
+      yield* invoke("7001", [
+        start[0]!,
+        namedOption("group", "teams"),
+        namedOption("name", "Green"),
+        namedOption("tab", "Day Two"),
+        namedOption("users", "C8:C"),
+        namedOption("isv", "D8:D"),
+      ]),
+    ).toContain("save_to_draft:7001");
+    h.tabId = 42;
+    expect(yield* invoke("7002", [savePreview])).toContain("changed or expired");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const [group, name, other] of [
+  ["teams", "Blue", "Sky"],
+  ["runners", "Mika", "Kai"],
+] as const) {
+  it.effect("preserves unrelated " + group + " with duplicate IDs", () =>
+    Effect.gen(function* () {
+      const { invoke, start, h } = yield* editCommandHarness;
+      yield* invoke("7001", [
+        start[0]!,
+        namedOption("group", group),
+        namedOption("name", name),
+        namedOption("rename", "New"),
+      ]);
+      expect(yield* invoke("7002", [savePreview])).toContain("queued");
+      expect(h.queued).toMatchObject([
+        { configuration: { [group]: [{ name: "New" }, { name: other }] } },
+      ]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("duplicate-entries", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+for (const mode of ["many-unrelated", "many-related"] as const) {
+  it.effect("protects team copy confirmation with " + mode + " warnings", () =>
+    Effect.gen(function* () {
+      const { invoke, start, h } = yield* editCommandHarness;
+      const preview = yield* invoke("7001", [
+        start[0]!,
+        namedOption("group", "teams"),
+        namedOption("copy_from", "Blue"),
+        namedOption("name", "Sky"),
+      ]);
+      if (mode === "many-related") {
+        expect(preview).not.toContain("save_to_draft");
+        expect(yield* invoke("7002", [savePreview])).toContain("start a new");
+        expect(h.queued).toEqual([]);
+      } else {
+        expect(preview).toContain("Blue and Sky share cells");
+        expect(preview).toContain("save_to_draft:7001");
+        expect(yield* invoke("7002", [savePreview])).toContain("Blue and Sky share cells");
+      }
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness(mode, true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
