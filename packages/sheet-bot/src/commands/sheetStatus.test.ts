@@ -2635,8 +2635,8 @@ it.effect("reviews private Users dimensions and saves only the corrected names o
     ])
       expect(review).toContain(line);
     expect(h.queued).toEqual([]);
-    yield* invoke("7002", [savePreview]);
-    yield* invoke("7003", [savePreview]);
+    expect(yield* invoke("7002", [savePreview])).toContain("Live is unchanged.");
+    expect(yield* invoke("7003", [savePreview])).toContain("start a new /sheet edit.");
     expect(h.queued).toEqual([
       {
         workspaceId: north,
