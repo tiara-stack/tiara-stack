@@ -333,11 +333,13 @@ const removalPreview = (
   if (!team && !runner) return fail("Choose an existing name.");
   if (team && !tabs.some((tab) => tab.sheetId === team.sheetId))
     return fail("Cannot verify the team tab. Nothing was removed.");
+  const hoursNotice = next.retainedEdit
+    ? "Runners outside these changes keep their hours."
+    : "Other runners keep their hours.";
   const lost = team ? describeTeam(team, tabs) : describeRunner(runner!);
   return {
     next,
-    preview:
-      "Remove: " + lost + "\nSpreadsheet data remains unchanged. Other runners keep their hours.",
+    preview: "Remove: " + lost + "\nSpreadsheet data remains unchanged. " + hoursNotice,
     sheetId: team?.sheetId,
     warning: "",
     configuration: team

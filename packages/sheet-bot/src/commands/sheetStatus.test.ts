@@ -3635,7 +3635,10 @@ for (const [field, name, anchor] of [
       ];
       const review = yield* invoke("7001", options);
       expect(review).toContain(anchor ? "Kai → Mika" : "Mika · Schedule Hours 8–10");
-      if (!anchor) expect(review).toContain("Spreadsheet data remains unchanged");
+      if (!anchor)
+        expect(review).toContain(
+          "Spreadsheet data remains unchanged. Other runners keep their hours.",
+        );
       expect(review).toContain("save_to_draft:7001");
       expect(h.queued).toEqual([]);
       expect(yield* invoke("7002", [savePreview])).toContain("Save to draft queued");
@@ -3762,6 +3765,7 @@ it.effect("keeps a private edit after rejecting removal of that same runner", ()
       namedOption("group", "runners"),
       namedOption("name", "Kai"),
       namedOption("rename", "Kay"),
+      namedOption("hours", "16-18"),
     ]);
     const conflict = yield* invoke("7000", [resume, namedOption("field", "remove")]);
     expect(conflict).not.toContain("save_to_draft");
@@ -3771,9 +3775,15 @@ it.effect("keeps a private edit after rejecting removal of that same runner", ()
       namedOption("name", "Mika"),
       namedOption("field", "remove"),
     ]);
-    expect(preview).toContain("Proposed: Kay");
+    expect(preview).toContain("Proposed: Kay · Schedule Hours 16–18");
+    expect(preview).toContain(
+      "Spreadsheet data remains unchanged. Runners outside these changes keep their hours.",
+    );
+    expect(preview).not.toContain("Other runners keep their hours.");
     expect(preview).toContain("Remove: Mika");
     expect(yield* invoke("7002", [savePreview])).toContain("Save to draft queued");
-    expect(h.queued).toMatchObject([{ configuration: { runners: [{ ...kai, name: "Kay" }] } }]);
+    expect(h.queued).toMatchObject([
+      { configuration: { runners: [{ ...kai, name: "Kay", hours: [{ start: 16, end: 18 }] }] } },
+    ]);
   }).pipe(Effect.provide(distinctLayer), Effect.provide(Unstorage.memoryLayer)),
 );
