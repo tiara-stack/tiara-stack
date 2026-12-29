@@ -45,7 +45,7 @@ const PreviewWorkflowApiAuthorityGroupSchema = Schema.Struct({
   authIssuer: Schema.NonEmptyString,
   credentialEnvironmentBindings: Schema.Array(PreviewWorkflowApiCredentialEnvironmentBindingSchema),
 });
-const PreviewWorkflowApiAuthorityPayloadSchema = Schema.Struct({
+export const PreviewWorkflowApiAuthorityPayloadSchema = Schema.Struct({
   schemaVersion: Schema.Literal(1),
   issuedAt: Schema.Int.check(Schema.isGreaterThan(0)),
   expiresAt: Schema.Int.check(Schema.isGreaterThan(0)),
@@ -153,7 +153,10 @@ const validateCredentialBindings = (
   );
 };
 
-const validateAuthorityPayload = (payload: PreviewWorkflowApiAuthorityPayload, now: number) => {
+export const validateAuthorityPayload = (
+  payload: PreviewWorkflowApiAuthorityPayload,
+  now: number,
+) => {
   const maximumLifetimeMs = 24 * 60 * 60 * 1_000;
   if (
     !Number.isSafeInteger(now) ||
@@ -403,7 +406,7 @@ const trustedTargetMatchesRuntimeGroup = (
   group.schemaArtifactDigest === target.schemaArtifactDigest &&
   group.workflowContractCatalogDigest === target.workflowContractCatalogDigest;
 
-const credentialReferencesMatchAuthority = (
+export const credentialReferencesMatchAuthority = (
   target: PreviewWorkflowApiTrustedGroup,
   references: Readonly<Record<string, string>>,
 ) => {
