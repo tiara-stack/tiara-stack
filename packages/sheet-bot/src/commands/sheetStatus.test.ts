@@ -182,6 +182,7 @@ const makeHarness = (
   const removed = new Set<string>();
   let draftVersion = 4;
   const userColumns = {
+    userNotes: { ...range, startColumn: 3, endColumn: 4, endRow: 47 },
     userIds: { ...range, endRow: 47 },
     userSheetNames: { ...range, startColumn: 2, endColumn: 3, endRow: 47 },
   };
@@ -2646,24 +2647,23 @@ it.effect("reviews private Users dimensions and saves only the corrected names o
   }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
 );
 
-for (const [field, path] of [
-  ["ids", "userIds"],
-  ["notes", "userNotes"],
-  ["monitor_ids", "monitors.ids"],
-  ["monitor_names", "monitors.names"],
-  ["oshis", "oshis"],
+for (const [field, path, rows, a1] of [
+  ["ids", "userIds", "one or more", "'Day Two'!E8:E47"],
+  ["notes", "userNotes", "40", "'Day Two'!E3:E42"],
+  ["monitor_ids", "monitors.ids", "one or more", "'Day Two'!D3:D8"],
+  ["monitor_names", "monitors.names", "6", "'Day Two'!E3:E8"],
+  ["oshis", "oshis", "one or more", "'Day Two'!E3:E8"],
 ] as const) {
   it.effect("stages only the reviewed Users field " + field, () =>
     Effect.gen(function* () {
       const { invoke, resume, h } = yield* editCommandHarness;
-      const a1 =
-        field.startsWith("monitor") || field === "oshis" ? "'Day Two'!D3:D8" : "'Day Two'!D3:D42";
-      const review = yield* invoke("7001", [
-        resume,
-        usersGroup,
-        { ...fillOption, value: field },
-        { ...proposal, value: a1 },
-      ]);
+      if (field === "monitor_names") h.setPair(true, 6);
+      const dimensions = "Expected " + rows + " × 1";
+      const prompt = yield* invoke("7000", [resume, usersGroup, { ...fillOption, value: field }]);
+      expect(prompt).toContain(dimensions);
+      expect(prompt).not.toContain("save_to_draft");
+      const review = yield* invoke("7001", [resume, { ...proposal, value: a1 }]);
+      expect(review).toContain(dimensions);
       expect(review).toContain("Dependencies:");
       if (field === "oshis") expect(review).toContain("independent");
       expect(review).toContain("save_to_draft:7001");
@@ -2692,10 +2692,15 @@ it.effect("rejects explicit Users and Event conflicts without offering a save", 
   }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
 );
 
-for (const monitor of [false, true]) {
+for (const [dependent, path, column] of [
+  ["names", "users.userSheetNames", "C"],
+  ["notes", "users.userNotes", "D"],
+  ["monitor_names", "users.monitors.names", "C"],
+] as const) {
+  const monitor = dependent === "monitor_names";
   const ids = monitor ? "monitor_ids" : "ids";
-  const names = monitor ? "monitor_names" : "names";
-  it.effect("stages a longer " + ids + " column before repairing " + names, () =>
+  const prefix = "'Day Two'!" + column + "8:" + column;
+  it.effect("stages a longer " + ids + " column before repairing " + dependent, () =>
     Effect.gen(function* () {
       const { invoke, resume, h, start } = yield* editCommandHarness;
       h.setPair(monitor, 40);
@@ -2705,7 +2710,7 @@ for (const monitor of [false, true]) {
         { ...fillOption, value: ids },
         { ...proposal, value: "'Day Two'!B8:B48" },
       ]);
-      expect(review).toContain("Update " + names + " to 41 rows before activation");
+      expect(review).toContain("Update " + dependent + " to 41 rows before activation");
       expect(review).toContain("save_to_draft:7001");
       yield* invoke("7002", [savePreview]);
       expect(h.queued).toMatchObject([
@@ -2719,20 +2724,23 @@ for (const monitor of [false, true]) {
       const wrong = yield* invoke("7003", [
         start[0]!,
         usersGroup,
-        { ...fillOption, value: names },
-        { ...proposal, value: "'Day Two'!C8:C47" },
+        { ...fillOption, value: dependent },
+        { ...proposal, value: prefix + "47" },
       ]);
       expect(wrong).toContain("Expected 41 × 1");
+      expect(wrong).toContain("got 40 × 1");
       expect(wrong).not.toContain("save_to_draft");
-      const corrected = yield* invoke("7004", [resume, { ...proposal, value: "'Day Two'!C8:C48" }]);
+      expect(h.queued).toHaveLength(1);
+      const corrected = yield* invoke("7004", [resume, { ...proposal, value: prefix + "48" }]);
+      expect(corrected).toContain("Expected 41 × 1");
       expect(corrected).toContain("save_to_draft:7004");
       yield* invoke("7005", [{ ...savePreview, value: "7004" }]);
       expect(h.queued).toHaveLength(2);
       expect(h.queued[1]).toMatchObject({
         expectedDraftVersion: 5,
         edit: {
-          path: monitor ? "users.monitors.names" : "users.userSheetNames",
-          a1: "'Day Two'!C8:C48",
+          path,
+          a1: prefix + "48",
         },
       });
     }).pipe(Effect.provide(usersLayer), Effect.provide(Unstorage.memoryLayer)),
