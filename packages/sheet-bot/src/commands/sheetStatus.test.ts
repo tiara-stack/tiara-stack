@@ -97,6 +97,8 @@ const historical = {
   ...live,
   schedules: [{ ...schedule, visibleCell: { ...localRange, endColumn: 4 } }],
 };
+const chapter = { ...live, event: { startTimeEpochMs: 172800000 } };
+const chapterReference = { kind: "chapter-start", instantEpochMs: 172800000, hour: 49 } as const;
 const candidate = {
   ...live,
   schemaVersion: 2,
@@ -131,6 +133,8 @@ type Mode =
   | "historical"
   | "historical-only"
   | "live-only"
+  | "chapter"
+  | "chapter-draft"
   | "correction"
   | "candidate"
   | "initial"
@@ -170,6 +174,10 @@ const makeHarness = (
   storedDiagnostics?: ReadonlyArray<Record<string, string>>,
   previewEntry = longEntry,
 ) => {
+  const liveReference =
+    mode === "chapter" || mode === "chapter-draft"
+      ? chapterReference
+      : candidate.event.scheduleTimeReference;
   const removed = new Set<string>();
   let draftVersion = 4;
   const incomplete = mode === "invalid" || mode === "initial";
@@ -286,7 +294,7 @@ const makeHarness = (
               source: {
                 kind: "owned",
                 revisionId,
-                scheduleTimeReference: candidate.event.scheduleTimeReference,
+                scheduleTimeReference: liveReference,
               },
               activeRevisionId: revisionId,
               draftVersion,
@@ -310,6 +318,19 @@ const makeHarness = (
                   ],
                 })),
                 Match.when("historical", () => historical),
+                Match.when("chapter", () => null),
+                Match.when("chapter-draft", () => ({
+                  ...chapter,
+                  schemaVersion: 2,
+                  event: {
+                    ...chapter.event,
+                    scheduleTimeReference: {
+                      kind: "event-start",
+                      instantEpochMs: 172800000,
+                      hour: 1,
+                    },
+                  },
+                })),
                 Match.whenOr("live-only", "historical-only", () => null),
                 Match.whenOr("long-rooms", "middle-rooms", (kind) => ({
                   ...live,
@@ -441,6 +462,7 @@ const makeHarness = (
           revisionId: "r1",
           spreadsheetId: live.spreadsheetId,
           configuration: Match.value(mode).pipe(
+            Match.whenOr("chapter", "chapter-draft", () => chapter),
             Match.when("candidate", () => candidate),
             Match.whenOr("historical", "historical-only", () => historical),
             Match.orElse(() => live),
@@ -2408,3 +2430,146 @@ it.effect("reports private replacement progress without enqueuing activation", (
     expect(h.queued).toEqual([]);
   }),
 );
+
+for (const action of ["save", "cancel", "revoked", "equivalent", "earlier", "invalid"] as const) {
+  it.effect("privately compares Event starts before draft edit: " + action, () =>
+    Effect.gen(function* () {
+      const { invoke, h, start } = yield* sheetCommandHarness("edit");
+      const option = (name: string, value: string) => ({ type: Kind.String as const, name, value });
+      const preview = yield* invoke("7001", [
+        start[0]!,
+        option("group", "event"),
+        option("current_zone", "Asia/Tokyo"),
+        option("time_zone", "Asia/Bangkok"),
+        option(
+          "local_start",
+          "1970-01-01 " +
+            {
+              earlier: "06:30",
+              equivalent: "07:00",
+              invalid: "25:00",
+              save: "07:30",
+              cancel: "07:30",
+              revoked: "07:30",
+            }[action],
+        ),
+      ]);
+      if (action === "invalid") {
+        expect(preview).toContain("YYYY-MM-DD");
+        expect(preview).not.toContain("save_to_draft");
+      } else {
+        expect(preview).toContain("Current: 1970-01-01T09:00:00.000+09:00[Asia/Tokyo]");
+        expect(preview).toContain("1970-01-01T00:00:00.000Z");
+        expect(preview).toContain("Event Start Instant anchors Hour 1");
+        expect(preview).toContain("Schedule Hours keep their numbers across all rooms.");
+        if (action === "earlier")
+          expect(preview).toContain("All hours in all rooms move 30 minutes earlier");
+        else if (action === "equivalent") expect(preview).toContain("No hours move");
+        else expect(preview).toContain("All hours in all rooms move 30 minutes later");
+        if (action === "equivalent") expect(preview).not.toContain("save_to_draft");
+        else if (action === "save") {
+          expect(preview).toContain("Proposed: 1970-01-01T07:30:00.000+07:00[Asia/Bangkok]");
+          expect(preview).toContain("1970-01-01T00:30:00.000Z");
+          expect(yield* invoke("7002", [savePreview])).toContain("Live is unchanged");
+          expect(yield* invoke("7003", [savePreview])).toContain("start a new");
+          expect(h.queued).toEqual([
+            {
+              workspaceId: north,
+              expectedDraftVersion: 4,
+              edit: { kind: "setEventStartTime", value: 1800000 },
+            },
+          ]);
+          return;
+        } else if (action === "cancel") {
+          expect(
+            yield* invoke("7002", [{ type: Kind.Boolean, name: "cancel", value: true }]),
+          ).toContain("Cancelled");
+          expect(yield* invoke("7003", [savePreview])).toContain("start a new");
+        } else if (action === "revoked") {
+          h.revoke();
+          const denied = yield* invoke("7002", [savePreview]);
+          expect(denied).toContain("allowed");
+          expect(denied).not.toContain("1970");
+        }
+      }
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+for (const [currentZone, timeZone, localStart, valid] of [
+  ["UTC", "+99:99", "2026-01-01 09:00", false],
+  ["+99:99", "UTC", "2026-01-01 09:00", false],
+  ["UTC", "GMTgarbage+07:30", "2026-01-01 09:00", false],
+  ["GMTgarbage+07:30", "UTC", "2026-01-01 09:00", false],
+  ["UTC", "+07:00", "2026-01-01 09:00", false],
+  ["-05:00", "UTC", "2026-01-01 09:00", false],
+  ["UTC", "America/New_York", "2026-03-08 02:30", false],
+  ["UTC", "America/New_York", "2026-11-01 01:30", false],
+  ["UTC", "US/Eastern", "2026-01-01 09:00", true],
+  ["US/Eastern", "UTC", "2026-01-01 14:00", true],
+] as const) {
+  it.effect(`checks Event zones ${currentZone} to ${timeZone} at ${localStart}`, () =>
+    Effect.gen(function* () {
+      const { invoke, h, start } = yield* sheetCommandHarness("edit");
+      const preview = yield* invoke("7001", [
+        start[0]!,
+        { type: Kind.String, name: "group", value: "event" },
+        { type: Kind.String, name: "current_zone", value: currentZone },
+        { type: Kind.String, name: "time_zone", value: timeZone },
+        { type: Kind.String, name: "local_start", value: localStart },
+      ]);
+      if (valid) {
+        expect(preview).toContain("2026-01-01T14:00:00.000Z");
+        expect(preview).toContain("save_to_draft:7001");
+      } else {
+        expect(preview).toContain("IANA");
+        expect(preview).not.toContain("save_to_draft");
+        expect(yield* invoke("7002", [savePreview])).toContain("start a new");
+      }
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+for (const mode of ["chapter", "chapter-draft"] as const) {
+  it.effect("compares Hour 1 for " + mode, () =>
+    Effect.gen(function* () {
+      const { invoke, start, resume, h } = yield* sheetCommandHarness("edit");
+      const option = (name: string, value: string) => ({ type: Kind.String as const, name, value });
+      const zone = option("time_zone", "UTC");
+      const anchor = option("local_start", "1970-01-03 00:00");
+      const conflict = yield* invoke("7001", [
+        ...start,
+        zone,
+        option("local_start", "1970-01-02 00:00"),
+      ]);
+      expect(conflict).toContain("cannot combine");
+      expect(conflict).not.toContain("save_to_draft");
+      expect(yield* invoke("7002", [savePreview])).toContain("start a new");
+      const equivalent = yield* invoke("7003", [
+        start[0]!,
+        zone,
+        mode === "chapter" ? option("local_start", "1970-01-01 00:00") : anchor,
+      ]);
+      expect(equivalent).toContain("No hours move");
+      expect(equivalent).not.toContain("save_to_draft");
+      expect(h.queued).toEqual([]);
+      if (mode === "chapter") {
+        const preview = yield* invoke("7001", [resume, anchor]);
+        expect(preview).toContain("2880 minutes later");
+        expect(yield* invoke("7004", [savePreview])).toContain("Live is unchanged");
+        expect(h.queued).toMatchObject([{ edit: { kind: "setEventStartTime", value: 172800000 } }]);
+      }
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness(mode, true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}

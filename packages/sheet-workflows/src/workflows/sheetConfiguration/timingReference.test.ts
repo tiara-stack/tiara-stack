@@ -1534,3 +1534,62 @@ it.effect("rejects rollback to a saved replacement after an in-bounds grid resiz
     );
   }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );
+
+for (const value of [chapterReferenceInstant - 48 * 3600000, chapterReferenceInstant]) {
+  it.effect("stages and publishes explicit Hour 1 at " + value, () => {
+    const reference = {
+      kind: "chapter-start",
+      instantEpochMs: chapterReferenceInstant,
+      hour: 49,
+    } as const;
+    const source = { kind: "owned", revisionId: "live", scheduleTimeReference: reference } as const;
+    const configuration = {
+      ...makeOwnedConfiguration(),
+      schemaVersion: 2 as const,
+      event: { startTimeEpochMs: chapterReferenceInstant, scheduleTimeReference: reference },
+    };
+    const revision = {
+      workspaceId,
+      revisionId: "live",
+      spreadsheetId,
+      configuration,
+      createdBy: "user-1",
+      createdAt: 0,
+      updatedAt: 0,
+      deletedAt: null,
+    };
+    return runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const state = yield* ScheduleTimeReferenceTestState;
+        const draft = yield* operations.editDraft(
+          { workspaceId, expectedDraftVersion: 4, edit: { kind: "setEventStartTime", value } },
+          attribution,
+        );
+        const expected = {
+          startTimeEpochMs: value,
+          scheduleTimeReference: { kind: "event-start", instantEpochMs: value, hour: 1 },
+        };
+        expect(draft.configuration.event).toEqual(expected);
+        expect(state.currentRow().source).toEqual(source);
+        expect(state.currentRow().draft).toMatchObject({ event: expected });
+        expect(configuration.event.scheduleTimeReference).toEqual(reference);
+        const input = { workspaceId, expectedDraftVersion: draft.draftVersion, revisionId: "next" };
+        const saved = yield* operations.saveRevision(
+          { ...input, configuration: draft.configuration },
+          attribution,
+        );
+        expect(saved.revision.configuration.event).toEqual(expected);
+        const activated = yield* operations.activate(
+          { ...input, expectedBaselineDigest: null },
+          attribution,
+        );
+        expect(activated.source).toMatchObject({
+          scheduleTimeReference: expected.scheduleTimeReference,
+        });
+      }),
+      makePersistence({ row: makeSheetRow(source), revision }),
+      makeSnapshotProvider(),
+    );
+  });
+}

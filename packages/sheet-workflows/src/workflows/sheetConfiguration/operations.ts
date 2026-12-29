@@ -36,7 +36,7 @@ import {
   scheduleTimeReferenceFromMetadata,
   scheduleTimeReferenceMetadataForSource,
   scheduleTimeReferenceMetadataForEvent,
-  scheduleTimeReferenceMetadataForEventFromSource,
+  scheduleTimeReferenceForDraft,
   scheduleTimeReferenceMetadataForConfiguration,
   scheduleHourInterval,
   ScheduleTimeReferenceMetadata,
@@ -1028,19 +1028,14 @@ const applyDraftEdit = (options: {
     }
     if (edit.kind === "setEventStartTime") {
       // This is a real event timestamp change, so it intentionally starts a new event reference.
-      const currentReference =
-        "scheduleTimeReference" in configuration.event
-          ? configuration.event.scheduleTimeReference
-          : undefined;
       return {
         ...configuration,
         schemaVersion: 2,
         event: {
           startTimeEpochMs: edit.value,
-          scheduleTimeReference: scheduleTimeReferenceMetadataForEvent(
-            { startTimeEpochMs: edit.value },
-            currentReference,
-          ),
+          scheduleTimeReference: scheduleTimeReferenceMetadataForEvent({
+            startTimeEpochMs: edit.value,
+          }),
         },
       };
     }
@@ -1922,12 +1917,16 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           );
         }
         const source = yield* sourceForDraft(persistence, input.workspaceId);
-        const sourceReference = scheduleTimeReferenceMetadataForSource(source);
+        const binding = yield* requireBinding(
+          input.workspaceId,
+          input.configuration.spreadsheetId,
+          source,
+        );
         const bindingDiagnostics = yield* publicationBindings(
           snapshotProvider,
           input.configuration,
           input.expectedDraftVersion,
-          yield* requireBinding(input.workspaceId, input.configuration.spreadsheetId, source),
+          binding,
         );
         if (hasBlockingDiagnostics(bindingDiagnostics)) {
           return yield* Effect.fail(
@@ -1972,9 +1971,9 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
             );
           }
         }
-        const scheduleTimeReference = scheduleTimeReferenceMetadataForEventFromSource(
+        const scheduleTimeReference = scheduleTimeReferenceForDraft(
           input.configuration.event,
-          sourceReference,
+          source,
         );
         if (scheduleTimeReference === undefined) {
           return yield* Effect.fail(
@@ -2100,10 +2099,9 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
             ),
           );
         }
-        const activeSourceReference = scheduleTimeReferenceMetadataForSource(activeSource);
-        const scheduleTimeReference = scheduleTimeReferenceMetadataForEventFromSource(
+        const scheduleTimeReference = scheduleTimeReferenceForDraft(
           candidateConfiguration.event,
-          activeSourceReference,
+          activeSource,
         );
         if (scheduleTimeReference === undefined) {
           return yield* Effect.fail(
