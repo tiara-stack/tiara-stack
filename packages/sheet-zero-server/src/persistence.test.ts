@@ -496,6 +496,54 @@ describe("trusted Sheet persistence policy", () => {
           expect(JSON.stringify(audit)).not.toMatch(
             /private-|G1:G4|startRow|endRow|startColumn|endColumn/,
           );
+
+          const publication = { ...checkpoint, expectedDraftVersion: 5, revisionId: "reviewed" };
+          const saveRevision = persistence.sheetConfiguration.saveSheetConfigurationRevision({
+            ...publication,
+            createdBy: "user-1",
+            createdAtEpochMs: 30,
+            configuration: draft,
+            invocationId: "save-reviewed",
+          });
+          yield* saveRevision;
+          expect(Exit.isFailure(yield* Effect.exit(saveRevision))).toBe(true);
+          expect(yield* database.rows("configWorkspaceSheet")).toMatchObject([
+            { source, activeRevisionId: "live", draftVersion: 5 },
+          ]);
+          const saved = yield* database.rows("configWorkspaceSheetRevision");
+          expect(saved).toHaveLength(3);
+          expect(saved).toContainEqual(
+            expect.objectContaining({ revisionId: "reviewed", configuration: draft }),
+          );
+          const publish = persistence.sheetConfiguration.activateSheetConfigurationRevision({
+            ...publication,
+            expectedBaselineDigest: null,
+            invocationId: "activate-reviewed",
+          });
+          yield* publish;
+          expect(
+            Option.getOrThrow(Exit.findErrorOption(yield* Effect.exit(publish))),
+          ).toMatchObject(staleVersion);
+          expect(yield* database.rows("configWorkspaceSheet")).toMatchObject([
+            {
+              source: { kind: "owned", revisionId: "reviewed" },
+              activeRevisionId: "reviewed",
+              draftVersion: 6,
+            },
+          ]);
+          expect(yield* database.rows("configWorkspaceSheetRevision")).toEqual(saved);
+          const events = yield* database.rows("auditSheetConfiguration");
+          expect(events).toHaveLength(3);
+          for (const [operation, invocationId] of [
+            ["saveRevision", "save-reviewed"],
+            ["activate", "activate-reviewed"],
+          ]) {
+            expect(events.find((event) => event.invocationId === invocationId)).toMatchObject({
+              operation,
+              metadata: { revisionId: "reviewed", draftVersion: 5 },
+            });
+          }
+          expect(JSON.stringify(events)).not.toContain("private-");
         }),
     );
 

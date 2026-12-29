@@ -118,6 +118,41 @@ const expectUnavailable = (
     ]);
   });
 
+it.effect("returns the saved revision and original server privately for separate review", () =>
+  Effect.gen(function* () {
+    const { workspaceId, reference } = activation;
+    const original = interaction("200", "400", "sheet");
+    yield* queuedReceipt({
+      workspaceId,
+      operation: "Sheet Configuration revision save",
+      reference: { ...reference, contractIdentity: "sheetConfiguration.saveRevision" },
+    }).pipe(Effect.provideService(Ix.Interaction, original));
+    const handlers = yield* requestHandlers({
+      access: () => Effect.succeed({ workspaceId, capabilities: ["manage"] }),
+      observe: () =>
+        Effect.succeed(
+          Option.some({
+            _tag: "Success" as const,
+            value: {
+              workspaceId,
+              draftVersion: 4,
+              revision: { revisionId: "saved" },
+            },
+          }),
+        ),
+    });
+    for (let attempt = 0; attempt < 2; attempt++)
+      expect(yield* lookup(handlers, original.id)).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        expect.objectContaining({
+          content: expect.stringContaining(
+            "Live unchanged. Use /sheet review revision_id:saved server_id:100",
+          ),
+        }),
+      ]);
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
 it.effect("rejects malformed numbers privately before reading the index", () =>
   Effect.gen(function* () {
     const read = vi.spyOn(yield* Unstorage, "getItem");
@@ -246,7 +281,9 @@ it.effect(
           components: receipt.components,
         }),
         privateReply,
-        expect.objectContaining({ content: expect.stringContaining("revision-2") }),
+        expect.objectContaining({
+          content: expect.stringContaining("Activated revision revision-2."),
+        }),
         privateReply,
         denial,
         privateReply,

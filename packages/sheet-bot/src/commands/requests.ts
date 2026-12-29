@@ -50,10 +50,12 @@ const replyTimeoutMs = 15_000;
 const observationTimeoutMs = 10_000;
 const denial = { content: "This request is unavailable." };
 const revisionDetails = (value: {
+  workspaceId: string;
   revision?: { revisionId: string };
   activeRevisionId?: string | null;
 }) => {
-  if (value.revision) return ` Saved revision ${value.revision.revisionId}.`;
+  if (value.revision)
+    return ` Saved revision ${value.revision.revisionId}. Live unchanged. Use /sheet review revision_id:${value.revision.revisionId} server_id:${value.workspaceId}`;
   if (value.activeRevisionId !== undefined)
     return ` Active revision: ${value.activeRevisionId ?? "none"}.`;
   return "";
@@ -101,6 +103,14 @@ const checkinReply = (
   );
 };
 
+const activationReply = (title: string, value: Extract<Outcome, { _tag: "Success" }>["value"]) => {
+  if (!("activeRevisionId" in value) || !value.activeRevisionId) return denial;
+  return {
+    content: `${title} · Activated revision ${value.activeRevisionId}.`,
+    allowed_mentions: { parse: [] },
+  };
+};
+
 const outcomeReply = (number: string, record: typeof RequestRecord.Type, result: Outcome) => {
   const title = `Request #${number} · Server ${record.workspaceId}\n${record.operation}`;
   if (record.reference.contractIdentity === "checkins.open")
@@ -132,6 +142,9 @@ const outcomeReply = (number: string, record: typeof RequestRecord.Type, result:
       Success: ({ value }) => {
         if ("checkinMessageId" in value) return denial;
         if (value.workspaceId !== record.workspaceId) return denial;
+        if (record.reference.contractIdentity === "sheetConfiguration.activate") {
+          return activationReply(title, value);
+        }
         if (Predicate.hasProperty(value, "removedMemberIds"))
           return {
             content: title + " · " + value.removedMemberIds.length + " lockdown roles removed.",
