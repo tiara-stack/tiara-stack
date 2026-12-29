@@ -103,10 +103,18 @@ const checkinReply = (
   );
 };
 
+const activationConfirmation = (title: string, revisionId: string) => {
+  const literal = title + " · Activated revision `" + revisionId + "`.";
+  if (literal.length <= 2000 && !/[`\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(revisionId))
+    return literal;
+  const fallback = title + " · Revision activated.";
+  return fallback.length <= 2000 ? fallback : "Revision activated.";
+};
+
 const activationReply = (title: string, value: Extract<Outcome, { _tag: "Success" }>["value"]) => {
   if (!("activeRevisionId" in value) || !value.activeRevisionId) return denial;
   return {
-    content: `${title} · Activated revision ${value.activeRevisionId}.`,
+    content: activationConfirmation(title, value.activeRevisionId),
     allowed_mentions: { parse: [] },
   };
 };

@@ -153,6 +153,49 @@ it.effect("returns the saved revision and original server privately for separate
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
 
+const activationTitle = "Request #123456789012345678 · Server 100\nSheet Configuration activation";
+const exactFit = "a".repeat(2000 - (activationTitle + " · Activated revision ``.").length);
+
+for (const [scenario, activeRevisionId, display] of [
+  ["ordinary", "release.1", true],
+  ["Markdown and mentions", "**bold** [link](https://example.org) @everyone", true],
+  ["exactly 2000 characters", exactFit, true],
+  ["one character over", exactFit + "b", false],
+  ["oversized", "x".repeat(2000), false],
+  ["code delimiter", "release`@everyone", false],
+  ["newline", "release\n**unexpected**", false],
+  ["direction override", "release\u202eabc", false],
+  ["missing", null, false],
+  ["empty", "", false],
+] as const) {
+  it.effect("returns a private activation receipt for " + scenario, () =>
+    Effect.gen(function* () {
+      const { workspaceId } = activation;
+      const original = interaction("200", "400", "sheet");
+      yield* queuedReceipt(activation).pipe(Effect.provideService(Ix.Interaction, original));
+      const handlers = yield* requestHandlers({
+        access: () => Effect.succeed({ workspaceId, capabilities: ["manage"] }),
+        observe: () =>
+          Effect.succeed(
+            Option.some({
+              _tag: "Success" as const,
+              value: { workspaceId, draftVersion: 4, activeRevisionId },
+            }),
+          ),
+      });
+      if (!activeRevisionId) return yield* expectUnavailable(handlers, original.id);
+      const content = display
+        ? activationTitle + " · Activated revision `" + activeRevisionId + "`."
+        : activationTitle + " · Revision activated.";
+      expect(content.length).toBeLessThanOrEqual(2000);
+      expect(yield* lookup(handlers, original.id)).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        { content, allowed_mentions: { parse: [] } },
+      ]);
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
 it.effect("rejects malformed numbers privately before reading the index", () =>
   Effect.gen(function* () {
     const read = vi.spyOn(yield* Unstorage, "getItem");
@@ -282,7 +325,7 @@ it.effect(
         }),
         privateReply,
         expect.objectContaining({
-          content: expect.stringContaining("Activated revision revision-2."),
+          content: expect.stringContaining("Activated revision `revision-2`."),
         }),
         privateReply,
         denial,
