@@ -499,6 +499,111 @@ describe("trusted Sheet persistence policy", () => {
         }),
     );
 
+    it.effect("only restores revisions previously live in this workspace, once per version", () =>
+      Effect.gen(function* () {
+        const { database, persistence } = yield* resetFixture;
+        const workspaceId = "workspace-1";
+        const timestamps = { createdAt: 10, updatedAt: 20, deletedAt: null };
+        const ids = { sheetId: 2, startRow: 0, endRow: 4, startColumn: 0, endColumn: 1 };
+        const configuration = (spreadsheetId: string) =>
+          ({
+            schemaVersion: 2,
+            spreadsheetId,
+            users: { userIds: ids, userSheetNames: { ...ids, startColumn: 1, endColumn: 2 } },
+            teams: [],
+            schedules: [],
+            runners: [],
+            event: {
+              startTimeEpochMs: 1000,
+              scheduleTimeReference: { kind: "event-start", instantEpochMs: 1000, hour: 1 },
+            },
+          }) as const;
+        const checkpoint = {
+          workspaceId,
+          expectedDraftVersion: 4,
+          effectivePrincipal: { kind: "user", userId: "user-1" },
+          actorProvenance: null,
+        };
+        const event = {
+          ...timestamps,
+          workspaceId,
+          operation: "activate",
+          outcome: "succeeded",
+          invocationId: "old",
+          effectivePrincipal: checkpoint.effectivePrincipal,
+          actorProvenance: null,
+          reason: null,
+          metadata: { revisionId: "candidate", draftVersion: 1 },
+        } as const;
+        yield* database.seed({
+          configWorkspaceSheet: [
+            {
+              workspaceId,
+              source: { kind: "owned", revisionId: "live" },
+              draftVersion: 4,
+              draft: configuration("private-new"),
+              activeRevisionId: "live",
+              baseRevisionId: "live",
+              legacyBinding: null,
+              baselineDigest: null,
+              updatedBy: null,
+              diagnostics: [],
+              ...timestamps,
+            },
+          ],
+          configWorkspaceSheetRevision: ["candidate", "history"].map((revisionId) => ({
+            workspaceId,
+            revisionId,
+            spreadsheetId: "private-new",
+            configuration: configuration("private-new"),
+            createdBy: "manager",
+            ...timestamps,
+          })),
+          auditSheetConfiguration: [
+            { ...event, eventId: "foreign", workspaceId: "other" },
+            { ...event, eventId: "failed", outcome: "failed" },
+            { ...event, eventId: "saved", operation: "saveRevision" },
+            { ...event, eventId: "removed", deletedAt: 22 },
+            {
+              ...event,
+              eventId: "historical",
+              metadata: { revisionId: "history", draftVersion: 2 },
+            },
+          ],
+        });
+        const restore = (revisionId: string) =>
+          persistence.sheetConfiguration.rollbackSheetConfiguration({
+            ...checkpoint,
+            revisionId,
+            invocationId: "restore-" + revisionId,
+          });
+        const before = yield* database.rows("configWorkspaceSheet");
+        const rejected = yield* Effect.exit(restore("candidate"));
+        expect(Option.getOrThrow(Exit.findErrorOption(rejected))).toMatchObject({
+          causeTag: "ArgumentError",
+          message: "Rollback requires a previously active Sheet Configuration revision.",
+        });
+        expect(yield* database.rows("configWorkspaceSheet")).toEqual(before);
+        expect(yield* database.rows("auditSheetConfiguration")).toHaveLength(5);
+        yield* restore("history");
+        expect(yield* database.rows("configWorkspaceSheet")).toMatchObject([
+          { activeRevisionId: "history", draftVersion: 5 },
+        ]);
+        const replay = yield* Effect.exit(restore("history"));
+        expect(Option.getOrThrow(Exit.findErrorOption(replay))).toMatchObject({
+          _tag: "ZeroClientExecutorError",
+          causeTag: "ArgumentError",
+          code: "SHEET_CONFIGURATION_VERSION_CONFLICT",
+        });
+        const audits = yield* database.rows("auditSheetConfiguration");
+        expect(audits).toHaveLength(6);
+        expect(audits.find((a) => a.invocationId === "restore-history")?.metadata).toStrictEqual({
+          revisionId: "history",
+          draftVersion: 5,
+        });
+      }),
+    );
+
     it.effect("establishes timing metadata without changing the draft or event identity", () =>
       Effect.gen(function* () {
         const { database, persistence } = yield* resetFixture;

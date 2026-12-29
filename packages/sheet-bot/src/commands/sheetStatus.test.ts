@@ -991,7 +991,7 @@ it.effect(
         const result = yield* connect("preview", mode, true, "ok", "new-sheet");
         expect(result.reads).toEqual(["new-sheet"]);
         expect(result.reply).toContain("/dashboard/?connect=google#");
-        expect(result.reply).toContain("preview-only");
+        expect(result.reply).toContain("review each range");
         expect(result.reply).not.toMatch(/live-sheet|next-sheet|new-sheet/);
       }
     }),
@@ -1124,7 +1124,9 @@ it.effect("narrows ambiguous schedules by tab and hours and opens a single live 
   }),
 );
 
-const sheetCommandHarness = Effect.fnUntraced(function* (subcommand: "edit" | "check" | "save") {
+const sheetCommandHarness = Effect.fnUntraced(function* (
+  subcommand: "edit" | "check" | "save" | "status",
+) {
   const requests: SheetsDescribeInput[] = [];
   const h = yield* Harness;
   const ref = {
@@ -2104,4 +2106,56 @@ it.effect("stops privately when access is lost during save", () =>
       expect(denied).not.toContain(detail);
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+const replacementDiagnostics = [
+  {
+    severity: "error",
+    code: "Conflict",
+    path: "spreadsheetId",
+    message: "Replacement review: 1 of 2 approved. Resume with /sheet connect.",
+  },
+];
+for (const command of ["save", "status"] as const) {
+  it.effect("shows replacement progress privately on /sheet " + command + " without writing", () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness(command);
+      const reply = yield* invoke("9880", [
+        { type: Kind.String, name: command === "status" ? "server" : "server_id", value: north },
+      ]);
+      expect(reply).toContain("1 of 2 approved");
+      expect(reply).toContain("/sheet connect");
+      if (command === "status") {
+        expect(reply).toContain("Live spreadsheet: live-sheet");
+        expect(reply).toContain("Spreadsheet: next-sheet");
+        expect(reply).toContain("/dashboard/guilds/" + north + "/settings/sheet");
+      }
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        Layer.sync(Harness, () => makeHarness("pending", true, north, replacementDiagnostics)),
+      ),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+        ),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+it.effect("reports private replacement progress without enqueuing activation", () =>
+  Effect.gen(function* () {
+    const h = makeHarness("pending", true, north, replacementDiagnostics);
+    yield* runSheetActivation(Option.some(north), h.client, h.workflow, "candidate").pipe(
+      Effect.provideService(Ix.Interaction, h.interaction),
+      Effect.provideService(InteractionResponse, h.response),
+      Effect.provide(Unstorage.memoryLayer),
+    );
+    expect(h.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
+    expect(JSON.stringify(h.replies[1])).toContain("1 of 2 approved");
+    expect(JSON.stringify(h.replies[1])).toContain("/sheet connect");
+    expect(h.queued).toEqual([]);
+  }),
 );

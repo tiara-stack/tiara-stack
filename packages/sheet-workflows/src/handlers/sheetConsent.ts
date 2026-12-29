@@ -1,8 +1,9 @@
+import { reviewReplacement } from "../services/sheetReplacement";
 import { recoverDraftPreview } from "../services/draftPreview";
 import { connectFields, connectMetadata } from "../workflows/shared/connectMetadata";
 import { stageSheetConsent } from "../services/stageSheetConsent";
 import { createHash } from "node:crypto";
-import { Config, Effect, Option, Redacted, Schedule, Schema, Stream } from "effect";
+import { Config, Effect, Match, Option, Redacted, Schedule, Schema, Stream } from "effect";
 import { SqlClient } from "effect/unstable/sql";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
 import { OAuth2Client } from "google-auth-library";
@@ -22,8 +23,10 @@ import { ReadOnlyWorkflowAuthorization } from "@/workflows/readOnly/authorizatio
 const uuid = Schema.String.check(Schema.isUUID());
 const body = Schema.Struct({
   ticket: uuid,
-  action: Schema.Literals(["begin", "preview", "recover", "stage", "cancel"]),
+  action: Schema.Literals(["begin", "preview", "recover", "stage", "cancel", "replace", "approve"]),
   state: Schema.optional(uuid),
+  fingerprint: Schema.optional(Schema.String),
+  approved: Schema.optional(Schema.Int),
   code: Schema.optional(Schema.NonEmptyString),
 });
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -36,6 +39,11 @@ export const verifyGoogleFile = (id: string, read: () => Promise<unknown>) =>
     ),
     Effect.map((data) => ({
       title: data.properties.title,
+      tabs: data.sheets.flatMap(({ properties: p }) =>
+        p.sheetId === undefined || !p.gridProperties
+          ? []
+          : [{ sheetId: p.sheetId, title: p.title, ...p.gridProperties }],
+      ),
       tabNames: data.sheets.map((tab) => tab.properties.title),
     })),
   );
@@ -101,10 +109,16 @@ export const consentCandidate = (sql: SqlClient.SqlClient, ticket: string, owner
     if (!rows[0]) return yield* consentDenied();
     const { live, pending, ...values } = rows[0];
     const input = yield* Schema.decodeUnknownEffect(SheetsVerifyMetadataInput)(values);
+    const reviewing =
+      live === null &&
+      pending === input.spreadsheetId &&
+      (yield* sql`SELECT 1 FROM sheet_replacement_review WHERE workspace_id=${input.workspaceId} AND spreadsheet_id=${pending} AND active_revision_id IS NULL`)
+        .length > 0;
     return {
       ...input,
       recoverable: live !== null && pending === input.spreadsheetId,
-      previewOnly: live !== null || (pending !== null && pending !== input.spreadsheetId),
+      previewOnly:
+        reviewing || live !== null || (pending !== null && pending !== input.spreadsheetId),
     };
   });
 const newId = () => Schema.decodeUnknownSync(InvocationId)(crypto.randomUUID());
@@ -167,6 +181,28 @@ export const cancelConsent = (sql: SqlClient.SqlClient, ticket: string, owner: s
     if (completed.length) return { cancelled: false };
     return yield* consentDenied();
   });
+const reviewAction = Schema.is(Schema.Literals(["preview", "replace", "approve"]));
+const reviewWrite = Schema.is(
+  Schema.Struct({
+    action: Schema.Literals(["replace", "approve"]),
+    fingerprint: Schema.NonEmptyString,
+    approved: Schema.Int,
+  }),
+);
+const claimMode = (request: typeof body.Type, previewOnly: boolean, recoverable: boolean) => {
+  return Match.value({
+    action: request.action,
+    previewOnly,
+    recoverable,
+    review: reviewWrite(request),
+  }).pipe(
+    Match.when({ action: "preview" }, () => "preview" as const),
+    Match.when({ action: "stage", previewOnly: false }, () => "stage" as const),
+    Match.when({ action: "recover", recoverable: true }, () => "preview" as const),
+    Match.when({ previewOnly: true, review: true }, () => "preview" as const),
+    Match.orElse(() => undefined),
+  );
+};
 const claimAction = (
   sql: SqlClient.SqlClient,
   owner: string,
@@ -175,17 +211,26 @@ const claimAction = (
   recoverable: boolean,
 ) =>
   Effect.gen(function* () {
-    const { ticket, action, state, code } = request;
-    if (!state || !code) return yield* consentDenied();
-    if (action === "recover" && recoverable)
-      return { probe: yield* claimConsent(sql, ticket, owner, state, "preview"), code };
-    if (action !== "preview" && (action !== "stage" || previewOnly)) return yield* consentDenied();
-    const probe = yield* claimConsent(sql, ticket, owner, state, action);
+    const { ticket, state, code } = request;
+    const mode = claimMode(request, previewOnly, recoverable);
+    if (!state || !code || !mode) return yield* consentDenied();
+    const probe = yield* claimConsent(sql, ticket, owner, state, mode);
     return { probe, code };
   });
 type Authenticate = (
   req: HttpServerRequest.HttpServerRequest,
 ) => Effect.Effect<SheetWorkflowZeroContext, unknown>;
+const authenticateConsent = Effect.fn("sheetConsent.authenticate")(function* (
+  authenticate: Authenticate,
+) {
+  const req = yield* HttpServerRequest.HttpServerRequest;
+  const origin = (yield* config.sheetWebBaseUrl).origin;
+  if (req.headers.origin !== origin) return yield* consentDenied();
+  const context = yield* authenticate(req);
+  const owner = discordOwner(context.principal);
+  if (!owner) return yield* consentDenied();
+  return { origin, context, owner };
+});
 export const consentRoute = <R>(
   authenticate: Authenticate,
   executor: WorkflowHttpServerExecutor<SheetWorkflowZeroContext, R>,
@@ -207,35 +252,53 @@ export const makeConsentRoute = <R>(
     "POST",
     "/sheet-connect",
     Effect.gen(function* () {
-      const req = yield* HttpServerRequest.HttpServerRequest;
-      const origin = (yield* config.sheetWebBaseUrl).origin;
-      if (req.headers.origin !== origin) return yield* consentDenied();
-      const context = yield* authenticate(req);
-      const owner = discordOwner(context.principal);
-      if (!owner) return yield* consentDenied();
-      const { action, ticket, state, code } = yield* HttpServerRequest.schemaBodyJson(body);
+      const { origin, context, owner } = yield* authenticateConsent(authenticate);
+      const request = yield* HttpServerRequest.schemaBodyJson(body);
+      const { action, ticket, fingerprint, approved } = request;
       const sql = yield* SqlClient.SqlClient;
       if (action === "cancel") return yield* json(yield* cancelConsent(sql, ticket, owner));
       const { clientId, secret } = yield* credentials;
       const { previewOnly, recoverable, ...input } = yield* consentCandidate(sql, ticket, owner);
+      const version = input.version ?? 0;
       const auth = yield* ReadOnlyWorkflowAuthorization;
       const authorize = auth.authorize(SheetsVerifyMetadata, context.principal, input);
       yield* authorize;
       if (action === "begin")
         return yield* beginConsent(sql, ticket, owner, clientId, previewOnly, recoverable);
-      const proof = yield* claimAction(
-        sql,
-        owner,
-        { ticket, state, code, action },
-        previewOnly,
-        recoverable,
-      );
+      const proof = yield* claimAction(sql, owner, request, previewOnly, recoverable);
       const probe = proof.probe;
-      const info = yield* personal(input.spreadsheetId, clientId, secret, origin, proof.code);
+      const { tabs, ...info } = yield* personal(
+        input.spreadsheetId,
+        clientId,
+        secret,
+        origin,
+        proof.code,
+      );
       yield* runner(context, input, probe);
       yield* consentCandidate(sql, ticket, owner);
       yield* authorize;
       if (action !== "stage") {
+        if (previewOnly && reviewAction(action)) {
+          const review = yield* reviewReplacement(sql, {
+            ticket,
+            probe,
+            principal: context.principal,
+            tabs,
+            action,
+            fingerprint,
+            approved,
+            workspaceId: input.workspaceId,
+            spreadsheetId: input.spreadsheetId,
+            version,
+          });
+          return yield* json({
+            ...info,
+            previewOnly,
+            review,
+            spreadsheetId: input.spreadsheetId,
+            verifiedAt: new Date().toISOString(),
+          });
+        }
         if (action === "recover") yield* recoverDraftPreview(sql, context.principal, ticket, probe);
         else yield* completePreview(sql, ticket, owner, probe, previewOnly);
         return yield* json({
@@ -251,7 +314,7 @@ export const makeConsentRoute = <R>(
         principal: context.principal,
         workspaceId: input.workspaceId,
         spreadsheetId: input.spreadsheetId,
-        version: input.version ?? 0,
+        version,
       });
       return yield* json({ staged: true });
     }).pipe(

@@ -28,7 +28,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 const begin = { state: first, clientId: "simulated" };
-const fetch = vi.fn(async () => Response.json(begin));
+const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json(begin));
 const setup = () => {
   const callbacks: Array<(response: { code: string }) => void> = [];
   vi.stubGlobal("google", {
@@ -187,4 +187,125 @@ it("explicitly re-verifies an existing replacement draft without offering stagin
   await screen.findByText(/Draft preview restored for your account/);
   expect(screen.queryByText(/Verify and stage/)).toBeNull();
   expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+type ExpectedReviewRequest =
+  | { ticket: string; action: "preview" }
+  | { ticket: string; action: "replace" | "approve"; fingerprint: string; approved: number };
+
+const stageReplacement = async () => {
+  const { fetch, callbacks } = setup();
+  const info = {
+    title: "Tournament",
+    spreadsheetId: "new-123456",
+    tabNames: ["Roster"],
+    verifiedAt: "now",
+    previewOnly: true,
+  };
+  const review = {
+    liveId: "old-123456",
+    pendingId: "pending",
+    fingerprint: "digest",
+    approved: 0,
+    total: 2,
+    staged: false,
+    path: "users.userIds",
+    liveRange: "tab 7!A1:A4",
+    proposed: "Roster!A1:A4",
+    repair: false,
+  };
+  fetch.mockResolvedValueOnce(Response.json({ ...begin, previewOnly: true }));
+  fireEvent.click(await load());
+  const respond = async (index: number, expected: ExpectedReviewRequest, value: object) => {
+    const before = fetch.mock.calls.length;
+    fetch.mockResolvedValueOnce(Response.json({ ...info, review: { ...review, ...value } }));
+    await act(async () => callbacks[index]?.({ code: "simulated" }));
+    // The consent request precedes the optional refresh of the Google state.
+    const call = fetch.mock.calls[before];
+    if (!call) throw new Error("Missing consent request");
+    const request = new Request(...call);
+    expect(request.method).toBe("POST");
+    expect(request.url).toBe("https://workflow.example.org/sheet-connect");
+    expect(await request.json()).toStrictEqual({
+      ...expected,
+      state: begin.state,
+      code: "simulated",
+    });
+  };
+  await respond(0, { ticket: first, action: "preview" }, {});
+  await screen.findByText("Live ID · old-123456");
+  expect(screen.getByText("Pending ID · pending")).toBeTruthy();
+  expect(screen.getByText("Replacement ID · new-123456")).toBeTruthy();
+  fireEvent.click(screen.getByText("Stage replacement"));
+  const staged = { staged: true, pendingId: info.spreadsheetId };
+  await respond(
+    1,
+    { ticket: first, action: "replace", fingerprint: "digest", approved: 0 },
+    staged,
+  );
+  await screen.findByText("Pending ID · new-123456");
+  expect(screen.queryByText("Pending ID · pending")).toBeNull();
+  expect(screen.getByText("0 of 2 approved")).toBeTruthy();
+  return { respond, staged, fetch };
+};
+
+it("stops a staged review without claiming that the pending draft was discarded", async () => {
+  const { fetch } = await stageReplacement();
+  fetch.mockResolvedValueOnce(Response.json({ cancelled: true }));
+  fireEvent.click(screen.getByText("Cancel"));
+  await screen.findByText("Review stopped. The pending draft remains. Live is unchanged.");
+  expect(screen.queryByText(/Approve users/)).toBeNull();
+  expect(screen.queryByText(/new-123456/)).toBeNull();
+});
+
+it("requires repair, then reviews the corrected mappings from a new private link", async () => {
+  const { respond, staged, fetch } = await stageReplacement();
+  fireEvent.click(screen.getByText("Approve users.userIds"));
+  await respond(
+    2,
+    { ticket: first, action: "approve", fingerprint: "digest", approved: 0 },
+    { ...staged, approved: 1, path: "users.userSheetNames", repair: true },
+  );
+  await screen.findByText("1 of 2 approved");
+  expect(screen.queryByText(/^Approve /)).toBeNull();
+  expect(screen.getByText(/Repair this range/)).toBeTruthy();
+
+  // Saving the corrected draft invalidates the old ticket and both approvals.
+  open(second);
+  fetch.mockResolvedValueOnce(Response.json({ ...begin, previewOnly: true, recoverable: true }));
+  const script = document.querySelector('script[src*="accounts.google.com"]');
+  if (!script) throw new Error("missing consent script");
+  fireEvent.load(script);
+  fireEvent.click(await screen.findByText("Review replacement"));
+  const corrected = { pendingId: staged.pendingId, fingerprint: "corrected" };
+  await respond(3, { ticket: second, action: "preview" }, corrected);
+  await screen.findByText("0 of 2 approved");
+  fireEvent.click(screen.getByText("Stage replacement"));
+  await respond(
+    4,
+    { ticket: second, action: "replace", fingerprint: "corrected", approved: 0 },
+    { ...corrected, staged: true },
+  );
+  fireEvent.click(await screen.findByText("Approve users.userIds"));
+  await respond(
+    5,
+    { ticket: second, action: "approve", fingerprint: "corrected", approved: 0 },
+    {
+      ...corrected,
+      staged: true,
+      approved: 1,
+      path: "users.userSheetNames",
+      proposed: "Roster!B1:B4",
+    },
+  );
+  await screen.findByText("Proposed · Roster!B1:B4");
+  fireEvent.click(screen.getByText("Approve users.userSheetNames"));
+  await respond(
+    6,
+    { ticket: second, action: "approve", fingerprint: "corrected", approved: 1 },
+    { ...corrected, staged: true, approved: 2, path: "" },
+  );
+  await screen.findByText("2 of 2 approved");
+  expect(screen.getByText(/All ranges approved.*sheet check.*Live is unchanged/)).toBeTruthy();
+  expect(screen.queryByRole("button")).toBeNull();
 });

@@ -107,6 +107,10 @@
     [
       "packages/sheet-db-schema/effect-sql-migrations/0027_sheet_consent.ts",
       "sha256:43b8bcabbcfb8215e683b67412ec0f292ce4a1bffc7ebc84068f4210cb704d0f"
+    ],
+    [
+      "packages/sheet-db-schema/effect-sql-migrations/0028_sheet_replacement.ts",
+      "sha256:17b26a86f8f464475e712f325960b8ba3cd44b73fc09c55cbf6bc4bb16b07984"
     ]
   ]
 }

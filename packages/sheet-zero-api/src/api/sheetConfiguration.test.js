@@ -79,7 +79,9 @@ for (const operation of ["activateSheetConfigurationRevision", "rollbackSheetCon
   const endpoint = endpoints[operation];
   for (const endRow of [20, "sheet-end"]) {
     it(`${operation} restores the original rectangle ending at ${endRow} with value-free audit`, async () => {
-      const { tx, writes, audits, configuration, revision } = fixture(endRow);
+      const { tx, writes, audits, configuration, revision, reads } = fixture(endRow);
+      if (operation === "rollbackSheetConfiguration")
+        reads.splice(2, 0, [{ metadata: { revisionId: "stored" }, deletedAt: null }]);
       const original = structuredClone(configuration);
       await endpoint.mutator({ tx, ctx, args });
       expect(writes).toMatchObject([
@@ -187,6 +189,7 @@ const publication = (operation, diagnostics, context = workflow, version = 4) =>
     current,
     writes,
     audits,
+    reads,
     run: () =>
       endpoint.mutator({
         tx,
@@ -249,4 +252,44 @@ it("keeps activation bound to the imported baseline even with a compatibility wa
   await expect(attempt.run()).rejects.toThrow(/changed since it was imported/);
   expect(attempt.writes).toEqual([]);
   expect(attempt.audits).toEqual([]);
+});
+
+it("rejects a never-live rollback before changing the workspace or audit", async () => {
+  const { tx, writes, audits, reads } = fixture(20);
+  reads.splice(2, 0, [
+    { metadata: { revisionId: "other" }, deletedAt: null },
+    { metadata: { revisionId: "stored" }, deletedAt: 123 },
+  ]);
+  await expect(endpoints.rollbackSheetConfiguration.mutator({ tx, ctx, args })).rejects.toThrow(
+    /previously active/,
+  );
+  expect(writes).toEqual([]);
+  expect(audits).toEqual([]);
+});
+for (const operation of ["activate", "rollback"]) {
+  it("does not allow generic audit writes to manufacture " + operation + " evidence", async () => {
+    const { tx, audits } = fixture(20);
+    await expect(
+      endpoints.recordSheetConfigurationAudit.mutator({
+        tx,
+        ctx,
+        args: {
+          ...args,
+          operation,
+          outcome: "succeeded",
+          metadata: { revisionId: "stored" },
+          reason: null,
+        },
+      }),
+    ).rejects.toThrow(/reserved/);
+    expect(audits).toEqual([]);
+  });
+}
+
+it("keeps a deleted revision ID reserved so its history cannot transfer", async () => {
+  const { reads, run, writes, audits } = publication("saveRevision", []);
+  reads[1] = { deletedAt: 123 };
+  await expect(run()).rejects.toThrow(/already exists/);
+  expect(writes).toEqual([]);
+  expect(audits).toEqual([]);
 });

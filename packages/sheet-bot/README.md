@@ -19,9 +19,12 @@ with `/sheet status`. After a timeout check status before retrying.
 
 ### Operator setup
 
-1. Apply sheet database migration 0027 before deploying the workflow API and
-   runner, then deploy SheetWeb and the bot. Both workflow processes need the
-   same PostgreSQL database. Keep the consent tables private to the server.
+1. Apply all pending sheet database migrations in order through 0028 before
+   deploying the workflow API and runner. Migration 0027 (`sheet_consent`)
+   creates `sheet_connect_consent`. Migration 0028 (`sheet_replacement`) adds
+   `sheet_connect_consent.review_fingerprint` and creates `sheet_replacement_review`.
+   Both workflow processes must use the same PostgreSQL database. Keep the
+   consent and review tables private to the server. Deploy SheetWeb and the bot last.
 2. Enable the Google Sheets API and create a Web application OAuth client.
    Register the exact HTTPS SheetWeb origin (scheme, host and optional port,
    e.g. `https://sheets.example.org`) as the authorized JavaScript origin and
@@ -38,7 +41,7 @@ with `/sheet status`. After a timeout check status before retrying.
    `https://www.googleapis.com/auth/spreadsheets.readonly` because arbitrary
    pasted IDs are not Picker-selected files. This scope covers all spreadsheets
    the user can read. The server requests only the selected file’s ID, title
-   and tab names. It discards tokens after each check. Google may retain the
+   and tab IDs, names and grid bounds. It discards tokens after each check. Google may retain the
    user’s consent until revoked in their Google Account.
 
 Discord remains the login provider. The workflow result contains an opaque
@@ -48,14 +51,20 @@ matching draft. Previously unverified pending drafts need proof before grid
 reads. Direct draft, revision or legacy configuration changes cannot be used
 to introduce an unverified spreadsheet.
 
-### Previewing another spreadsheet
+### Replacing a spreadsheet
 
-When a workspace already has a live or pending spreadsheet, a different file
-can be verified privately but cannot replace the current file. SheetWeb explains
-this before Google consent. No replacement is staged and no ranges are copied.
-Individual mapping review is required before replacement can be enabled (TIA-402).
-Initial setup and same-file verification remain available. Existing trusted
-revision history retains its normal rollback checks.
+Run `/sheet connect` with the replacement link or ID. Verify privately in SheetWeb
+and compare the full live, pending and proposed file IDs, even if the titles match.
+Staging changes the shared draft and keeps unrelated pending edits. It approves
+zero ranges. Verify and approve each mapping individually. If a tab is missing
+or a range no longer fits, repair the draft from `/sheet status` and reopen
+`/sheet connect` with the pending ID. Select **Review replacement** to resume.
+
+Draft edits restart review. A changed tab ID, title or grid size requires a
+fresh review. Stopping after staging leaves the draft pending. Live changes
+only after a separate revision save and activation. Run `/sheet check` first.
+Use `/sheet rollback` only for revisions previously live in this workspace.
+A saved revision must pass activation before it becomes a rollback target.
 
 ### Recovering preview for a draft created before migration 0027
 

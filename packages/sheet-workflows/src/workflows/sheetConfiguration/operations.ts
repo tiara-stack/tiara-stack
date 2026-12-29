@@ -1,3 +1,4 @@
+import { mappingFingerprint } from "../../services/sheetReplacement";
 import { consentStore } from "../../services/sheetConsent";
 import { createHash } from "node:crypto";
 import {
@@ -326,6 +327,38 @@ const readConfigurationBindings = (options: {
 
 const validateConfigurationBindings = (options: Parameters<typeof readConfigurationBindings>[0]) =>
   readConfigurationBindings(options).pipe(Effect.mapError(mapSnapshotError));
+
+const publicationBindings = Effect.fn("configuration.publicationBindings")(function* (
+  snapshotProvider: SheetSnapshotProvider["Service"],
+  configuration: typeof WebSheetConfiguration.Type,
+  version: number,
+  review:
+    | {
+        readonly approved: number;
+        readonly total: number;
+        readonly draft_version: number;
+        readonly fingerprint: string;
+      }
+    | undefined,
+) {
+  const { tabs } = yield* snapshotProvider
+    .describe(configuration.spreadsheetId, "fresh")
+    .pipe(Effect.mapError(mapSnapshotError));
+  if (
+    review &&
+    (review.approved !== review.total ||
+      review.draft_version !== version ||
+      review.fingerprint !== mappingFingerprint(configuration, tabs))
+  ) {
+    return yield* Effect.fail(
+      interactiveBusinessRuleRejected(
+        "ConfigurationBindingChanged",
+        "Review each replacement range again with /sheet connect before publication.",
+      ),
+    );
+  }
+  return configurationBindingDiagnostics(configuration, tabs);
+});
 
 const unverifiedDraftBindings = (error: SheetSnapshotProviderError) =>
   Effect.logWarning("Draft binding verification failed").pipe(
@@ -1392,12 +1425,15 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
             .pipe(Effect.mapError(mapPersistenceError("sheetConfiguration.loadRevisions")));
           if (Option.isSome(revision) && revision.value.spreadsheetId === spreadsheetId) return;
         }
-        if (yield* consent.trusted({ workspaceId, spreadsheetId })) return;
+        const review = yield* consent.replacement({ workspaceId, spreadsheetId });
+        if (review) return review;
+        if (source.revisionId === null && (yield* consent.initial({ workspaceId, spreadsheetId })))
+          return;
       }
       return yield* Effect.fail(
         interactiveInvalidRequest(
           "ConsentRequired",
-          "Use /sheet connect for initial setup or same-file verification. Replacement is unavailable until mapping review is supported.",
+          "Use /sheet connect to verify the file and review each replacement range.",
         ),
       );
     });
@@ -1713,8 +1749,9 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
         const source = yield* sourceForDraft(persistence, input.workspaceId);
         const configuration =
           input.configuration === null ? null : normalizeConfiguration(input.configuration);
-        if (configuration)
-          yield* requireBinding(input.workspaceId, configuration.spreadsheetId, source);
+        const review = configuration
+          ? yield* requireBinding(input.workspaceId, configuration.spreadsheetId, source)
+          : undefined;
         const semanticDiagnostics =
           configuration === null
             ? input.diagnostics
@@ -1728,6 +1765,13 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
                 Effect.catch(unverifiedDraftBindings),
               );
         const validation = [...semanticDiagnostics, ...bindingDiagnostics];
+        if (review)
+          validation.push({
+            code: "Conflict",
+            severity: "error",
+            path: "spreadsheetId",
+            message: "Review the edited replacement with /sheet connect before publication.",
+          });
         yield* configurationPersistence
           .upsertSheetConfigurationDraft({
             workspaceId: input.workspaceId,
@@ -1877,16 +1921,14 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
             ),
           );
         }
-        const source = yield* sourceForDraft(persistence, input.workspaceId).pipe(
-          Effect.tap((source) =>
-            requireBinding(input.workspaceId, input.configuration.spreadsheetId, source),
-          ),
-        );
+        const source = yield* sourceForDraft(persistence, input.workspaceId);
         const sourceReference = scheduleTimeReferenceMetadataForSource(source);
-        const bindingDiagnostics = yield* validateConfigurationBindings({
-          configuration: input.configuration,
+        const bindingDiagnostics = yield* publicationBindings(
           snapshotProvider,
-        });
+          input.configuration,
+          input.expectedDraftVersion,
+          yield* requireBinding(input.workspaceId, input.configuration.spreadsheetId, source),
+        );
         if (hasBlockingDiagnostics(bindingDiagnostics)) {
           return yield* Effect.fail(
             interactiveBusinessRuleRejected(
@@ -2038,10 +2080,18 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           Effect.mapError((error) => operationError("sheetConfiguration.decodeRevision", error)),
         );
         yield* requireValidStoredRevision(candidateConfiguration);
-        const bindingDiagnostics = yield* validateConfigurationBindings({
-          configuration: candidateConfiguration,
+        const bindingDiagnostics = yield* publicationBindings(
           snapshotProvider,
-        });
+          candidateConfiguration,
+          input.expectedDraftVersion,
+          activeSource.kind === "owned"
+            ? yield* requireBinding(
+                input.workspaceId,
+                candidateConfiguration.spreadsheetId,
+                activeSource,
+              )
+            : undefined,
+        );
         if (hasBlockingDiagnostics(bindingDiagnostics)) {
           return yield* Effect.fail(
             interactiveBusinessRuleRejected(
@@ -2192,6 +2242,17 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           Effect.mapError((error) => operationError("sheetConfiguration.decodeRevision", error)),
         );
         yield* requireValidStoredRevision(configuration);
+        if (
+          input.revisionId !== source.revisionId &&
+          !(yield* consent.wasLive(input.workspaceId, input.revisionId))
+        ) {
+          return yield* Effect.fail(
+            interactiveBusinessRuleRejected(
+              "RevisionNotActivated",
+              "Rollback requires a previously active revision. Review and activate new revisions separately.",
+            ),
+          );
+        }
         const bindingDiagnostics = yield* validateConfigurationBindings({
           configuration,
           snapshotProvider,

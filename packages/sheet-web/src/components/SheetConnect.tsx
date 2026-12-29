@@ -1,5 +1,5 @@
 import { useAtomSuspense } from "@effect/atom-react";
-import { Effect, Option, Schema } from "effect";
+import { Effect, Match, Option, Schema } from "effect";
 import {
   FetchHttpClient,
   HttpClient,
@@ -16,7 +16,20 @@ const Start = Schema.Struct({
   previewOnly: Schema.optional(Schema.Boolean),
   state: Schema.String.check(Schema.isUUID()),
 });
+const Review = Schema.Struct({
+  liveId: Schema.NullOr(Schema.String),
+  pendingId: Schema.NullOr(Schema.String),
+  fingerprint: Schema.String,
+  approved: Schema.Int,
+  total: Schema.Int,
+  staged: Schema.Boolean,
+  path: Schema.String,
+  liveRange: Schema.String,
+  proposed: Schema.String,
+  repair: Schema.Boolean,
+});
 const Preview = Schema.Struct({
+  review: Schema.optional(Review),
   title: Schema.String,
   spreadsheetId: Schema.String,
   tabNames: Schema.Array(Schema.String),
@@ -110,8 +123,8 @@ function PreviewNotice({ start }: { readonly start: typeof Start.Type | undefine
       {" "}
       {start?.previewOnly && (
         <p>
-          Preview only. Replacing a spreadsheet requires individual mapping review, which is not yet
-          available. Your draft and live settings will stay unchanged.
+          Preview only until you explicitly stage a replacement. Individual mapping review is
+          required before saving a revision. Live settings stay unchanged.
         </p>
       )}
       {start?.recoverable && (
@@ -123,6 +136,79 @@ function PreviewNotice({ start }: { readonly start: typeof Start.Type | undefine
     </>
   );
 }
+
+function FilePreview({ preview }: { readonly preview: typeof Preview.Type }) {
+  const review = preview.review;
+  return (
+    <div className="space-y-2 break-words">
+      <h2 className="text-lg font-semibold">{preview.title}</h2>
+      <details>
+        <summary>ID ending in {preview.spreadsheetId.slice(-6)}</summary>
+        {preview.spreadsheetId}
+      </details>
+      <p>Tabs · {preview.tabNames.join(", ")}</p>
+      <p>Verified {preview.verifiedAt}</p>
+      {review && (
+        <div className="space-y-2">
+          <p>Live ID · {review.liveId ?? "None"}</p>
+          <p>Pending ID · {review.pendingId ?? "None"}</p>
+          <p>Replacement ID · {preview.spreadsheetId}</p>
+          <p>
+            {review.approved} of {review.total} approved
+          </p>
+          {review.path && (
+            <>
+              <p>{review.path}</p>
+              <p>Live · {review.liveRange}</p>
+              <p>Proposed · {review.proposed}</p>
+              {review.repair && (
+                <p>
+                  Missing or out of bounds. Repair this range in the staged draft from /sheet
+                  status, then resume with /sheet connect.
+                </p>
+              )}
+            </>
+          )}
+          {!review.staged && <p>Staging keeps your other pending edits and approves no ranges.</p>}
+        </div>
+      )}
+      {!preview.previewOnly && (
+        <p>Confirm Google access again to stage incomplete setup. Live settings stay unchanged.</p>
+      )}
+    </div>
+  );
+}
+
+type ConsentAction = "preview" | "recover" | "stage" | "replace" | "approve";
+const consentActions = (
+  start: typeof Start.Type,
+  preview: typeof Preview.Type | undefined,
+): ReadonlyArray<{ action: ConsentAction; label: string }> => {
+  if (!preview) {
+    if (start.recoverable)
+      return [
+        { action: "recover", label: "Re-verify draft preview" },
+        { action: "preview", label: "Review replacement" },
+      ];
+    return [{ action: "preview", label: "Verify with Google" }];
+  }
+  if (!preview.previewOnly) return [{ action: "stage", label: "Verify and stage draft" }];
+  return Match.value(preview.review).pipe(
+    Match.when(
+      { staged: false },
+      () => [{ action: "replace", label: "Stage replacement" }] as const,
+    ),
+    Match.when(
+      { staged: true, repair: false },
+      ({ path }) => [{ action: "approve", label: "Approve " + path }] as const,
+    ),
+    Match.orElse(() => []),
+  );
+};
+
+const reviewComplete = (info: typeof Preview.Type) =>
+  info.review && info.review.approved === info.review.total;
+const canContinue = (info: typeof Preview.Type) => !info.previewOnly || info.review;
 
 function TicketConsent({ ticket }: { readonly ticket: string }) {
   const base = useAtomSuspense(sheetWorkflowsBaseUrlAtom).value;
@@ -170,15 +256,21 @@ function TicketConsent({ ticket }: { readonly ticket: string }) {
     setBusy(false);
     setMessage(failed);
   };
-  const consent = () => {
+  const review = preview?.review;
+  const consent = (action: ConsentAction) => {
     const google = window.google;
     if (!start || !google) return fail();
     setBusy(true);
-    const firstAction = start.recoverable ? "recover" : "preview";
-    const action = preview ? "stage" : firstAction;
     const callback = async (code: string) => {
       if (!isCurrent()) return;
-      const payload = { ticket, action, state: start.state, code };
+      const payload = {
+        ticket,
+        action,
+        state: start.state,
+        code,
+        fingerprint: review?.fingerprint,
+        approved: review?.approved,
+      };
       if (action === "stage") {
         await post(base, payload, Done);
         setPreview(undefined);
@@ -194,14 +286,23 @@ function TicketConsent({ ticket }: { readonly ticket: string }) {
           setMessage(
             "Draft preview restored for your account until this link expires. Reopen the draft from /sheet status. Nothing was staged or approved.",
           );
-        } else if (!info.previewOnly)
+        } else if (reviewComplete(info)) {
+          setStart(undefined);
+          setMessage(
+            "All ranges approved. Run /sheet check before saving a revision. Live is unchanged.",
+          );
+        } else if (canContinue(info)) {
           setStart(await post(base, { ticket, action: "begin" }, Start));
+        }
         setPreview(info);
       }
       setBusy(false);
     };
     requestAccess(google, start, callback, fail);
   };
+  const cancelMessage = review?.staged
+    ? "Review stopped. The pending draft remains. Live is unchanged."
+    : "Cancelled. Nothing was staged.";
   const cancel = () => {
     setStart(undefined);
     setPreview(undefined);
@@ -210,45 +311,36 @@ function TicketConsent({ ticket }: { readonly ticket: string }) {
       .then(({ cancelled }) => {
         setMessage(
           cancelled
-            ? "Cancelled. Nothing was staged."
+            ? cancelMessage
             : "This setup was already staged. Review it with /sheet status.",
         );
       })
       .catch(() => setMessage("Cancellation could not be confirmed. Check /sheet status."));
   };
-  const verifyLabel = start?.recoverable ? "Re-verify draft preview" : "Verify with Google";
+
   return (
     <section className="mx-auto max-w-xl space-y-5 rounded-2xl border border-white/20 bg-slate-900 p-7">
       <h1 className="text-2xl font-semibold">Connect a spreadsheet</h1>
       <p>
         Google will ask for read-only access to your spreadsheets. We request only this file’s ID,
-        title and tab names. We discard the Google token after each check.
+        title, tab IDs, names and grid bounds. We discard the Google token after each check.
       </p>
-      <PreviewNotice start={start} />
+      {!preview && <PreviewNotice start={start} />}
       <p role="status">{message}</p>
-      {preview && (
-        <div className="space-y-2 break-words">
-          <h2 className="text-lg font-semibold">{preview.title}</h2>
-          <details>
-            <summary>ID ending in {preview.spreadsheetId.slice(-6)}</summary>
-            {preview.spreadsheetId}
-          </details>
-          <p>Tabs · {preview.tabNames.join(", ")}</p>
-          <p>Verified {preview.verifiedAt}</p>
-          {!preview.previewOnly && (
-            <p>
-              Confirm Google access again to stage incomplete setup. Live settings stay unchanged.
-            </p>
-          )}
-        </div>
-      )}
+      {preview && <FilePreview preview={preview} />}
       {start && (
         <div className="flex flex-wrap gap-3">
-          {!preview?.previewOnly && (
-            <button type="button" className={button} disabled={busy} onClick={consent}>
-              {preview ? "Verify and stage draft" : verifyLabel}
+          {consentActions(start, preview).map(({ action, label }) => (
+            <button
+              key={action}
+              type="button"
+              className={button}
+              disabled={busy}
+              onClick={() => consent(action)}
+            >
+              {label}
             </button>
-          )}
+          ))}
           <button type="button" disabled={busy} onClick={cancel}>
             Cancel
           </button>
