@@ -39,6 +39,7 @@ const status = Schema.Struct({
   updatedReplicas: Schema.optionalKey(count),
   readyReplicas: Schema.optionalKey(count),
   availableReplicas: Schema.optionalKey(count),
+  unavailableReplicas: Schema.optionalKey(count),
   terminatingReplicas: Schema.optionalKey(count),
 });
 const record = (value: unknown): Record<string, unknown> => (Schema.is(object)(value) ? value : {});
@@ -226,5 +227,11 @@ export const observeRunnerDeployment = (read: Read, expected: Binding, now: () =
         ...replicaCounts(counts),
       },
       now,
-    ).pipe(Effect.mapError(failed("inventory")));
+    ).pipe(
+      Effect.mapError(failed("inventory")),
+      Effect.map((snapshot) => ({
+        ...snapshot,
+        unavailableReplicas: counts.unavailableReplicas ?? 0,
+      })),
+    );
   });
