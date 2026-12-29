@@ -7,7 +7,7 @@ import {
   type WebSheetConfiguration,
   type SheetScheduleConfiguration,
 } from "sheet-domain";
-import { Schema } from "effect";
+import { DateTime, Option, Schema } from "effect";
 
 export const fields = Schema.Literals([
   "fill",
@@ -36,6 +36,9 @@ export type EditInput = {
   target?: { key: string; title?: string | undefined; room: string; day: number } | undefined;
   choice?: number | undefined;
   choices?: EditChoices | undefined;
+  localStart?: string | undefined;
+  timeZone?: string | undefined;
+  currentZone?: string | undefined;
   group?: string | undefined;
   page?: number | undefined;
   room?: string | undefined;
@@ -515,5 +518,66 @@ export const schedulePreview = (
     preview: notice + result.preview,
     compact: result.summaries?.map((summary) => notice + context(row) + " · " + summary) ?? [],
     next: input,
+  };
+};
+
+export const eventPreview = (
+  input: EditInput,
+  previous: EditInput | undefined,
+  currentMs: number,
+) => {
+  const prior = previous?.group === "event" ? previous : undefined;
+  const next: EditInput = {
+    group: "event",
+    localStart: input.localStart ?? prior?.localStart,
+    timeZone: input.timeZone ?? prior?.timeZone,
+    currentZone: input.currentZone ?? prior?.currentZone,
+  };
+  const { localStart, timeZone, currentZone = timeZone } = next;
+  const invalid = {
+    next,
+    preview:
+      "Enter local_start as YYYY-MM-DD HH:mm and time_zone as an IANA zone such as Asia/Bangkok. Choose an unambiguous, valid local time.",
+  };
+  if (
+    !timeZone ||
+    !currentZone ||
+    !localStart ||
+    !/^\d{4}-\d{2}-\d{2} ([01]\d|2[0-3]):[0-5]\d$/.test(localStart)
+  )
+    return invalid;
+  const current = DateTime.makeZoned(currentMs, { timeZone: currentZone });
+  const proposed = DateTime.makeZoned(localStart.replace(" ", "T") + ":00Z", {
+    timeZone,
+    adjustForTimeZone: true,
+    disambiguation: "reject",
+  });
+  if (
+    Option.isNone(current) ||
+    Option.isNone(proposed) ||
+    DateTime.formatIsoOffset(proposed.value).slice(0, 16) !== localStart.replace(" ", "T")
+  )
+    return invalid;
+  const value = DateTime.toEpochMillis(proposed.value);
+  const delta = value - currentMs;
+  const describe = (start: DateTime.Zoned) =>
+    DateTime.formatIsoZoned(start) + " · UTC " + DateTime.formatIso(start);
+  const comparison = [
+    "Current: " + describe(current.value),
+    "Proposed: " + describe(proposed.value),
+    "The Event Start Instant anchors Hour 1. Schedule Hours keep their numbers across all rooms.",
+  ].join("\n");
+  if (delta === 0)
+    return { next, preview: comparison + "\nNo hours move. The instants are equivalent." };
+  return {
+    next,
+    preview:
+      comparison +
+      "\nAll hours in all rooms move " +
+      Math.abs(delta) / 60000 +
+      " minutes " +
+      (delta > 0 ? "later" : "earlier") +
+      ".",
+    edit: { kind: "setEventStartTime" as const, value },
   };
 };

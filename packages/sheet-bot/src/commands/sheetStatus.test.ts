@@ -2408,3 +2408,70 @@ it.effect("reports private replacement progress without enqueuing activation", (
     expect(h.queued).toEqual([]);
   }),
 );
+
+for (const action of ["save", "cancel", "revoked", "equivalent", "earlier", "invalid"] as const) {
+  it.effect("privately compares Event starts before draft edit: " + action, () =>
+    Effect.gen(function* () {
+      const { invoke, h, start } = yield* sheetCommandHarness("edit");
+      const option = (name: string, value: string) => ({ type: Kind.String as const, name, value });
+      const preview = yield* invoke("7001", [
+        start[0]!,
+        option("group", "event"),
+        option("current_zone", "Asia/Tokyo"),
+        option("time_zone", "Asia/Bangkok"),
+        option(
+          "local_start",
+          "1970-01-01 " +
+            {
+              earlier: "06:30",
+              equivalent: "07:00",
+              invalid: "25:00",
+              save: "07:30",
+              cancel: "07:30",
+              revoked: "07:30",
+            }[action],
+        ),
+      ]);
+      if (action === "invalid") {
+        expect(preview).toContain("YYYY-MM-DD");
+        expect(preview).not.toContain("save_to_draft");
+      } else {
+        expect(preview).toContain("Current: 1970-01-01T09:00:00.000+09:00[Asia/Tokyo]");
+        expect(preview).toContain("1970-01-01T00:00:00.000Z");
+        expect(preview).toContain("Event Start Instant anchors Hour 1");
+        if (action === "earlier") expect(preview).toContain("30 minutes earlier");
+        else if (action === "equivalent") expect(preview).toContain("No hours move");
+        else expect(preview).toContain("30 minutes later");
+        if (action === "equivalent") expect(preview).not.toContain("save_to_draft");
+        else if (action === "save") {
+          expect(preview).toContain("Proposed: 1970-01-01T07:30:00.000+07:00[Asia/Bangkok]");
+          expect(preview).toContain("1970-01-01T00:30:00.000Z");
+          expect(yield* invoke("7002", [savePreview])).toContain("Live is unchanged");
+          expect(yield* invoke("7003", [savePreview])).toContain("start a new");
+          expect(h.queued).toEqual([
+            {
+              workspaceId: north,
+              expectedDraftVersion: 4,
+              edit: { kind: "setEventStartTime", value: 1800000 },
+            },
+          ]);
+          return;
+        } else if (action === "cancel") {
+          expect(
+            yield* invoke("7002", [{ type: Kind.Boolean, name: "cancel", value: true }]),
+          ).toContain("Cancelled");
+          expect(yield* invoke("7003", [savePreview])).toContain("start a new");
+        } else if (action === "revoked") {
+          h.revoke();
+          const denied = yield* invoke("7002", [savePreview]);
+          expect(denied).toContain("allowed");
+          expect(denied).not.toContain("1970");
+        }
+      }
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}

@@ -1,6 +1,6 @@
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { Ix } from "dfx";
-import { fields, schedulePreview, type Tabs, type EditInput } from "./sheetPreview";
+import { fields, eventPreview, schedulePreview, type Tabs, type EditInput } from "./sheetPreview";
 import { enqueueWithReceipt, type RequestRecord } from "../utils/requestReceipt";
 import {
   ApplicationIntegrationType,
@@ -2213,6 +2213,8 @@ const previewHeading = (server: EditServer, pending: boolean) => {
   return `${name} · ${pending ? "Shared draft" : "Live"} · Preview only. Nothing was saved.`;
 };
 
+type EditPreview = ReturnType<typeof schedulePreview | typeof eventPreview>;
+
 type ReviewedEdit = {
   id: string;
   version: number;
@@ -2225,12 +2227,12 @@ type RememberEdit = (
 ) => Effect.Effect<boolean>;
 
 const stalePreview = "This preview changed or expired. Start a new /sheet edit. Nothing was saved.";
-const saveSchedulePreview = (
+const saveEditPreview = (
   response: Pick<CommandInteractionResponseContext, "editReply">,
   workflow: Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationEditDraft">,
   workspaceId: typeof WorkspaceId.Type,
   save: ReviewedEdit,
-  result: ReturnType<typeof schedulePreview>,
+  result: EditPreview,
   previous: EditInput | undefined,
   consume: () => Effect.Effect<boolean>,
 ) =>
@@ -2257,7 +2259,7 @@ const saveSchedulePreview = (
     );
   });
 
-const previewRepairLink = (workspaceId: string, result: ReturnType<typeof schedulePreview>) => {
+const previewRepairLink = (workspaceId: string, result: EditPreview) => {
   if (!("grid" in result)) return Effect.succeed("");
   const { grid, missingTab } = result;
   if (!grid && !missingTab) return Effect.succeed("");
@@ -2270,7 +2272,7 @@ const previewRepairLink = (workspaceId: string, result: ReturnType<typeof schedu
 
 const formatPrivatePreview = (
   heading: string,
-  result: ReturnType<typeof schedulePreview>,
+  result: EditPreview,
   link: string,
   review?: ReviewedEdit,
 ) => {
@@ -2292,7 +2294,7 @@ const rememberPreview = (
   server: EditServer,
   state: OwnedSheetConfigurationState,
   pending: boolean,
-  result: ReturnType<typeof schedulePreview>,
+  result: EditPreview,
   remember: RememberEdit,
 ) =>
   Effect.gen(function* () {
@@ -2327,6 +2329,12 @@ const previewSource = (
   return { draft, source: draft ?? live };
 };
 
+const isEventEdit = (input: EditInput, previous?: EditInput) =>
+  (input.group ?? previous?.group) === "event" ||
+  input.localStart !== undefined ||
+  input.timeZone !== undefined ||
+  input.currentZone !== undefined;
+
 export const runSheetEdit = (
   target: Target,
   client: StatusClient,
@@ -2360,27 +2368,25 @@ export const runSheetEdit = (
         return yield* reply(
           `Start a new setup in [SheetWeb](${yield* editorUrl(workspaceId)}). Nothing was created.`,
         );
-      const tabs = yield* describe(workspaceId, source.spreadsheetId);
-      const liveTabs =
-        live && live.spreadsheetId !== source.spreadsheetId
-          ? yield* describe(workspaceId, live.spreadsheetId)
-          : tabs;
+      const result = yield* Effect.gen(function* () {
+        if (isEventEdit(input, previous))
+          return eventPreview(input, previous, source.event.startTimeEpochMs);
+        const tabs = yield* describe(workspaceId, source.spreadsheetId);
+        const liveTabs =
+          live && live.spreadsheetId !== source.spreadsheetId
+            ? yield* describe(workspaceId, live.spreadsheetId)
+            : tabs;
+        return schedulePreview(input, draft, live, tabs, liveTabs, previous);
+      });
       // Metadata reads can outlive a permission change.
       yield* requireSheetConfigurationManageAccess(
         workflow,
         client.observeAuthorizationLoadWorkspaceCapabilities,
         workspaceId,
       );
-      const result = schedulePreview(input, draft, live, tabs, liveTabs, previous);
       if (save)
-        return yield* saveSchedulePreview(
-          response,
-          workflow,
-          workspaceId,
-          save,
-          result,
-          previous,
-          () => remember(server, result.next),
+        return yield* saveEditPreview(response, workflow, workspaceId, save, result, previous, () =>
+          remember(server, result.next),
         );
       return yield* reply(yield* rememberPreview(server, state, draft !== null, result, remember));
     }),
@@ -2558,7 +2564,9 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
       (b) =>
         b
           .setName("edit")
-          .setDescription("Privately preview a schedule correction or save it to the shared draft.")
+          .setDescription(
+            "Privately preview an Event or schedule change or save it to the shared draft.",
+          )
           .addStringOption((o) =>
             o.setName("server").setDescription("Choose a server").setAutocomplete(true),
           )
@@ -2566,12 +2574,15 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
             o
               .setName("group")
               .setDescription("Configuration group to inspect")
-              .addChoices({ name: "Schedules", value: "schedules" }),
+              .addChoices(
+                { name: "Schedules", value: "schedules" },
+                { name: "Event", value: "event" },
+              ),
           )
           .addBooleanOption((o) =>
             o
               .setName("resume")
-              .setDescription("Continue your latest private schedule prompt in this channel"),
+              .setDescription("Continue your latest private edit prompt in this channel"),
           )
           .addIntegerOption((o) =>
             o.setName("page").setMinValue(1).setDescription("Page of matching schedules"),
@@ -2583,6 +2594,17 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
               .setDescription(
                 "Schedule number from your latest private list. Use with resume:true",
               ),
+          )
+          .addStringOption((o) =>
+            o.setName("local_start").setDescription("Event start in local time (YYYY-MM-DD HH:mm)"),
+          )
+          .addStringOption((o) =>
+            o.setName("time_zone").setDescription("Event start time zone, e.g. Asia/Bangkok"),
+          )
+          .addStringOption((o) =>
+            o
+              .setName("current_zone")
+              .setDescription("Display the current start in this zone (defaults to time_zone)"),
           )
           .addStringOption((o) => o.setName("room").setDescription("Schedule room name"))
           .addIntegerOption((o) => o.setName("day").setDescription("Event day").setMinValue(1))
@@ -2609,6 +2631,9 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
         edit(
           Option.getOrUndefined(c.optionValueOptional("server")),
           {
+            localStart: Option.getOrUndefined(c.optionValueOptional("local_start")),
+            timeZone: Option.getOrUndefined(c.optionValueOptional("time_zone")),
+            currentZone: Option.getOrUndefined(c.optionValueOptional("current_zone")),
             group: Option.getOrUndefined(c.optionValueOptional("group")),
             choice: Option.getOrUndefined(c.optionValueOptional("choice")),
             page: Option.getOrUndefined(c.optionValueOptional("page")),
@@ -2661,7 +2686,6 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
           )
           .addSubcommand(() => checkSubCommand.data)
           .addSubcommand(() => connectSubCommand.data)
-          .addSubcommand(() => edit.data)
           .addSubcommand(() => statusSubCommand.data)
           .addSubcommand(() => listSubCommand.data)
           .addSubcommand(() => exportSubCommand.data)
@@ -2673,7 +2697,8 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
           .addSubcommand(() => saveSubCommand.data)
           .addSubcommand(() => activateSubCommand.data)
           .addSubcommand(() => rollbackSubCommand.data)
-          .addSubcommand(() => discardSubCommand.data),
+          .addSubcommand(() => discardSubCommand.data)
+          .addSubcommand(() => edit.data),
       (command) =>
         command
           .subCommands({
