@@ -1,3 +1,4 @@
+import { renderRunnerManifest, checkRunnerManifest } from "./owned-runner-manifest";
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { workflowExecutionGroupDigest as digest } from "./owned-workflow-execution";
@@ -266,4 +267,256 @@ it.effect("compares a fresh projection and rejects every reorder, override or om
     expect(JSON.stringify(yield* Effect.flip(operation))).not.toContain("private");
     expect((yield* renderRunnerEnvironment(input))[0]?.value).toBe("runner");
   }),
+);
+
+const settings = {
+  runnerImageRepository: "registry.fixture.invalid/sheet-workflows-runner-development",
+  cpuRequestMillicores: 100,
+  cpuLimitMillicores: 500,
+  memoryRequestMiB: 256,
+  memoryLimitMiB: 1024,
+  workspaceStorageMiB: 128,
+};
+const projection = {
+  sessionId: record.sessionId,
+  generation: record.generation,
+  role: "sheet-workflows-runner",
+  serviceAccount: record.serviceAccount,
+  credentialName: "workload-identity",
+  kind: "projected",
+  audience: "sheet-workflows",
+  expirationSeconds: 600,
+  tokenPath: "token",
+  name: "preview-00000000-sheet-workflows-runner",
+  mountPath: "/var/run/tiara-preview/" + record.sessionId + "/7/sheet-workflows-runner",
+} as const;
+const manifestInput = {
+  environment: input,
+  configuration: settings,
+  projection,
+  ownerTokenDigest: "d".repeat(64),
+};
+type Manifest = Effect.Success<ReturnType<typeof renderRunnerManifest>>;
+const observe = (
+  m: Manifest,
+  source = manifestInput,
+  override: Record<string, string> = {},
+  change?: (pod: Manifest["deployment"]["spec"]["template"]["spec"]) => void,
+) => {
+  const dep = structuredClone(m.deployment);
+  change?.(dep.spec.template.spec);
+  const bodies: unknown[] = [
+    {
+      kind: "Namespace",
+      apiVersion: "v1",
+      metadata: {
+        name: namespace,
+        uid: record.namespaceUid,
+        resourceVersion: "1",
+        annotations: { "tiara-stack.io/owned-workflow-authority": plan.providerAuthorityId },
+      },
+    },
+    {
+      ...m.service,
+      metadata: { ...m.service.metadata, uid: "service", resourceVersion: "2" },
+      spec: { ...m.service.spec, clusterIP: "10.0.0.2" },
+    },
+    {
+      ...dep,
+      metadata: { ...dep.metadata, uid: "workload", resourceVersion: "3", generation: 1 },
+      status: { observedGeneration: 1 },
+    },
+    ...[
+      ["apps/v1", "ReplicaSetList"],
+      ["v1", "PodList"],
+      ["autoscaling/v2", "HorizontalPodAutoscalerList"],
+    ].map(([apiVersion, kind]) => ({
+      apiVersion,
+      kind,
+      metadata: { resourceVersion: "4" },
+      items: [],
+    })),
+  ];
+  return checkRunnerManifest(
+    source,
+    {
+      manifestDigest: m.manifestDigest,
+      serviceUid: "service",
+      deploymentUid: "workload",
+      ...override,
+    },
+    (method) => {
+      expect(method).toBe("GET");
+      return Effect.succeed({ status: 200, body: bodies.shift() });
+    },
+    () => 100,
+  );
+};
+it.effect("binds both current objects to one namespace and generation", () =>
+  Effect.gen(function* () {
+    const m = yield* renderRunnerManifest(manifestInput);
+    expect(m).toEqual(yield* renderRunnerManifest(manifestInput));
+    expect(m.manifestDigest).toBe(
+      "35822e2163d0aa6e0998d68e3f6218fa02f7d520a62eff5190c3be027fb1e0ce",
+    );
+    expect(m.service.spec.selector).toEqual(m.deployment.spec.selector.matchLabels);
+    expect(m.service.spec.ports).toEqual([
+      { name: "runner-source", port: 34431, targetPort: "runner-source", protocol: "TCP" },
+    ]);
+    expect(yield* observe(m)).toEqual({ manifestDigest: m.manifestDigest, observedAt: 100 });
+    const { ownedInertSmokeTarget, ...rest } = bindings;
+    expect(ownedInertSmokeTarget).toBeDefined();
+    const idle = {
+      ...manifestInput,
+      environment: withRuntime({
+        runtimeBindings: { ...rest, controllerUrl: "", smokeEnabled: false },
+      }),
+    };
+    const other = yield* renderRunnerManifest(idle);
+    expect(other.manifestDigest).not.toBe(m.manifestDigest);
+    yield* observe(other, idle);
+    expect(yield* Effect.isFailure(observe(other))).toBe(true);
+  }),
+);
+
+it.effect("requires the exact projected runner identity and bounded development resources", () =>
+  Effect.gen(function* () {
+    for (const change of [
+      { sessionId: "other" },
+      { generation: 8 },
+      { serviceAccount: namespace + "/other" },
+      { mountPath: projection.mountPath.replace("/7/", "/") },
+      { name: "other" },
+      { audience: "other" },
+      { role: "other" },
+      { tokenPath: "private" },
+      { expirationSeconds: 900 },
+    ]) {
+      const candidate = structuredClone(manifestInput);
+      Object.assign(candidate.projection, change);
+      expect(yield* Effect.isFailure(renderRunnerManifest(candidate))).toBe(true);
+    }
+    for (const change of [
+      { cpuLimitMillicores: 40 },
+      { cpuRequestMillicores: 600 },
+      { memoryRequestMiB: 2048 },
+      { workspaceStorageMiB: 0 },
+      { runnerImageRepository: "registry.prod.invalid/sheet-workflows-runner-development" },
+    ]) {
+      expect(
+        yield* Effect.isFailure(
+          renderRunnerManifest({ ...manifestInput, configuration: { ...settings, ...change } }),
+        ),
+      ).toBe(true);
+    }
+    const m = yield* renderRunnerManifest(manifestInput);
+    for (const override of [
+      { manifestDigest: "0".repeat(64) },
+      { serviceUid: "workload" },
+      { deploymentUid: "other" },
+      { serviceUid: "" },
+    ]) {
+      expect(yield* Effect.isFailure(observe(m, manifestInput, override))).toBe(true);
+    }
+    expect(
+      yield* Effect.isFailure(observe(m, { ...manifestInput, ownerTokenDigest: "e".repeat(64) })),
+    ).toBe(true);
+  }),
+);
+
+it.effect("rejects changed objects even when their annotations still match", () =>
+  Effect.gen(function* () {
+    const canonical = yield* renderRunnerManifest(manifestInput);
+    for (const change of [
+      (m: Manifest) => Object.assign(m.service.spec, { type: "NodePort" }),
+      (m: Manifest) => Object.assign(m.service.spec.ports[0] ?? {}, { port: 80 }),
+      (m: Manifest) => Object.assign(m.service.spec, { selector: {} }),
+      (m: Manifest) => Object.assign(m.service.metadata, { labels: {} }),
+      (m: Manifest) => Object.assign(m.deployment.metadata, { annotations: {} }),
+      (m: Manifest) => Object.assign(m.deployment.spec.template.metadata, { labels: {} }),
+      (m: Manifest) => Object.assign(m.deployment.spec, { replicas: 2 }),
+    ]) {
+      const altered = structuredClone(canonical);
+      change(altered);
+      expect(yield* Effect.isFailure(observe(altered))).toBe(true);
+    }
+    const pod = canonical.deployment.spec.template.spec;
+    const [container] = pod.containers;
+    if (!container) return yield* Effect.die("missing runner");
+    for (const change of [
+      { image: "private" },
+      { securityContext: {} },
+      { volumeMounts: [] },
+      { readinessProbe: {} },
+      { livenessProbe: {} },
+      { resources: {} },
+      { env: container.env.slice(2) },
+      { envFrom: [] },
+      { ports: [] },
+    ]) {
+      const failure = yield* Effect.flip(
+        observe(canonical, manifestInput, {}, (p) => Object.assign(p.containers[0] ?? {}, change)),
+      );
+      expect(JSON.stringify(failure)).not.toContain("private");
+    }
+    for (const change of [
+      { containers: [container, container] },
+      { automountServiceAccountToken: true },
+      { volumes: [] },
+      { serviceAccountName: "other" },
+      { securityContext: {} },
+    ]) {
+      expect(
+        yield* Effect.isFailure(
+          observe(canonical, manifestInput, {}, (p) => Object.assign(p, change)),
+        ),
+      ).toBe(true);
+    }
+    expect(yield* renderRunnerManifest(manifestInput)).toEqual(canonical);
+  }),
+);
+
+it.effect("normalizes only supported defaults on a private observation copy", () =>
+  Effect.gen(function* () {
+    const m = yield* renderRunnerManifest(manifestInput);
+    const defaults =
+      (mode: number) => (pod: Manifest["deployment"]["spec"]["template"]["spec"]) => {
+        const [c] = pod.containers;
+        const projected = pod.volumes[1]?.projected;
+        if (!c || !projected) throw new Error("missing fixture");
+        Object.assign(projected, { defaultMode: mode });
+        Object.assign(c.readinessProbe, { successThreshold: 1 });
+        Object.assign(c.readinessProbe.httpGet, { scheme: "HTTP" });
+        Object.assign(c, {
+          env: c.env.map((entry) => (entry.value === "" ? { name: entry.name } : entry)),
+        });
+      };
+    yield* observe(m, manifestInput, {}, defaults(420));
+    expect(yield* Effect.isFailure(observe(m, manifestInput, {}, defaults(511)))).toBe(true);
+  }),
+);
+
+it.effect(
+  "keeps observed mutations separate from the expected manifest and rejects forged pins before GET",
+  () =>
+    Effect.gen(function* () {
+      const candidate = structuredClone(manifestInput);
+      const m = yield* renderRunnerManifest(candidate);
+      m.deployment.spec.template.spec.containers[0]?.env.pop();
+      expect(yield* Effect.isFailure(observe(m, candidate))).toBe(true);
+      expect((yield* renderRunnerManifest(candidate)).manifestDigest).toBe(m.manifestDigest);
+      let calls = 0;
+      const operation = checkRunnerManifest(
+        candidate,
+        { serviceUid: "svc", deploymentUid: "dep", manifestDigest: m.manifestDigest },
+        () => {
+          calls++;
+          return Effect.die("unexpected read");
+        },
+        () => 100,
+      );
+      candidate.configuration.cpuLimitMillicores = 600;
+      expect(yield* Effect.isFailure(operation)).toBe(true);
+      expect(calls).toBe(0);
+    }),
 );
