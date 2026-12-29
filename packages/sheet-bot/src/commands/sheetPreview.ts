@@ -660,7 +660,7 @@ export const rangePreview = (
     live,
     tabs,
     liveTabs,
-    previous?.group === "users" || previous?.group === "event" ? undefined : previous,
+    previous?.group === undefined || previous.group === "schedules" ? previous : undefined,
   );
 };
 

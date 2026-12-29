@@ -606,6 +606,7 @@ const makeHarness = (
     },
     serverName: "North",
     tabName: "Day Two",
+    includeEveningTab: mode === "multiple",
     tabId: 0,
     columnCount: 20,
     blockNextSubmission: false,
@@ -1419,6 +1420,18 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                         rowCount: 100,
                         columnCount: h.columnCount,
                       },
+                      ...(h.includeEveningTab
+                        ? [
+                            {
+                              sheetId: 1,
+                              title: "Evening",
+                              hidden: false,
+                              sheetType: "GRID",
+                              rowCount: 100,
+                              columnCount: 20,
+                            },
+                          ]
+                        : []),
                     ],
                   }),
                   completedAt: new Date(),
@@ -3274,5 +3287,56 @@ for (const [option, unchanged, changed, invalid] of [
       Effect.provide(Layer.sync(Harness, () => makeHarness("tagged-team", true, north))),
       Effect.provide(Unstorage.memoryLayer),
     ),
+  );
+}
+
+for (const group of ["teams", "runners"] as const) {
+  it.effect("starts Schedules without inherited filters from " + group, () =>
+    Effect.gen(function* () {
+      const { invoke, start, resume, h } = yield* editCommandHarness;
+      const fields =
+        group === "teams"
+          ? [
+              namedOption("tab", "Day Two"),
+              namedOption("users", "B8:B"),
+              namedOption("isv", "C8:C"),
+            ]
+          : [namedOption("hours", "8-10")];
+      const initial = yield* invoke("7100", [
+        start[0]!,
+        namedOption("group", group),
+        namedOption("name", "New"),
+        ...fields,
+      ]);
+      expect(initial).toContain("save_to_draft:7100");
+      const choices = yield* invoke("7101", [resume, start[1]!]);
+      expect(choices).toContain("choice:1 · Room A · Day 2 · hours 'Day Two'!B8:B");
+      expect(choices).toContain("choice:2 · Room A · Day 2 · hours Evening!B8:B");
+      expect(choices).not.toContain("save_to_draft");
+      expect(yield* invoke("7102", [resume, namedOption("tab", "Wrong")])).toContain("No match");
+      expect(yield* invoke("7103", [resume, roomOption("Missing")])).toContain("No match");
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("multiple", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+for (const grouped of [false, true]) {
+  it.effect(
+    "retains the selected schedule on " + (grouped ? "grouped" : "ungrouped") + " resume",
+    () =>
+      Effect.gen(function* () {
+        const { invoke, start, resume, h } = yield* editCommandHarness;
+        yield* invoke("7120", [
+          start[0]!,
+          ...(grouped ? [start[1]!] : []),
+          roomOption("Room A"),
+          dayOption(2),
+          fillOption,
+        ]);
+        expect(yield* invoke("7121", [resume, proposal])).toContain("save_to_draft:7121");
+        expect(h.queued).toEqual([]);
+      }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
   );
 }
