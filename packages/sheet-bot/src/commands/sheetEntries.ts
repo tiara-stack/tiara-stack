@@ -302,9 +302,9 @@ const entryActionError = (next: EditInput, selected: Selected) => {
   if (action !== undefined && !Schema.is(namedActions)(action))
     return "Choose before, after or remove for Teams or Runners.";
   if (!action && next.range !== undefined) return "Choose before or after to move an entry.";
+  if (action && selected.adding) return "Choose an existing team or runner to move or remove.";
   if (action !== "remove") return;
   if (
-    selected.adding ||
     [
       next.range,
       next.rename,
@@ -361,7 +361,7 @@ const moveProposal = (
   const matches = rows.flatMap((row, i) =>
     anchorName && row.name?.toLowerCase() === anchorName ? [i] : [],
   );
-  const index = selected.adding ? rows.length : rows.findIndex((row) => row === selected.old);
+  const index = rows.findIndex((row) => row === selected.old);
   const anchor = matches[0];
   if (matches.length !== 1 || anchor === undefined || index === anchor)
     return "Choose a different, unique existing name in range for before or after.";

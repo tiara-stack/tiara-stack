@@ -3820,3 +3820,31 @@ it.effect("retains Blue's tag edit when a private runner removal is saved", () =
     ]);
   }).pipe(Effect.provide(distinctLayer), Effect.provide(Unstorage.memoryLayer)),
 );
+
+for (const direction of ["before", "after"]) {
+  for (const [group, typo, anchor, creation] of [
+    ["runners", "Mikaa", "Kai", [namedOption("hours", "8-10")]],
+    [
+      "teams",
+      "Bluee",
+      "Sky",
+      [namedOption("tab", "Day Two"), namedOption("users", "C8:C"), namedOption("isv", "D8:D")],
+    ],
+  ] as const) {
+    it.effect(`rejects a missing source in ${group} moves ${direction} an existing entry`, () =>
+      Effect.gen(function* () {
+        const { invoke, start, h } = yield* editCommandHarness;
+        const preview = yield* invoke("7001", [
+          start[0]!,
+          ...namedAction(group, typo, direction),
+          namedOption("range", anchor),
+          ...creation,
+        ]);
+        expect(preview).toContain("existing");
+        expect(preview).not.toContain("save_to_draft");
+        expect(yield* invoke("7002", [savePreview])).toContain("start a new");
+        expect(h.queued).toEqual([]);
+      }).pipe(Effect.provide(distinctLayer), Effect.provide(Unstorage.memoryLayer)),
+    );
+  }
+}
