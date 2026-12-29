@@ -2340,3 +2340,171 @@ it.live("keeps validation, compensation interruption and release failure togethe
     ]);
   }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );
+
+const ownedRequest = {
+  ...request,
+  audience: "sheet-workflows",
+  serviceAccount: "tiara-owned-preview-runners/runner",
+};
+const ownedGrant = (generation: number) => {
+  const mountPath = `/var/run/tiara-preview/session-a/${generation}/sheet-workflows-runner`;
+  return {
+    ...grant,
+    ...ownedRequest,
+    generation,
+    credentialFile: mountPath + "/token",
+    projectedVolume: {
+      name: "preview-session--sheet-workflows-runner",
+      mountPath,
+      tokenPath: "token" as const,
+      audience: "sheet-workflows",
+      expirationSeconds: 600 as const,
+    },
+  };
+};
+it.live("scopes current ordinary projections to the generation before provider work", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped();
+      let calls = 0;
+      const provider: PreviewWorkloadCredentialProviderApi = {
+        createRoleIdentity: (r) =>
+          Effect.sync(() => {
+            calls++;
+            return {
+              serviceAccount: r.serviceAccount,
+              oauthClientId: "preview-client",
+              serviceAccountUid: "synthetic",
+              createdServiceAccount: true,
+              createdOAuthClient: true,
+            };
+          }),
+        requestHostToken: () => Effect.die("unexpected"),
+        requestProjectedToken: (r, _identity, volume) =>
+          Effect.sync(() => {
+            if (r.audience === "sheet-workflows")
+              expect(volume).toEqual(ownedGrant(r.generation).projectedVolume);
+            return { issuedAt: 10000, expiresAt: 610000, created: true };
+          }),
+        deleteRoleIdentity: () => Effect.die("unexpected removal"),
+      };
+      const issuer = yield* PreviewWorkloadCredentialIssuer.pipe(
+        Effect.provide(
+          PreviewWorkloadCredentialIssuerLive(root).pipe(
+            Layer.provide(Layer.succeed(PreviewWorkloadCredentialProvider, provider)),
+          ),
+        ),
+      );
+      for (const generation of [3, 4]) {
+        const selected = { ...ownedRequest, generation };
+        const actual = yield* issuer.issue(selected);
+        expect(actual).toEqual(ownedGrant(generation));
+        const mount = kubernetesProjectedTokenMountFor(actual);
+        expect(mount.mount.mountPath + "/token").toBe(actual.credentialFile);
+        expect(mount.volume.name).toBe(actual.projectedVolume?.name);
+        expect(yield* issuer.renew(selected, actual)).toEqual(actual);
+      }
+      expect((yield* issuer.issue(request)).credentialFile).toBe(
+        "/var/run/tiara-preview/session-a/sheet-workflows-runner/token",
+      );
+      const before = calls;
+      for (const patch of [
+        { generation: 0 },
+        { generation: -1 },
+        { generation: 1.5 },
+        { generation: Infinity },
+        { generation: Number.MAX_SAFE_INTEGER + 1 },
+        { sessionId: "../x" },
+        { sessionId: "a/b" },
+        { sessionId: "." },
+        { sessionId: "" },
+      ]) {
+        expect(yield* Effect.isFailure(issuer.issue({ ...ownedRequest, ...patch }))).toBe(true);
+      }
+      for (const invalid of invalidOwnedGrants()) {
+        expect(yield* Effect.isFailure(issuer.renew(ownedRequest, invalid))).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            validatePreviewWorkloadCredentialGrant(ownedRequest, invalid, 20000),
+          ),
+        ).toBe(true);
+        expect(() => kubernetesProjectedTokenMountFor(invalid)).toThrow(
+          PreviewWorkloadCredentialError,
+        );
+      }
+      expect(calls).toBe(before);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+function invalidOwnedGrants() {
+  const current = ownedGrant(3);
+  const legacy = current.projectedVolume.mountPath.replace("/3/", "/");
+  return [
+    {
+      ...current,
+      credentialFile: legacy + "/token",
+      projectedVolume: { ...current.projectedVolume, mountPath: legacy },
+    },
+    { ...current, generation: 4 },
+    { ...current, sessionId: "other" },
+    { ...current, credentialFile: "/other" },
+    ...[
+      { name: "other" },
+      { audience: "other" },
+      { mountPath: "/other" },
+      { expirationSeconds: 599 },
+      { tokenPath: "other" },
+    ].map((patch) => ({
+      ...current,
+      projectedVolume: Object.assign({}, current.projectedVolume, patch),
+    })),
+  ];
+}
+
+it.effect("rejects custom projection drift before registration and after renewal", () =>
+  Effect.gen(function* () {
+    const controller = yield* makePreviewSessionController(() => 10000);
+    const calls: string[] = [];
+    const { credentialClaims: _claims, ...legacy } = controller;
+    const sessions: PreviewSessionControllerApi = {
+      ...legacy,
+      authorizeCredential: () => Effect.succeed(authorizedSession),
+      authorizeCredentialIssue: () =>
+        Effect.succeed({ session: authorizedSession, reservationId: "synthetic" }),
+      releaseCredentialIssue: () => Effect.void,
+      registerCredentialIdentity: () => Effect.die("unexpected registration"),
+    };
+    const previous = ownedGrant(3);
+    const issuer = Layer.succeed(PreviewWorkloadCredentialIssuer, {
+      issue: () =>
+        Effect.sync(() => {
+          calls.push("issue");
+          return { ...previous, credentialFile: "/wrong" };
+        }),
+      renew: (_request, g) =>
+        Effect.sync(() => {
+          calls.push("renew");
+          Object.assign(g.projectedVolume ?? {}, { mountPath: "/wrong" });
+          return { ...g, issuedAt: 310000, expiresAt: 910000 };
+        }),
+      remove: () => Effect.die("unexpected cleanup"),
+    });
+    const env = Layer.merge(issuer, Layer.succeed(PreviewSessionController, sessions));
+    const issue = (generation: number) =>
+      issuePreviewWorkloadCredential({ ...ownedRequest, generation }, () => 10000).pipe(
+        Effect.provide(env),
+      );
+    expect(yield* Effect.isFailure(issue(0))).toBe(true);
+    expect(calls).toEqual([]);
+    expect(yield* Effect.isFailure(issue(3))).toBe(true);
+    const renew = (g: PreviewWorkloadCredentialGrant) =>
+      renewPreviewWorkloadCredential(ownedRequest, g, () => 310000).pipe(Effect.provide(env));
+    for (const invalid of invalidOwnedGrants())
+      expect(yield* Effect.isFailure(renew(invalid))).toBe(true);
+    expect(calls).toEqual(["issue"]);
+    expect(yield* Effect.isFailure(renew(previous))).toBe(true);
+    expect(previous).toEqual(ownedGrant(3));
+    expect(calls).toEqual(["issue", "renew"]);
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);

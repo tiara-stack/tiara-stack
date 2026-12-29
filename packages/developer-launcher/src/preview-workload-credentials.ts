@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { issuedRegistration, recordHostRollback } from "./runner-cleanup";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -340,6 +341,7 @@ export const KubernetesWorkloadIdentityProvisionerLive = Layer.effect(
     return {
       ensureRoleIdentity: (request) =>
         Effect.gen(function* () {
+          yield* checkProjectionRequest(request);
           const serviceAccount = yield* serviceAccounts.ensureOwned(request).pipe(
             Effect.mapError(
               () =>
@@ -374,7 +376,15 @@ export const KubernetesWorkloadIdentityProvisionerLive = Layer.effect(
           };
         }),
       provisionProjectedWorkload: ({ request, identity, projection }) =>
-        projectedWorkloads.ensureProjection({ request, identity, projection }),
+        Effect.gen(function* () {
+          yield* checkProjectionRequest(request);
+          if (
+            ownedProjection(request) &&
+            !isDeepStrictEqual(projection, projectedVolumeFor(request))
+          )
+            return yield* Effect.fail(projectionError());
+          return yield* projectedWorkloads.ensureProjection({ request, identity, projection });
+        }),
       deleteRoleIdentity: (input) =>
         Effect.gen(function* () {
           const request = Schema.decodeUnknownSync(PreviewWorkloadCredentialRequestSchema)({
@@ -419,10 +429,34 @@ export const KubernetesWorkloadIdentityProvisionerUnavailable = Layer.effect(
   Effect.fail(new PreviewWorkloadCredentialError({ reason: "identity-provisioner-unavailable" })),
 );
 
+type ProjectionScope = Pick<
+  PreviewWorkloadCredentialRequest,
+  "sessionId" | "generation" | "role" | "kind" | "audience" | "credentialName"
+>;
+const ownedProjection = (r: ProjectionScope) =>
+  r.role === "sheet-workflows-runner" && r.kind === "projected" && r.audience === "sheet-workflows";
+const projectionError = () =>
+  new PreviewWorkloadCredentialError({ reason: "owned-projection-mismatch" });
+const validScope = (r: ProjectionScope) =>
+  [
+    typeof r.sessionId === "string" && /^[A-Za-z0-9-]+$/.test(r.sessionId),
+    Number.isSafeInteger(r.generation),
+    r.generation > 0,
+    r.credentialName === "workload-identity",
+  ].every(Boolean);
+const checkProjectionRequest = (r: PreviewWorkloadCredentialRequest) =>
+  ownedProjection(r) &&
+  (!validScope(r) || r.expirationSeconds !== previewWorkloadCredentialRequestedLifetimeSeconds)
+    ? Effect.fail(projectionError())
+    : Effect.void;
+
 const projectedVolumeFor = (
   request: PreviewWorkloadCredentialRequest,
 ): NonNullable<PreviewWorkloadCredentialGrant["projectedVolume"]> => {
-  const mountPath = `/var/run/tiara-preview/${request.sessionId}/${request.role}`;
+  const segment = ownedProjection(request)
+    ? request.sessionId + "/" + request.generation
+    : request.sessionId;
+  const mountPath = `/var/run/tiara-preview/${segment}/${request.role}`;
   return {
     name: `preview-${request.sessionId.slice(0, 8)}-${request.role}`,
     audience: request.audience,
@@ -431,6 +465,24 @@ const projectedVolumeFor = (
     tokenPath: "token",
   };
 };
+
+const matchesProjection = (grant: PreviewWorkloadCredentialGrant) => {
+  if (!ownedProjection(grant)) return true;
+  if (!validScope(grant) || !Schema.is(PreviewWorkloadCredentialGrantSchema)(grant)) return false;
+  const expected = projectedVolumeFor({
+    ...grant,
+    expirationSeconds: previewWorkloadCredentialRequestedLifetimeSeconds,
+  });
+  return (
+    grant.credentialFile === expected.mountPath + "/token" &&
+    isDeepStrictEqual(grant.projectedVolume, expected)
+  );
+};
+const checkPrevious = (r: PreviewWorkloadCredentialRequest, g: PreviewWorkloadCredentialGrant) =>
+  (ownedProjection(r) || ownedProjection(g)) &&
+  (!credentialGrantMatchesRequest(r, g) || !matchesProjection(g))
+    ? Effect.fail(projectionError())
+    : Effect.void;
 
 export const KubernetesWorkloadIdentityProvisionerConfigured = (options: {
   readonly apiServerUrl: string;
@@ -621,6 +673,7 @@ export const PreviewWorkloadCredentialIssuerLive = (credentialRoot: string) =>
       });
       const issuePrepared = (request: PreviewWorkloadCredentialRequest, confirmed?: () => void) =>
         Effect.gen(function* () {
+          yield* checkProjectionRequest(request);
           const identity = yield* provider.createRoleIdentity(request);
           const grantIdentity = {
             serviceAccount: identity.serviceAccount,
@@ -667,7 +720,7 @@ export const PreviewWorkloadCredentialIssuerLive = (credentialRoot: string) =>
               } satisfies PreviewWorkloadCredentialGrant;
             }
 
-            const projectedVolume = projectedVolumeFor(request);
+            const projectedVolume = Object.freeze(projectedVolumeFor(request));
             const grant = yield* provider.requestProjectedToken(request, identity, projectedVolume);
             createdResources.projectedWorkload = grant.created;
             return {
@@ -721,6 +774,8 @@ export const PreviewWorkloadCredentialIssuerLive = (credentialRoot: string) =>
         previous: PreviewWorkloadCredentialGrant,
       ) =>
         Effect.gen(function* () {
+          yield* checkProjectionRequest(request);
+          yield* checkPrevious(request, previous);
           const identity = yield* provider.createRoleIdentity(request);
           const createdResources = {
             serviceAccount: identity.createdServiceAccount,
@@ -856,8 +911,15 @@ export const PreviewWorkloadCredentialIssuerLive = (credentialRoot: string) =>
             ...(createdResources ? { createdResources } : {}),
           });
         });
-      const issue = (r: PreviewWorkloadCredentialRequest) =>
-        Effect.scoped(Effect.andThen(setup, () => issuePrepared(r)));
+      const issue = (input: PreviewWorkloadCredentialRequest) => {
+        const r = Object.freeze({ ...input });
+        return Effect.scoped(
+          checkProjectionRequest(r).pipe(
+            Effect.andThen(setup),
+            Effect.andThen(() => issuePrepared(r)),
+          ),
+        );
+      };
       preparedIssuers.set(issue, {
         setup,
         issuePrepared,
@@ -871,7 +933,8 @@ export const PreviewWorkloadCredentialIssuerLive = (credentialRoot: string) =>
       });
       return {
         issue,
-        renew,
+        renew: (r, g) =>
+          renew(Object.freeze({ ...r }), ownedProjection(r) ? structuredClone(g) : g),
         remove: (grant) => remove(grant),
         createdForIssue: (grant) => Effect.sync(() => fresh.delete(grant)),
       } satisfies PreviewWorkloadCredentialIssuerApi;
@@ -885,6 +948,7 @@ export const kubernetesProjectedTokenMountFor = (grant: PreviewWorkloadCredentia
   if (grant.kind !== "projected" || !grant.projectedVolume) {
     throw new PreviewWorkloadCredentialError({ reason: "projected-token-grant-required" });
   }
+  if (!matchesProjection(grant)) throw projectionError();
   const [namespace, serviceAccountName, extra] = grant.serviceAccount.split("/");
   if (!namespace || !serviceAccountName || extra !== undefined) {
     throw new PreviewWorkloadCredentialError({ reason: "invalid-service-account-name" });
@@ -921,6 +985,12 @@ export const validatePreviewWorkloadCredentialGrant = (
   now: number,
 ) => {
   if (
+    ownedProjection(request) &&
+    request.expirationSeconds !== previewWorkloadCredentialRequestedLifetimeSeconds
+  )
+    return Effect.fail(projectionError());
+  if (!matchesProjection(grant)) return Effect.fail(projectionError());
+  if (
     grant.sessionId !== request.sessionId ||
     grant.generation !== request.generation ||
     grant.role !== request.role ||
@@ -931,6 +1001,8 @@ export const validatePreviewWorkloadCredentialGrant = (
   ) {
     return Effect.fail(new PreviewWorkloadCredentialError({ reason: "grant-scope-mismatch" }));
   }
+  if (ownedProjection(grant) && ![now, grant.issuedAt, grant.expiresAt].every(Number.isSafeInteger))
+    return Effect.fail(projectionError());
   if (
     grant.expiresAt <= now ||
     grant.expiresAt <= grant.issuedAt ||
@@ -1026,6 +1098,7 @@ export const issuePreviewWorkloadCredential = (
         new PreviewWorkloadCredentialError({ reason: "credential-recovery-unavailable" }),
       );
     const selected = Object.freeze({ ...request });
+    yield* checkProjectionRequest(selected);
     const { sessionId: id, generation, role } = selected;
     const { reservationId } = yield* sessions.authorizeCredentialIssue(id, generation, role);
     return yield* Effect.gen(function* () {
@@ -1090,20 +1163,27 @@ export const issuePreviewWorkloadCredential = (
   });
 
 export const renewPreviewWorkloadCredential = (
-  request: PreviewWorkloadCredentialRequest,
-  previous: PreviewWorkloadCredentialGrant,
+  supplied: PreviewWorkloadCredentialRequest,
+  prior: PreviewWorkloadCredentialGrant,
   now: () => number,
 ) =>
   Effect.gen(function* () {
     const sessions = yield* PreviewSessionController;
     const issuer = yield* PreviewWorkloadCredentialIssuer;
-    const currentTime = now();
+    const request = Object.freeze({ ...supplied });
+    const previous = ownedProjection(request) ? structuredClone(prior) : prior;
+    yield* checkProjectionRequest(request);
+    yield* checkPrevious(request, previous);
     yield* sessions.authorizeCredential(request.sessionId, request.generation, request.role);
+    const currentTime = now();
     yield* validatePreviewWorkloadCredentialGrant(request, previous, currentTime);
     if (currentTime < previewWorkloadCredentialRenewalAt(previous)) {
       return yield* Effect.fail(new PreviewWorkloadCredentialError({ reason: "renewal-not-due" }));
     }
-    const next = yield* issuer.renew(request, previous);
+    const next = yield* issuer.renew(
+      request,
+      ownedProjection(request) ? structuredClone(previous) : previous,
+    );
     yield* validatePreviewWorkloadCredentialGrant(request, next, now());
     if (
       next.credentialFile !== previous.credentialFile ||
