@@ -2579,6 +2579,21 @@ const makeDiscardApprovals = Effect.gen(function* () {
       ),
   };
 });
+
+const discardChanges = Effect.fn("sheet.discardChanges")(function* (
+  client: StatusClient,
+  workspaceId: string,
+  state: OwnedSheetConfigurationState,
+) {
+  if (state.configuration === null) {
+    if (state.baselineDigest === null) return undefined;
+    const count = state.diagnostics.length;
+    return `No configuration fields are pending. Discard will remove the saved baseline and ${count} diagnostic${count === 1 ? "" : "s"}.`;
+  }
+  const { live } = yield* loadLiveStatus(client, workspaceId, state);
+  return draftChanges(live, state.configuration) || "No pending field changes.";
+});
+
 const makeDiscardSubCommand = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
@@ -2623,9 +2638,9 @@ const makeDiscardSubCommand = Effect.gen(function* () {
             baseline: state.baselineDigest,
           };
           if (confirmation === undefined) {
-            if (!state.configuration)
+            const changes = yield* discardChanges(zeroClient, workspaceId, state);
+            if (changes === undefined)
               return yield* reply("There is no Sheet Configuration draft to discard.");
-            const { live } = yield* loadLiveStatus(zeroClient, workspaceId, state);
             yield* requireSheetConfigurationManageAccess(
               workflowClient,
               zeroClient.observeAuthorizationLoadWorkspaceCapabilities,
@@ -2634,7 +2649,7 @@ const makeDiscardSubCommand = Effect.gen(function* () {
             const id = (yield* Ix.Interaction).id;
             const content = [
               `Server ${workspaceId} · Shared draft v${state.draftVersion} · Live → draft`,
-              draftChanges(live, state.configuration) || "No pending field changes.",
+              changes,
               "Discard draft removes all pending changes for everyone and invalidates draft candidates. Live settings and saved revisions stay unchanged.",
               `Cancel and keep the draft: /sheet discard cancel:true server_id:${workspaceId}`,
               `Discard draft here within five minutes: /sheet discard confirm:${id} server_id:${workspaceId}`,

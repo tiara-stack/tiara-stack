@@ -6068,3 +6068,65 @@ for (const action of ["cancel", "replace"] as const) {
     }).pipe(Effect.provide(Unstorage.memoryLayer)),
   );
 }
+
+for (const scenario of ["matching", "stale", "absent", "legacy"] as const) {
+  it.effect("reviews a baseline-only draft privately · " + scenario, () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("discard");
+      if (scenario === "matching" || scenario === "stale") h.changeBaseline("private-baseline");
+      const review = yield* invoke("9901", [publicationServer]);
+      expect(review).not.toMatch(/private-baseline|private details/);
+      expect(h.queued).toEqual([]);
+      if (scenario === "absent" || scenario === "legacy") {
+        expect(review).toContain(
+          scenario === "legacy" ? "Legacy settings are read-only" : "no Sheet Configuration draft",
+        );
+        expect(review).not.toContain("confirm:");
+        return;
+      }
+      expect(review).toContain("No configuration fields");
+      expect(review).toContain("1 diagnostic");
+      expect(review).toContain("confirm:9901");
+      if (scenario === "stale") h.changeBaseline(null);
+      const result = yield* invoke("9902", [publicationServer, namedOption("confirm", "9901")]);
+      expect(result).toContain(scenario === "matching" ? "discard queued" : "expired");
+      expect(h.queued).toEqual(
+        scenario === "matching"
+          ? [
+              {
+                workspaceId: north,
+                expectedDraftVersion: 4,
+                expectedBaselineDigest: "private-baseline",
+              },
+            ]
+          : [],
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.sync(Harness, () =>
+          makeHarness(
+            scenario === "legacy" ? "needs-review" : "chapter",
+            true,
+            north,
+            scenario === "absent"
+              ? []
+              : [
+                  {
+                    code: "Conflict",
+                    severity: "error",
+                    path: "source",
+                    message: "private details",
+                  },
+                ],
+          ),
+        ),
+      ),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+        ),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
