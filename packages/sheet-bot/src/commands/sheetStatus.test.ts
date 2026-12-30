@@ -3921,58 +3921,66 @@ for (const [mode, source, action] of [
 }
 
 for (const group of ["teams", "runners"] as const) {
-  it.effect(`keeps a pending runner removal when resuming to edit ${group}`, () =>
-    Effect.gen(function* () {
-      const { invoke, start, resume, h } = yield* editCommandHarness;
-      const remove = [start[0]!, ...namedAction("runners", "Kai", "remove")];
-      const edit =
-        group === "teams"
-          ? [
+  for (const deferredName of [false, true]) {
+    it.effect(
+      `keeps a pending runner removal when resuming to edit ${group} with the name supplied ${deferredName ? "later" : "immediately"}`,
+      () =>
+        Effect.gen(function* () {
+          const { invoke, start, resume, h } = yield* editCommandHarness;
+          const remove = [start[0]!, ...namedAction("runners", "Kai", "remove")];
+          const name = namedOption("name", group === "teams" ? "Blue" : "Mika");
+          const changes =
+            group === "teams"
+              ? [resume, namedOption("group", "teams"), namedOption("tags", "red")]
+              : [resume, namedOption("hours", "16-18")];
+          const edit = [...changes, name];
+          if (!deferredName) {
+            expect(yield* invoke("6997", remove)).toContain("Remove: Kai");
+            const conflict = yield* invoke("6998", [
               resume,
-              namedOption("group", "teams"),
-              namedOption("name", "Blue"),
-              namedOption("tags", "red"),
-            ]
-          : [resume, namedOption("name", "Mika"), namedOption("hours", "16-18")];
-      expect(yield* invoke("6997", remove)).toContain("Remove: Kai");
-      const conflict = yield* invoke("6998", [
-        resume,
-        namedOption("name", "Kai"),
-        namedOption("hours", "16-18"),
-      ]);
-      expect(conflict).toContain("same entry");
-      expect(conflict).not.toContain("save_to_draft");
-      expect(yield* invoke("6999", edit)).toContain("Remove: Kai");
-      expect(
-        yield* invoke("7010", [{ type: Kind.Boolean, name: "cancel", value: true }]),
-      ).toContain("Cancelled");
-      expect(h.queued).toEqual([]);
-      yield* invoke("7000", remove);
-      const preview = replyContent(yield* invoke("7001", edit));
-      expect(preview).toContain("Remove: Kai · Schedule Hours 12–14");
-      expect(preview).toContain("save_to_draft:7001");
-      if (group === "teams") expect(preview).toMatch(/Proposed: Blue.*Tags \["red"\]/u);
-      else expect(preview).toContain("Proposed: Mika · Schedule Hours 16–18");
-      expect(h.queued).toEqual([]);
-      expect(yield* invoke("7002", [savePreview])).toContain("Save to draft queued");
-      expect(h.queued).toMatchObject([
-        {
-          expectedDraftVersion: 4,
-          configuration: {
-            teams: [
-              {
-                ...team,
-                name: "Blue",
-                tags: group === "teams" ? { kind: "constants", values: ["red"] } : team.tags,
+              namedOption("name", "Kai"),
+              namedOption("hours", "16-18"),
+            ]);
+            expect(conflict).toContain("same entry");
+            expect(conflict).not.toContain("save_to_draft");
+            expect(yield* invoke("6999", edit)).toContain("Remove: Kai");
+            expect(
+              yield* invoke("7010", [{ type: Kind.Boolean, name: "cancel", value: true }]),
+            ).toContain("Cancelled");
+            expect(h.queued).toEqual([]);
+          }
+          yield* invoke("7000", remove);
+          if (deferredName) {
+            const prompt = yield* invoke("7011", changes);
+            expect(prompt).toContain("Choose name");
+            expect(prompt).not.toContain("save_to_draft");
+          }
+          const preview = replyContent(yield* invoke("7001", deferredName ? [resume, name] : edit));
+          expect(preview).toContain("Remove: Kai · Schedule Hours 12–14");
+          expect(preview).toContain("save_to_draft:7001");
+          if (group === "teams") expect(preview).toMatch(/Proposed: Blue.*Tags \["red"\]/u);
+          else expect(preview).toContain("Proposed: Mika · Schedule Hours 16–18");
+          expect(h.queued).toEqual([]);
+          expect(yield* invoke("7002", [savePreview])).toContain("Save to draft queued");
+          expect(h.queued).toMatchObject([
+            {
+              expectedDraftVersion: 4,
+              configuration: {
+                teams: [
+                  {
+                    ...team,
+                    name: "Blue",
+                    tags: group === "teams" ? { kind: "constants", values: ["red"] } : team.tags,
+                  },
+                  { ...team, name: "Sky", entryId: "sky" },
+                ],
+                runners: [group === "teams" ? mika : { ...mika, hours: [{ start: 16, end: 18 }] }],
               },
-              { ...team, name: "Sky", entryId: "sky" },
-            ],
-            runners: [group === "teams" ? mika : { ...mika, hours: [{ start: 16, end: 18 }] }],
-          },
-        },
-      ]);
-    }).pipe(Effect.provide(distinctLayer), Effect.provide(Unstorage.memoryLayer)),
-  );
+            },
+          ]);
+        }).pipe(Effect.provide(distinctLayer), Effect.provide(Unstorage.memoryLayer)),
+    );
+  }
 }
 
 it.effect("corrects a removal target by name and rejects a stale combined save", () =>

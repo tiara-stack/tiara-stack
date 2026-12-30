@@ -2713,12 +2713,14 @@ const mergeEntryOptions = (group: string, input: EditInput, previous?: EditInput
 };
 // Keep the removal as the outer operation in either input order. An empty
 // resume (including confirmation) must replay the already reviewed pair.
-// A name alone can correct a removal target without starting a second edit.
+// A name answers an unfinished edit first. Otherwise it corrects the removal.
+const needsEditName = (edit?: EditInput) => edit !== undefined && !edit.name?.trim();
+
 const resumesRemoval = (input: EditInput, previous?: EditInput) =>
   previous?.field === "remove" &&
   previous.name !== undefined &&
   input.field !== "remove" &&
-  (hasEntryOptions({ ...input, name: undefined }) ||
+  (hasEntryOptions(needsEditName(previous.retainedEdit) ? input : { ...input, name: undefined }) ||
     (input.group !== undefined && input.group !== previous.group) ||
     [input.tab, input.hours, input.field, input.range].some(Predicate.isNotUndefined));
 
