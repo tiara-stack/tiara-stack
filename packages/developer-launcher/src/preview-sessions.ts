@@ -558,8 +558,84 @@ const isActiveRevisionNoOpOwnedBy = (
     );
   });
 
+const sourceDigest = Schema.String.check(Schema.isPattern(/^sha256:[a-f0-9]{64}$/));
+export const RunnerSourceRequest = Schema.Struct({
+  revision: Schema.NonEmptyString,
+  previousRevision: Schema.NullOr(Schema.NonEmptyString),
+  runnerArtifactDigest: sourceDigest,
+  deployedManifestDigest: sourceDigest,
+});
+export const RunnerSourceProof = Schema.Struct({
+  requestedRevision: RunnerSourceRequest.fields.revision,
+  previousRevision: RunnerSourceRequest.fields.previousRevision,
+  runnerArtifactDigest: sourceDigest,
+  deployedManifestDigest: sourceDigest,
+  sessionId: Schema.NonEmptyString,
+  generation: Schema.Int.check(Schema.isGreaterThan(0)),
+  role: Schema.Literal("sheet-workflows-runner"),
+  phase: Schema.Literals(["active", "starting"]),
+});
+const sourceInput = Schema.Struct({
+  ...RunnerSourceRequest.fields,
+  sessionId: RunnerSourceProof.fields.sessionId,
+  generation: RunnerSourceProof.fields.generation,
+  role: RunnerSourceProof.fields.role,
+  oauthClientId: Schema.NonEmptyString,
+});
+const sourceTransition = (session: PreviewSession, input: typeof sourceInput.Type) => {
+  if (session.requestedRevision !== input.revision) return false;
+  if (session.phase === "active")
+    return (
+      session.activeRevision === input.revision &&
+      (input.previousRevision === null || input.previousRevision === input.revision)
+    );
+  return (
+    session.phase === "starting" &&
+    input.previousRevision !== null &&
+    session.activeRevision === input.previousRevision &&
+    input.previousRevision !== input.revision
+  );
+};
+const checkSourceBinding = (
+  sql: SqlClient.SqlClient,
+  session: PreviewSession,
+  input: typeof sourceInput.Type,
+) =>
+  Effect.gen(function* () {
+    const table =
+      yield* sql`SELECT 1 FROM sqlite_master WHERE type='table' AND name='preview_owned_workflow_ledger_only_preparations' LIMIT 1`;
+    if (table.length) {
+      const markers =
+        yield* sql`SELECT 1 FROM preview_owned_workflow_ledger_only_preparations WHERE session_id=${session.id} LIMIT 1`;
+      if (markers.length)
+        return yield* Effect.fail(sessionError("ledger-only-session-transition-refused"));
+    }
+    const identities =
+      yield* sql`SELECT oauth_client_id FROM preview_session_workload_identities WHERE session_id=${session.id} AND generation=${session.generation} AND role='sheet-workflows-runner'`;
+    if (
+      ![
+        identities.length === 1,
+        identities[0]?.oauth_client_id === input.oauthClientId,
+        session.manifests["sheet-workflows-runner"] === input.runnerArtifactDigest,
+        session.manifests["deployed-manifest"] === input.deployedManifestDigest,
+        sourceTransition(session, input),
+      ].every(Boolean)
+    )
+      return yield* Effect.fail(sessionError("runner-source-unproved"));
+    return yield* Schema.decodeUnknownEffect(RunnerSourceProof)({
+      sessionId: session.id,
+      generation: session.generation,
+      role: input.role,
+      requestedRevision: session.requestedRevision,
+      runnerArtifactDigest: input.runnerArtifactDigest,
+      deployedManifestDigest: input.deployedManifestDigest,
+      phase: session.phase,
+      previousRevision: session.activeRevision,
+    }).pipe(Effect.mapError(() => sessionError("runner-source-unproved")));
+  });
+
 /** Durable authority store. The caller supplies time so lease boundaries are deterministic. */
-export const makePreviewSessionController = (now: () => number) =>
+export const makeRunnerSourceController = (now: () => number) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const fences = new Map<string, Set<Effect.Effect<void, unknown, never>>>();
@@ -1477,8 +1553,23 @@ export const makePreviewSessionController = (now: () => number) =>
           }),
         ),
     };
-    return api;
+    const authorizeRunnerSourceActivation = (request: typeof sourceInput.Type) =>
+      Effect.gen(function* () {
+        // Never return authorization derived from uncommitted registration or revision changes.
+        if (Option.isSome(yield* Effect.serviceOption(sql.transactionService)))
+          return yield* Effect.fail(sessionError("runner-source-transaction-uncommitted"));
+        const input = yield* Schema.decodeUnknownEffect(sourceInput)(request, {
+          onExcessProperty: "error",
+        }).pipe(Effect.mapError(() => sessionError("runner-source-invalid")));
+        return yield* sessionTransaction(input.sessionId, input.generation, (session) =>
+          checkSourceBinding(sql, session, input),
+        );
+      });
+    return { api, authorizeRunnerSourceActivation };
   });
+
+export const makePreviewSessionController = (now: () => number) =>
+  Effect.map(makeRunnerSourceController(now), ({ api }) => api);
 
 export const PreviewSessionControllerLive = (now: () => number) =>
   Layer.effect(PreviewSessionController, makePreviewSessionController(now));
