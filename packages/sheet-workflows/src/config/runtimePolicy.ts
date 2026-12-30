@@ -35,6 +35,9 @@ export type SheetWorkflowsRuntimePolicy = {
   readonly evidenceSourceDigest: string;
   readonly previewSessionId: string;
   readonly boundGeneration?: number;
+  readonly boundAttempt?: string;
+  readonly clusterPrefix?: string | undefined;
+  readonly preview: ProducerRuntimeValidationInput;
   readonly role: SheetWorkflowsRuntimeRole;
   readonly producer: boolean;
   readonly workflowApi: boolean;
@@ -154,7 +157,7 @@ export const sheetWorkflowsRuntimePolicy: Effect.Effect<SheetWorkflowsRuntimePol
     const previewManifestDigest = yield* config.workflowsPreviewManifestDigest;
     const previewCatalogDigest = yield* config.workflowsPreviewCatalogDigest;
     const previewSchemaArtifactDigest = yield* config.workflowsPreviewSchemaArtifactDigest;
-    yield* validateProducerRuntime({
+    const preview = {
       role,
       statePlanePolicy,
       previewSessionId,
@@ -165,7 +168,8 @@ export const sheetWorkflowsRuntimePolicy: Effect.Effect<SheetWorkflowsRuntimePol
       previewManifestDigest,
       previewCatalogDigest,
       previewSchemaArtifactDigest,
-    });
+    };
+    yield* validateProducerRuntime(preview);
     const { autonomousTriggerNames, smokeEnqueueEnabled, triggerTargetOwner } =
       yield* configuredTriggerSettings(role, statePlanePolicy);
     const producer = role === "producer";
@@ -175,6 +179,7 @@ export const sheetWorkflowsRuntimePolicy: Effect.Effect<SheetWorkflowsRuntimePol
 
     return {
       ...revision,
+      preview,
       evidenceSourceDigest: previewSourceRevision.startsWith("sha256:")
         ? previewSourceRevision
         : "",

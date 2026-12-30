@@ -223,7 +223,11 @@ const validateBinding = Effect.fnUntraced(function* (
     ].every(Boolean)
   )
     return yield* invalidRevision();
-  return binding.generation;
+  return {
+    boundGeneration: binding.generation,
+    boundAttempt: attempt,
+    clusterPrefix: binding.workflowClusterStorePrefix,
+  };
 });
 const ownedRevisionRole = (role: typeof WorkflowRole.Type, policy: string) =>
   policy === "owned-admission" && (role === "api" || role === "runner");
@@ -250,7 +254,7 @@ export const runtimeSourceRevision = (
         return yield* invalidRevision();
       if (!raw && !attempt) return { sourceRevision };
     }
-    const boundGeneration = yield* validateBinding(raw, sourceRevision, session, attempt).pipe(
+    const bound = yield* validateBinding(raw, sourceRevision, session, attempt).pipe(
       Effect.mapError(
         () =>
           new Config.ConfigError(
@@ -258,5 +262,5 @@ export const runtimeSourceRevision = (
           ),
       ),
     );
-    return { sourceRevision, boundGeneration };
+    return { sourceRevision, ...bound };
   });

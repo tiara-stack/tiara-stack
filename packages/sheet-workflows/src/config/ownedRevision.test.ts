@@ -42,7 +42,7 @@ const layer = (values: Record<string, unknown>) =>
   ConfigProvider.layer(ConfigProvider.fromUnknown(values));
 const policy = (values: Record<string, unknown>) =>
   sheetWorkflowsRuntimePolicy.pipe(Effect.provide(layer(values)));
-const readiness = (values: Record<string, unknown>, ready: boolean) =>
+const readiness = (values: Record<string, unknown>, ready: boolean, route = "ready") =>
   Effect.gen(function* () {
     const rows = () => Effect.succeed([{ ready }]);
     const sql = yield* SqlClient.make({
@@ -62,7 +62,7 @@ const readiness = (values: Record<string, unknown>, ready: boolean) =>
     return yield* handler.pipe(
       Effect.provideService(
         HttpServerRequest.HttpServerRequest,
-        HttpServerRequest.fromWeb(new Request("https://fixture.invalid/ready")),
+        HttpServerRequest.fromWeb(new Request("https://fixture.invalid/" + route)),
       ),
       Effect.provideService(SqlClient.SqlClient, sql),
     );
@@ -162,5 +162,152 @@ it.effect("keeps all other policies digest-only and unbound defaults unavailable
       }
     }
     expect((yield* policy({})).evidenceSourceDigest).toBe("");
+  }),
+);
+
+const group = "c".repeat(64);
+const uid = (n: number) => "00000000-0000-4000-8000-00000000000" + n;
+const complete = Effect.fnUntraced(function* (revision: string) {
+  const loaded = yield* policy({});
+  return {
+    ...env("api", revision),
+    WORKFLOWS_PREVIEW_API_ENDPOINT: "https://api.fixture.invalid",
+    WORKFLOWS_PREVIEW_GROUP_TARGET: "workflow-execution:" + group,
+    WORKFLOWS_PREVIEW_API_ARTIFACT_DIGEST: digest,
+    WORKFLOWS_PREVIEW_MANIFEST_DIGEST: digest,
+    WORKFLOWS_PREVIEW_SCHEMA_ARTIFACT_DIGEST: loaded.schemaArtifactDigest,
+    WORKFLOWS_PREVIEW_CATALOG_DIGEST: loaded.workflowContractCatalogDigest,
+    WORKFLOWS_PREVIEW_API_CLIENT_ID_DIGEST: "a".repeat(64),
+    WORKFLOWS_PREVIEW_EXECUTION_DATABASE_IDENTITY: digest,
+    WORKFLOWS_PREVIEW_DATABASE_OID: "42",
+    WORKFLOWS_PREVIEW_STATE_BINDING_DIGEST: group,
+    WORKFLOWS_PREVIEW_RUNNER_SERVICE_UID: uid(1),
+    WORKFLOWS_PREVIEW_RUNNER_WORKLOAD_UID: uid(2),
+    WORKFLOWS_PREVIEW_RUNNER_MANIFEST_DIGEST: "d".repeat(64),
+    WORKFLOWS_PREVIEW_NAMESPACE_UID: uid(3),
+    WORKFLOWS_PREVIEW_SOURCE_SNAPSHOT_DIGEST: "e".repeat(64),
+  };
+});
+const extra = {
+  "x-tiara-workflows-state-plane-policy": "owned-admission",
+  "x-tiara-preview-attempt": "attempt-7",
+  "x-tiara-preview-api-client-id-digest": "a".repeat(64),
+  "x-tiara-preview-execution-database": digest,
+  "x-tiara-preview-database-oid": "42",
+  "x-tiara-preview-state-binding": group,
+  "x-tiara-preview-workflow-cluster-store-prefix": "fixture_cluster",
+  "x-tiara-preview-runner-service-uid": uid(1),
+  "x-tiara-preview-runner-workload-uid": uid(2),
+  "x-tiara-preview-runner-manifest": "d".repeat(64),
+  "x-tiara-preview-namespace-uid": uid(3),
+  "x-tiara-preview-source-snapshot": "e".repeat(64),
+};
+it.effect("projects complete owned API identity independently of SQL readiness", () =>
+  Effect.gen(function* () {
+    for (const revision of [git, digest]) {
+      const values = yield* complete(revision);
+      for (const ready of [true, false]) {
+        const r = yield* readiness(values, ready);
+        expect(r.status).toBe(ready ? 200 : 503);
+        expect(
+          Object.fromEntries(Object.entries(r.headers).filter(([k]) => k.startsWith("x-tiara-"))),
+        ).toEqual({
+          ...extra,
+          "x-tiara-workflows-source-revision": revision,
+          "x-tiara-workflows-role": "api",
+          "x-tiara-workflows-producer-only": "false",
+          "x-tiara-workflows-runner": "false",
+          "x-tiara-workflows-reconciliation-consumer": "false",
+          "x-tiara-workflows-autonomous-triggers": "",
+          "x-tiara-workflows-smoke-enqueue": "false",
+          "x-tiara-preview-session": sessionId,
+          "x-tiara-preview-generation": "7",
+          "x-tiara-preview-api-endpoint": "https://api.fixture.invalid",
+          "x-tiara-preview-workflow-group": "workflow-execution:" + group,
+          "x-tiara-preview-api-artifact": digest,
+          "x-tiara-preview-deployed-manifest": digest,
+          "x-tiara-preview-schema-artifact": values.WORKFLOWS_PREVIEW_SCHEMA_ARTIFACT_DIGEST,
+          "x-tiara-preview-workflow-catalog": values.WORKFLOWS_PREVIEW_CATALOG_DIGEST,
+        });
+      }
+      expect(
+        Object.keys((yield* readiness(values, false, "live")).headers).some((k) =>
+          k.startsWith("x-tiara-"),
+        ),
+      ).toBe(false);
+    }
+  }),
+);
+
+const withheld = (headers: Readonly<Record<string, string>>) => {
+  for (const name of Object.keys(extra)) expect(headers[name]).toBeUndefined();
+};
+it.effect("withholds the entire owned set for incomplete, unsafe or inconsistent claims", () =>
+  Effect.gen(function* () {
+    const values = yield* complete(git);
+    for (const key of Object.keys(values).filter(
+      (k) => k.startsWith("WORKFLOWS_PREVIEW_") && !/_(SESSION_ID|GENERATION|ATTEMPT_ID)$/.test(k),
+    )) {
+      const response = yield* readiness({ ...values, [key]: undefined }, true);
+      expect(response.status).toBe(200);
+      withheld(response.headers);
+    }
+    for (const patch of [
+      { WORKFLOWS_PREVIEW_DATABASE_OID: "4294967296" },
+      { WORKFLOWS_PREVIEW_DATABASE_OID: "042" },
+      { WORKFLOWS_PREVIEW_NAMESPACE_UID: uid(2) },
+      { WORKFLOWS_PREVIEW_RUNNER_WORKLOAD_UID: "private-marker\r\nx-other: value" },
+      { WORKFLOWS_PREVIEW_RUNNER_SERVICE_UID: "Bearer private-marker" },
+      { WORKFLOWS_PREVIEW_API_CLIENT_ID_DIGEST: "private-marker" },
+      { WORKFLOWS_PREVIEW_SOURCE_SNAPSHOT_DIGEST: "0".repeat(64) },
+      { WORKFLOWS_PREVIEW_STATE_BINDING_DIGEST: "d".repeat(64) },
+      { WORKFLOWS_PREVIEW_CATALOG_DIGEST: digest },
+      { WORKFLOWS_PREVIEW_SCHEMA_ARTIFACT_DIGEST: digest },
+      {
+        WORKFLOWS_PREVIEW_ATTEMPT_ID: "private-marker",
+        WORKFLOWS_OWNED_PREVIEW_BINDINGS: JSON.stringify({
+          ...binding,
+          attemptId: "private-marker",
+        }),
+      },
+    ]) {
+      const r = yield* readiness({ ...values, ...patch }, false);
+      expect(r.status).toBe(503);
+      withheld(r.headers);
+      expect(JSON.stringify(r.headers)).not.toContain("private-marker");
+    }
+  }),
+);
+it.effect("keeps owned API metadata out of unrelated policies and unbound restarts", () =>
+  Effect.gen(function* () {
+    const values = yield* complete(digest);
+    for (const [role, state] of [
+      ["api", "shared-admission"],
+      ["api", "deployment-default"],
+      ["producer", "shared-admission"],
+      ["combined", "deployment-default"],
+      ["browser-runner", "owned-admission"],
+      ["runner", "owned-admission"],
+    ] as const) {
+      const r = yield* readiness(
+        {
+          ...values,
+          SHEET_WORKFLOWS_ROLE: role,
+          WORKFLOWS_STATE_PLANE_POLICY: state,
+          WORKFLOWS_AUTONOMOUS_TRIGGER_NAMES: "",
+          WORKFLOWS_SMOKE_WORKFLOW_ENABLED: "false",
+          WORKFLOWS_TRIGGER_TARGET_OWNER: "",
+        },
+        true,
+      );
+      withheld(r.headers);
+    }
+    withheld(
+      (yield* readiness(
+        { ...values, WORKFLOWS_PREVIEW_ATTEMPT_ID: "", WORKFLOWS_OWNED_PREVIEW_BINDINGS: "" },
+        true,
+      )).headers,
+    );
+    withheld((yield* readiness({}, true)).headers);
   }),
 );
