@@ -1,4 +1,5 @@
 import { TestClock } from "effect/testing";
+import { ZeroClientExecutorError } from "typhoon-zero/error";
 import { CommandHelper } from "dfx/Interactions/commandHelper";
 import { SheetZeroClient, SheetWorkflowHttpClient } from "../services";
 import { SheetsDescribe, type SheetsDescribeInput } from "sheet-workflow-contracts";
@@ -34,9 +35,16 @@ import {
   AuthorizationLoadWorkspaceCapabilities as Access,
 } from "sheet-workflow-contracts";
 import {
+  makeSheetWorkflowHttpClients,
+  WorkflowInputRejected,
   WorkflowTransportUnavailable,
   workflowInvocationIdFromString,
 } from "sheet-workflow-http-client";
+import {
+  makeSheetWorkflowHttpClientShape,
+  type SheetWorkflowHttpClientShape,
+} from "../services/sheetWorkflowHttp";
+import { requestKey } from "../utils/requestReceipt";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import {
@@ -216,14 +224,51 @@ const makeHarness = (
   let currentVersion = 4;
   const staging = { mismatch: false, restoresLive: false, versions: Array<number>(), reads: 0 };
   const readDraftVersion = () => {
-    if (currentVersion !== 6) return currentVersion;
+    if (currentVersion !== simulation.version || !simulation.saved) return currentVersion;
     const version = staging.versions[staging.reads];
     staging.reads++;
     return version ?? currentVersion;
   };
-  const revisionReplica = { missingReads: 0, reads: 0, mismatch: false };
+  const revisionReplica = { missingReads: 0, reads: 0, mismatch: false, corrupt: false };
   let published: string | undefined;
   let baselineDigest: string | null = null;
+
+  const applied = {
+    ...live,
+    schemaVersion: 2,
+    schedules: [{ ...schedule, fillRange: { ...localRange, startColumn: 3, endColumn: 4 } }],
+  };
+
+  const savedConfiguration = () => {
+    if (revisionReplica.corrupt) return { schemaVersion: "malformed" };
+    if (revisionReplica.mismatch) return candidate;
+    return {
+      ...(mode === "live-only" ? applied : merged),
+      schemaVersion: 2,
+      event: candidate.event,
+    };
+  };
+
+  const simulation = {
+    concurrent: false,
+    stagedDiagnostics: Array<Record<string, string>>(),
+    revokeOnSnapshot: false,
+    rejectRevision: false,
+    activationAttempts: 0,
+    beforeActivationResult: Effect.void,
+    stallRead: "",
+    readsUntilStall: 0,
+    stalled: false,
+    savedReadFailure: "",
+    retryReadFailure: "",
+    revokeOnFailedRead: false,
+    retryStateReads: 0,
+    retryMetadataReads: 0,
+    activation: "success",
+    saved: false,
+    version: mode === "live-only" ? 5 : 6,
+  };
+  const stagedConfiguration = () => (simulation.saved ? applied : null);
   const userColumns = {
     userNotes: { ...range, startColumn: 3, endColumn: 4, endRow: 47 },
     userIds: { ...range, endRow: 47 },
@@ -355,7 +400,9 @@ const makeHarness = (
               baselineDigest,
               legacyBinding: null,
               updatedBy: null,
-              diagnostics: storedDiagnostics ?? draftDiagnostics(mode, incomplete),
+              diagnostics: simulation.saved
+                ? simulation.stagedDiagnostics
+                : (storedDiagnostics ?? draftDiagnostics(mode, incomplete)),
               draft: Match.value(mode)
                 .pipe(
                   Match.whenOr("wide-visibility", "tall-visibility", (kind) => ({
@@ -464,7 +511,9 @@ const makeHarness = (
                       },
                     },
                   })),
-                  Match.whenOr("live-only", "historical-only", () => null),
+                  Match.whenOr("live-only", "historical-only", () =>
+                    simulation.concurrent ? dashboard : stagedConfiguration(),
+                  ),
                   Match.whenOr("long-rooms", "middle-rooms", (kind) => ({
                     ...live,
                     schedules: ["East", "West"].map((direction) => ({
@@ -606,6 +655,7 @@ const makeHarness = (
     },
     getSheetConfigurationRevisions: (id) => {
       reads.push(id);
+      if (simulation.saved && simulation.revokeOnSnapshot) manage = false;
       return Effect.succeed([
         ...(published && ++revisionReplica.reads > revisionReplica.missingReads
           ? [
@@ -613,9 +663,7 @@ const makeHarness = (
                 ...row,
                 revisionId: published,
                 spreadsheetId: live.spreadsheetId,
-                configuration: revisionReplica.mismatch
-                  ? candidate
-                  : { ...merged, schemaVersion: 2, event: candidate.event },
+                configuration: savedConfiguration(),
                 createdBy: "user",
               },
             ]
@@ -647,10 +695,11 @@ const makeHarness = (
   };
   const queued: unknown[] = [];
   const workflow: Parameters<typeof runSheetEdit>[2] & Parameters<typeof runSheetActivation>[2] = {
-    enqueueSheetConfigurationSaveDraft: (input) => {
+    enqueueSheetConfigurationSaveDraft: (input, options) => {
       queued.push(input);
       return Effect.succeed({
         ...reference,
+        invocationId: options?.invocationId ?? reference.invocationId,
         contractIdentity: "sheetConfiguration.saveDraft" as const,
       });
     },
@@ -661,10 +710,26 @@ const makeHarness = (
         contractIdentity: "sheetConfiguration.editDraft" as const,
       });
     },
-    enqueueSheetConfigurationActivate: (input) => {
+    enqueueSheetConfigurationActivate: (input, options) => {
+      simulation.activationAttempts++;
+      if (simulation.activation === "transport")
+        return Effect.fail(
+          new WorkflowTransportUnavailable({
+            operation: "Enqueue",
+            retryable: false,
+            message: "private details",
+          }),
+        );
+      if (simulation.activation.startsWith("reject")) {
+        if (simulation.activation === "reject-revoked") manage = false;
+        if (simulation.activation === "reject-changed") currentVersion++;
+        if (simulation.activation === "reject-revision") revisionReplica.mismatch = true;
+        return Effect.fail(new WorkflowInputRejected({ message: "private details" }));
+      }
       queued.push(input);
       return Effect.succeed({
         ...reference,
+        invocationId: options?.invocationId ?? reference.invocationId,
         contractIdentity: "sheetConfiguration.activate" as const,
       });
     },
@@ -682,13 +747,15 @@ const makeHarness = (
     namedRunner,
     staging,
     revisionReplica,
+    simulation,
+    getRevision: () => published,
     setPair: (monitor: boolean, rows: number, columns = 1) => {
       const ids = { ...range, endRow: 7 + rows, endColumn: range.startColumn + columns };
       if (monitor) monitorColumns = { ids, names: userColumns.userSheetNames };
       else userColumns.userIds = ids;
     },
-    changeBaseline: () => {
-      baselineDigest = "other";
+    changeBaseline: (value: string | null = "other") => {
+      baselineDigest = value;
     },
     revisionSaved: (id: string) => {
       published = id;
@@ -716,6 +783,11 @@ const makeHarness = (
     tabId: 0,
     columnCount: 20,
     blockNextSubmission: false,
+    metadataFailure: false,
+    failAtSubmission: 0,
+    blockAtSubmission: 0,
+    metadataDenial: "",
+    renameAtSubmission: 0,
     metadata: { submissions: 0, observations: 0 },
     queued,
     client,
@@ -726,6 +798,9 @@ const makeHarness = (
     replies,
     activate: () => {
       revisionId = "r2";
+    },
+    restoreAccess: () => {
+      manage = true;
     },
     revoke: () => {
       manage = false;
@@ -1437,8 +1512,81 @@ it.effect("narrows ambiguous schedules by tab and hours and opens a single live 
   }),
 );
 
+const deniedMetadata = <Reference>(reference: Reference, spreadsheet: boolean) => {
+  const error = Schema.decodeUnknownSync(SheetsDescribe.declaredFailure)(
+    spreadsheet
+      ? {
+          _tag: "ExternalOperationRejected",
+          operation: "describe",
+          code: "AccessDenied",
+          message: "private details",
+        }
+      : { _tag: "AuthorizationRevoked", policy: "workspace.manage" },
+  );
+  const now = new Date();
+  return Stream.make(
+    Option.some({
+      reference,
+      result: {
+        _tag: "Failure" as const,
+        failure: { _tag: "Declared" as const, error },
+        completedAt: now,
+      },
+      submittedAt: now,
+      updatedAt: now,
+    }),
+  );
+};
+
+const stallPublicationRead = (
+  h: ReturnType<typeof makeHarness>,
+  operation: "configuration" | "revision",
+) => {
+  const { simulation } = h;
+  if (simulation.readsUntilStall > 0) {
+    simulation.readsUntilStall--;
+    return simulation.readsUntilStall === 0;
+  }
+  if (!simulation.saved || !simulation.stallRead) return false;
+  if (!h.getRevision() && !h.staging.reads) return false;
+  const beforeActivation = h.getRevision() ? "saved" : "staged";
+  const phase = simulation.activationAttempts ? "retry" : beforeActivation;
+  return simulation.stallRead === phase + " " + operation;
+};
+
+const simulatePublicationRead =
+  <A, E>(
+    h: ReturnType<typeof makeHarness>,
+    operation: "configuration" | "revision",
+    read: (id: string) => Effect.Effect<A, E>,
+  ) =>
+  (id: string) => {
+    const { simulation } = h;
+    if (stallPublicationRead(h, operation)) {
+      simulation.stalled = true;
+      return Effect.never;
+    }
+    if (!h.getRevision()) return read(id);
+    if (simulation.activationAttempts && operation === "configuration")
+      simulation.retryStateReads++;
+    const failure = simulation.activationAttempts
+      ? simulation.retryReadFailure
+      : simulation.savedReadFailure;
+    if (failure !== operation) return read(id);
+    if (simulation.revokeOnFailedRead) h.revoke();
+    return Effect.fail(new ZeroClientExecutorError({ operation, message: "private read error" }));
+  };
+
 const sheetCommandHarness = Effect.fnUntraced(function* (
   subcommand: "edit" | "check" | "save" | "status" | "review",
+  writes: Partial<
+    Pick<
+      SheetWorkflowHttpClientShape,
+      | "enqueueSheetConfigurationSaveDraft"
+      | "enqueueSheetConfigurationSaveRevision"
+      | "enqueueSheetConfigurationActivate"
+    >
+  > = {},
 ) {
   const requests: SheetsDescribeInput[] = [];
   const h = yield* Harness;
@@ -1460,33 +1608,64 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
       Layer.merge(
         Layer.mock(SheetWorkflowHttpClient, {
           ...h.workflow,
-          observeRequest: (reference) => {
-            const version = 6;
-            if (reference.contractIdentity === "sheetConfiguration.saveDraft") h.advanceDraft();
-            const saved = h.queued.at(-1);
-            const revision =
-              saved && typeof saved === "object" && "revisionId" in saved
-                ? { revisionId: String(saved.revisionId) }
-                : undefined;
-            if (revision) h.revisionSaved(revision.revisionId);
-            return Effect.succeed(
-              Option.some({
-                _tag: "Success" as const,
-                value: {
-                  workspaceId: north,
-                  draftVersion: version,
-                  ...(revision ? { revision } : {}),
-                },
-              }),
-            );
-          },
-          enqueueSheetConfigurationSaveRevision: (input) => {
+          observeRequest: (reference) =>
+            Effect.gen(function* () {
+              const success = (value: {
+                draftVersion: number;
+                revision?: { revisionId: string };
+                activeRevisionId?: string;
+              }) =>
+                Option.some({ _tag: "Success" as const, value: { workspaceId: north, ...value } });
+              if (reference.contractIdentity === "sheetConfiguration.saveDraft") {
+                h.simulation.saved = true;
+                h.advanceDraft();
+                return success({ draftVersion: h.simulation.version });
+              }
+              const revisionId = h.getRevision()!;
+              if (reference.contractIdentity === "sheetConfiguration.saveRevision") {
+                if (h.simulation.activation === "missing-tab") h.tabId = 1;
+                if (h.simulation.activation === "access-lost") h.revoke();
+                return success({ draftVersion: h.simulation.version, revision: { revisionId } });
+              }
+              expect(reference.contractIdentity).toBe("sheetConfiguration.activate");
+              yield* h.simulation.beforeActivationResult;
+              if (h.simulation.activation === "revoked") h.revoke();
+              if (
+                ["failed", "retry-changed", "retry-missing", "external"].includes(
+                  h.simulation.activation,
+                )
+              )
+                return Option.some({
+                  _tag: "Failure" as const,
+                  failure: {
+                    _tag: "Declared" as const,
+                    error: {
+                      _tag:
+                        h.simulation.activation === "external"
+                          ? "ExternalOperationRejected"
+                          : "BusinessRuleRejected",
+                    },
+                  },
+                });
+              if (h.simulation.activation === "unknown")
+                return Option.some({
+                  _tag: "Failure" as const,
+                  failure: { _tag: "System" as const },
+                });
+              return success({ draftVersion: 6, activeRevisionId: revisionId });
+            }),
+          enqueueSheetConfigurationSaveRevision: (input, options) => {
+            if (h.simulation.rejectRevision)
+              return Effect.fail(new WorkflowInputRejected({ message: "private details" }));
+            h.revisionSaved(input.revisionId);
             h.queued.push(input);
             return Effect.succeed({
               ...ref,
+              invocationId: options?.invocationId ?? ref.invocationId,
               contractIdentity: "sheetConfiguration.saveRevision" as const,
             });
           },
+          ...writes,
           sheetsVerifyMetadata: {
             enqueue: () => Effect.die("unexpected consent"),
             get: () => Stream.never,
@@ -1505,19 +1684,32 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
           enqueueSheetsDescribe: (input) => {
             requests.push(input);
             h.metadata.submissions++;
+            if (h.simulation.activationAttempts) h.simulation.retryMetadataReads++;
             expect(input.workspaceId).toBe(north);
-            if (h.blockNextSubmission) {
+            const submission =
+              h.metadataFailure || h.metadata.submissions === h.failAtSubmission
+                ? Effect.fail(
+                    new WorkflowTransportUnavailable({
+                      operation: "Enqueue",
+                      message: "private provider failure",
+                      retryable: false,
+                    }),
+                  )
+                : Effect.succeed(ref);
+            if (h.blockNextSubmission || h.metadata.submissions === h.blockAtSubmission) {
               h.blockNextSubmission = false;
               return Deferred.succeed(started, undefined).pipe(
                 Effect.andThen(Deferred.await(release)),
-                Effect.as(ref),
+                Effect.andThen(submission),
               );
             }
-            return Effect.succeed(ref);
+            return submission;
           },
           observeSheetsDescribe: (reference) => {
             expect(reference).toEqual(ref);
             h.metadata.observations++;
+            if (h.metadataDenial)
+              return deniedMetadata(reference, h.metadataDenial === "spreadsheet");
             if (subcommand === "edit" && h.metadata.observations === 1)
               return Stream.make(
                 Option.some({
@@ -1542,7 +1734,8 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                     tabs: [
                       {
                         sheetId: h.tabId,
-                        title: h.tabName,
+                        title:
+                          h.metadata.submissions === h.renameAtSubmission ? "Temporary" : h.tabName,
                         hidden: false,
                         sheetType: "GRID",
                         rowCount: 100,
@@ -1571,7 +1764,19 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
             );
           },
         }),
-        Layer.mock(SheetZeroClient, h.client),
+        Layer.mock(SheetZeroClient, {
+          ...h.client,
+          getSheetConfiguration: simulatePublicationRead(
+            h,
+            "configuration",
+            h.client.getSheetConfiguration,
+          ),
+          getSheetConfigurationRevisions: simulatePublicationRead(
+            h,
+            "revision",
+            h.client.getSheetConfigurationRevisions,
+          ),
+        }),
       ),
     ),
   );
@@ -1588,9 +1793,13 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
       | { type: Kind.Integer; name: string; value: number }
     >,
     scope: "caller" | "channel" | "original" = "original",
+    approvalCommand: "apply_now" | "apply_all" | "review" = "apply_all",
   ) =>
     Effect.gen(function* () {
-      const followUp = subcommand === "review" ? "activate" : "apply_all";
+      const selected = approvalCommand === "review" ? "review" : subcommand;
+      const confirmationCommand = options.some((o) => o.name === "revision_id")
+        ? "activate"
+        : approvalCommand;
       const interaction = {
         ...h.interaction,
         ...(scope === "caller" && h.interaction.user
@@ -1603,7 +1812,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
           options: [
             {
               type: Kind.Subcommand as const,
-              name: options.some((o) => o.name === "approval") ? followUp : subcommand,
+              name: options.some((o) => o.name === "approval") ? confirmationCommand : selected,
               options,
             },
           ],
@@ -2175,31 +2384,8 @@ const checkSheet = (mode: Mode, provider = "ok", liveOnly = false) =>
         observeSheetsDescribe: () => {
           if (provider === "revoked") h.revoke();
           changed = provider === "changed";
-          if (provider === "denied" || provider === "access-lost") {
-            const error = Schema.decodeUnknownSync(SheetsDescribe.declaredFailure)(
-              provider === "denied"
-                ? {
-                    _tag: "ExternalOperationRejected",
-                    operation: "describe",
-                    code: "AccessDenied",
-                    message: "private details",
-                  }
-                : { _tag: "AuthorizationRevoked", policy: "workspace.manage" },
-            );
-            const now = new Date();
-            return Stream.make(
-              Option.some({
-                reference,
-                result: {
-                  _tag: "Failure" as const,
-                  failure: { _tag: "Declared" as const, error },
-                  completedAt: now,
-                },
-                submittedAt: now,
-                updatedAt: now,
-              }),
-            );
-          }
+          if (provider === "denied" || provider === "access-lost")
+            return deniedMetadata(reference, provider === "denied");
           if (provider === "outage")
             return Stream.fail(
               new WorkflowTransportUnavailable({
@@ -2606,6 +2792,15 @@ it.effect("registers the shared approval alongside moves and removals within Dis
         options: [expect.objectContaining({ name: "approval", required: true })],
       }),
     );
+    expect(data.options).toContainEqual(
+      expect.objectContaining({
+        name: "apply_now",
+        options: [expect.objectContaining({ name: "approval", required: true })],
+      }),
+    );
+    expect(data.options.find((o) => o.name === "status")?.options).toEqual([
+      expect.objectContaining({ name: "server" }),
+    ]);
     const edit = data.options.find((o) => o.name === "edit");
     expect(edit?.options.length).toBeLessThanOrEqual(25);
     expect(edit?.options).toContainEqual(
@@ -2618,6 +2813,14 @@ it.effect("registers the shared approval alongside moves and removals within Dis
     );
   }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
 );
+
+const expectStagedStop = (reply: string) => {
+  expect(reply).toContain("Draft staged.");
+  expect(reply).toContain("Activation never started.");
+  expect(reply).toContain("live configuration unchanged");
+  expect(reply).toContain("View changes with /sheet status server:" + north);
+  expect(reply).not.toContain("private details");
+};
 
 const competitionLayer = Layer.sync(Harness, () => makeHarness("competition", true, north));
 const correction = { ...proposal, value: "'Day Two'!C5:F16" };
@@ -2744,7 +2947,7 @@ it.effect("rejects a changed range even at the expected upgraded draft version",
     h.advanceDraft();
     h.staging.mismatch = true;
     yield* invoke("7001", [resume, fillOption, correction]);
-    expect(yield* invoke("7002", [applyAll])).toContain("Draft changed. Activation stopped");
+    expect(yield* invoke("7002", [applyAll])).toContain("Draft changed. Review the latest draft");
     expect(h.queued).toMatchObject([{ expectedDraftVersion: 5, configuration: merged }]);
   }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
 );
@@ -2810,9 +3013,10 @@ for (const scenario of ["catch-up", "timeout", "conflict"] as const) {
       const expected = {
         "catch-up": "activation queued",
         timeout: "Draft staged. Timed out",
-        conflict: "Draft changed. Activation stopped",
+        conflict: "Draft changed. Review the latest draft",
       };
       expect(reply).toContain(expected[scenario]);
+      if (scenario !== "catch-up") expectStagedStop(reply);
       expect(h.queued).toHaveLength(scenario === "catch-up" ? 3 : 1);
       expect(h.queued[0]).toMatchObject({ expectedDraftVersion: 5, configuration: merged });
       if (scenario === "conflict") expect(h.staging.reads).toBe(2);
@@ -2863,10 +3067,11 @@ for (const scenario of ["catch-up", "timeout", "mismatch"] as const) {
       expect(reply).toContain(
         {
           "catch-up": "activation queued",
-          timeout: "Revision saved. Timed out",
+          timeout: "Timed out waiting for the saved revision",
           mismatch: "Saved revision does not match",
         }[scenario],
       );
+      if (scenario !== "catch-up") expectSavedStop(reply, h.getRevision()!);
       expect(reply).not.toContain("/sheet save");
       expect(h.queued).toHaveLength(scenario === "catch-up" ? 3 : 2);
       expect(h.queued[0]).toMatchObject({ expectedDraftVersion: 5, configuration: merged });
@@ -2910,6 +3115,7 @@ for (const change of ["access", "expiry", "baseline", "checkpoint", "binding"] a
         }[change],
       );
       expect(reply).not.toMatch(/C5:F16|D4:G15|userNotes/);
+      if (change !== "access") expectSavedStop(reply, h.getRevision()!);
       expect(h.queued).toHaveLength(2);
     }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
   );
@@ -3237,7 +3443,10 @@ for (const mode of ["chapter", "chapter-draft"] as const) {
       expect(equivalent).not.toContain("save_to_draft");
       expect(h.queued).toEqual([]);
       if (mode === "chapter") {
-        const preview = yield* invoke("7001", [resume, anchor]);
+        const pending = yield* invoke("7001", [resume, anchor]).pipe(Effect.forkChild);
+        yield* TestClock.adjust("1 second");
+        const preview = yield* Fiber.join(pending);
+        expect(preview).toContain("apply_now");
         expect(preview).toContain("2880 minutes later");
         expect(yield* invoke("7004", [savePreview])).toContain("Live is unchanged");
         expect(h.queued).toMatchObject([{ edit: { kind: "setEventStartTime", value: 172800000 } }]);
@@ -4611,4 +4820,1139 @@ it.effect("corrects a removal target by name and rejects a stale combined save",
     expect(refreshed).toContain("apply_all approval:7002");
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(distinctLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+const isolated = { ...proposal, value: "'Day Two'!D8:D" };
+const applyNow = { ...savePreview, name: "approval" };
+const checkActivationResult = Effect.fnUntraced(function* (
+  outcome: string,
+  result: string,
+  revisionId: string,
+  invoke: Effect.Success<typeof editCommandHarness>["invoke"],
+  h: ReturnType<typeof makeHarness>,
+) {
+  if (outcome === "success") {
+    expect(result).toContain("Now live");
+    expect(result).toContain(revisionId);
+    expect(result).toContain(isolated.value);
+  } else if (outcome === "revoked") {
+    expect(result).not.toContain(revisionId);
+    expect(result).not.toContain("r1");
+    expect(result).toContain("allowed");
+  } else if (outcome === "unknown" || outcome === "external") {
+    expect(result).toContain("Request #7003");
+    expect(result).toContain("/requests");
+    expect(result).not.toContain("/sheet activate");
+  } else {
+    expect(result).toContain("Previous live revision: r1");
+    expect(result).toContain("View changes");
+    expect(result).toContain("/sheet activate revision_id:" + revisionId + " approval:7003");
+    const retry = [
+      { ...applyNow, value: "7003" },
+      { ...applyNow, name: "server_id", value: north },
+      { ...applyNow, name: "revision_id", value: revisionId },
+    ];
+    if (outcome === "retry-missing") {
+      h.tabId = 1;
+      expect(yield* invoke("7005", retry)).toContain("bindings changed");
+      h.tabId = 0;
+      expect(yield* invoke("7006", retry)).toContain("expired");
+      expect(h.queued).toHaveLength(3);
+      return;
+    }
+    if (outcome === "retry-changed") {
+      h.tabName = "Renamed";
+      expect(yield* invoke("7005", retry)).toContain("Spreadsheet changed");
+      h.tabName = "Day Two";
+      expect(yield* invoke("7006", retry)).toContain("expired");
+      expect(h.queued).toHaveLength(3);
+      return;
+    }
+    expect(yield* invoke("7005", retry)).toContain("activation queued");
+    expect(h.queued.slice(3)).toEqual([
+      { workspaceId: north, expectedDraftVersion: 5, revisionId, expectedBaselineDigest: null },
+    ]);
+  }
+});
+
+it.effect("offers Apply now privately for a checked isolated correction", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    const preview = yield* invoke("7001", [resume, fillOption, isolated]);
+    expect(preview).toContain("Proposed: 'Day Two'!D8:D");
+    expect(preview).toContain("Checks passed");
+    expect(preview).toContain("/sheet apply_now approval:7001");
+    expect(h.queued).toEqual([]);
+    yield* TestClock.adjust("5 minutes");
+    expect(yield* invoke("7002", [applyNow], "original", "apply_now")).toContain("expired");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("live-only", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+for (const outcome of [
+  "success",
+  "failed",
+  "missing-tab",
+  "retry-changed",
+  "retry-missing",
+  "external",
+  "access-lost",
+  "unknown",
+  "revoked",
+  "changed",
+  "renamed",
+  "pending",
+]) {
+  it.effect("Apply now handles " + outcome, () =>
+    Effect.gen(function* () {
+      const { invoke, h, resume } = yield* editCommandHarness;
+      const preview = yield* invoke("7001", [resume, fillOption, isolated]);
+      if (outcome === "pending") {
+        expect(preview).not.toContain("apply_now");
+      } else expect(preview).toContain("apply_now");
+      h.simulation.activation = outcome;
+      for (const scope of ["channel", "caller"] as const)
+        expect(yield* invoke("7002", [applyNow], scope, "apply_now")).toContain("expired");
+      if (outcome === "changed") h.advanceDraft();
+      if (outcome === "renamed") h.tabName = "Other";
+      const result = yield* invoke("7003", [applyNow], "original", "apply_now");
+      if (["changed", "pending", "renamed"].includes(outcome)) {
+        expect(result).toContain("expired");
+        h.tabName = "Day Two";
+        expect(yield* invoke("7004", [applyNow], "original", "apply_now")).toContain("expired");
+        expect(h.queued).toEqual([]);
+        return;
+      }
+      const revisionId = h.getRevision();
+      expect(revisionId).toBeDefined();
+      if (outcome === "missing-tab" || outcome === "access-lost") {
+        expect(h.queued).toHaveLength(2);
+        expect(result).not.toContain("/sheet activate");
+        if (outcome === "access-lost") {
+          expect(result).not.toContain(revisionId);
+          expect(result).toContain("allowed");
+        } else {
+          expect(result).toContain("Saved revision " + revisionId);
+          expect(result).toContain("Previous live revision: r1");
+          expect(result).toContain("View changes");
+        }
+        return;
+      }
+      expect(h.queued).toMatchObject([
+        {
+          expectedDraftVersion: 4,
+          configuration: { schedules: [{ fillRange: { startColumn: 3, endColumn: 4 } }] },
+        },
+        { expectedDraftVersion: 5, revisionId },
+        { expectedDraftVersion: 5, revisionId, expectedBaselineDigest: null },
+      ]);
+      expect(yield* invoke("7004", [applyNow], "original", "apply_now")).toContain("expired");
+      expect(h.queued).toHaveLength(3);
+      yield* checkActivationResult(outcome, result, revisionId!, invoke, h);
+    }).pipe(
+      Effect.provide(
+        Layer.sync(Harness, () =>
+          makeHarness(outcome === "pending" ? "correction" : "live-only", true, north),
+        ),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+const isolatedLayer = Layer.sync(Harness, () => makeHarness("live-only", true, north));
+it.effect("keeps a stale isolated proposal for shared review without granting Apply now", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    const preview = yield* invoke("7001", [resume, fillOption, isolated]);
+    expect(preview).toContain("apply_now approval:7001");
+    expect(preview).not.toContain("apply_all");
+    h.simulation.concurrent = true;
+    h.advanceDraft();
+    const refreshed = yield* invoke("7002", [applyNow], "original", "apply_now");
+    expect(refreshed).toContain("Proposed: " + isolated.value);
+    expect(refreshed).toContain("users.userNotes");
+    expect(refreshed).toContain("apply_all approval:7002");
+    expect(refreshed).not.toContain("apply_now");
+    expect(
+      yield* invoke("7003", [{ ...applyNow, value: "7002" }], "original", "apply_now"),
+    ).toContain("expired");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("waits for both isolated writes to replicate without repeating them", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    yield* invoke("7001", [resume, fillOption, isolated]);
+    h.staging.versions = [4, 4, 5];
+    h.revisionReplica.missingReads = 2;
+    const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+      Effect.forkChild,
+    );
+    yield* TestClock.adjust("3 seconds");
+    expect(yield* Fiber.join(applying)).toContain("Now live");
+    expect(h.queued).toHaveLength(3);
+    expect(h.revisionReplica.reads).toBe(3);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("invalidates Apply now after a final tab mismatch even when the tabs revert", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    expect(yield* invoke("7001", [resume, fillOption, isolated])).toContain(
+      "apply_now approval:7001",
+    );
+    h.renameAtSubmission = h.metadata.submissions + 2;
+    expect(yield* invoke("7002", [applyNow], "original", "apply_now")).toContain("expired");
+    expect(h.metadata.submissions).toBe(h.renameAtSubmission);
+    expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const [group, options, detail] of [
+  [
+    "event",
+    [namedOption("time_zone", "UTC"), namedOption("local_start", "1970-01-02 00:00")],
+    "1440 minutes later",
+  ],
+  [
+    "runner",
+    [namedOption("group", "runners"), namedOption("name", "Kai"), namedOption("hours", "8-10")],
+    "Proposed: Kai",
+  ],
+] as const) {
+  for (const scenario of ["fails", "stalls", "stalls during access loss"]) {
+    it.effect("keeps the " + group + " preview private when optional metadata " + scenario, () =>
+      Effect.gen(function* () {
+        const { invoke, h, start, started } = yield* editCommandHarness;
+        h.metadataFailure = scenario === "fails";
+        h.blockNextSubmission = !h.metadataFailure;
+        const pending = yield* invoke("7001", [start[0]!, ...options]).pipe(Effect.forkChild);
+        if (!h.metadataFailure) {
+          yield* Deferred.await(started);
+          yield* TestClock.adjust("4999 millis");
+          expect(pending.pollUnsafe()).toBeUndefined();
+          if (scenario === "stalls during access loss") h.revoke();
+          yield* TestClock.adjust("1 millis");
+          expect(pending.pollUnsafe()).toBeDefined();
+        }
+        const preview = yield* Fiber.join(pending);
+        expect(preview).not.toMatch(/apply_now|private provider failure/);
+        expect(h.queued).toEqual([]);
+        if (scenario === "stalls during access loss") {
+          expect(preview).toContain("allowed");
+          expect(preview).not.toContain(detail);
+          expect(preview).not.toContain("save_to_draft");
+          return;
+        }
+        expect(preview).toContain(detail);
+        expect(preview).toContain("save_to_draft:7001");
+        expect(yield* invoke("7002", [applyNow], "original", "apply_now")).toContain("expired");
+        expect(h.queued).toEqual([]);
+        expect(yield* invoke("7003", [savePreview])).toContain("Save to draft queued");
+        expect(h.queued).toHaveLength(1);
+      }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+    );
+  }
+}
+
+it.effect("does not offer a range preview when mandatory metadata fails", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    h.metadataFailure = true;
+    const preview = yield* invoke("7001", [resume, fillOption, isolated]);
+    expect(preview).not.toMatch(/apply_now|save_to_draft|Proposed:|private provider failure/);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const denial of ["workspace", "spreadsheet"]) {
+  it.effect("fails closed on " + denial + " denial during optional metadata lookup", () =>
+    Effect.gen(function* () {
+      const { invoke, h, start } = yield* editCommandHarness;
+      h.metadataDenial = denial;
+      const result = yield* invoke("7001", [
+        start[0]!,
+        namedOption("group", "runners"),
+        namedOption("name", "Kai"),
+        namedOption("hours", "8-10"),
+      ]);
+      expect(result).toContain("Access lost");
+      expect(result).not.toMatch(/Kai|apply_now|save_to_draft|private details/);
+      expect(yield* invoke("7002", [savePreview])).toContain("start a new");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("retains only the private proposal after a final verification outage", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    expect(yield* invoke("7001", [resume, fillOption, isolated])).toContain(
+      "apply_now approval:7001",
+    );
+    h.failAtSubmission = h.metadata.submissions + 2;
+    const stopped = yield* invoke("7002", [applyNow], "original", "apply_now");
+    expect(stopped).toContain("resume:true");
+    expect(stopped).not.toContain("private provider failure");
+    expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
+    expect(yield* invoke("7004", [savePreview])).toContain("start a new");
+    for (const scope of ["caller", "channel"] as const)
+      expect(yield* invoke("7005", [resume], scope)).not.toContain(isolated.value);
+    const refreshed = yield* invoke("7006", [resume]);
+    expect(refreshed).toContain("Proposed: " + isolated.value);
+    expect(refreshed).toContain("apply_now approval:7006");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const change of ["cancel", "replace", "revoke"]) {
+  it.effect("respects " + change + " during a final verification outage", () =>
+    Effect.gen(function* () {
+      const { invoke, h, resume, started, release } = yield* editCommandHarness;
+      yield* invoke("7001", [resume, fillOption, isolated]);
+      h.blockAtSubmission = h.metadata.submissions + 2;
+      h.failAtSubmission = h.blockAtSubmission;
+      const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+        Effect.forkChild,
+      );
+      yield* Deferred.await(started);
+      const replacement = { ...isolated, value: "'Day Two'!E8:E" };
+      if (change === "cancel")
+        expect(yield* invoke("7003", [{ ...resume, name: "cancel" }])).toContain("Cancelled");
+      if (change === "replace")
+        expect(yield* invoke("7003", [resume, replacement])).toContain("apply_now approval:7003");
+      if (change === "revoke") h.revoke();
+      yield* Deferred.succeed(release, undefined);
+      const stopped = yield* Fiber.join(applying);
+      expect(stopped).not.toContain(isolated.value);
+      expect(stopped).not.toContain("resume:true");
+      const next = yield* invoke("7004", [resume]);
+      expect(next).not.toContain(isolated.value);
+      if (change === "replace") expect(next).toContain(replacement.value);
+      if (change === "cancel") expect(next).toContain("start a new");
+      if (change === "revoke") expect(stopped).toContain("allowed");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+const eventCorrection = [
+  namedOption("time_zone", "UTC"),
+  namedOption("local_start", "1970-01-02 00:00"),
+];
+it.effect(
+  "resumes a competing draft discovered during initial correction metadata as shared review",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h, start, started, release, resume } = yield* editCommandHarness;
+      h.blockNextSubmission = true;
+      const pending = yield* invoke("7001", [start[0]!, ...eventCorrection]).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      h.simulation.concurrent = true;
+      h.advanceDraft();
+      yield* Deferred.succeed(release, undefined);
+      const stopped = yield* Fiber.join(pending);
+      expect(stopped).toContain("resume:true");
+      expect(stopped).not.toMatch(/apply_now|save_to_draft/);
+      expect(yield* invoke("7002", [applyNow], "original", "apply_now")).toContain("expired");
+      expect(yield* invoke("7003", [savePreview])).toContain("start a new");
+      const shared = yield* invoke("7004", [resume]);
+      expect(shared).toContain("1440 minutes later");
+      expect(shared).toContain("users.userNotes");
+      expect(shared).toContain("apply_all approval:7004");
+      expect(shared).not.toContain("apply_now");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const revoke of [false, true]) {
+  it.effect(
+    "bounds initial correction verification with access " + (revoke ? "lost" : "retained"),
+    () =>
+      Effect.gen(function* () {
+        const { invoke, h, start, started, release } = yield* editCommandHarness;
+        h.blockNextSubmission = true;
+        const pending = yield* invoke("7001", [start[0]!, ...eventCorrection]).pipe(
+          Effect.forkChild,
+        );
+        yield* Deferred.await(started);
+        h.simulation.readsUntilStall = 1;
+        yield* Deferred.succeed(release, undefined);
+        yield* TestClock.adjust("4999 millis");
+        expect(h.simulation.stalled).toBe(true);
+        expect(pending.pollUnsafe()).toBeUndefined();
+        if (revoke) h.revoke();
+        yield* TestClock.adjust("1 millis");
+        expect(pending.pollUnsafe()).toBeDefined();
+        const preview = yield* Fiber.join(pending);
+        expect(preview).not.toContain("apply_now");
+        if (revoke) {
+          expect(preview).toContain("allowed");
+          expect(preview).not.toMatch(/1440 minutes|save_to_draft|resume:true/);
+          h.restoreAccess();
+        } else {
+          expect(preview).toContain("save_to_draft:7001");
+        }
+        expect(yield* invoke("7002", [applyNow], "original", "apply_now")).toContain("expired");
+        expect(h.queued).toEqual([]);
+        if (!revoke) expect(yield* invoke("7003", [savePreview])).toContain("Save to draft queued");
+      }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const failure of ["tab change", "metadata outage"]) {
+  it.effect("keeps the original deadline after an early Apply now " + failure, () =>
+    Effect.gen(function* () {
+      const { invoke, h, start, resume } = yield* editCommandHarness;
+      expect(yield* invoke("7001", [start[0]!, ...eventCorrection])).toContain(
+        "apply_now approval:7001",
+      );
+      yield* TestClock.adjust("299 seconds");
+      if (failure === "tab change") h.renameAtSubmission = h.metadata.submissions + 1;
+      else h.failAtSubmission = h.metadata.submissions + 1;
+      const stopped = yield* invoke("7002", [applyNow], "original", "apply_now");
+      expect(stopped).toContain("resume:true");
+      expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
+      expect(yield* invoke("7004", [savePreview])).toContain("start a new");
+      yield* TestClock.adjust("1 second");
+      const expired = yield* invoke("7005", [resume]);
+      expect(expired).toContain("start a new");
+      expect(expired).not.toContain("1440 minutes");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const change of ["cancel", "replace", "expire"]) {
+  it.effect("does not offer recovery after " + change + " during an early Apply now recheck", () =>
+    Effect.gen(function* () {
+      const { invoke, h, start, resume, started, release } = yield* editCommandHarness;
+      expect(yield* invoke("7001", [start[0]!, ...eventCorrection])).toContain(
+        "apply_now approval:7001",
+      );
+      if (change === "expire") yield* TestClock.adjust("299 seconds");
+      h.blockAtSubmission = h.metadata.submissions + 1;
+      h.failAtSubmission = h.blockAtSubmission;
+      const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+        Effect.forkChild,
+      );
+      yield* Deferred.await(started);
+      if (change === "cancel")
+        expect(yield* invoke("7003", [{ ...resume, name: "cancel" }])).toContain("Cancelled");
+      if (change === "replace")
+        expect(yield* invoke("7003", [...start, fillOption, isolated])).toContain(
+          "apply_now approval:7003",
+        );
+      if (change === "expire") yield* TestClock.adjust("1 second");
+      yield* Deferred.succeed(release, undefined);
+      const stopped = yield* Fiber.join(applying);
+      expect(stopped).toContain("expired");
+      expect(stopped).not.toContain("resume:true");
+      const next = yield* invoke("7004", [resume]);
+      if (change === "replace") expect(next).toContain(isolated.value);
+      else expect(next).toContain("start a new");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+const pendingCorrection = Effect.fnUntraced(function* () {
+  const session = yield* editCommandHarness;
+  const { h, invoke, resume, started } = session;
+  expect(yield* invoke("7001", [resume, fillOption, isolated])).toContain(
+    "apply_now approval:7001",
+  );
+  yield* TestClock.adjust("299 seconds");
+  h.blockNextSubmission = true;
+  const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+    Effect.forkChild,
+  );
+  yield* Deferred.await(started);
+  h.changeBaseline();
+  return { ...session, applying };
+});
+
+for (const recovery of ["resume", "deadline"]) {
+  it.effect("clears approval on mid-read configuration change before " + recovery, () =>
+    Effect.gen(function* () {
+      const { h, invoke, resume, release, applying } = yield* pendingCorrection();
+      yield* Deferred.succeed(release, undefined);
+      expect(yield* Fiber.join(applying)).toContain("resume:true");
+      h.changeBaseline(null);
+      expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
+      expect(yield* invoke("7004", [savePreview])).toContain("start a new");
+      if (recovery === "deadline") yield* TestClock.adjust("1 second");
+      const next = yield* invoke("7005", [resume]);
+      if (recovery === "resume") {
+        expect(next).toContain(isolated.value);
+        expect(next).toContain("apply_now approval:7005");
+      } else expect(next).toContain("start a new");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const race of ["cancel", "replace", "expiry", "access loss"]) {
+  it.effect("respects " + race + " after mid-read configuration change", () =>
+    Effect.gen(function* () {
+      const { h, invoke, resume, release, applying } = yield* pendingCorrection();
+      const replacement = { ...isolated, value: "'Day Two'!E8:E" };
+      if (race === "cancel")
+        expect(yield* invoke("7003", [{ ...resume, name: "cancel" }])).toContain("Cancelled");
+      if (race === "replace")
+        expect(yield* invoke("7003", [resume, replacement])).toContain("apply_now approval:7003");
+      if (race === "expiry") yield* TestClock.adjust("1 second");
+      if (race === "access loss") h.revoke();
+      yield* Deferred.succeed(release, undefined);
+      const stopped = yield* Fiber.join(applying);
+      expect(stopped).not.toContain("resume:true");
+      expect(stopped).not.toContain(isolated.value);
+      if (race === "access loss") expect(stopped).toContain("allowed");
+      const next = yield* invoke("7004", [resume]);
+      if (race === "replace") expect(next).toContain(replacement.value);
+      else expect(next).not.toContain(isolated.value);
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("rejects replay after mandatory metadata recovers during Apply now", () =>
+  Effect.gen(function* () {
+    const { h, invoke, resume } = yield* editCommandHarness;
+    yield* invoke("7001", [resume, fillOption, isolated]);
+    h.metadataFailure = true;
+    expect(yield* invoke("7002", [applyNow], "original", "apply_now")).not.toContain(
+      isolated.value,
+    );
+    h.metadataFailure = false;
+    expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
+    expect(yield* invoke("7004", [resume])).toContain(isolated.value);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+const failedCorrection = Effect.fnUntraced(function* () {
+  const session = yield* editCommandHarness;
+  const { h, invoke, resume } = session;
+  h.simulation.activation = "failed";
+  yield* invoke("7001", [resume, fillOption, isolated]);
+  const failed = yield* invoke("7003", [applyNow], "original", "apply_now");
+  const revisionId = h.getRevision()!;
+  expect(failed).toContain("/sheet activate revision_id:" + revisionId + " approval:7003");
+  const review = [publicationServer, namedOption("revision_id", revisionId)];
+  return { ...session, revisionId, review, retry: [...review, namedOption("approval", "7003")] };
+});
+
+for (const loss of ["before", "during", "metadata"]) {
+  it.effect("expires the activation retry on access loss " + loss + " verification", () =>
+    Effect.gen(function* () {
+      const { invoke, h, started, release, retry, revisionId } = yield* failedCorrection();
+      if (loss === "before") h.revoke();
+      if (loss === "metadata") h.metadataDenial = "workspace";
+      if (loss === "during") h.blockNextSubmission = true;
+      const pending = yield* invoke("7010", retry).pipe(Effect.forkChild);
+      if (loss === "during") {
+        yield* Deferred.await(started);
+        h.revoke();
+        yield* Deferred.succeed(release, undefined);
+      }
+      const denied = yield* Fiber.join(pending);
+      expect(denied).toMatch(/Access lost|allowed/);
+      expect(denied).not.toContain(revisionId);
+      h.restoreAccess();
+      h.metadataDenial = "";
+      expect(yield* invoke("7011", retry)).toContain("expired");
+      expect(h.queued).toHaveLength(3);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("preserves a replacement review when an activation retry loses access", () =>
+  Effect.gen(function* () {
+    const { invoke, h, started, release, retry, review } = yield* failedCorrection();
+    h.blockNextSubmission = true;
+    const pending = yield* invoke("7010", retry).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    expect(yield* invoke("7011", review, "original", "review")).toContain("approval:7011");
+    h.metadataDenial = "workspace";
+    yield* Deferred.succeed(release, undefined);
+    expect(yield* Fiber.join(pending)).toContain("Access lost");
+    h.metadataDenial = "";
+    expect(yield* invoke("7012", retry)).toContain("expired");
+    expect(h.queued).toHaveLength(3);
+    const replacement = [...review, namedOption("approval", "7011")];
+    expect(yield* invoke("7013", replacement)).toContain("activation queued");
+    expect(yield* invoke("7014", replacement)).toContain("expired");
+    expect(h.queued).toHaveLength(4);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("keeps the activation retry usable once after unrelated attempts", () =>
+  Effect.gen(function* () {
+    const { invoke, h, retry, review } = yield* failedCorrection();
+    for (const scope of ["caller", "channel"] as const)
+      expect(yield* invoke("7010", retry, scope)).toContain("expired");
+    expect(yield* invoke("7011", [...review, namedOption("approval", "9999")])).toContain(
+      "expired",
+    );
+    expect(
+      yield* invoke("7012", [
+        publicationServer,
+        namedOption("revision_id", "other"),
+        namedOption("approval", "7003"),
+      ]),
+    ).toContain("expired");
+    expect(h.queued).toHaveLength(3);
+    expect(yield* invoke("7013", retry)).toContain("activation queued");
+    expect(yield* invoke("7014", retry)).toContain("expired");
+    expect(h.queued).toHaveLength(4);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("expires the activation retry during a slow verification", () =>
+  Effect.gen(function* () {
+    const { invoke, h, started, release, retry } = yield* failedCorrection();
+    yield* TestClock.adjust("299 seconds");
+    h.blockNextSubmission = true;
+    const pending = yield* invoke("7010", retry).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    yield* TestClock.adjust("1 second");
+    yield* Deferred.succeed(release, undefined);
+    expect(yield* Fiber.join(pending)).toContain("expired");
+    expect(h.queued).toHaveLength(3);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const failure of [
+  "outage",
+  "bindings",
+  "configuration",
+  "renamed",
+  "revoked",
+  "workspace",
+  "spreadsheet",
+]) {
+  it.effect("reports post-staging verification " + failure + " without another write", () =>
+    Effect.gen(function* () {
+      const { invoke, h, resume, started, release } = yield* editCommandHarness;
+      expect(yield* invoke("7001", [resume, fillOption, isolated])).toContain(
+        "apply_now approval:7001",
+      );
+      h.blockAtSubmission = h.metadata.submissions + 3;
+      if (failure === "outage") h.failAtSubmission = h.blockAtSubmission;
+      const pending = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+        Effect.forkChild,
+      );
+      yield* Deferred.await(started);
+      expect(h.simulation.saved).toBe(true);
+      if (failure === "bindings") h.tabId = 1;
+      if (failure === "configuration") h.advanceDraft();
+      if (failure === "renamed") h.tabName = "Renamed";
+      if (failure === "revoked") h.revoke();
+      if (failure === "workspace" || failure === "spreadsheet") h.metadataDenial = failure;
+      yield* Deferred.succeed(release, undefined);
+      const result = yield* Fiber.join(pending);
+      if (["revoked", "workspace", "spreadsheet"].includes(failure)) {
+        expect(result).toMatch(/allowed|Access lost/);
+        expect(result).not.toMatch(/Draft staged|r1|sheet status|Day Two|private details/);
+      } else {
+        expectStagedStop(result);
+        expect(result).not.toContain("private provider failure");
+      }
+      expect(h.queued).toMatchObject([
+        {
+          expectedDraftVersion: 4,
+          configuration: { schedules: [{ fillRange: { startColumn: 3 } }] },
+        },
+      ]);
+      expect(h.getRevision()).toBeUndefined();
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const [code, guidance] of [
+  ["SheetMissing", "Retry verification"],
+  ["SheetOutOfBounds", "expanding the grid"],
+  ["InvalidRange", "Resolve configuration errors"],
+  ["InvalidSchema", "Resolve configuration errors"],
+  ["Conflict", "Resume with /sheet connect"],
+  ["revoked", "allowed"],
+] as const) {
+  it.effect(
+    "reports a confirmed stage with stored " + code + " diagnostics and no further writes",
+    () =>
+      Effect.gen(function* () {
+        const { invoke, h, resume } = yield* editCommandHarness;
+        expect(yield* invoke("7001", [resume, fillOption, isolated])).toContain(
+          "apply_now approval:7001",
+        );
+        h.simulation.stagedDiagnostics = [
+          {
+            ...storedBindingError(code === "revoked" ? "SheetMissing" : code),
+            path: code === "Conflict" ? "spreadsheetId" : "users.userIds",
+          },
+        ];
+        h.simulation.revokeOnSnapshot = code === "revoked";
+        const result = yield* invoke("7002", [applyNow], "original", "apply_now");
+        if (code === "revoked")
+          expect(result).not.toMatch(
+            /Draft staged|Retry verification|sheet status|Day Two|private details/,
+          );
+        else expectStagedStop(result);
+        expect(result).toContain(guidance);
+        expect(h.simulation.saved).toBe(true);
+        expect(h.queued).toHaveLength(1);
+        expect(h.getRevision()).toBeUndefined();
+      }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("reports the staged draft if the revision submission is rejected", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    yield* invoke("7001", [resume, fillOption, isolated]);
+    h.simulation.rejectRevision = true;
+    const reply = yield* invoke("7002", [applyNow], "original", "apply_now");
+    expectStagedStop(reply);
+    expect(reply).toContain("Revision save rejected");
+    expect(h.queued).toHaveLength(1);
+    expect(h.getRevision()).toBeUndefined();
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const outcome of [
+  "reject",
+  "reject-revoked",
+  "reject-changed",
+  "reject-revision",
+  "transport",
+]) {
+  it.effect("reports activation submission " + outcome + " after saving once", () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      h.simulation.activation = outcome;
+      yield* invoke("7001", [resume, fillOption, isolated]);
+      const response = yield* invoke("7003", [applyNow], "original", "apply_now");
+      const revisionId = h.getRevision()!;
+      expect(h.queued).toHaveLength(2);
+      expect(h.simulation.activationAttempts).toBe(1);
+      expect(response).not.toContain("private details");
+      if (outcome === "reject-revoked") {
+        expect(response).toContain("allowed");
+        expect(response).not.toContain(revisionId);
+        expect(response).not.toMatch(/r1|View changes|approval:/);
+        return;
+      }
+      expect(response).toContain("Saved revision " + revisionId);
+      expect(response).toContain("Previous live revision: r1");
+      expect(response).toContain("View changes with /sheet status server:" + north);
+      if (outcome === "transport") {
+        expect(response).toContain("Request #7003");
+        expect(response).toContain("Check the original request");
+      } else expect(response).not.toContain("Request #");
+      if (outcome === "reject-revision") {
+        expect(h.simulation.retryStateReads).toBe(0);
+        expect(h.simulation.retryMetadataReads).toBe(0);
+      }
+      if (outcome !== "reject") {
+        expect(response).not.toContain("/sheet activate");
+        return;
+      }
+      expect(response).toContain("/sheet activate revision_id:" + revisionId + " approval:7003");
+      h.simulation.activation = "success";
+      const retry = [
+        publicationServer,
+        namedOption("revision_id", revisionId),
+        namedOption("approval", "7003"),
+      ];
+      expect(yield* invoke("7004", retry)).toContain("activation queued");
+      expect(yield* invoke("7005", retry)).toContain("expired");
+      expect(h.simulation.activationAttempts).toBe(2);
+      expect(h.queued.slice(2)).toEqual([
+        { workspaceId: north, expectedDraftVersion: 5, revisionId, expectedBaselineDigest: null },
+      ]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const outcome of ["failed", "reject"]) {
+  for (const read of ["configuration", "revision"]) {
+    for (const revoked of [false, true]) {
+      it.effect(
+        `checks retry ${read} after ${outcome} with access ${revoked ? "lost" : "retained"}`,
+        () =>
+          Effect.gen(function* () {
+            const { invoke, h, resume } = yield* editCommandHarness;
+            h.simulation.activation = outcome;
+            h.simulation.retryReadFailure = read;
+            h.simulation.revokeOnFailedRead = revoked;
+            yield* invoke("7001", [resume, fillOption, isolated]);
+            const reply = yield* invoke("7003", [applyNow], "original", "apply_now");
+            const revision = h.getRevision()!;
+            expect(revision).toBeDefined();
+            expect(reply).not.toMatch(
+              /private read error|Retry activation|approval:|\/sheet activate/,
+            );
+            if (revoked) {
+              expect(reply).toContain("allowed");
+              expect(reply).not.toContain(revision);
+              expect(reply).not.toMatch(/r1|View changes|Saved revision/);
+            } else {
+              expect(reply).toContain("Saved revision " + revision);
+              expect(reply).toContain("Previous live revision: r1");
+              expect(reply).toContain("View changes with /sheet status");
+            }
+            expect(h.simulation.retryStateReads).toBe(read === "revision" ? 0 : 1);
+            expect(h.simulation.retryMetadataReads).toBe(read === "revision" ? 0 : 1);
+            h.restoreAccess();
+            h.simulation.retryReadFailure = "";
+            const retry = [
+              publicationServer,
+              namedOption("revision_id", revision),
+              namedOption("approval", "7003"),
+            ];
+            expect(yield* invoke("7004", retry)).toContain("expired");
+            expect(h.simulation.activationAttempts).toBe(1);
+            expect(h.queued).toHaveLength(outcome === "failed" ? 3 : 2);
+          }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+      );
+    }
+  }
+}
+
+const expectSavedStop = (reply: string, revisionId: string) => {
+  expectStagedStop(reply);
+  expect(reply).toContain("Saved revision " + revisionId);
+  expect(reply).toContain("Previous live revision: r1");
+  expect(reply).not.toMatch(/approval:|Retry activation|private read error|malformed/);
+};
+
+for (const fault of [
+  "revision",
+  "configuration",
+  "decode",
+  "timeout",
+  "mismatch",
+  "revoked-revision",
+  "revoked-configuration",
+]) {
+  it.effect("reports confirmed revision before activation on " + fault, () =>
+    Effect.gen(function* () {
+      const { invoke, h, resume } = yield* editCommandHarness;
+      yield* invoke("7001", [resume, fillOption, isolated]);
+      h.simulation.savedReadFailure = fault.replace("revoked-", "");
+      h.simulation.revokeOnFailedRead = fault.startsWith("revoked-");
+      h.revisionReplica.corrupt = fault === "decode";
+      h.revisionReplica.mismatch = fault === "mismatch";
+      if (fault === "timeout") h.revisionReplica.missingReads = Infinity;
+      const pending = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("6 seconds");
+      const reply = yield* Fiber.join(pending);
+      const revisionId = h.getRevision()!;
+      expect(revisionId).toBeDefined();
+      if (h.simulation.revokeOnFailedRead) {
+        expect(reply).toContain("allowed");
+        expect(reply).not.toContain(revisionId);
+        expect(reply).not.toMatch(/Saved revision|r1|View changes|private read error/);
+      } else expectSavedStop(reply, revisionId);
+      expect(h.simulation.activationAttempts).toBe(0);
+      expect(h.queued).toHaveLength(2);
+      expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
+      expect(h.queued).toHaveLength(2);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const consumed of [false, true]) {
+  it.effect(
+    "preserves a newer " +
+      (consumed ? "consumed" : "pending") +
+      " review when an earlier activation fails",
+    () =>
+      Effect.gen(function* () {
+        const { invoke, h, resume, started, release } = yield* editCommandHarness;
+        h.simulation.activation = "failed";
+        h.simulation.beforeActivationResult = Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+        );
+        yield* invoke("7001", [resume, fillOption, isolated]);
+        const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+          Effect.forkChild,
+        );
+        yield* Deferred.await(started);
+        const revisionId = h.getRevision()!;
+        const review = [publicationServer, namedOption("revision_id", revisionId)];
+        expect(yield* invoke("7003", review, "original", "review")).toContain("approval:7003");
+        const replacement = [...review, namedOption("approval", "7003")];
+        if (consumed) expect(yield* invoke("7004", replacement)).toContain("activation queued");
+        yield* Deferred.succeed(release, undefined);
+        const failed = yield* Fiber.join(applying);
+        expect(failed).toContain("Saved revision " + revisionId);
+        expect(failed).toContain("Previous live revision: r1");
+        expect(failed).not.toMatch(/Retry activation|approval:7002/);
+        expect(failed).toContain("View changes with /sheet status server:" + north);
+        expect(yield* invoke("7005", [...review, namedOption("approval", "7002")])).toContain(
+          "expired",
+        );
+        if (!consumed) expect(yield* invoke("7006", replacement)).toContain("activation queued");
+        expect(yield* invoke("7007", replacement)).toContain("expired");
+        expect(h.simulation.activationAttempts).toBe(2);
+        expect(h.queued).toHaveLength(4);
+      }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+const PublicationAttempts = Context.Service<string[]>("PublicationAttempts");
+for (const [operation, method, contractIdentity, priorWrites, detail] of [
+  [
+    "Save to draft",
+    "enqueueSheetConfigurationSaveDraft",
+    "sheetConfiguration.saveDraft",
+    0,
+    "Activation has not started",
+  ],
+  [
+    "Revision save",
+    "enqueueSheetConfigurationSaveRevision",
+    "sheetConfiguration.saveRevision",
+    1,
+    "Activation never started",
+  ],
+  [
+    "Correction activation",
+    "enqueueSheetConfigurationActivate",
+    "sheetConfiguration.activate",
+    2,
+    "Check the original request",
+  ],
+] as const) {
+  it.effect("keeps the original private request on rejected replay of " + operation, () =>
+    Effect.gen(function* () {
+      const attempts = yield* PublicationAttempts;
+      const http = HttpClient.make((request) =>
+        Effect.sync(() => {
+          if (request.body._tag !== "Uint8Array")
+            throw new Error("Expected JSON publication input");
+          attempts.push(new TextDecoder().decode(request.body.body));
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response(null, { status: attempts.length === 1 ? 503 : 400 }),
+          );
+        }),
+      );
+      const clients = makeSheetWorkflowHttpClients(http, {
+        baseUrl: "https://workflows.example.test",
+      });
+      const workflow = makeSheetWorkflowHttpClientShape(clients, clients);
+      const { invoke, start, h } = yield* sheetCommandHarness("edit", {
+        [method]: workflow[method],
+      });
+      const opening = yield* invoke("7001", [...start, fillOption, isolated]).pipe(
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("1 second");
+      expect(yield* Fiber.join(opening)).toContain("apply_now approval:7001");
+      const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("1 second");
+      const reply = yield* Fiber.join(applying);
+      expect(reply).toContain("couldn't confirm whether " + operation + " was queued");
+      expect(reply).toContain("Request #7002");
+      expect(reply).toContain("/requests");
+      expect(reply).toContain(detail);
+      expect(reply).not.toMatch(/Revision save rejected|Retry activation|\/sheet activate/);
+      expect(attempts).toHaveLength(2);
+      expect(attempts[1]).toBe(attempts[0]);
+      const original = Schema.decodeUnknownSync(
+        Schema.fromJsonString(Schema.Struct({ invocationId: Schema.String })),
+      )(attempts[0]);
+      const storage = yield* Unstorage;
+      expect(
+        yield* Effect.promise(() => storage.getItem(requestKey(h.interaction.user!.id, "7002"))),
+      ).toMatchObject({
+        workspaceId: north,
+        reference: {
+          invocationId: original.invocationId,
+          contractIdentity,
+        },
+      });
+      expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
+      expect(attempts).toHaveLength(2);
+      expect(h.queued).toHaveLength(priorWrites);
+      if (priorWrites === 0) expect(h.getRevision()).toBeUndefined();
+      expect(h.simulation.activationAttempts).toBe(0);
+    }).pipe(
+      Effect.provide(Layer.sync(PublicationAttempts, () => [])),
+      Effect.provide(isolatedLayer),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+it.effect("stops Apply now on a definitive initial draft rejection without a lookup", () =>
+  Effect.gen(function* () {
+    const { invoke, start, h } = yield* sheetCommandHarness("edit", {
+      enqueueSheetConfigurationSaveDraft: () =>
+        Effect.fail(new WorkflowInputRejected({ message: "private details" })),
+    });
+    const opening = yield* invoke("7001", [...start, fillOption, isolated]).pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    expect(yield* Fiber.join(opening)).toContain("apply_now approval:7001");
+    const reply = yield* invoke("7002", [applyNow], "original", "apply_now");
+    expect(reply).toContain("rejected as invalid");
+    expect(reply).not.toMatch(/private details|Request #|\/requests|Draft staged|Retry activation/);
+    expect(h.queued).toEqual([]);
+    expect(h.getRevision()).toBeUndefined();
+    expect(h.simulation.activationAttempts).toBe(0);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const read of ["revision", "configuration", "metadata"]) {
+  for (const revoke of [false, true]) {
+    it.effect(
+      "bounds the staged " + read + " read with access " + (revoke ? "lost" : "retained"),
+      () =>
+        Effect.gen(function* () {
+          const { invoke, h, resume } = yield* editCommandHarness;
+          yield* invoke("7001", [resume, fillOption, isolated]);
+          if (read === "metadata") h.blockAtSubmission = h.metadata.submissions + 3;
+          else h.simulation.stallRead = "staged " + read;
+          const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+            Effect.timeout("6 seconds"),
+            Effect.forkChild,
+          );
+          yield* TestClock.adjust("4999 millis");
+          if (read === "metadata") expect(h.metadata.submissions).toBe(h.blockAtSubmission);
+          else expect(h.simulation.stalled).toBe(true);
+          expect(applying.pollUnsafe()).toBeUndefined();
+          if (revoke) h.revoke();
+          yield* TestClock.adjust("1 millis");
+          expect(applying.pollUnsafe()).toBeDefined();
+          const reply = yield* Fiber.join(applying);
+          if (revoke) {
+            expect(reply).toContain("allowed");
+            expect(reply).not.toMatch(/Draft staged|sheet status|Day Two|r1/);
+          } else {
+            expectStagedStop(reply);
+            expect(reply).toContain(read === "metadata" ? "Spreadsheet unverified" : "Timed out");
+          }
+          expect(h.queued).toHaveLength(1);
+          expect(h.getRevision()).toBeUndefined();
+          expect(h.simulation.activationAttempts).toBe(0);
+        }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+    );
+  }
+}
+
+for (const phase of ["saved configuration", "retry configuration", "retry revision"]) {
+  it.effect("bounds the " + phase + " read without repeating writes", () =>
+    Effect.gen(function* () {
+      const { invoke, h, resume } = yield* editCommandHarness;
+      yield* invoke("7001", [resume, fillOption, isolated]);
+      h.simulation.stallRead = phase;
+      h.simulation.activation = "failed";
+      const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+        Effect.timeout("6 seconds"),
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("6 seconds");
+      const reply = yield* Fiber.join(applying);
+      expect(h.simulation.stalled).toBe(true);
+      expect(reply).toContain("Saved revision " + h.getRevision());
+      expect(reply).toContain("View changes with /sheet status server:" + north);
+      expect(reply).not.toContain("Retry activation");
+      expect(h.simulation.activationAttempts).toBe(phase === "saved configuration" ? 0 : 1);
+      expect(h.queued).toHaveLength(phase === "saved configuration" ? 2 : 3);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const [index, read] of [
+  "initial state",
+  "live revision",
+  "saved revision",
+  "final state",
+].entries()) {
+  for (const revoke of [false, true]) {
+    it.effect(
+      "bounds activation-only retry " + read + " with access " + (revoke ? "lost" : "retained"),
+      () =>
+        Effect.gen(function* () {
+          const { invoke, h, retry, revisionId } = yield* failedCorrection();
+          h.simulation.readsUntilStall = index + 1;
+          const pending = yield* invoke("7010", retry).pipe(
+            Effect.timeout("6 seconds"),
+            Effect.forkChild,
+          );
+          yield* TestClock.adjust("4999 millis");
+          expect(h.simulation.stalled).toBe(true);
+          expect(pending.pollUnsafe()).toBeUndefined();
+          if (revoke) h.revoke();
+          yield* TestClock.adjust("1 millis");
+          expect(pending.pollUnsafe()).toBeDefined();
+          const reply = yield* Fiber.join(pending);
+          if (revoke) {
+            expect(reply).toContain("allowed");
+            expect(reply).not.toContain(revisionId);
+            expect(reply).not.toMatch(/review again|sheet status|Day Two|r1/);
+          } else {
+            expect(reply).toContain("timed out");
+            expect(reply).toContain("/sheet review");
+          }
+          h.restoreAccess();
+          expect(yield* invoke("7011", retry)).toContain("expired");
+          expect(h.simulation.activationAttempts).toBe(1);
+          expect(h.queued).toHaveLength(3);
+        }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+    );
+  }
+}
+
+it.effect("preserves a replacement review across an activation-only retry timeout", () =>
+  Effect.gen(function* () {
+    const { invoke, h, retry, review } = yield* failedCorrection();
+    h.simulation.readsUntilStall = 3;
+    const pending = yield* invoke("7010", retry).pipe(
+      Effect.timeout("6 seconds"),
+      Effect.forkChild,
+    );
+    yield* TestClock.adjust("1 second");
+    expect(h.simulation.stalled).toBe(true);
+    expect(yield* invoke("7011", review, "original", "review")).toContain("approval:7011");
+    yield* TestClock.adjust("5 seconds");
+    expect(yield* Fiber.join(pending)).toContain("timed out");
+    expect(yield* invoke("7012", retry)).toContain("expired");
+    expect(h.queued).toHaveLength(3);
+    const replacement = [...review, namedOption("approval", "7011")];
+    expect(yield* invoke("7013", replacement)).toContain("activation queued");
+    expect(yield* invoke("7014", replacement)).toContain("expired");
+    expect(h.queued).toHaveLength(4);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("bounds retry metadata verification and invalidates the stalled retry", () =>
+  Effect.gen(function* () {
+    const { invoke, h, started, retry } = yield* failedCorrection();
+    h.blockNextSubmission = true;
+    const pending = yield* invoke("7010", retry).pipe(
+      Effect.timeout("6 seconds"),
+      Effect.forkChild,
+    );
+    yield* Deferred.await(started);
+    yield* TestClock.adjust("5 seconds");
+    expect(pending.pollUnsafe()).toBeDefined();
+    expect(yield* Fiber.join(pending)).toContain("Spreadsheet unverified");
+    expect(yield* invoke("7011", retry)).toContain("expired");
+    expect(h.simulation.activationAttempts).toBe(1);
+    expect(h.queued).toHaveLength(3);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
 );
