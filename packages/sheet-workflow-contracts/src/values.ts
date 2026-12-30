@@ -1027,7 +1027,13 @@ export const formatKickReport = (
   const full = summary(true);
   return full.length <= 1900 ? full : summary(false);
 };
+// A constraint on the current configuration, never an authorization grant.
+export const MemberKickTarget = Schema.Struct({
+  spreadsheetId: SpreadsheetId,
+  source: SheetConfigurationSource,
+});
 export const MembersKickInput = Schema.Struct({
+  admittedTarget: Schema.optionalKey(MemberKickTarget),
   requestNumber: Schema.optional(Schema.String.check(Schema.isPattern(/^\d{1,20}$/))),
   recovery: Schema.optional(KickRecovery),
   preview: Schema.optional(Schema.Boolean),

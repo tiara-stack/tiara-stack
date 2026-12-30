@@ -105,6 +105,7 @@ export const resolveAuthoritativeSheetConfigurationForWorkspace = (
   persistence: TrustedSheetPersistence["Service"],
   workspaceId: WorkspaceId,
   workspace: WorkspaceConfiguration,
+  verifyRows = false,
 ): Effect.Effect<
   Option.Option<AuthoritativeSheetConfiguration>,
   AuthoritativeSheetConfigurationError
@@ -113,6 +114,13 @@ export const resolveAuthoritativeSheetConfigurationForWorkspace = (
   // read boundary.
   // fallow-ignore-next-line complexity
   Effect.gen(function* () {
+    if (
+      verifyRows &&
+      (Option.isNone(workspace) ||
+        workspace.value.workspaceId !== workspaceId ||
+        workspace.value.deletedAt !== null)
+    )
+      return Option.none<AuthoritativeSheetConfiguration>();
     const legacySpreadsheetId = Option.flatMap(workspace, ({ sheetId }) =>
       Predicate.isString(sheetId) && sheetId.trim().length > 0
         ? Option.some(sheetId.trim())
@@ -138,7 +146,15 @@ export const resolveAuthoritativeSheetConfigurationForWorkspace = (
       );
     }
 
+    if (verifyRows && (stored.value.workspaceId !== workspaceId || stored.value.deletedAt !== null))
+      return Option.none<AuthoritativeSheetConfiguration>();
     const source = yield* decodeSource(stored.value.source);
+    if (
+      verifyRows &&
+      source.kind === "owned" &&
+      stored.value.activeRevisionId !== source.revisionId
+    )
+      return Option.none<AuthoritativeSheetConfiguration>();
     if (source.kind === "legacy") {
       const spreadsheetId =
         source.binding.status === "bound"
@@ -164,10 +180,19 @@ export const resolveAuthoritativeSheetConfigurationForWorkspace = (
         ),
       );
     }
+    if (
+      verifyRows &&
+      (revision.value.workspaceId !== workspaceId ||
+        revision.value.revisionId !== source.revisionId ||
+        revision.value.deletedAt !== null)
+    )
+      return Option.none<AuthoritativeSheetConfiguration>();
     const configuration = yield* Schema.decodeUnknownEffect(WebSheetConfiguration)(
       revision.value.configuration,
     ).pipe(Effect.mapError((cause) => resolverError("load-revision", cause)));
     const spreadsheetId = yield* decodeSpreadsheetId(configuration.spreadsheetId);
+    if (verifyRows && revision.value.spreadsheetId !== spreadsheetId)
+      return Option.none<AuthoritativeSheetConfiguration>();
     return Option.some({
       workspaceId,
       spreadsheetId,

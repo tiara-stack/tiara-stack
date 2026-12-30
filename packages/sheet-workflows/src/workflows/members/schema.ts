@@ -1,6 +1,11 @@
 import { Schema } from "effect";
 import { BotOutboundMessage } from "sheet-bot-api";
-import { MembersKick, SpreadsheetId, WorkspaceId } from "sheet-workflow-contracts";
+import {
+  MembersKick,
+  MemberKickTarget,
+  SpreadsheetId,
+  WorkspaceId,
+} from "sheet-workflow-contracts";
 import { workflowContractExecutionSchema } from "../shared/execution";
 
 export const MemberKickExecution = Schema.Struct({
@@ -12,6 +17,7 @@ export const MemberKickContext = Schema.Struct({
   clientPlatform: Schema.Literal("discord"),
   clientId: Schema.String,
   workspaceId: WorkspaceId,
+  admittedTarget: Schema.optionalKey(MemberKickTarget),
   spreadsheetId: Schema.NullOr(SpreadsheetId),
   /** The source identity captured with the spreadsheet so later actions cannot cross revisions. */
   source: Schema.NullOr(

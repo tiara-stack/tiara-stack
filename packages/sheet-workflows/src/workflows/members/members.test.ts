@@ -11,7 +11,11 @@ import {
 } from "sheet-bot-api";
 import { WorkflowInvocationUnauthorized } from "effect-zero-workflow/contract/transport";
 import { EffectivePrincipal } from "sheet-auth/identity";
-import { makeMemberKickRemovalDeliveryKey, MembersKick } from "sheet-workflow-contracts";
+import {
+  SpreadsheetId,
+  makeMemberKickRemovalDeliveryKey,
+  MembersKick,
+} from "sheet-workflow-contracts";
 import {
   TrustedSheetPersistence,
   type TrustedSheetPersistenceShape,
@@ -107,6 +111,16 @@ const expectFailure = <A, E>(exit: Exit.Exit<A, E>) => {
   return Option.getOrThrow(Cause.findErrorOption(exit.cause));
 };
 
+type SourceFixture = {
+  sheet?: string;
+  deleted?: boolean;
+  missing?: boolean;
+  revision?: string;
+  tab?: number;
+  foreign?: boolean;
+  onPage?: () => void;
+  onSchedule?: () => void;
+};
 const makeResolutionOperations = (
   currentRoom = {
     roleId: "cleanup-role",
@@ -119,10 +133,80 @@ const makeResolutionOperations = (
   schedule = { scheduleFound: true, scheduledMemberIds: Array<string>() },
   loseResponse = false,
   authorized = () => true,
+  source: SourceFixture = {},
 ) => {
   const basePersistence = makeTrustedSheetPersistenceMock();
   const persistence: TrustedSheetPersistenceShape = {
     ...basePersistence,
+    sheetConfiguration: {
+      ...basePersistence.sheetConfiguration,
+      getSheetConfiguration: () =>
+        Effect.sync(() => {
+          if (source.revision === undefined && source.tab === undefined) return Option.none();
+          return Option.some({
+            workspaceId: input.workspaceId,
+            activeRevisionId: source.revision ?? null,
+            source:
+              source.revision === undefined
+                ? {
+                    kind: "legacy",
+                    binding: {
+                      status: "bound",
+                      spreadsheetId: "sheet-1",
+                      sheetId: source.tab ?? 0,
+                      expectedTitle: "Settings",
+                    },
+                  }
+                : { kind: "owned", revisionId: source.revision },
+            legacyBinding: null,
+            draftVersion: 1,
+            baseRevisionId: null,
+            baselineDigest: null,
+            draft: null,
+            diagnostics: [],
+            updatedBy: null,
+            createdAt: 1,
+            updatedAt: 1,
+            deletedAt: null,
+          });
+        }),
+      getSheetConfigurationRevisionById: ({ revisionId }) =>
+        Effect.succeed(
+          Option.some({
+            workspaceId: source.foreign ? "other" : input.workspaceId,
+            revisionId,
+            spreadsheetId: "sheet-1",
+            createdBy: "fixture",
+            createdAt: 1,
+            updatedAt: 1,
+            deletedAt: null,
+            configuration: {
+              schemaVersion: 1,
+              spreadsheetId: "sheet-1",
+              users: {
+                userIds: {
+                  sheetId: 0,
+                  startRow: 0,
+                  endRow: "sheet-end",
+                  startColumn: 0,
+                  endColumn: 1,
+                },
+                userSheetNames: {
+                  sheetId: 0,
+                  startRow: 0,
+                  endRow: "sheet-end",
+                  startColumn: 1,
+                  endColumn: 2,
+                },
+              },
+              teams: [],
+              event: { startTimeEpochMs: 0 },
+              schedules: [],
+              runners: [],
+            },
+          }),
+        ),
+    },
     workspaces: {
       ...basePersistence.workspaces,
       getWorkspaceConversationById: () =>
@@ -151,18 +235,20 @@ const makeResolutionOperations = (
           }),
         ),
       getWorkspaceConfigByWorkspaceId: () =>
-        Effect.succeed(
-          Option.some({
-            workspaceId: input.workspaceId,
-            sheetId: "sheet-1",
-            autoCheckin: null,
-            monitorConversationId: null,
-            announcementConversationId: null,
-            createdAt: 1,
-            updatedAt: 1,
-            deletedAt: null,
-          }),
-        ),
+        source.missing
+          ? Effect.succeed(Option.none())
+          : Effect.succeed(
+              Option.some({
+                workspaceId: input.workspaceId,
+                sheetId: source.sheet ?? "sheet-1",
+                autoCheckin: null,
+                monitorConversationId: null,
+                announcementConversationId: null,
+                createdAt: 1,
+                updatedAt: 1,
+                deletedAt: source.deleted ? 1 : null,
+              }),
+            ),
     },
   };
   const authorization: ReadOnlyWorkflowAuthorization["Service"] = {
@@ -210,6 +296,7 @@ const makeResolutionOperations = (
           roleIds: roleHolders.includes(params.userId) ? ["cleanup-role"] : [],
         }),
       listMembers: ({ query }: { query: { cursor?: string; limit: number } }) => {
+        source.onPage?.();
         const start = Number(query.cursor ?? 0);
         const end = start + query.limit;
         return Effect.succeed({
@@ -227,7 +314,10 @@ const makeResolutionOperations = (
     Effect.provideService(MemberKickProvider, {
       loadEventStart: () => Effect.succeed(Date.UTC(2026, 0, 1, 8, 30)),
       loadSchedule: () =>
-        Effect.sync(() => ({ ...schedule, scheduledMemberIds: [...schedule.scheduledMemberIds] })),
+        Effect.sync(() => {
+          source.onSchedule?.();
+          return { ...schedule, scheduledMemberIds: [...schedule.scheduledMemberIds] };
+        }),
     }),
     Effect.provideService(SheetBotCacheClient, { get: () => bot }),
     Effect.provideService(SheetBotDeliveryClient, { get: () => bot }),
@@ -1425,5 +1515,168 @@ it.effect(
       yield* TestClock.adjust("5100 millis");
       expect(yield* Fiber.join(fiber)).toEqual({ memberIds: ["last-safe"] });
       expect(deliveries).toEqual([]);
+    }),
+);
+
+it.effect("rejects service removal against a replaced spreadsheet", () =>
+  Effect.gen(function* () {
+    const deliveries: unknown[] = [];
+    const operations = yield* makeResolutionOperations(undefined, deliveries);
+    const job = MemberKickResolvedExecution.make({
+      ...execution,
+      input: { workspaceId: input.workspaceId, conversationId: "conversation-1", hour: 3 },
+      principal: Schema.decodeUnknownSync(EffectivePrincipal)({
+        kind: "service",
+        serviceId: "auto-role-cleanup",
+        oauthClientId: "sheet-auto-role-cleanup",
+      }),
+      context: {
+        ...execution.context,
+        principalKind: "service",
+        spreadsheetId: Schema.decodeUnknownSync(SpreadsheetId)("previous-sheet"),
+      },
+    });
+    const result = yield* Effect.exit(
+      operations.removeRole(
+        job,
+        "member-a",
+        makeMemberKickRemovalDeliveryKey(invocationId, "member-a"),
+      ),
+    );
+    expect(deliveries).toEqual([]);
+    expect(result._tag).toBe("Failure");
+  }),
+);
+
+const withSource = (source: SourceFixture, deliveries: unknown[] = []) =>
+  makeResolutionOperations(undefined, deliveries, undefined, undefined, false, undefined, source);
+it.effect(
+  "pins owned revisions and legacy tab bindings through resolution and schedule waits",
+  () =>
+    Effect.gen(function* () {
+      for (const source of [{ tab: 1 }, { revision: "r1" }] satisfies SourceFixture[]) {
+        const ops = yield* withSource(source);
+        const request = approved(["member-a"]);
+        const context = yield* ops.resolve(request);
+        expect(context.admittedTarget?.spreadsheetId).toBe("sheet-1");
+        const job = { ...request, context };
+        yield* ops.loadSchedule(job);
+        const admittedTarget = context.admittedTarget;
+        if (!admittedTarget) return yield* Effect.die("missing target");
+        yield* ops.resolve({ ...request, input: { ...request.input, admittedTarget } });
+        Object.assign(source, {
+          onSchedule: () => Object.assign(source, source.tab ? { tab: 2 } : { revision: "r2" }),
+        });
+        expect(yield* Effect.isFailure(ops.loadSchedule(job))).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            ops.resolve({ ...request, input: { ...request.input, admittedTarget } }),
+          ),
+        ).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            ops.discoverTargets(job, { scheduleFound: true, scheduledMemberIds: [] }),
+          ),
+        ).toBe(true);
+      }
+    }),
+);
+it.effect("blocks drift during paging and rejects deleted, missing and foreign sources", () =>
+  Effect.gen(function* () {
+    const source: SourceFixture = {};
+    const ops = yield* withSource(source);
+    source.onPage = () => {
+      source.sheet = "other";
+    };
+    expect(
+      yield* Effect.isFailure(
+        ops.discoverTargets(execution, { scheduleFound: true, scheduledMemberIds: [] }),
+      ),
+    ).toBe(true);
+    for (const invalid of [
+      { deleted: true },
+      { missing: true },
+      { revision: "r1", foreign: true },
+    ]) {
+      const invalidOps = yield* withSource(invalid);
+      expect(yield* Effect.isFailure(invalidOps.resolve(unresolvedExecution))).toBe(true);
+    }
+  }),
+);
+it.effect(
+  "recovers a committed receipt after drift but refuses another effect and ready response",
+  () =>
+    Effect.gen(function* () {
+      const deliveries: unknown[] = [];
+      const source: SourceFixture = { tab: 1 };
+      const ops = yield* withSource(source, deliveries);
+      const request = approved(["member-a", "member-b"]);
+      const job = { ...request, context: yield* ops.resolve(request) };
+      const remove = (id: string) =>
+        ops.removeRole(job, id, makeMemberKickRemovalDeliveryKey(invocationId, id));
+      const first = yield* remove("member-a");
+      source.tab = 2;
+      expect(yield* remove("member-a")).toEqual(first);
+      expect(yield* Effect.isFailure(remove("member-b"))).toBe(true);
+      const denied = yield* Effect.flip(
+        ops.respond(
+          job,
+          { content: "synthetic", allowedMentions: "none" },
+          makeMemberKickResponseDeliveryKey(invocationId),
+          true,
+        ),
+      );
+      expect(denied).toMatchObject({ _tag: "DeliveryRejected", recoveryRequired: true });
+      expect(deliveries).toHaveLength(1);
+    }),
+);
+it.effect(
+  "checks service target constraints at resolution and immediately after reauthorization",
+  () =>
+    Effect.gen(function* () {
+      const source: SourceFixture = { revision: "r1" };
+      const deliveries: unknown[] = [];
+      let armed = false;
+      const ops = yield* makeResolutionOperations(
+        undefined,
+        deliveries,
+        undefined,
+        undefined,
+        false,
+        () => {
+          if (armed) source.revision = "r2";
+          return true;
+        },
+        source,
+      );
+      const request = Schema.decodeUnknownSync(MemberKickExecution)({
+        ...unresolvedExecution,
+        principal: {
+          kind: "service",
+          serviceId: "auto-role-cleanup",
+          oauthClientId: "sheet-auto-role-cleanup",
+        },
+        input: {
+          workspaceId: input.workspaceId,
+          conversationId: "conversation-1",
+          hour: 3,
+          admittedTarget: { spreadsheetId: "sheet-1", source: { kind: "owned", revisionId: "r1" } },
+        },
+      });
+      const context = yield* ops.resolve(request);
+      const decoded = yield* Schema.decodeUnknownEffect(MembersKick.input)(request.input);
+      expect(context.admittedTarget).toEqual(decoded.admittedTarget);
+      const job = { ...request, context };
+      const key = makeMemberKickRemovalDeliveryKey(invocationId, "member-a");
+      armed = true;
+      expect(yield* Effect.isFailure(ops.removeRole(job, "member-a", key))).toBe(true);
+      expect(yield* Effect.isFailure(ops.resolve(request))).toBe(true);
+      expect(deliveries).toEqual([]);
+      for (const admittedTarget of [
+        null,
+        {},
+        { spreadsheetId: "sheet-1", source: { kind: "invalid" } },
+      ])
+        expect(Schema.is(MembersKick.input)({ ...decoded, admittedTarget })).toBe(false);
     }),
 );

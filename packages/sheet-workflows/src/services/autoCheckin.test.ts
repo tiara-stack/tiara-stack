@@ -106,6 +106,25 @@ const makePersistence = (
         }),
   }) as unknown /* oxlint-disable typescript/no-unsafe-type-assertion -- inherited master site */ as TrustedSheetPersistence["Service"] /* oxlint-enable typescript/no-unsafe-type-assertion -- inherited master site */;
 
+const withWorkspaceMetadata = (fixture: TrustedSheetPersistence["Service"]) => {
+  const configuration = fixture.sheetConfiguration;
+  if (!configuration) return fixture;
+  return {
+    ...fixture,
+    sheetConfiguration: {
+      ...configuration,
+      getSheetConfiguration: (request: Parameters<typeof configuration.getSheetConfiguration>[0]) =>
+        configuration
+          .getSheetConfiguration(request)
+          .pipe(
+            Effect.map(
+              Option.map((row) => ({ ...row, workspaceId: request.workspaceId, deletedAt: null })),
+            ),
+          ),
+    },
+  };
+};
+
 const makeProvider = (
   eventStartEpochMs: number,
   firstEventHour: number | undefined,
@@ -148,7 +167,9 @@ const runService = <A>(
     Effect.flatMap(effect),
     Effect.provideService(
       TrustedSheetPersistence,
-      makePersistence(options.conversations, options.workspaces, options.scheduleTimeReference),
+      withWorkspaceMetadata(
+        makePersistence(options.conversations, options.workspaces, options.scheduleTimeReference),
+      ),
     ),
     Effect.provideService(
       AutonomousTriggerProvider,
@@ -346,6 +367,17 @@ describe("AutonomousTriggerService", () => {
       yield* run({ kind: "event-start", instantEpochMs: eventStart, hour: 1 }, eventStart);
 
       expect(checkinCalls.map(({ input }) => input.hour)).toEqual([82, 82]);
+      expect(cleanupCalls[0]?.input.admittedTarget).toMatchObject({
+        spreadsheetId: "sheet-1",
+        source: {
+          kind: "legacy",
+          binding: { sheetId: 1, scheduleTimeReference: { kind: "chapter-start" } },
+        },
+      });
+      expect(cleanupCalls[1]?.input.admittedTarget).toMatchObject({
+        source: { binding: { scheduleTimeReference: { kind: "event-start" } } },
+      });
+      expect(cleanupCalls[0]?.invocationId).toBe(cleanupCalls[1]?.invocationId);
       expect(cleanupCalls.map(({ input }) => input.hour)).toEqual([82, 82]);
       expect(checkinCalls.map(({ input }) => input.conversationName)).toEqual(["main", "main"]);
       expect(cleanupCalls.map(({ input }) => input.conversationId)).toEqual([
@@ -606,6 +638,7 @@ describe("AutonomousTriggerService", () => {
         acceptedAt: Date.UTC(2026, 3, 1, 13),
         input: {
           workspaceId,
+          admittedTarget: { spreadsheetId: "sheet-1", source: { kind: "legacy" } },
           conversationId: "conversation-managed",
           hour: 2,
         },
