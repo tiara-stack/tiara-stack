@@ -2580,6 +2580,20 @@ const makeDiscardApprovals = Effect.gen(function* () {
   };
 });
 
+// Reauthorize before exposing either the state or a state-specific read error.
+const loadDiscardState = Effect.fn("sheet.loadDiscardState")(function* (
+  client: StatusClient,
+  workspaceId: typeof WorkspaceId.Type,
+  checkAccess: ReturnType<typeof requireSheetConfigurationManageAccess>,
+) {
+  yield* checkAccess;
+  const result = yield* Effect.result(loadConfigurationState(client, workspaceId));
+  yield* checkAccess;
+  const state = yield* Effect.fromResult(result);
+  if (state.source.kind === "legacy") return yield* legacyHandoff(workspaceId, state);
+  return { ...state, source: state.source };
+});
+
 const discardChanges = Effect.fn("sheet.discardChanges")(function* (
   client: StatusClient,
   workspaceId: string,
@@ -2626,27 +2640,28 @@ const makeDiscardSubCommand = Effect.gen(function* () {
           const owner = Symbol();
           if (cancel) yield* approvals.cancel(key);
           else if (confirmation === undefined) yield* approvals.reserve(key, owner);
-          const { state } = yield* loadOwnedCommandState(zeroClient, workflowClient, target);
-          const reply = (content: string) =>
-            response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
-          if (cancel) {
-            return yield* reply("Cancelled. The shared draft was left unchanged.");
-          }
           const recheckAccess = requireSheetConfigurationManageAccess(
             workflowClient,
             zeroClient.observeAuthorizationLoadWorkspaceCapabilities,
             workspaceId,
           );
+          const state = yield* loadDiscardState(zeroClient, workspaceId, recheckAccess);
+          const reply = (content: string) =>
+            response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
+          if (cancel) {
+            return yield* reply("Cancelled. The shared draft was left unchanged.");
+          }
           const checkpoint = {
             version: state.draftVersion,
             live: state.source.revisionId,
             baseline: state.baselineDigest,
           };
           if (confirmation === undefined) {
-            const changes = yield* discardChanges(zeroClient, workspaceId, state);
+            const result = yield* Effect.result(discardChanges(zeroClient, workspaceId, state));
+            yield* recheckAccess;
+            const changes = yield* Effect.fromResult(result);
             if (changes === undefined)
               return yield* reply("There is no Sheet Configuration draft to discard.");
-            yield* recheckAccess;
             const id = (yield* Ix.Interaction).id;
             const content = [
               `Server ${workspaceId} · Shared draft v${state.draftVersion} · Live → draft`,

@@ -6017,11 +6017,11 @@ for (const scenario of [
   );
 }
 
-const delayedDiscard = Effect.fnUntraced(function* (readNumber: number) {
+const delayedDiscard = Effect.fnUntraced(function* (readNumber: number, mode: Mode = "pending") {
   const started = yield* Deferred.make<void>();
   const release = yield* Deferred.make<void>();
   const harness = Layer.sync(Harness, () => {
-    const h = makeHarness("pending", true, north);
+    const h = makeHarness(mode, true, north);
     let reads = 0;
     return {
       ...h,
@@ -6178,6 +6178,29 @@ for (const scenario of ["matching", "stale", "absent", "legacy"] as const) {
           ),
         ),
       ),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+        ),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+for (const mode of ["needs-review", "chapter"] as const) {
+  it.effect("hides discard state when access is revoked during the initial read · " + mode, () =>
+    Effect.gen(function* () {
+      const { invoke, h, started, release } = yield* delayedDiscard(1, mode);
+      const review = yield* invoke("9901", [publicationServer]).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      h.revoke();
+      yield* Deferred.succeed(release, undefined);
+      const denial = yield* Fiber.join(review);
+      expect(denial).toContain("aren't allowed");
+      expect(denial).not.toMatch(/legacy|import|SheetWeb|private-baseline|draft|confirm:|queued/i);
+      expect(h.queued).toEqual([]);
+    }).pipe(
       Effect.provide(
         ConfigProvider.layer(
           ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
