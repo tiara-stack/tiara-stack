@@ -2594,6 +2594,15 @@ type EditSession = {
 };
 
 const stalePreview = "This preview changed or expired. Start a new /sheet edit. Nothing was saved.";
+const retainProposal = (consume: EditSession["consume"]) =>
+  consume("retain-input").pipe(
+    Effect.map((retained) =>
+      retained
+        ? "Review changed or expired. Nothing was saved. Use /sheet edit resume:true to review your proposal again."
+        : stalePreview,
+    ),
+  );
+
 const sameEditTarget = (next: EditInput, previous?: EditInput) =>
   next.target?.key === previous?.target?.key && next.userKey === previous?.userKey;
 const saveEditPreview = (
@@ -3053,12 +3062,8 @@ const confirmPublication = Effect.fn("sheet.confirmPublication")(function* (
   const configuration =
     isolated?.configuration ?? (yield* reviewedConfiguration(state, save, result));
   const tabs = yield* checkPublication(client, workflow, workspaceId, state, configuration);
-  if (isolated && !Equal.equals(tabs, isolated.tabs)) {
-    if (!(yield* consume("retain-input"))) return yield* publicationError(stalePreview);
-    return yield* publicationError(
-      "Review changed or expired. Nothing was saved. Use /sheet edit resume:true to review your proposal again.",
-    );
-  }
+  if (isolated && !Equal.equals(tabs, isolated.tabs))
+    return yield* publicationError(yield* retainProposal(consume));
   if (Predicate.isString(tabs)) return yield* publicationError(tabs);
   if (!(yield* consume())) return yield* publicationError(stalePreview);
 
@@ -3422,18 +3427,15 @@ const confirmEdit = Effect.fn("sheet.confirmEdit")(function* (
   save: ReviewedEdit,
   result: EditPreview,
   previous: EditInput | undefined,
-  { consume, remember }: EditSession,
-  server: EditServer,
+  consume: EditSession["consume"],
   correction: Correction | undefined,
   publication?: PublicationWorkflow,
 ) {
   const reply = (content: string) =>
     response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
   if (save.applyNow && !save.correction) return yield* reply(stalePreview);
-  if (save.applyNow && !Equal.equals(save.correction, correction)) {
-    yield* remember(server, result.next);
-    return yield* reply(stalePreview + " Use /sheet edit resume:true to review your proposal.");
-  }
+  if (save.applyNow && !Equal.equals(save.correction, correction))
+    return yield* reply(yield* retainProposal(consume));
   if (!save.applyAll && !save.applyNow)
     return yield* saveEditPreview(
       response,
@@ -3534,8 +3536,7 @@ export const runSheetEdit = (
         save,
         result,
         previous,
-        { consume, remember },
-        server,
+        consume,
         correction,
         publication,
       );

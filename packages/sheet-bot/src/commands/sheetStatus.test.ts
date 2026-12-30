@@ -4997,3 +4997,62 @@ for (const change of ["cancel", "replace", "revoke"]) {
     }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
   );
 }
+
+const eventCorrection = [
+  namedOption("time_zone", "UTC"),
+  namedOption("local_start", "1970-01-02 00:00"),
+];
+for (const failure of ["tab change", "metadata outage"]) {
+  it.effect("keeps the original deadline after an early Apply now " + failure, () =>
+    Effect.gen(function* () {
+      const { invoke, h, start, resume } = yield* editCommandHarness;
+      expect(yield* invoke("7001", [start[0]!, ...eventCorrection])).toContain(
+        "apply_now approval:7001",
+      );
+      yield* TestClock.adjust("299 seconds");
+      if (failure === "tab change") h.renameAtSubmission = h.metadata.submissions + 1;
+      else h.failAtSubmission = h.metadata.submissions + 1;
+      const stopped = yield* invoke("7002", [applyNow], "original", "apply_now");
+      expect(stopped).toContain("resume:true");
+      expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
+      expect(yield* invoke("7004", [savePreview])).toContain("start a new");
+      yield* TestClock.adjust("1 second");
+      const expired = yield* invoke("7005", [resume]);
+      expect(expired).toContain("start a new");
+      expect(expired).not.toContain("1440 minutes");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const change of ["cancel", "replace", "expire"]) {
+  it.effect("does not offer recovery after " + change + " during an early Apply now recheck", () =>
+    Effect.gen(function* () {
+      const { invoke, h, start, resume, started, release } = yield* editCommandHarness;
+      expect(yield* invoke("7001", [start[0]!, ...eventCorrection])).toContain(
+        "apply_now approval:7001",
+      );
+      h.blockAtSubmission = h.metadata.submissions + 1;
+      h.failAtSubmission = h.blockAtSubmission;
+      const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+        Effect.forkChild,
+      );
+      yield* Deferred.await(started);
+      if (change === "cancel")
+        expect(yield* invoke("7003", [{ ...resume, name: "cancel" }])).toContain("Cancelled");
+      if (change === "replace")
+        expect(yield* invoke("7003", [...start, fillOption, isolated])).toContain(
+          "apply_now approval:7003",
+        );
+      if (change === "expire") yield* TestClock.adjust("5 minutes");
+      yield* Deferred.succeed(release, undefined);
+      const stopped = yield* Fiber.join(applying);
+      expect(stopped).toContain("expired");
+      expect(stopped).not.toContain("resume:true");
+      const next = yield* invoke("7004", [resume]);
+      if (change === "replace") expect(next).toContain(isolated.value);
+      else expect(next).toContain("start a new");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
