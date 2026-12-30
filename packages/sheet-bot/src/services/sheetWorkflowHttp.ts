@@ -706,7 +706,7 @@ export const makeSheetWorkflowHttpClientShape = (
     serviceClients.announcements.deliverUpdate.enqueue,
     "announcementDispatch",
   ),
-  enqueueSheetConfigurationSaveDraft: makeProtectedEnqueue(
+  enqueueSheetConfigurationSaveDraft: protectManualEnqueue(
     clients.sheetConfiguration.saveDraft.enqueue,
   ),
   enqueueSheetConfigurationEditDraft: makeProtectedEnqueue(

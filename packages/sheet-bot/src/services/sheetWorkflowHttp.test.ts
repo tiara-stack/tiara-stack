@@ -18,7 +18,11 @@ import { TestClock } from "effect/testing";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import { messageRefFrom, ResponseReference } from "sheet-bot-api/references";
 import type { SheetAuthClient as SheetAuthClientApi } from "sheet-auth/client";
-import { SheetConfigurationSaveRevisionInput, WorkspaceId } from "sheet-workflow-contracts/values";
+import {
+  SheetConfigurationSaveDraftInput,
+  SheetConfigurationSaveRevisionInput,
+  WorkspaceId,
+} from "sheet-workflow-contracts/values";
 import { makeSheetWorkflowHttpClients } from "sheet-workflow-http-client";
 import {
   type ServicesDeliverStatusInput,
@@ -452,6 +456,24 @@ describe("SheetWorkflowHttpClient protected enqueue boundary", () => {
     ),
   );
 
+  const replayConfiguration = {
+    schemaVersion: 1,
+    spreadsheetId: "sheet",
+    users: {
+      userIds: { sheetId: 0, startRow: 1, endRow: 3, startColumn: 0, endColumn: 1 },
+      userSheetNames: {
+        sheetId: 0,
+        startRow: 1,
+        endRow: 3,
+        startColumn: 1,
+        endColumn: 2,
+      },
+    },
+    teams: [],
+    schedules: [],
+    runners: [],
+    event: { startTimeEpochMs: 0 },
+  };
   const ReplayStatuses = Context.Service<number[]>("ReplayStatuses");
   for (const [operation, status, tag, submit] of [
     [
@@ -461,6 +483,26 @@ describe("SheetWorkflowHttpClient protected enqueue boundary", () => {
       (client: SheetWorkflowHttpClientShape) =>
         client
           .enqueueCheckinsOpen({ workspaceId: slotsRefreshInput.workspaceId })
+          .pipe(Effect.asVoid),
+    ],
+    [
+      "draft staging",
+      400,
+      "WorkflowInputRejected",
+      (client: SheetWorkflowHttpClientShape) =>
+        client
+          .enqueueSheetConfigurationSaveDraft(
+            Schema.decodeUnknownSync(SheetConfigurationSaveDraftInput)({
+              workspaceId: slotsRefreshInput.workspaceId,
+              expectedDraftVersion: 4,
+              source: { kind: "owned", revisionId: "live" },
+              legacyBinding: null,
+              baseRevisionId: "live",
+              baselineDigest: null,
+              configuration: replayConfiguration,
+              diagnostics: [],
+            }),
+          )
           .pipe(Effect.asVoid),
     ],
     [
@@ -474,24 +516,7 @@ describe("SheetWorkflowHttpClient protected enqueue boundary", () => {
               workspaceId: slotsRefreshInput.workspaceId,
               expectedDraftVersion: 5,
               revisionId: "saved",
-              configuration: {
-                schemaVersion: 1,
-                spreadsheetId: "sheet",
-                users: {
-                  userIds: { sheetId: 0, startRow: 1, endRow: 3, startColumn: 0, endColumn: 1 },
-                  userSheetNames: {
-                    sheetId: 0,
-                    startRow: 1,
-                    endRow: 3,
-                    startColumn: 1,
-                    endColumn: 2,
-                  },
-                },
-                teams: [],
-                schedules: [],
-                runners: [],
-                event: { startTimeEpochMs: 0 },
-              },
+              configuration: replayConfiguration,
             }),
           )
           .pipe(Effect.asVoid),
