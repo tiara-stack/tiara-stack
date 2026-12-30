@@ -257,6 +257,7 @@ const makeHarness = (
     activationAttempts: 0,
     beforeActivationResult: Effect.void,
     stallRead: "",
+    readsUntilStall: 0,
     stalled: false,
     savedReadFailure: "",
     retryReadFailure: "",
@@ -1542,6 +1543,10 @@ const stallPublicationRead = (
   operation: "configuration" | "revision",
 ) => {
   const { simulation } = h;
+  if (simulation.readsUntilStall > 0) {
+    simulation.readsUntilStall--;
+    return simulation.readsUntilStall === 0;
+  }
   if (!simulation.saved || !simulation.stallRead) return false;
   if (!h.getRevision() && !h.staging.reads) return false;
   const beforeActivation = h.getRevision() ? "saved" : "staged";
@@ -5790,3 +5795,84 @@ for (const phase of ["saved configuration", "retry configuration", "retry revisi
     }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
   );
 }
+
+for (const [index, read] of [
+  "initial state",
+  "live revision",
+  "saved revision",
+  "final state",
+].entries()) {
+  for (const revoke of [false, true]) {
+    it.effect(
+      "bounds activation-only retry " + read + " with access " + (revoke ? "lost" : "retained"),
+      () =>
+        Effect.gen(function* () {
+          const { invoke, h, retry, revisionId } = yield* failedCorrection();
+          h.simulation.readsUntilStall = index + 1;
+          const pending = yield* invoke("7010", retry).pipe(
+            Effect.timeout("6 seconds"),
+            Effect.forkChild,
+          );
+          yield* TestClock.adjust("4999 millis");
+          expect(h.simulation.stalled).toBe(true);
+          expect(pending.pollUnsafe()).toBeUndefined();
+          if (revoke) h.revoke();
+          yield* TestClock.adjust("1 millis");
+          expect(pending.pollUnsafe()).toBeDefined();
+          const reply = yield* Fiber.join(pending);
+          if (revoke) {
+            expect(reply).toContain("allowed");
+            expect(reply).not.toContain(revisionId);
+            expect(reply).not.toMatch(/review again|sheet status|Day Two|r1/);
+          } else {
+            expect(reply).toContain("timed out");
+            expect(reply).toContain("/sheet review");
+          }
+          h.restoreAccess();
+          expect(yield* invoke("7011", retry)).toContain("expired");
+          expect(h.simulation.activationAttempts).toBe(1);
+          expect(h.queued).toHaveLength(3);
+        }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+    );
+  }
+}
+
+it.effect("preserves a replacement review across an activation-only retry timeout", () =>
+  Effect.gen(function* () {
+    const { invoke, h, retry, review } = yield* failedCorrection();
+    h.simulation.readsUntilStall = 3;
+    const pending = yield* invoke("7010", retry).pipe(
+      Effect.timeout("6 seconds"),
+      Effect.forkChild,
+    );
+    yield* TestClock.adjust("1 second");
+    expect(h.simulation.stalled).toBe(true);
+    expect(yield* invoke("7011", review, "original", "review")).toContain("approval:7011");
+    yield* TestClock.adjust("5 seconds");
+    expect(yield* Fiber.join(pending)).toContain("timed out");
+    expect(yield* invoke("7012", retry)).toContain("expired");
+    expect(h.queued).toHaveLength(3);
+    const replacement = [...review, namedOption("approval", "7011")];
+    expect(yield* invoke("7013", replacement)).toContain("activation queued");
+    expect(yield* invoke("7014", replacement)).toContain("expired");
+    expect(h.queued).toHaveLength(4);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("bounds retry metadata verification and invalidates the stalled retry", () =>
+  Effect.gen(function* () {
+    const { invoke, h, started, retry } = yield* failedCorrection();
+    h.blockNextSubmission = true;
+    const pending = yield* invoke("7010", retry).pipe(
+      Effect.timeout("6 seconds"),
+      Effect.forkChild,
+    );
+    yield* Deferred.await(started);
+    yield* TestClock.adjust("5 seconds");
+    expect(pending.pollUnsafe()).toBeDefined();
+    expect(yield* Fiber.join(pending)).toContain("Spreadsheet unverified");
+    expect(yield* invoke("7011", retry)).toContain("expired");
+    expect(h.simulation.activationAttempts).toBe(1);
+    expect(h.queued).toHaveLength(3);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);

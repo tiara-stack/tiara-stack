@@ -650,7 +650,7 @@ const loadCommandState = (
   client: SheetConfigurationZeroClient,
   workflowClient: SheetConfigurationAuthorizationClient,
   serverId: Option.Option<string>,
-  mode: "command" | "publication" = "command",
+  mode: "command" | "publication" | "activation" = "command",
 ) =>
   Effect.gen(function* () {
     const workspaceId = yield* resolveWorkspace(serverId);
@@ -659,7 +659,14 @@ const loadCommandState = (
       client.observeAuthorizationLoadWorkspaceCapabilities,
       workspaceId,
     );
-    const state = yield* loadConfigurationState(client, workspaceId, mode);
+    const state = yield* mode === "activation"
+      ? readForActivation(
+          client,
+          workflowClient,
+          workspaceId,
+          loadConfigurationState(client, workspaceId, "publication"),
+        )
+      : loadConfigurationState(client, workspaceId, mode);
     return { workspaceId, state };
   });
 
@@ -2078,7 +2085,7 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
   workspaceId: typeof WorkspaceId.Type,
   state: OwnedSheetConfigurationState,
   configuration: typeof WebSheetConfiguration.Type,
-  phase: "staged" | "saved" | "standard" = "standard",
+  phase: "staged" | "saved" | "activation" | "standard" = "standard",
 ) {
   const metadata = yield* freshPublicationMetadata(
     workflow,
@@ -2104,6 +2111,7 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
         Effect.map(Result.getOrUndefined),
       ),
     ),
+    Match.when("activation", () => readForActivation(client, workflow, workspaceId, read)),
     Match.when("standard", () => read),
     Match.exhaustive,
   );
@@ -2250,7 +2258,7 @@ const makeApprovals = Effect.gen(function* () {
           const current = yield* Cache.getOption(cache, key);
           if (Option.isNone(current) || !Equal.equals(current.value.approval, value))
             return yield* publicationError("Review changed or expired. Run /sheet review again.");
-          if (tabs === undefined) return;
+          if (tabs === undefined) return current.value.tabs !== undefined;
           yield* Cache.invalidate(cache, key);
           if (current.value.tabs && !Equal.equals(current.value.tabs, tabs))
             return yield* publicationError("Spreadsheet changed. Run /sheet review again.");
@@ -2397,7 +2405,7 @@ export const runSheetActivation = (
         zeroClient,
         workflowClient,
         target,
-        "publication",
+        "activation",
       );
       const revisionId = yield* requireString(revision, "revision_id");
       const review = replacementBlocker(state.diagnostics);
@@ -2417,15 +2425,21 @@ export const runSheetActivation = (
           version: state.draftVersion,
           live: state.source.revisionId,
         };
-        yield* confirmation.approvals.check(key, approval);
+        const retry = yield* confirmation.approvals.check(key, approval);
         const owned = { ...state, source: state.source };
-        const { candidate } = yield* matchingRevision(zeroClient, workspaceId, owned, revisionId);
+        const { candidate } = yield* readForActivation(
+          zeroClient,
+          workflowClient,
+          workspaceId,
+          matchingRevision(zeroClient, workspaceId, owned, revisionId),
+        );
         const tabs = yield* verifyPublication(
           zeroClient,
           confirmation.workflow,
           workspaceId,
           owned,
           candidate,
+          retry ? "activation" : "standard",
         );
         yield* confirmation.approvals.check(key, approval, tabs);
       }
@@ -3084,8 +3098,8 @@ const stagedReceipt = (workspaceId: string, guidance: string) =>
 // A failed read must not bypass reauthorization. The caller decides which
 // receipt is accurate for the last confirmed write.
 const readWithAccessCheck = <A, E>(
-  client: StatusClient,
-  workflow: CheckWorkflow,
+  client: SheetConfigurationZeroClient,
+  workflow: SheetConfigurationAuthorizationClient,
   workspaceId: typeof WorkspaceId.Type,
   read: Effect.Effect<A, E>,
 ) =>
@@ -3104,6 +3118,21 @@ const readWithAccessCheck = <A, E>(
     )
       return yield* publicationError("Access lost.");
     return result;
+  });
+
+const readForActivation = <A, E>(
+  client: SheetConfigurationZeroClient,
+  workflow: SheetConfigurationAuthorizationClient,
+  workspaceId: typeof WorkspaceId.Type,
+  read: Effect.Effect<A, E>,
+) =>
+  Effect.gen(function* () {
+    const result = yield* readWithAccessCheck(client, workflow, workspaceId, read);
+    if (Result.isFailure(result) && Cause.isTimeoutError(result.failure))
+      return yield* publicationError(
+        "Verification timed out. Activation was not submitted. Run /sheet review again.",
+      );
+    return yield* Effect.fromResult(result);
   });
 
 const readAfterStaging = <A, E>(
