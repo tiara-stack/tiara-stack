@@ -256,6 +256,8 @@ const makeHarness = (
     rejectRevision: false,
     activationAttempts: 0,
     beforeActivationResult: Effect.void,
+    stallRead: "",
+    stalled: false,
     savedReadFailure: "",
     retryReadFailure: "",
     revokeOnFailedRead: false,
@@ -1535,6 +1537,18 @@ const deniedMetadata = <Reference>(reference: Reference, spreadsheet: boolean) =
   );
 };
 
+const stallPublicationRead = (
+  h: ReturnType<typeof makeHarness>,
+  operation: "configuration" | "revision",
+) => {
+  const { simulation } = h;
+  if (!simulation.saved || !simulation.stallRead) return false;
+  if (!h.getRevision() && !h.staging.reads) return false;
+  const beforeActivation = h.getRevision() ? "saved" : "staged";
+  const phase = simulation.activationAttempts ? "retry" : beforeActivation;
+  return simulation.stallRead === phase + " " + operation;
+};
+
 const simulatePublicationRead =
   <A, E>(
     h: ReturnType<typeof makeHarness>,
@@ -1543,6 +1557,10 @@ const simulatePublicationRead =
   ) =>
   (id: string) => {
     const { simulation } = h;
+    if (stallPublicationRead(h, operation)) {
+      simulation.stalled = true;
+      return Effect.never;
+    }
     if (!h.getRevision()) return read(id);
     if (simulation.activationAttempts && operation === "configuration")
       simulation.retryStateReads++;
@@ -5712,3 +5730,63 @@ it.effect("stops Apply now on a definitive initial draft rejection without a loo
     expect(h.simulation.activationAttempts).toBe(0);
   }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
 );
+
+for (const read of ["revision", "configuration", "metadata"]) {
+  for (const revoke of [false, true]) {
+    it.effect(
+      "bounds the staged " + read + " read with access " + (revoke ? "lost" : "retained"),
+      () =>
+        Effect.gen(function* () {
+          const { invoke, h, resume } = yield* editCommandHarness;
+          yield* invoke("7001", [resume, fillOption, isolated]);
+          if (read === "metadata") h.blockAtSubmission = h.metadata.submissions + 3;
+          else h.simulation.stallRead = "staged " + read;
+          const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+            Effect.timeout("6 seconds"),
+            Effect.forkChild,
+          );
+          yield* TestClock.adjust("4999 millis");
+          if (read === "metadata") expect(h.metadata.submissions).toBe(h.blockAtSubmission);
+          else expect(h.simulation.stalled).toBe(true);
+          expect(applying.pollUnsafe()).toBeUndefined();
+          if (revoke) h.revoke();
+          yield* TestClock.adjust("1 millis");
+          expect(applying.pollUnsafe()).toBeDefined();
+          const reply = yield* Fiber.join(applying);
+          if (revoke) {
+            expect(reply).toContain("allowed");
+            expect(reply).not.toMatch(/Draft staged|sheet status|Day Two|r1/);
+          } else {
+            expectStagedStop(reply);
+            expect(reply).toContain(read === "metadata" ? "Spreadsheet unverified" : "Timed out");
+          }
+          expect(h.queued).toHaveLength(1);
+          expect(h.getRevision()).toBeUndefined();
+          expect(h.simulation.activationAttempts).toBe(0);
+        }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+    );
+  }
+}
+
+for (const phase of ["saved configuration", "retry configuration", "retry revision"]) {
+  it.effect("bounds the " + phase + " read without repeating writes", () =>
+    Effect.gen(function* () {
+      const { invoke, h, resume } = yield* editCommandHarness;
+      yield* invoke("7001", [resume, fillOption, isolated]);
+      h.simulation.stallRead = phase;
+      h.simulation.activation = "failed";
+      const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+        Effect.timeout("6 seconds"),
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("6 seconds");
+      const reply = yield* Fiber.join(applying);
+      expect(h.simulation.stalled).toBe(true);
+      expect(reply).toContain("Saved revision " + h.getRevision());
+      expect(reply).toContain("View changes with /sheet status server:" + north);
+      expect(reply).not.toContain("Retry activation");
+      expect(h.simulation.activationAttempts).toBe(phase === "saved configuration" ? 0 : 1);
+      expect(h.queued).toHaveLength(phase === "saved configuration" ? 2 : 3);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}

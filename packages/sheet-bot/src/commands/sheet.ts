@@ -125,6 +125,7 @@ type SheetConfigurationAuthorizationClient = Pick<
 >;
 
 const workflowObservationTimeout = Duration.seconds(60);
+const postWriteReadTimeout = Duration.seconds(5);
 type AuthorizationLoadWorkspaceCapabilitiesObserver =
   (typeof SheetZeroClient.Service)["observeAuthorizationLoadWorkspaceCapabilities"];
 type SheetConfigurationZeroClient = Pick<
@@ -1279,9 +1280,10 @@ const freshPublicationMetadata = (
   workspaceId: typeof WorkspaceId.Type,
   file: string,
   mode: "check" | "publication" = "publication",
+  timeout = Duration.seconds(20),
 ) =>
   describeForCheck(workflow, workspaceId, file, mode).pipe(
-    Effect.timeout("20 seconds"),
+    Effect.timeout(timeout),
     Effect.catch((error) =>
       Effect.succeed(
         Predicate.isTagged("WorkflowInvocationUnauthorized")(error) ||
@@ -2082,6 +2084,8 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
     workflow,
     workspaceId,
     configuration.spreadsheetId,
+    "publication",
+    phase === "standard" ? undefined : postWriteReadTimeout,
   );
   if (metadata === "revoked") return yield* publicationError("Access lost.");
   yield* requireSheetConfigurationManageAccess(
@@ -3086,7 +3090,8 @@ const readWithAccessCheck = <A, E>(
   read: Effect.Effect<A, E>,
 ) =>
   Effect.gen(function* () {
-    const result = yield* Effect.result(read);
+    // Bound the whole read (including replica retries), not the access check.
+    const result = yield* read.pipe(Effect.timeout(postWriteReadTimeout), Effect.result);
     yield* requireSheetConfigurationManageAccess(
       workflow,
       client.observeAuthorizationLoadWorkspaceCapabilities,
@@ -3111,6 +3116,10 @@ const readAfterStaging = <A, E>(
     const result = yield* readWithAccessCheck(client, workflow, workspaceId, read);
     if (Result.isSuccess(result)) return result.success;
     const error = result.failure;
+    if (Cause.isTimeoutError(error))
+      return yield* publicationError(
+        stagedReceipt(workspaceId, "Timed out verifying the saved draft. Retry /sheet check."),
+      );
     const guidance = isSheetCommandError(error)
       ? error.message
       : "Could not verify the saved configuration. Retry /sheet check.";
@@ -3131,7 +3140,7 @@ const awaitStagedDraft = Effect.fn("sheet.awaitStagedDraft")(function* (
     client.observeAuthorizationLoadWorkspaceCapabilities,
     workspaceId,
   );
-  const observed = yield* readAfterStaging(
+  const row = yield* readAfterStaging(
     client,
     workflow,
     workspaceId,
@@ -3140,14 +3149,8 @@ const awaitStagedDraft = Effect.fn("sheet.awaitStagedDraft")(function* (
         schedule: Schedule.spaced("500 millis"),
         while: (row) => row.source.kind === "owned" && row.draftVersion < version,
       }),
-      Effect.timeoutOption("5 seconds"),
     ),
   );
-  if (Option.isNone(observed))
-    return yield* publicationError(
-      stagedReceipt(workspaceId, "Timed out waiting for the saved version."),
-    );
-  const row = observed.value;
   if (row.source.kind === "legacy")
     return yield* publicationError(
       stagedReceipt(workspaceId, "Source changed. Review the legacy settings in SheetWeb."),
@@ -3379,14 +3382,15 @@ const awaitSavedRevision = Effect.fn("sheet.awaitSavedRevision")(function* (
     workspaceId,
     loadActiveConfiguration(client, workspaceId, revisionId).pipe(
       Effect.repeat({ schedule: Schedule.spaced("500 millis"), while: Predicate.isNull }),
-      Effect.timeoutOption("5 seconds"),
     ),
   );
   if (Result.isFailure(observed))
-    return yield* stop("Could not read the saved revision. Run /sheet review again.");
-  if (Option.isNone(observed.success))
-    return yield* stop("Timed out waiting for the saved revision to appear.");
-  const candidate = observed.success.value;
+    return yield* stop(
+      Cause.isTimeoutError(observed.failure)
+        ? "Timed out waiting for the saved revision to appear."
+        : "Could not read the saved revision. Run /sheet review again.",
+    );
+  const candidate = observed.success;
   if (!matchesSnapshot(candidate, snapshot))
     return yield* stop("Saved revision does not match the review. Review the saved configuration.");
   return candidate;
