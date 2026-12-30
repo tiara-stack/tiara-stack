@@ -1,4 +1,5 @@
 import { TestClock } from "effect/testing";
+import { ZeroClientExecutorError } from "typhoon-zero/error";
 import { CommandHelper } from "dfx/Interactions/commandHelper";
 import { SheetZeroClient, SheetWorkflowHttpClient } from "../services";
 import { SheetsDescribe, type SheetsDescribeInput } from "sheet-workflow-contracts";
@@ -238,6 +239,10 @@ const makeHarness = (
     revokeOnSnapshot: false,
     rejectRevision: false,
     activationAttempts: 0,
+    retryReadFailure: "",
+    revokeOnRetryRead: false,
+    retryStateReads: 0,
+    retryMetadataReads: 0,
     activation: "success",
     saved: false,
     version: mode === "live-only" ? 5 : 6,
@@ -1518,6 +1523,21 @@ const deniedMetadata = <Reference>(reference: Reference, spreadsheet: boolean) =
   );
 };
 
+const simulateRetryRead =
+  <A, E>(
+    h: ReturnType<typeof makeHarness>,
+    operation: "configuration" | "revision",
+    read: (id: string) => Effect.Effect<A, E>,
+  ) =>
+  (id: string) => {
+    const { simulation } = h;
+    if (!simulation.activationAttempts) return read(id);
+    if (operation === "configuration") simulation.retryStateReads++;
+    if (simulation.retryReadFailure !== operation) return read(id);
+    if (simulation.revokeOnRetryRead) h.revoke();
+    return Effect.fail(new ZeroClientExecutorError({ operation, message: "private read error" }));
+  };
+
 const sheetCommandHarness = Effect.fnUntraced(function* (
   subcommand: "edit" | "check" | "save" | "status" | "review",
 ) {
@@ -1615,6 +1635,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
           enqueueSheetsDescribe: (input) => {
             requests.push(input);
             h.metadata.submissions++;
+            if (h.simulation.activationAttempts) h.simulation.retryMetadataReads++;
             expect(input.workspaceId).toBe(north);
             const submission =
               h.metadataFailure || h.metadata.submissions === h.failAtSubmission
@@ -1694,7 +1715,19 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
             );
           },
         }),
-        Layer.mock(SheetZeroClient, h.client),
+        Layer.mock(SheetZeroClient, {
+          ...h.client,
+          getSheetConfiguration: simulateRetryRead(
+            h,
+            "configuration",
+            h.client.getSheetConfiguration,
+          ),
+          getSheetConfigurationRevisions: simulateRetryRead(
+            h,
+            "revision",
+            h.client.getSheetConfigurationRevisions,
+          ),
+        }),
       ),
     ),
   );
@@ -5390,6 +5423,10 @@ for (const outcome of [
         expect(response).toContain("Request #7003");
         expect(response).toContain("Check the original request");
       } else expect(response).not.toContain("Request #");
+      if (outcome === "reject-revision") {
+        expect(h.simulation.retryStateReads).toBe(0);
+        expect(h.simulation.retryMetadataReads).toBe(0);
+      }
       if (outcome !== "reject") {
         expect(response).not.toContain("/sheet activate");
         return;
@@ -5409,4 +5446,49 @@ for (const outcome of [
       ]);
     }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
   );
+}
+
+for (const outcome of ["failed", "reject"]) {
+  for (const read of ["configuration", "revision"]) {
+    for (const revoked of [false, true]) {
+      it.effect(
+        `checks retry ${read} after ${outcome} with access ${revoked ? "lost" : "retained"}`,
+        () =>
+          Effect.gen(function* () {
+            const { invoke, h, resume } = yield* editCommandHarness;
+            h.simulation.activation = outcome;
+            h.simulation.retryReadFailure = read;
+            h.simulation.revokeOnRetryRead = revoked;
+            yield* invoke("7001", [resume, fillOption, isolated]);
+            const reply = yield* invoke("7003", [applyNow], "original", "apply_now");
+            const revision = h.getRevision()!;
+            expect(revision).toBeDefined();
+            expect(reply).not.toMatch(
+              /private read error|Retry activation|approval:|\/sheet activate/,
+            );
+            if (revoked) {
+              expect(reply).toContain("allowed");
+              expect(reply).not.toContain(revision);
+              expect(reply).not.toMatch(/r1|View changes|Saved revision/);
+            } else {
+              expect(reply).toContain("Saved revision " + revision);
+              expect(reply).toContain("Previous live revision: r1");
+              expect(reply).toContain("View changes with /sheet status");
+            }
+            expect(h.simulation.retryStateReads).toBe(read === "revision" ? 0 : 1);
+            expect(h.simulation.retryMetadataReads).toBe(read === "revision" ? 0 : 1);
+            h.restoreAccess();
+            h.simulation.retryReadFailure = "";
+            const retry = [
+              publicationServer,
+              namedOption("revision_id", revision),
+              namedOption("approval", "7003"),
+            ];
+            expect(yield* invoke("7004", retry)).toContain("expired");
+            expect(h.simulation.activationAttempts).toBe(1);
+            expect(h.queued).toHaveLength(outcome === "failed" ? 3 : 2);
+          }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+      );
+    }
+  }
 }

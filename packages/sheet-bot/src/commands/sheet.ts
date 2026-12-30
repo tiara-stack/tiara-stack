@@ -2076,7 +2076,7 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
   workspaceId: typeof WorkspaceId.Type,
   state: OwnedSheetConfigurationState,
   configuration: typeof WebSheetConfiguration.Type,
-  phase: "staged" | "standard" = "standard",
+  phase: "staged" | "retry" | "standard" = "standard",
 ) {
   const metadata = yield* freshPublicationMetadata(
     workflow,
@@ -2093,9 +2093,16 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
   if (hasConfigurationErrors(configurationBindingDiagnostics(configuration, metadata.tabs)))
     return "Spreadsheet bindings changed. Run /sheet check.";
   const read = loadConfigurationState(client, workspaceId, "publication");
-  const current = yield* phase === "staged"
-    ? readAfterStaging(client, workflow, workspaceId, read)
-    : read;
+  const current = yield* Match.value(phase).pipe(
+    Match.when("staged", () => readAfterStaging(client, workflow, workspaceId, read)),
+    Match.when("retry", () =>
+      readWithAccessCheck(client, workflow, workspaceId, read).pipe(
+        Effect.map(Result.getOrUndefined),
+      ),
+    ),
+    Match.when("standard", () => read),
+    Match.exhaustive,
+  );
   if (!Equal.equals(state, current)) return configurationChanged;
   return metadata.tabs;
 });
@@ -3048,9 +3055,9 @@ const completedVersion = (
 const stagedReceipt = (workspaceId: string, guidance: string) =>
   `Draft staged. ${guidance} Activation never started. This request left the live configuration unchanged. View changes with /sheet status server_id:${workspaceId}.`;
 
-// Only wrap reads made after staging and before activation. A failed read must
-// not bypass the permission check or expose a provider's raw error.
-const readAfterStaging = <A, E>(
+// A failed read must not bypass reauthorization. The caller decides which
+// receipt is accurate for the last confirmed write.
+const readWithAccessCheck = <A, E>(
   client: StatusClient,
   workflow: CheckWorkflow,
   workspaceId: typeof WorkspaceId.Type,
@@ -3063,13 +3070,25 @@ const readAfterStaging = <A, E>(
       client.observeAuthorizationLoadWorkspaceCapabilities,
       workspaceId,
     );
-    if (Result.isSuccess(result)) return result.success;
-    const error = result.failure;
     if (
-      Predicate.isTagged("WorkflowInvocationUnauthorized")(error) ||
-      Predicate.isTagged("WorkflowObservationUnauthorized")(error)
+      Result.isFailure(result) &&
+      (Predicate.isTagged("WorkflowInvocationUnauthorized")(result.failure) ||
+        Predicate.isTagged("WorkflowObservationUnauthorized")(result.failure))
     )
       return yield* publicationError("Access lost.");
+    return result;
+  });
+
+const readAfterStaging = <A, E>(
+  client: StatusClient,
+  workflow: CheckWorkflow,
+  workspaceId: typeof WorkspaceId.Type,
+  read: Effect.Effect<A, E>,
+) =>
+  Effect.gen(function* () {
+    const result = yield* readWithAccessCheck(client, workflow, workspaceId, read);
+    if (Result.isSuccess(result)) return result.success;
+    const error = result.failure;
     const guidance = isSheetCommandError(error)
       ? error.message
       : "Could not verify the saved configuration. Retry /sheet check.";
@@ -3416,7 +3435,7 @@ const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
     response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
   const saved = `Saved revision ${revisionId}. Previous live revision: ${statusId(current.source.revisionId ?? "none")}.`;
   const partial = `${saved} View changes with /sheet status server_id:${workspaceId}.`;
-  const eligible = Effect.fnUntraced(function* (phase: "standard" | "staged") {
+  const eligible = Effect.fnUntraced(function* (phase: "retry" | "staged") {
     const tabs = yield* checkPublication(client, workflow, workspaceId, current, candidate, phase);
     return Equal.equals(tabs, correction.tabs) && (yield* Clock.currentTimeMillis) < expiresAt;
   });
@@ -3439,10 +3458,14 @@ const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
   }
   if (receipt)
     return yield* response.editReply({ payload: { ...receipt, allowed_mentions: { parse: [] } } });
-  const matches = yield* matchingRevision(client, workspaceId, current, revisionId).pipe(
-    Effect.isSuccess,
+  const match = yield* readWithAccessCheck(
+    client,
+    workflow,
+    workspaceId,
+    matchingRevision(client, workspaceId, current, revisionId),
   );
-  if (!(yield* eligible("standard")) || !matches) return yield* reply(partial + " " + failure);
+  if (Result.isFailure(match) || !(yield* eligible("retry")))
+    return yield* reply(partial + " " + failure);
   const approval = (yield* Ix.Interaction).id;
   yield* approvals.remember(
     (yield* promptKey) + workspaceId,
