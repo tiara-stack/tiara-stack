@@ -55,8 +55,9 @@ export type SheetWorkflowsRuntimePolicy = {
 const configuredTriggerSettings = (
   role: SheetWorkflowsRuntimeRole,
   policy: ProducerRuntimeValidationInput["statePlanePolicy"],
+  previewSessionId: string,
 ) =>
-  role === "producer" || policy === "owned-admission"
+  role === "producer" || policy === "owned-admission" || previewSessionId.length > 0
     ? Effect.succeed({
         autonomousTriggerNames: [],
         smokeEnqueueEnabled: false,
@@ -171,7 +172,7 @@ export const sheetWorkflowsRuntimePolicy: Effect.Effect<SheetWorkflowsRuntimePol
     };
     yield* validateProducerRuntime(preview);
     const { autonomousTriggerNames, smokeEnqueueEnabled, triggerTargetOwner } =
-      yield* configuredTriggerSettings(role, statePlanePolicy);
+      yield* configuredTriggerSettings(role, statePlanePolicy, previewSessionId);
     const producer = role === "producer";
     const workflowApi = role === "api" || role === "producer" || role === "combined";
     const workflowRunner = role !== "api" && role !== "producer";
