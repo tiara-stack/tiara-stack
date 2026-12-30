@@ -2615,6 +2615,7 @@ const optionalCorrectionTabs = (
   configuration: Correction["configuration"],
 ) =>
   read.pipe(
+    Effect.timeout(postWriteReadTimeout),
     Effect.map((tabs) =>
       hasConfigurationErrors(configurationBindingDiagnostics(configuration, tabs))
         ? undefined

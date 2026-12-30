@@ -5026,20 +5026,39 @@ for (const [group, options, detail] of [
     "Proposed: Kai",
   ],
 ] as const) {
-  it.effect("keeps the " + group + " draft preview when optional metadata fails", () =>
-    Effect.gen(function* () {
-      const { invoke, h, start } = yield* editCommandHarness;
-      h.metadataFailure = true;
-      const preview = yield* invoke("7001", [start[0]!, ...options]);
-      expect(preview).toContain(detail);
-      expect(preview).toContain("save_to_draft:7001");
-      expect(preview).not.toMatch(/apply_now|private provider failure/);
-      expect(h.queued).toEqual([]);
-      expect(yield* invoke("7002", [applyNow], "original", "apply_now")).toContain("expired");
-      expect(yield* invoke("7003", [savePreview])).toContain("Save to draft queued");
-      expect(h.queued).toHaveLength(1);
-    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
-  );
+  for (const scenario of ["fails", "stalls", "stalls during access loss"]) {
+    it.effect("keeps the " + group + " preview private when optional metadata " + scenario, () =>
+      Effect.gen(function* () {
+        const { invoke, h, start, started } = yield* editCommandHarness;
+        h.metadataFailure = scenario === "fails";
+        h.blockNextSubmission = !h.metadataFailure;
+        const pending = yield* invoke("7001", [start[0]!, ...options]).pipe(Effect.forkChild);
+        if (!h.metadataFailure) {
+          yield* Deferred.await(started);
+          yield* TestClock.adjust("4999 millis");
+          expect(pending.pollUnsafe()).toBeUndefined();
+          if (scenario === "stalls during access loss") h.revoke();
+          yield* TestClock.adjust("1 millis");
+          expect(pending.pollUnsafe()).toBeDefined();
+        }
+        const preview = yield* Fiber.join(pending);
+        expect(preview).not.toMatch(/apply_now|private provider failure/);
+        expect(h.queued).toEqual([]);
+        if (scenario === "stalls during access loss") {
+          expect(preview).toContain("allowed");
+          expect(preview).not.toContain(detail);
+          expect(preview).not.toContain("save_to_draft");
+          return;
+        }
+        expect(preview).toContain(detail);
+        expect(preview).toContain("save_to_draft:7001");
+        expect(yield* invoke("7002", [applyNow], "original", "apply_now")).toContain("expired");
+        expect(h.queued).toEqual([]);
+        expect(yield* invoke("7003", [savePreview])).toContain("Save to draft queued");
+        expect(h.queued).toHaveLength(1);
+      }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+    );
+  }
 }
 
 it.effect("does not offer a range preview when mandatory metadata fails", () =>
@@ -5157,6 +5176,7 @@ for (const change of ["cancel", "replace", "expire"]) {
       expect(yield* invoke("7001", [start[0]!, ...eventCorrection])).toContain(
         "apply_now approval:7001",
       );
+      if (change === "expire") yield* TestClock.adjust("299 seconds");
       h.blockAtSubmission = h.metadata.submissions + 1;
       h.failAtSubmission = h.blockAtSubmission;
       const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
@@ -5169,7 +5189,7 @@ for (const change of ["cancel", "replace", "expire"]) {
         expect(yield* invoke("7003", [...start, fillOption, isolated])).toContain(
           "apply_now approval:7003",
         );
-      if (change === "expire") yield* TestClock.adjust("5 minutes");
+      if (change === "expire") yield* TestClock.adjust("1 second");
       yield* Deferred.succeed(release, undefined);
       const stopped = yield* Fiber.join(applying);
       expect(stopped).toContain("expired");
