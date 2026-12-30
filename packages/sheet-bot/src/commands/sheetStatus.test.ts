@@ -223,7 +223,7 @@ const makeHarness = (
     staging.reads++;
     return version ?? currentVersion;
   };
-  const revisionReplica = { missingReads: 0, reads: 0, mismatch: false };
+  const revisionReplica = { missingReads: 0, reads: 0, mismatch: false, corrupt: false };
   let published: string | undefined;
   let baselineDigest: string | null = null;
 
@@ -233,14 +233,25 @@ const makeHarness = (
     schedules: [{ ...schedule, fillRange: { ...localRange, startColumn: 3, endColumn: 4 } }],
   };
 
+  const savedConfiguration = () => {
+    if (revisionReplica.corrupt) return { schemaVersion: "malformed" };
+    if (revisionReplica.mismatch) return candidate;
+    return {
+      ...(mode === "live-only" ? applied : merged),
+      schemaVersion: 2,
+      event: candidate.event,
+    };
+  };
+
   const simulation = {
     concurrent: false,
     stagedDiagnostics: Array<Record<string, string>>(),
     revokeOnSnapshot: false,
     rejectRevision: false,
     activationAttempts: 0,
+    savedReadFailure: "",
     retryReadFailure: "",
-    revokeOnRetryRead: false,
+    revokeOnFailedRead: false,
     retryStateReads: 0,
     retryMetadataReads: 0,
     activation: "success",
@@ -642,13 +653,7 @@ const makeHarness = (
                 ...row,
                 revisionId: published,
                 spreadsheetId: live.spreadsheetId,
-                configuration: revisionReplica.mismatch
-                  ? candidate
-                  : {
-                      ...(mode === "live-only" ? applied : merged),
-                      schemaVersion: 2,
-                      event: candidate.event,
-                    },
+                configuration: savedConfiguration(),
                 createdBy: "user",
               },
             ]
@@ -1523,7 +1528,7 @@ const deniedMetadata = <Reference>(reference: Reference, spreadsheet: boolean) =
   );
 };
 
-const simulateRetryRead =
+const simulatePublicationRead =
   <A, E>(
     h: ReturnType<typeof makeHarness>,
     operation: "configuration" | "revision",
@@ -1531,10 +1536,14 @@ const simulateRetryRead =
   ) =>
   (id: string) => {
     const { simulation } = h;
-    if (!simulation.activationAttempts) return read(id);
-    if (operation === "configuration") simulation.retryStateReads++;
-    if (simulation.retryReadFailure !== operation) return read(id);
-    if (simulation.revokeOnRetryRead) h.revoke();
+    if (!h.getRevision()) return read(id);
+    if (simulation.activationAttempts && operation === "configuration")
+      simulation.retryStateReads++;
+    const failure = simulation.activationAttempts
+      ? simulation.retryReadFailure
+      : simulation.savedReadFailure;
+    if (failure !== operation) return read(id);
+    if (simulation.revokeOnFailedRead) h.revoke();
     return Effect.fail(new ZeroClientExecutorError({ operation, message: "private read error" }));
   };
 
@@ -1717,12 +1726,12 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
         }),
         Layer.mock(SheetZeroClient, {
           ...h.client,
-          getSheetConfiguration: simulateRetryRead(
+          getSheetConfiguration: simulatePublicationRead(
             h,
             "configuration",
             h.client.getSheetConfiguration,
           ),
-          getSheetConfigurationRevisions: simulateRetryRead(
+          getSheetConfigurationRevisions: simulatePublicationRead(
             h,
             "revision",
             h.client.getSheetConfigurationRevisions,
@@ -3015,11 +3024,11 @@ for (const scenario of ["catch-up", "timeout", "mismatch"] as const) {
       expect(reply).toContain(
         {
           "catch-up": "activation queued",
-          timeout: "Revision saved. Timed out",
+          timeout: "Timed out waiting for the saved revision",
           mismatch: "Saved revision does not match",
         }[scenario],
       );
-      if (scenario !== "catch-up") expectStagedStop(reply);
+      if (scenario !== "catch-up") expectSavedStop(reply, h.getRevision()!);
       expect(reply).not.toContain("/sheet save");
       expect(h.queued).toHaveLength(scenario === "catch-up" ? 3 : 2);
       expect(h.queued[0]).toMatchObject({ expectedDraftVersion: 5, configuration: merged });
@@ -3063,6 +3072,7 @@ for (const change of ["access", "expiry", "baseline", "checkpoint", "binding"] a
         }[change],
       );
       expect(reply).not.toMatch(/C5:F16|D4:G15|userNotes/);
+      if (change !== "access") expectSavedStop(reply, h.getRevision()!);
       expect(h.queued).toHaveLength(2);
     }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
   );
@@ -5458,7 +5468,7 @@ for (const outcome of ["failed", "reject"]) {
             const { invoke, h, resume } = yield* editCommandHarness;
             h.simulation.activation = outcome;
             h.simulation.retryReadFailure = read;
-            h.simulation.revokeOnRetryRead = revoked;
+            h.simulation.revokeOnFailedRead = revoked;
             yield* invoke("7001", [resume, fillOption, isolated]);
             const reply = yield* invoke("7003", [applyNow], "original", "apply_now");
             const revision = h.getRevision()!;
@@ -5491,4 +5501,49 @@ for (const outcome of ["failed", "reject"]) {
       );
     }
   }
+}
+
+const expectSavedStop = (reply: string, revisionId: string) => {
+  expectStagedStop(reply);
+  expect(reply).toContain("Saved revision " + revisionId);
+  expect(reply).toContain("Previous live revision: r1");
+  expect(reply).not.toMatch(/approval:|Retry activation|private read error|malformed/);
+};
+
+for (const fault of [
+  "revision",
+  "configuration",
+  "decode",
+  "timeout",
+  "mismatch",
+  "revoked-revision",
+  "revoked-configuration",
+]) {
+  it.effect("reports confirmed revision before activation on " + fault, () =>
+    Effect.gen(function* () {
+      const { invoke, h, resume } = yield* editCommandHarness;
+      yield* invoke("7001", [resume, fillOption, isolated]);
+      h.simulation.savedReadFailure = fault.replace("revoked-", "");
+      h.simulation.revokeOnFailedRead = fault.startsWith("revoked-");
+      h.revisionReplica.corrupt = fault === "decode";
+      h.revisionReplica.mismatch = fault === "mismatch";
+      if (fault === "timeout") h.revisionReplica.missingReads = Infinity;
+      const pending = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("6 seconds");
+      const reply = yield* Fiber.join(pending);
+      const revisionId = h.getRevision()!;
+      expect(revisionId).toBeDefined();
+      if (h.simulation.revokeOnFailedRead) {
+        expect(reply).toContain("allowed");
+        expect(reply).not.toContain(revisionId);
+        expect(reply).not.toMatch(/Saved revision|r1|View changes|private read error/);
+      } else expectSavedStop(reply, revisionId);
+      expect(h.simulation.activationAttempts).toBe(0);
+      expect(h.queued).toHaveLength(2);
+      expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
+      expect(h.queued).toHaveLength(2);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
 }

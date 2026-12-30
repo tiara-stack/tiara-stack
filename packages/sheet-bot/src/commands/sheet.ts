@@ -2076,7 +2076,7 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
   workspaceId: typeof WorkspaceId.Type,
   state: OwnedSheetConfigurationState,
   configuration: typeof WebSheetConfiguration.Type,
-  phase: "staged" | "retry" | "standard" = "standard",
+  phase: "staged" | "saved" | "standard" = "standard",
 ) {
   const metadata = yield* freshPublicationMetadata(
     workflow,
@@ -2095,7 +2095,7 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
   const read = loadConfigurationState(client, workspaceId, "publication");
   const current = yield* Match.value(phase).pipe(
     Match.when("staged", () => readAfterStaging(client, workflow, workspaceId, read)),
-    Match.when("retry", () =>
+    Match.when("saved", () =>
       readWithAccessCheck(client, workflow, workspaceId, read).pipe(
         Effect.map(Result.getOrUndefined),
       ),
@@ -2103,6 +2103,7 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
     Match.when("standard", () => read),
     Match.exhaustive,
   );
+  if (!current) return "Could not verify the current configuration. Run /sheet review again.";
   if (!Equal.equals(state, current)) return configurationChanged;
   return metadata.tabs;
 });
@@ -3339,13 +3340,14 @@ const awaitSavedRevision = Effect.fn("sheet.awaitSavedRevision")(function* (
   workspaceId: typeof WorkspaceId.Type,
   revisionId: string,
   snapshot: ReviewedSnapshot,
+  stop: typeof publicationError,
 ) {
   yield* requireSheetConfigurationManageAccess(
     workflow,
     client.observeAuthorizationLoadWorkspaceCapabilities,
     workspaceId,
   );
-  const observed = yield* readAfterStaging(
+  const observed = yield* readWithAccessCheck(
     client,
     workflow,
     workspaceId,
@@ -3354,18 +3356,13 @@ const awaitSavedRevision = Effect.fn("sheet.awaitSavedRevision")(function* (
       Effect.timeoutOption("5 seconds"),
     ),
   );
-  if (Option.isNone(observed))
-    return yield* publicationError(
-      stagedReceipt(workspaceId, "Revision saved. Timed out waiting for it to appear."),
-    );
-  const candidate = observed.value;
+  if (Result.isFailure(observed))
+    return yield* stop("Could not read the saved revision. Run /sheet review again.");
+  if (Option.isNone(observed.success))
+    return yield* stop("Timed out waiting for the saved revision to appear.");
+  const candidate = observed.success.value;
   if (!matchesSnapshot(candidate, snapshot))
-    return yield* publicationError(
-      stagedReceipt(
-        workspaceId,
-        "Saved revision does not match the review. Review the saved configuration.",
-      ),
-    );
+    return yield* stop("Saved revision does not match the review. Review the saved configuration.");
   return candidate;
 });
 
@@ -3427,20 +3424,25 @@ const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
   current: OwnedSheetConfigurationState,
   revisionId: string,
   candidate: typeof WebSheetConfiguration.Type,
+  saved: string,
   correction: Correction,
   approvals: Approvals,
   expiresAt: number,
 ) {
   const reply = (content: string) =>
     response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
-  const saved = `Saved revision ${revisionId}. Previous live revision: ${statusId(current.source.revisionId ?? "none")}.`;
   const partial = `${saved} View changes with /sheet status server_id:${workspaceId}.`;
-  const eligible = Effect.fnUntraced(function* (phase: "retry" | "staged") {
-    const tabs = yield* checkPublication(client, workflow, workspaceId, current, candidate, phase);
+  const eligible = Effect.gen(function* () {
+    const tabs = yield* checkPublication(
+      client,
+      workflow,
+      workspaceId,
+      current,
+      candidate,
+      "saved",
+    );
     return Equal.equals(tabs, correction.tabs) && (yield* Clock.currentTimeMillis) < expiresAt;
   });
-  if (!(yield* eligible("staged")))
-    return yield* reply(stagedReceipt(workspaceId, `${saved} Run /sheet review again.`));
   const { receipt, result, failure } = yield* submitCorrectionActivation(
     workflow,
     workspaceId,
@@ -3464,8 +3466,7 @@ const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
     workspaceId,
     matchingRevision(client, workspaceId, current, revisionId),
   );
-  if (Result.isFailure(match) || !(yield* eligible("retry")))
-    return yield* reply(partial + " " + failure);
+  if (Result.isFailure(match) || !(yield* eligible)) return yield* reply(partial + " " + failure);
   const approval = (yield* Ix.Interaction).id;
   yield* approvals.remember(
     (yield* promptKey) + workspaceId,
@@ -3512,7 +3513,20 @@ const activateCombinedRevision = Effect.fn("sheet.activateCombinedRevision")(fun
   save: ReviewedEdit,
 ) {
   const version = current.draftVersion;
-  const candidate = yield* awaitSavedRevision(client, workflow, workspaceId, revisionId, snapshot);
+  const saved = `Saved revision ${revisionId}. Previous live revision: ${statusId(current.source.revisionId ?? "none")}.`;
+  const stop = (guidance: string) =>
+    publicationError(stagedReceipt(workspaceId, saved + " " + guidance));
+  const candidate = yield* awaitSavedRevision(
+    client,
+    workflow,
+    workspaceId,
+    revisionId,
+    snapshot,
+    stop,
+  );
+  const tabs = yield* checkPublication(client, workflow, workspaceId, current, candidate, "saved");
+  const stopped = stagedVerificationFailure(tabs, save, yield* Clock.currentTimeMillis);
+  if (stopped) return yield* stop(stopped);
   if (save.applyNow && save.correction)
     return yield* activateCorrection(
       response,
@@ -3522,14 +3536,11 @@ const activateCombinedRevision = Effect.fn("sheet.activateCombinedRevision")(fun
       current,
       revisionId,
       candidate,
+      saved,
       save.correction,
       save.applyNow,
       save.expiresAt,
     );
-  const tabs = yield* checkPublication(client, workflow, workspaceId, current, candidate, "staged");
-  const stopped = stagedVerificationFailure(tabs, save, yield* Clock.currentTimeMillis);
-  if (stopped)
-    return yield* publicationError(stagedReceipt(workspaceId, "Revision saved. " + stopped));
   return yield* enqueueAndReport(
     response,
     workspaceId,
