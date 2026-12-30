@@ -756,6 +756,9 @@ const makeHarness = (
     activate: () => {
       revisionId = "r2";
     },
+    restoreAccess: () => {
+      manage = true;
+    },
     revoke: () => {
       manage = false;
     },
@@ -1683,9 +1686,10 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
       | { type: Kind.Integer; name: string; value: number }
     >,
     scope: "caller" | "channel" | "original" = "original",
-    approvalCommand: "apply_now" | "apply_all" = "apply_all",
+    approvalCommand: "apply_now" | "apply_all" | "review" = "apply_all",
   ) =>
     Effect.gen(function* () {
+      const selected = approvalCommand === "review" ? "review" : subcommand;
       const confirmationCommand = options.some((o) => o.name === "revision_id")
         ? "activate"
         : approvalCommand;
@@ -1701,7 +1705,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
           options: [
             {
               type: Kind.Subcommand as const,
-              name: options.some((o) => o.name === "approval") ? confirmationCommand : subcommand,
+              name: options.some((o) => o.name === "approval") ? confirmationCommand : selected,
               options,
             },
           ],
@@ -5129,5 +5133,97 @@ it.effect("rejects replay after mandatory metadata recovers during Apply now", (
     expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
     expect(yield* invoke("7004", [resume])).toContain(isolated.value);
     expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+const failedCorrection = Effect.fnUntraced(function* () {
+  const session = yield* editCommandHarness;
+  const { h, invoke, resume } = session;
+  h.simulation.activation = "failed";
+  yield* invoke("7001", [resume, fillOption, isolated]);
+  const failed = yield* invoke("7003", [applyNow], "original", "apply_now");
+  const revisionId = h.getRevision()!;
+  expect(failed).toContain("/sheet activate revision_id:" + revisionId + " approval:7003");
+  const review = [publicationServer, namedOption("revision_id", revisionId)];
+  return { ...session, revisionId, review, retry: [...review, namedOption("approval", "7003")] };
+});
+
+for (const loss of ["before", "during", "metadata"]) {
+  it.effect("expires the activation retry on access loss " + loss + " verification", () =>
+    Effect.gen(function* () {
+      const { invoke, h, started, release, retry, revisionId } = yield* failedCorrection();
+      if (loss === "before") h.revoke();
+      if (loss === "metadata") h.metadataDenial = "workspace";
+      if (loss === "during") h.blockNextSubmission = true;
+      const pending = yield* invoke("7010", retry).pipe(Effect.forkChild);
+      if (loss === "during") {
+        yield* Deferred.await(started);
+        h.revoke();
+        yield* Deferred.succeed(release, undefined);
+      }
+      const denied = yield* Fiber.join(pending);
+      expect(denied).toMatch(/Access lost|allowed/);
+      expect(denied).not.toContain(revisionId);
+      h.restoreAccess();
+      h.metadataDenial = "";
+      expect(yield* invoke("7011", retry)).toContain("expired");
+      expect(h.queued).toHaveLength(3);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("preserves a replacement review when an activation retry loses access", () =>
+  Effect.gen(function* () {
+    const { invoke, h, started, release, retry, review } = yield* failedCorrection();
+    h.blockNextSubmission = true;
+    const pending = yield* invoke("7010", retry).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    expect(yield* invoke("7011", review, "original", "review")).toContain("approval:7011");
+    h.metadataDenial = "workspace";
+    yield* Deferred.succeed(release, undefined);
+    expect(yield* Fiber.join(pending)).toContain("Access lost");
+    h.metadataDenial = "";
+    expect(yield* invoke("7012", retry)).toContain("expired");
+    expect(h.queued).toHaveLength(3);
+    const replacement = [...review, namedOption("approval", "7011")];
+    expect(yield* invoke("7013", replacement)).toContain("activation queued");
+    expect(yield* invoke("7014", replacement)).toContain("expired");
+    expect(h.queued).toHaveLength(4);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("keeps the activation retry usable once after unrelated attempts", () =>
+  Effect.gen(function* () {
+    const { invoke, h, retry, review } = yield* failedCorrection();
+    for (const scope of ["caller", "channel"] as const)
+      expect(yield* invoke("7010", retry, scope)).toContain("expired");
+    expect(yield* invoke("7011", [...review, namedOption("approval", "9999")])).toContain(
+      "expired",
+    );
+    expect(
+      yield* invoke("7012", [
+        publicationServer,
+        namedOption("revision_id", "other"),
+        namedOption("approval", "7003"),
+      ]),
+    ).toContain("expired");
+    expect(h.queued).toHaveLength(3);
+    expect(yield* invoke("7013", retry)).toContain("activation queued");
+    expect(yield* invoke("7014", retry)).toContain("expired");
+    expect(h.queued).toHaveLength(4);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("expires the activation retry during a slow verification", () =>
+  Effect.gen(function* () {
+    const { invoke, h, started, release, retry } = yield* failedCorrection();
+    yield* TestClock.adjust("299 seconds");
+    h.blockNextSubmission = true;
+    const pending = yield* invoke("7010", retry).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    yield* TestClock.adjust("1 second");
+    yield* Deferred.succeed(release, undefined);
+    expect(yield* Fiber.join(pending)).toContain("expired");
+    expect(h.queued).toHaveLength(3);
   }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
 );

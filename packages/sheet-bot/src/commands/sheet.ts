@@ -2188,18 +2188,24 @@ const makeApprovals = Effect.gen(function* () {
   return {
     remember: (key: string, approval: Approval, tabs?: Tabs) =>
       locked(Cache.set(cache, key, { approval, tabs })),
-    check: (key: string, value: Approval, tabs?: Tabs | string) =>
+    // Re-read under the lock so a late failure cannot remove a newer review.
+    invalidateRetry: (key: string, id: string, revisionId: string) =>
+      locked(
+        Effect.gen(function* () {
+          const current = yield* Cache.getOption(cache, key);
+          if (Option.isNone(current) || !current.value.tabs) return;
+          const approval = current.value.approval;
+          if (approval.id === id && approval.revisionId === revisionId)
+            yield* Cache.invalidate(cache, key);
+        }),
+      ),
+    check: (key: string, value: Approval, tabs?: Tabs) =>
       locked(
         Effect.gen(function* () {
           const current = yield* Cache.getOption(cache, key);
           if (Option.isNone(current) || !Equal.equals(current.value.approval, value))
             return yield* publicationError("Review changed or expired. Run /sheet review again.");
           if (tabs === undefined) return;
-          if (Predicate.isString(tabs)) {
-            // Retry approvals are bound to the tabs observed before the failed activation.
-            if (current.value.tabs) yield* Cache.invalidate(cache, key);
-            return yield* publicationError(tabs);
-          }
           yield* Cache.invalidate(cache, key);
           if (current.value.tabs && !Equal.equals(current.value.tabs, tabs))
             return yield* publicationError("Spreadsheet changed. Run /sheet review again.");
@@ -2315,13 +2321,30 @@ const requireLegacyCandidate = Effect.fn("sheet.requireLegacyCandidate")(functio
     return yield* legacyHandoff(workspaceId, state);
 });
 
+type ActivationConfirmation = { approvals: Approvals; id: string; workflow: CheckWorkflow };
+
+const invalidateFailedRetry = (
+  target: Option.Option<string>,
+  revision: string,
+  confirmation?: ActivationConfirmation,
+) =>
+  Effect.gen(function* () {
+    if (!confirmation?.id) return;
+    const workspaceId = yield* resolveWorkspace(target);
+    yield* confirmation.approvals.invalidateRetry(
+      (yield* promptKey) + workspaceId,
+      confirmation.id,
+      revision,
+    );
+  }).pipe(Effect.ignore);
+
 export const runSheetActivation = (
   server: Option.Option<string>,
   zeroClient: StatusClient,
   workflowClient: SheetConfigurationAuthorizationClient &
     Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationActivate">,
   revision: string,
-  confirmation?: { approvals: Approvals; id: string; workflow: CheckWorkflow },
+  confirmation?: ActivationConfirmation,
 ) =>
   runDeferredCommand(server, (target, response) =>
     Effect.gen(function* () {
@@ -2352,7 +2375,7 @@ export const runSheetActivation = (
         yield* confirmation.approvals.check(key, approval);
         const owned = { ...state, source: state.source };
         const { candidate } = yield* matchingRevision(zeroClient, workspaceId, owned, revisionId);
-        const tabs = yield* checkPublication(
+        const tabs = yield* verifyPublication(
           zeroClient,
           confirmation.workflow,
           workspaceId,
@@ -2377,7 +2400,7 @@ export const runSheetActivation = (
             options,
           ),
       );
-    }),
+    }).pipe(Effect.onError(() => invalidateFailedRetry(target, revision, confirmation))),
   );
 
 const makeActivateSubCommand = (approvals: Approvals) =>
