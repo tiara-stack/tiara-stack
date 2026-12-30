@@ -1,3 +1,4 @@
+import { clusterSelectionLayer } from "../cluster/storage";
 import { expect, it } from "@effect/vitest";
 import { ConfigProvider, Effect, Layer, Option, Stream } from "effect";
 import { HttpRouter, HttpServerRequest } from "effect/unstable/http";
@@ -45,9 +46,21 @@ const layer = (values: Record<string, unknown>) =>
   ConfigProvider.layer(ConfigProvider.fromUnknown(values));
 const policy = (values: Record<string, unknown>) =>
   sheetWorkflowsRuntimePolicy.pipe(Effect.provide(layer(values)));
-const readiness = (values: Record<string, unknown>, ready: boolean, route = "ready") =>
+const readiness = (
+  values: Record<string, unknown>,
+  ready: boolean,
+  route = "ready",
+  drift?: {
+    admitted: Record<string, unknown>;
+    request: Record<string, unknown>;
+    queries: string[];
+  },
+) =>
   Effect.gen(function* () {
-    const rows = () => Effect.succeed([{ ready }]);
+    const rows = (query: string) => {
+      drift?.queries.push(query);
+      return Effect.succeed([{ ready }]);
+    };
     const sql = yield* SqlClient.make({
       acquirer: Effect.succeed({
         execute: rows,
@@ -59,10 +72,16 @@ const readiness = (values: Record<string, unknown>, ready: boolean, route = "rea
       compiler: Statement.makeCompilerSqlite(),
       spanAttributes: [],
     }).pipe(Effect.provide(Reactivity.layer));
+    const admission = drift
+      ? clusterSelectionLayer(yield* policy(drift.admitted)).pipe(
+          Layer.provide(layer(drift.admitted)),
+        )
+      : Layer.empty;
     const handler = yield* HttpRouter.toHttpEffect(
-      apiHealthRoutesLayer.pipe(Layer.provide(HttpRouter.layer)),
+      apiHealthRoutesLayer.pipe(Layer.provide(admission), Layer.provide(HttpRouter.layer)),
     ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
     return yield* handler.pipe(
+      Effect.provide(layer(drift?.request ?? values)),
       Effect.provideService(
         HttpServerRequest.HttpServerRequest,
         HttpServerRequest.fromWeb(new Request("https://fixture.invalid/" + route)),
@@ -320,5 +339,77 @@ it.effect("keeps owned API metadata out of unrelated policies and unbound restar
       )).headers,
     );
     withheld((yield* readiness({}, true)).headers);
+  }),
+);
+it.effect("keeps admitted headers and SQL together across provider changes", () =>
+  Effect.gen(function* () {
+    const a = yield* complete(git);
+    const otherPrefix = "w" + "a".repeat(24) + "_cluster";
+    const b = {
+      ...a,
+      WORKFLOWS_PREVIEW_ATTEMPT_ID: "attempt-8",
+      WORKFLOWS_PREVIEW_STATE_BINDING_DIGEST: "d".repeat(64),
+      WORKFLOWS_PREVIEW_GROUP_TARGET: "workflow-execution:" + "d".repeat(64),
+      WORKFLOWS_OWNED_PREVIEW_BINDINGS: JSON.stringify({
+        ...binding,
+        attemptId: "attempt-8",
+        workflowClusterStorePrefix: otherPrefix,
+      }),
+    };
+    for (const [mounted, request] of [
+      [b, a],
+      [a, b],
+      [b, b],
+    ] as const) {
+      const queries: string[] = [];
+      const res = yield* readiness(mounted, true, "ready", { admitted: a, request, queries });
+      expect(res.status).toBe(200);
+      expect(queries).toHaveLength(1);
+      expect(queries[0]).toContain(binding.workflowClusterStorePrefix + "_runners");
+      expect(res.headers).toMatchObject(extra);
+    }
+  }),
+);
+
+it.effect("keeps role and physical claims from admission even if later configuration changes", () =>
+  Effect.gen(function* () {
+    const a = yield* complete(digest);
+    const producer = {
+      ...a,
+      SHEET_WORKFLOWS_ROLE: "producer",
+      WORKFLOWS_STATE_PLANE_POLICY: "shared-admission",
+      WORKFLOWS_AUTONOMOUS_TRIGGER_NAMES: "",
+      WORKFLOWS_SMOKE_WORKFLOW_ENABLED: "false",
+      WORKFLOWS_TRIGGER_TARGET_OWNER: "",
+    };
+    const shared = { ...producer, SHEET_WORKFLOWS_ROLE: "api" };
+    const changed = {
+      ...a,
+      WORKFLOWS_PREVIEW_DATABASE_OID: "43",
+      WORKFLOWS_PREVIEW_RUNNER_SERVICE_UID: uid(4),
+    };
+    for (const other of [producer, shared, changed]) {
+      const queries: string[] = [];
+      const res = yield* readiness(other, false, "ready", { admitted: a, request: other, queries });
+      expect(res.status).toBe(503);
+      expect(queries).toHaveLength(1);
+      expect(queries[0]).toContain(binding.workflowClusterStorePrefix + "_locks");
+      expect(res.headers).toMatchObject(extra);
+      const live = yield* readiness(other, true, "live", { admitted: a, request: other, queries });
+      expect(live.status).toBe(200);
+      expect(queries).toHaveLength(1);
+      withheld(live.headers);
+    }
+    for (const admitted of [producer, shared]) {
+      const queries: string[] = [];
+      const res = yield* readiness(a, true, "ready", { admitted, request: a, queries });
+      expect(res.status).toBe(200);
+      expect(res.headers["x-tiara-workflows-role"]).toBe(admitted.SHEET_WORKFLOWS_ROLE);
+      withheld(res.headers);
+      expect(queries).toHaveLength(1);
+      expect(queries[0]).toContain(
+        admitted === producer ? "SELECT TRUE" : "sheet_workflows_runners",
+      );
+    }
   }),
 );

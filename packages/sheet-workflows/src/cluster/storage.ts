@@ -1,5 +1,6 @@
+import { ownedHeaders } from "../config/readiness";
 import { config } from "../config/config";
-import { Config, ConfigProvider, Context, Effect, Layer, Schema } from "effect";
+import { Config, ConfigProvider, Context, Effect, Layer, Schema, Option } from "effect";
 import {
   clusterWorkflowStorageExistingSchemaLayer,
   clusterWorkflowStorageLayer,
@@ -33,7 +34,7 @@ const ordinary = (role: SheetWorkflowsRuntimePolicy["role"]) => ({
 const select = Effect.fnUntraced(function* (policy: SheetWorkflowsRuntimePolicy) {
   const { role, preview, clusterPrefix } = policy;
   if (!owned(role, preview.statePlanePolicy)) return ordinary(role);
-  const { group } = yield* pins.pipe(Effect.mapError(unavailable));
+  const { group, database } = yield* pins.pipe(Effect.mapError(unavailable));
   if (
     !clusterPrefix ||
     !/^w[a-f0-9]{24}_cluster$/.test(clusterPrefix) ||
@@ -42,14 +43,49 @@ const select = Effect.fnUntraced(function* (policy: SheetWorkflowsRuntimePolicy)
     preview.previewGroupTarget !== "workflow-execution:" + group
   )
     return yield* Effect.fail(unavailable());
-  return { role, prefix: clusterPrefix, existing: true };
+  return { role, prefix: clusterPrefix, existing: true, group, database };
 });
 const Selection = Context.Reference<Effect.Success<ReturnType<typeof select>> | undefined>(
   "sheet-workflows/ClusterSelection",
   { defaultValue: () => undefined },
 );
+// Capture all response claims at admission, before mounting the router.
+// Standalone health layers also pin their query, including a failed selection.
+const snapshot = Effect.fnUntraced(function* (policy: SheetWorkflowsRuntimePolicy) {
+  const selection = yield* Effect.option(select(policy));
+  const selected = Option.getOrUndefined(selection);
+  const claims = selected && "database" in selected ? yield* ownedHeaders(policy, selected) : {};
+  const previewGeneration =
+    policy.boundGeneration ??
+    (policy.workflowApi ? yield* config.workflowsPreviewGeneration : undefined);
+  return { policy, claims, previewGeneration, selection };
+});
+const Admission = Context.Reference<Effect.Success<ReturnType<typeof snapshot>> | undefined>(
+  "sheet-workflows/ClusterAdmission",
+  { defaultValue: () => undefined },
+);
 export const clusterSelectionLayer = (policy: SheetWorkflowsRuntimePolicy) =>
-  Layer.effect(Selection, select(policy));
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const admitted = yield* snapshot(policy);
+      if (Option.isNone(admitted.selection)) return yield* Effect.fail(unavailable());
+      return Layer.merge(
+        Layer.succeed(Selection, admitted.selection.value),
+        Layer.succeed(Admission, admitted),
+      );
+    }),
+  );
+export const readinessSelection = Effect.gen(function* () {
+  const admitted = (yield* Admission) ?? (yield* snapshot(yield* sheetWorkflowsRuntimePolicy));
+  const { selection } = admitted;
+  return {
+    ...admitted,
+    check: <R>(query: Effect.Effect<boolean, never, R>) =>
+      Option.isSome(selection)
+        ? Effect.provideService(query, Selection, selection.value)
+        : Effect.succeed(false),
+  };
+});
 export const clusterSelection = Effect.gen(function* () {
   const pinned = yield* Selection;
   if (pinned) return pinned;
