@@ -141,10 +141,10 @@ Discarding a draft also leaves the active source alone.
 ## Related TiaraBot controls
 
 TiaraBot's Discord `/sheet` commands provide an alternate way to manage an owned web configuration.
-Use `/sheet export` to receive the current draft or active owned configuration as a JSON attachment.
-Use `/sheet import` with the attachment and `confirm:false` to preview it. Run the command again
-with `confirm:true` to save it as the draft. The bot checks the same file format and keeps the active
-source unchanged. Legacy-active servers must use the browser editor to import the legacy Settings
+Use `/sheet export` for Live or select Draft or Previous revision explicitly.
+Attach the file to `/sheet import` and review the private preview. Use its approval number within
+five minutes to save or replace the whole draft. Live stays unchanged. Legacy-active servers must use
+the browser editor to import the legacy Settings
 tab before using the bot transfer commands.
 
 The [TiaraBot command reference](/docs/tiarabot/command-reference) lists the parameters and the

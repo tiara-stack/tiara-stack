@@ -53,6 +53,7 @@ import {
   runSheetCheck,
   makeSheetCommand,
   runSheetImport,
+  makeImportReviews,
   runSheetActivation,
   runSheetRange,
   runSheetStatus,
@@ -1110,15 +1111,20 @@ it.effect(
         writes,
       } = session;
       const server = Option.some(north);
+      const reviews = yield* makeImportReviews;
       const submit = ({ confirm }: { confirm: boolean }) =>
-        runSheetImport(server, client, commands, http, file, confirm);
+        runSheetImport(server, client, commands, http, reviews, {
+          file,
+          action: confirm ? "replace" : "preview",
+          approval: confirm ? "123456789012345670" : undefined,
+        });
       const invoke = (action: ReturnType<typeof submit>, id: string) =>
         action.pipe(
           Effect.provideService(Ix.Interaction, { ...interaction, id }),
           Effect.provideService(InteractionResponse, response),
         );
       yield* invoke(submit({ confirm: false }), "123456789012345670");
-      expect(JSON.stringify(replies[1])).toContain("confirm:true");
+      expect(JSON.stringify(replies[1])).toContain("Replace draft");
       const preview = JSON.stringify(replies[1]);
       yield* invoke(
         runSheetRange(server, client, commands, "users.userIds", Option.none(), Option.none()),
@@ -1136,7 +1142,7 @@ it.effect(
       expect(replies[5]).toEqual({
         content: "You aren't allowed to manage Sheet Configuration in that server.",
       });
-      expect(reads).toEqual([north, north]);
+      expect(reads).toEqual([north, north, north]);
       expect(session.downloads).toBe(1);
       expect(writes).toEqual([]);
     }).pipe(
@@ -1578,7 +1584,7 @@ const simulatePublicationRead =
   };
 
 const sheetCommandHarness = Effect.fnUntraced(function* (
-  subcommand: "discard" | "edit" | "check" | "save" | "status" | "review",
+  subcommand: "discard" | "import" | "export" | "edit" | "check" | "save" | "status" | "review",
   writes: Partial<
     Pick<
       SheetWorkflowHttpClientShape,
@@ -1587,6 +1593,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
       | "enqueueSheetConfigurationActivate"
     >
   > = {},
+  upload?: { text: string; size: number; status: number },
 ) {
   const requests: SheetsDescribeInput[] = [];
   const h = yield* Harness;
@@ -1602,7 +1609,16 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
   ).pipe(
     Effect.provideService(
       HttpClient.HttpClient,
-      HttpClient.make(() => Effect.die("unexpected HTTP")),
+      HttpClient.make((request) =>
+        !upload
+          ? Effect.die("unexpected HTTP")
+          : Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                new Response(upload.text, { status: upload.status }),
+              ),
+            ),
+      ),
     ),
     Effect.provide(
       Layer.merge(
@@ -1792,10 +1808,17 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
     { type: Kind.String as const, name: "group", value: "schedules" },
   ];
   const resume = { type: Kind.Boolean as const, name: "resume", value: true };
+  const files: File[] = [];
+  const commandName = (options: ReadonlyArray<{ name: string }>, approvalCommand: string) => {
+    if (subcommand === "import") return subcommand;
+    if (options.some((o) => o.name === "approval"))
+      return options.some((o) => o.name === "revision_id") ? "activate" : approvalCommand;
+    return approvalCommand === "review" ? "review" : subcommand;
+  };
   const invoke = (
     id: string,
     options: Array<
-      | { type: Kind.String; name: string; value: string }
+      | { type: Kind.String | Kind.Attachment; name: string; value: string }
       | { type: Kind.Boolean; name: string; value: boolean }
       | { type: Kind.Integer; name: string; value: number }
     >,
@@ -1803,10 +1826,6 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
     approvalCommand: "apply_now" | "apply_all" | "review" = "apply_all",
   ) =>
     Effect.gen(function* () {
-      const selected = approvalCommand === "review" ? "review" : subcommand;
-      const confirmationCommand = options.some((o) => o.name === "revision_id")
-        ? "activate"
-        : approvalCommand;
       const interaction = {
         ...h.interaction,
         ...(scope === "caller" && h.interaction.user
@@ -1816,27 +1835,42 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
         id,
         data: {
           ...h.interaction.data,
+          resolved: {
+            attachments: {
+              "1": {
+                id: "1",
+                filename: "proposal.json",
+                size: upload?.size ?? 0,
+                url: "https://cdn.discordapp.com/attachments/1/proposal.json",
+                proxy_url: "",
+              },
+            },
+          },
           options: [
             {
               type: Kind.Subcommand as const,
-              name: options.some((o) => o.name === "approval") ? confirmationCommand : selected,
+              name: commandName(options, approvalCommand),
               options,
             },
           ],
         },
       };
       const destination = yield* Harness;
-      yield* command
-        .handler(new CommandHelper(interaction))
-        .pipe(
-          Effect.provideService(Ix.Interaction, interaction),
-          Effect.provideService(InteractionResponse, destination.response),
-        );
+      yield* command.handler(new CommandHelper(interaction)).pipe(
+        Effect.provideService(Ix.Interaction, interaction),
+        Effect.provideService(InteractionResponse, {
+          ...destination.response,
+          editReplyWithFiles: (sent, reply) => {
+            files.push(...sent);
+            return destination.response.editReply(reply);
+          },
+        }),
+      );
       yield* destination.response.awaitInitialResponse;
       expect(destination.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
       return JSON.stringify(destination.replies[1]);
     }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))));
-  return { invoke, resume, start, h, started, release, requests, data: command.data };
+  return { files, invoke, resume, start, h, started, release, requests, data: command.data };
 });
 
 const editCommandHarness = Effect.gen(function* () {
@@ -6210,3 +6244,174 @@ for (const mode of ["needs-review", "chapter"] as const) {
     ),
   );
 }
+
+const transferServer = { type: Kind.String as const, name: "server_id", value: north };
+const transferFile = { type: Kind.Attachment as const, name: "file", value: "1" };
+const transferAction = (action: string, approval: string) => [
+  transferServer,
+  { ...transferServer, name: "action", value: action },
+  { ...transferServer, name: "approval", value: approval },
+];
+const transferLayer = Layer.merge(
+  Layer.sync(Harness, () => makeHarness("pending", true, north)),
+  Unstorage.memoryLayer,
+);
+const portable = { format: "tiarastack.sheet-configuration", version: 1, configuration: live };
+
+it.effect("exports Live privately by default and never substitutes a missing revision", () =>
+  Effect.gen(function* () {
+    const { invoke, files, h } = yield* sheetCommandHarness("export");
+    expect(yield* invoke("100", [transferServer])).toContain("Live");
+    expect(files[0]?.name).toContain(north + "-live");
+    const [file] = files;
+    if (!file) return yield* Effect.die("Missing Live file");
+    expect(JSON.parse(yield* Effect.promise(() => file.text()))).toEqual(portable);
+    const previous = { ...transferServer, name: "source", value: "previous" };
+    expect(
+      yield* invoke("101", [
+        transferServer,
+        previous,
+        { ...transferServer, name: "revision_id", value: "unknown" },
+      ]),
+    ).toContain("unavailable");
+    expect(files).toHaveLength(1);
+    expect(
+      yield* invoke("102", [
+        transferServer,
+        previous,
+        { ...transferServer, name: "revision_id", value: "saved" },
+      ]),
+    ).toContain("Previous revision");
+    expect(files[1]?.name).toContain(north + "-previous");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(transferLayer)),
+);
+
+it.effect(
+  "requires fresh approval for changed bytes and exports displaced work without consent",
+  () =>
+    Effect.gen(function* () {
+      const upload = { text: JSON.stringify(portable), size: 100, status: 200 };
+      const { invoke, files, h } = yield* sheetCommandHarness("import", {}, upload);
+      const preview = yield* invoke("100", [transferServer, transferFile]);
+      expect(preview).toContain("Replace draft");
+      expect(preview).toContain("Live");
+      expect(yield* invoke("101", transferAction("replace", "100"), "caller")).toContain(
+        "Re-upload",
+      );
+      expect(yield* invoke("102", transferAction("export", "100"))).toContain("Draft");
+      expect(files[0]?.name).toContain(north + "-draft");
+      upload.text += " ";
+      expect(yield* invoke("103", transferAction("replace", "100"))).toContain("approval:103");
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("104", transferAction("replace", "103"))).toContain("Saving");
+      expect(h.queued).toEqual([
+        expect.objectContaining({ configuration: live, workspaceId: north }),
+      ]);
+      yield* invoke("105", transferAction("replace", "103"));
+      expect(h.queued).toHaveLength(1);
+    }).pipe(Effect.provide(transferLayer)),
+);
+
+it.effect(
+  "discards cancelled, expired and unavailable upload approvals and rechecks the checkpoint",
+  () =>
+    Effect.gen(function* () {
+      const upload = { text: JSON.stringify(portable), size: 100, status: 200 };
+      const { invoke, h } = yield* sheetCommandHarness("import", {}, upload);
+      const start = [transferServer, transferFile];
+      yield* invoke("100", start);
+      expect(yield* invoke("101", transferAction("cancel", "100"))).toContain("cancelled");
+      expect(yield* invoke("102", transferAction("replace", "100"))).toContain("Re-upload");
+      yield* invoke("103", start);
+      yield* TestClock.adjust("5 minutes");
+      expect(yield* invoke("104", transferAction("replace", "103"))).toContain("Re-upload");
+      yield* invoke("105", start);
+      h.advanceDraft();
+      expect(yield* invoke("106", transferAction("replace", "105"))).toContain("approval:106");
+      h.changeBaseline();
+      expect(yield* invoke("107", transferAction("replace", "106"))).toContain("approval:107");
+      upload.status = 404;
+      expect(yield* invoke("108", transferAction("replace", "107"))).toContain("Re-upload");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(transferLayer)),
+);
+
+it.effect("rejects malformed, unsupported and oversized JSON without offering approval", () =>
+  Effect.gen(function* () {
+    const upload = { text: "{", size: 1, status: 200 };
+    const { invoke, h } = yield* sheetCommandHarness("import", {}, upload);
+    const start = [transferServer, transferFile];
+    expect(yield* invoke("100", start)).toContain("rejected");
+    upload.text = JSON.stringify({ ...portable, version: 2 });
+    expect(yield* invoke("101", start)).toContain("rejected");
+    upload.text = " ".repeat(1048577);
+    expect(yield* invoke("102", start)).toContain("1 MiB");
+    upload.size = 1048577;
+    expect(yield* invoke("103", start)).toContain("1 MiB");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(transferLayer)),
+);
+
+it.effect("saves an incomplete whole draft with findings only after Save to draft", () =>
+  Effect.gen(function* () {
+    const configuration = {
+      ...live,
+      users: { ...live.users, monitors: { ids: { ...range, endRow: 12, endColumn: 3 } } },
+    };
+    const upload = { text: JSON.stringify({ ...portable, configuration }), size: 100, status: 200 };
+    const { invoke, h } = yield* sheetCommandHarness("import", {}, upload);
+    const preview = yield* invoke("100", [transferServer, transferFile]);
+    expect(preview).toContain("Save to draft");
+    expect(preview).toContain("Findings");
+    expect(h.queued).toEqual([]);
+    yield* invoke("101", transferAction("save", "100"));
+    expect(h.queued).toEqual([
+      expect.objectContaining({
+        configuration,
+        expectedDraftVersion: 4,
+        diagnostics: expect.arrayContaining([expect.objectContaining({ severity: "error" })]),
+      }),
+    ]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("active", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect("warns about an incomplete draft and stops private export after revocation", () =>
+  Effect.gen(function* () {
+    const { invoke, h, files } = yield* sheetCommandHarness("export");
+    const options = [transferServer, { ...transferServer, name: "source", value: "draft" }];
+    expect(yield* invoke("100", options)).toContain("incomplete draft");
+    h.revoke();
+    expect(yield* invoke("101", options)).toContain("aren't allowed");
+    expect(files).toHaveLength(1);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("invalid", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect("keeps legacy transfers private and read-only without downloading the attachment", () =>
+  Effect.gen(function* () {
+    for (const name of ["export", "import"] as const) {
+      const { invoke, h, files } = yield* sheetCommandHarness(name);
+      const reply = yield* invoke(
+        "100",
+        name === "import" ? [transferServer, transferFile] : [transferServer],
+      );
+      expect(reply).toContain("JSON transfer cannot migrate");
+      expect(h.queued).toEqual([]);
+      expect(files).toEqual([]);
+    }
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("legacy", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+    Effect.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+      ),
+    ),
+  ),
+);
