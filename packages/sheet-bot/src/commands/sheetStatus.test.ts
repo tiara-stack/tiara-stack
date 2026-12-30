@@ -741,6 +741,8 @@ const makeHarness = (
     columnCount: 20,
     blockNextSubmission: false,
     metadataFailure: false,
+    failAtSubmission: 0,
+    blockAtSubmission: 0,
     metadataDenial: "",
     renameAtSubmission: 0,
     metadata: { submissions: 0, observations: 0 },
@@ -1534,7 +1536,11 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
               }
               expect(reference.contractIdentity).toBe("sheetConfiguration.activate");
               if (h.simulation.activation === "revoked") h.revoke();
-              if (["failed", "retry-changed", "external"].includes(h.simulation.activation))
+              if (
+                ["failed", "retry-changed", "retry-missing", "external"].includes(
+                  h.simulation.activation,
+                )
+              )
                 return Option.some({
                   _tag: "Failure" as const,
                   failure: {
@@ -1582,22 +1588,24 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
             requests.push(input);
             h.metadata.submissions++;
             expect(input.workspaceId).toBe(north);
-            if (h.metadataFailure)
-              return Effect.fail(
-                new WorkflowTransportUnavailable({
-                  operation: "Enqueue",
-                  message: "private provider failure",
-                  retryable: false,
-                }),
-              );
-            if (h.blockNextSubmission) {
+            const submission =
+              h.metadataFailure || h.metadata.submissions === h.failAtSubmission
+                ? Effect.fail(
+                    new WorkflowTransportUnavailable({
+                      operation: "Enqueue",
+                      message: "private provider failure",
+                      retryable: false,
+                    }),
+                  )
+                : Effect.succeed(ref);
+            if (h.blockNextSubmission || h.metadata.submissions === h.blockAtSubmission) {
               h.blockNextSubmission = false;
               return Deferred.succeed(started, undefined).pipe(
                 Effect.andThen(Deferred.await(release)),
-                Effect.as(ref),
+                Effect.andThen(submission),
               );
             }
-            return Effect.succeed(ref);
+            return submission;
           },
           observeSheetsDescribe: (reference) => {
             expect(reference).toEqual(ref);
@@ -4719,6 +4727,14 @@ const checkActivationResult = Effect.fnUntraced(function* (
       { ...applyNow, name: "server_id", value: north },
       { ...applyNow, name: "revision_id", value: revisionId },
     ];
+    if (outcome === "retry-missing") {
+      h.tabId = 1;
+      expect(yield* invoke("7005", retry)).toContain("bindings changed");
+      h.tabId = 0;
+      expect(yield* invoke("7006", retry)).toContain("expired");
+      expect(h.queued).toHaveLength(3);
+      return;
+    }
     if (outcome === "retry-changed") {
       h.tabName = "Renamed";
       expect(yield* invoke("7005", retry)).toContain("Spreadsheet changed");
@@ -4756,6 +4772,7 @@ for (const outcome of [
   "failed",
   "missing-tab",
   "retry-changed",
+  "retry-missing",
   "external",
   "access-lost",
   "unknown",
@@ -4924,6 +4941,58 @@ for (const denial of ["workspace", "spreadsheet"]) {
       expect(result).toContain("Access lost");
       expect(result).not.toMatch(/Kai|apply_now|save_to_draft|private details/);
       expect(yield* invoke("7002", [savePreview])).toContain("start a new");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("retains only the private proposal after a final verification outage", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    expect(yield* invoke("7001", [resume, fillOption, isolated])).toContain(
+      "apply_now approval:7001",
+    );
+    h.failAtSubmission = h.metadata.submissions + 2;
+    const stopped = yield* invoke("7002", [applyNow], "original", "apply_now");
+    expect(stopped).toContain("resume:true");
+    expect(stopped).not.toContain("private provider failure");
+    expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
+    expect(yield* invoke("7004", [savePreview])).toContain("start a new");
+    for (const scope of ["caller", "channel"] as const)
+      expect(yield* invoke("7005", [resume], scope)).not.toContain(isolated.value);
+    const refreshed = yield* invoke("7006", [resume]);
+    expect(refreshed).toContain("Proposed: " + isolated.value);
+    expect(refreshed).toContain("apply_now approval:7006");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const change of ["cancel", "replace", "revoke"]) {
+  it.effect("respects " + change + " during a final verification outage", () =>
+    Effect.gen(function* () {
+      const { invoke, h, resume, started, release } = yield* editCommandHarness;
+      yield* invoke("7001", [resume, fillOption, isolated]);
+      h.blockAtSubmission = h.metadata.submissions + 2;
+      h.failAtSubmission = h.blockAtSubmission;
+      const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+        Effect.forkChild,
+      );
+      yield* Deferred.await(started);
+      const replacement = { ...isolated, value: "'Day Two'!E8:E" };
+      if (change === "cancel")
+        expect(yield* invoke("7003", [{ ...resume, name: "cancel" }])).toContain("Cancelled");
+      if (change === "replace")
+        expect(yield* invoke("7003", [resume, replacement])).toContain("apply_now approval:7003");
+      if (change === "revoke") h.revoke();
+      yield* Deferred.succeed(release, undefined);
+      const stopped = yield* Fiber.join(applying);
+      expect(stopped).not.toContain(isolated.value);
+      expect(stopped).not.toContain("resume:true");
+      const next = yield* invoke("7004", [resume]);
+      expect(next).not.toContain(isolated.value);
+      if (change === "replace") expect(next).toContain(replacement.value);
+      if (change === "cancel") expect(next).toContain("start a new");
+      if (change === "revoke") expect(stopped).toContain("allowed");
       expect(h.queued).toEqual([]);
     }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
   );

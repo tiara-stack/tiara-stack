@@ -2188,13 +2188,18 @@ const makeApprovals = Effect.gen(function* () {
   return {
     remember: (key: string, approval: Approval, tabs?: Tabs) =>
       locked(Cache.set(cache, key, { approval, tabs })),
-    check: (key: string, value: Approval, tabs?: Tabs) =>
+    check: (key: string, value: Approval, tabs?: Tabs | string) =>
       locked(
         Effect.gen(function* () {
           const current = yield* Cache.getOption(cache, key);
           if (Option.isNone(current) || !Equal.equals(current.value.approval, value))
             return yield* publicationError("Review changed or expired. Run /sheet review again.");
-          if (!tabs) return;
+          if (tabs === undefined) return;
+          if (Predicate.isString(tabs)) {
+            // Retry approvals are bound to the tabs observed before the failed activation.
+            if (current.value.tabs) yield* Cache.invalidate(cache, key);
+            return yield* publicationError(tabs);
+          }
           yield* Cache.invalidate(cache, key);
           if (current.value.tabs && !Equal.equals(current.value.tabs, tabs))
             return yield* publicationError("Spreadsheet changed. Run /sheet review again.");
@@ -2347,7 +2352,7 @@ export const runSheetActivation = (
         yield* confirmation.approvals.check(key, approval);
         const owned = { ...state, source: state.source };
         const { candidate } = yield* matchingRevision(zeroClient, workspaceId, owned, revisionId);
-        const tabs = yield* verifyPublication(
+        const tabs = yield* checkPublication(
           zeroClient,
           confirmation.workflow,
           workspaceId,
@@ -2585,7 +2590,7 @@ type RememberEdit = (
 
 type EditSession = {
   remember: RememberEdit;
-  consume: () => Effect.Effect<boolean>;
+  consume: (mode?: "retain-input") => Effect.Effect<boolean>;
 };
 
 const stalePreview = "This preview changed or expired. Start a new /sheet edit. Nothing was saved.";
@@ -3042,15 +3047,17 @@ const confirmPublication = Effect.fn("sheet.confirmPublication")(function* (
   state: OwnedSheetConfigurationState,
   save: ReviewedEdit,
   result: EditPreview,
-  consume: () => Effect.Effect<boolean>,
+  consume: EditSession["consume"],
 ) {
   const isolated = save.applyNow && save.correction;
   const configuration =
     isolated?.configuration ?? (yield* reviewedConfiguration(state, save, result));
   const tabs = yield* checkPublication(client, workflow, workspaceId, state, configuration);
   if (isolated && !Equal.equals(tabs, isolated.tabs)) {
-    yield* consume();
-    return yield* publicationError(stalePreview);
+    if (!(yield* consume("retain-input"))) return yield* publicationError(stalePreview);
+    return yield* publicationError(
+      "Review changed or expired. Nothing was saved. Use /sheet edit resume:true to review your proposal again.",
+    );
   }
   if (Predicate.isString(tabs)) return yield* publicationError(tabs);
   if (!(yield* consume())) return yield* publicationError(stalePreview);
@@ -3066,7 +3073,7 @@ const publishCombinedDraft = Effect.fn("sheet.publishCombinedDraft")(function* (
   state: OwnedSheetConfigurationState,
   save: ReviewedEdit,
   result: EditPreview,
-  consume: () => Effect.Effect<boolean>,
+  consume: EditSession["consume"],
 ) {
   const configuration = yield* confirmPublication(
     client,
@@ -3579,11 +3586,16 @@ const makePrompts = Effect.gen(function* () {
         else if (existing) existing.owner = owner;
         else yield* Cache.set(prompts, key, { prompt: undefined, owner });
         // Consume a confirmed preview under the same lock as cancellation and replacement.
-        const update = (prompt: EditPrompt | undefined) =>
+        const update = (prompt: EditPrompt | "retain-input" | undefined) =>
           locked(
             Effect.gen(function* () {
-              if ((yield* current(key))?.owner !== owner) return false;
-              if (prompt === undefined) yield* Cache.invalidate(prompts, key);
+              const slot = yield* current(key);
+              if (slot?.owner !== owner) return false;
+              if (prompt === "retain-input") {
+                // Remove both approvals without extending the private prompt's lifetime.
+                if (!slot.prompt) return false;
+                slot.prompt = { ...slot.prompt, review: undefined };
+              } else if (prompt === undefined) yield* Cache.invalidate(prompts, key);
               else yield* Cache.set(prompts, key, { prompt, owner });
               return true;
             }),
@@ -3591,7 +3603,7 @@ const makePrompts = Effect.gen(function* () {
         return {
           previous,
           remember: (prompt: EditPrompt) => update(prompt),
-          consume: () => update(undefined),
+          consume: (mode?: "retain-input") => update(mode),
         };
       }),
     );
