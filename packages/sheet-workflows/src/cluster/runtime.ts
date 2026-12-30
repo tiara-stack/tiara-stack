@@ -28,26 +28,19 @@ import type { WorkflowRunCursor } from "effect-zero-workflow";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { config } from "@/config";
-import { sheetWorkflowsRuntimePolicy } from "@/config/runtimePolicy";
+import { selectedAutonomousTriggerWorkflowLayer } from "./triggerSelection";
 import {
-  AutonomousTriggerService,
   browserRunnerCapabilityGroup,
   sheetBotCacheClientLayer,
   sheetBotDeliveryClientLayer,
   sheetDataProviderLayer,
   trustedSheetPersistenceLayer,
 } from "@/services";
-import {
-  autoCheckinTriggerWorkflowLayer,
-  autoRoleCleanupTriggerWorkflowLayer,
-  autonomousTriggerWorkflowLayer,
-} from "@/workflows/autoCheckin";
 import type { AutonomousTriggerProviderError } from "@/workflows/autonomous/provider";
 import type { AutoCheckinTestProviderError } from "@/workflows/checkins/autoTestProvider";
 import type { CalculationProviderError } from "@/workflows/calculations/provider";
 import { getClusterRunnerReadinessSnapshot, postgresSqlLayer } from "@/services";
 import { smokeWorkflowLayer } from "@/workflows/smoke";
-import { selectAutonomousTriggerSelection } from "@/workflows/autonomousTriggerLayer";
 import { screenshotShardGroups } from "@/workflows/screenshots/catalog";
 import {
   readOnlyWorkflowAuthorizationLayer,
@@ -352,19 +345,6 @@ const browserWorkflowDefinitionServicesLayer = screenshotCaptureOperationsLayer.
   Layer.provideMerge(trustedSheetPersistenceLayer),
 );
 
-const selectedAutonomousTriggerWorkflowLayer = Layer.unwrap(
-  Effect.gen(function* () {
-    const { autonomousTriggerNames } = yield* sheetWorkflowsRuntimePolicy;
-    const triggerWorkflowLayers = {
-      all: autonomousTriggerWorkflowLayer,
-      autoCheckin: autoCheckinTriggerWorkflowLayer,
-      autoRoleCleanup: autoRoleCleanupTriggerWorkflowLayer,
-      none: Layer.empty,
-    };
-    return triggerWorkflowLayers[selectAutonomousTriggerSelection(autonomousTriggerNames)];
-  }),
-);
-
 type ClusterLayerOutput = WorkflowEngine.WorkflowEngine | Sharding.Sharding | Runners.Runners;
 
 type ClusterLayerError =
@@ -411,7 +391,6 @@ const clusterLayer: Layer.Layer<
   clusterStartupLayer,
   workflowCommandDispatcherLayer,
 ).pipe(
-  Layer.provide(AutonomousTriggerService.layer),
   Layer.provide(workflowDefinitionServicesLayer),
   Layer.provideMerge(workflowsRunnerLayer),
   Layer.provide(postgresSqlLayer),
