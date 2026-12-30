@@ -30,7 +30,7 @@ const read = (attempt: typeof first) => ({
   kind: "spreadsheet",
   resourceId: sheet.resourceId,
 });
-const setup = (now: () => number) =>
+const setup = (now: () => number, client = "client", targets = ["logical"]) =>
   Effect.gen(function* () {
     const api = yield* makePreviewSessionController(now);
     const registry = yield* makeDevelopmentTargetRegistry(account);
@@ -41,7 +41,7 @@ const setup = (now: () => number) =>
       checkout: "/synthetic",
       requestedRevision: "revision",
       manifests: { [role]: "sha256:runner" },
-      targets: ["logical"],
+      targets,
     });
     const { id, generation } = created.session;
     const issue = yield* api.authorizeCredentialIssue(id, generation, role);
@@ -49,16 +49,16 @@ const setup = (now: () => number) =>
       id,
       generation,
       role,
-      oauthClientId: "client",
+      oauthClientId: client,
       reservationId: issue.reservationId,
       credentialName: "ordinary",
-      serviceAccount: "local/runner",
-      credentialFile: "/synthetic/runner",
+      serviceAccount: client === "client" ? "local/runner" : "local/" + client,
+      credentialFile: "/synthetic/" + client,
     });
     yield* api.activate(id, generation, created.supervisorIdentity, "revision");
     return created;
   });
-const open = (id: string, now: () => number) =>
+const open = (id: string, now: () => number, issuer?: string) =>
   Effect.gen(function* () {
     const binding = { sessionId: id, generation: 1, role };
     const token = {
@@ -77,13 +77,14 @@ const open = (id: string, now: () => number) =>
           h.authorization === "Bearer synthetic" ? Effect.succeed(token) : Effect.fail("missing"),
         requireAuthorizedHeadersForTargetWork: (h, w, a) =>
           h.authorization === "Bearer synthetic" &&
-          w === first.workId &&
+          (w === first.workId || (issuer !== undefined && w.startsWith("bot-delivery:"))) &&
           [first.admissionAttemptId, next.admissionAttemptId].includes(a)
             ? Effect.succeed(token)
             : Effect.fail("missing"),
       },
       account,
       now,
+      issuer === undefined ? undefined : { credentialIdentity: issuer },
     );
     const handler = yield* HttpRouter.toHttpEffect(routes.pipe(Layer.provide(HttpRouter.layer)));
     const send = (op: string, body: unknown) =>
@@ -103,7 +104,7 @@ const open = (id: string, now: () => number) =>
           ),
         );
         const text = yield* Effect.promise(() => HttpServerResponse.toWeb(response).text());
-        if (response.status === 202) expect(text).toBe('{"target":"logical"}');
+        if (response.status === 202 && !issuer) expect(text).toBe('{"target":"logical"}');
         return response.status;
       });
     const api = yield* makePreviewSessionController(now);
@@ -374,4 +375,164 @@ it.effect("preserves the exact quarantine across same-file reopen", () =>
       }),
     );
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+const guild = {
+  ...sheet,
+  kind: "guild" as const,
+  resourceId: "22",
+  target: "guild-a",
+  credentialIdentity: "approved-bot",
+};
+const delivery = { ...first, workId: "bot-delivery:stable" };
+const other = { ...next, workId: "bot-delivery:other" };
+const write = (attempt: typeof first, resourceId = "22") => ({
+  ...attempt,
+  resourceId,
+  consumer: "bot-delivery",
+  kind: "guild",
+  mode: "write",
+});
+const writers = (now: () => number) =>
+  Effect.gen(function* () {
+    const registry = yield* makeDevelopmentTargetRegistry(account);
+    yield* registry.registerVerified(guild);
+    yield* registry.registerVerified({ ...guild, target: "guild-b", resourceId: "33" });
+    yield* registry.registerVerified({ ...guild, target: "unapproved", resourceId: "44" });
+    yield* registry.registerVerified({
+      ...guild,
+      target: "foreign-issuer",
+      resourceId: "55",
+      credentialIdentity: "other-bot",
+    });
+    const targets = ["guild-a", "guild-b", "foreign-issuer"];
+    const a = yield* setup(now, "client", targets);
+    const b = yield* setup(now, "second", targets);
+    return { a, b };
+  });
+it.effect(
+  "excludes concurrent guild writers, admits disjoint targets and retains settled keys",
+  () =>
+    connect(
+      ":memory:",
+      Effect.gen(function* () {
+        const now = () => 1000;
+        const { a, b } = yield* writers(now);
+        const f = yield* open(a.session.id, now, guild.credentialIdentity);
+        const second = () => {
+          f.token.previewSession.sessionId = b.session.id;
+          f.token.clientId = "second";
+        };
+        expect(yield* f.send("admit", write(delivery, "guild-a"))).toBe(400);
+        for (const resource of ["44", "55", "66"])
+          expect(yield* f.send("admit", write(delivery, resource))).toBe(503);
+        const sql = yield* SqlClient.SqlClient;
+        expect(yield* sql.withTransaction(f.send("admit", write(delivery)))).toBe(503);
+        const results = yield* Effect.all(
+          [f.send("admit", write(delivery)), f.send("admit", write(delivery))],
+          { concurrency: 2 },
+        );
+        expect(results.sort((x, y) => x - y)).toEqual([202, 503]);
+        expect(yield* f.count()).toBe(1);
+        second();
+        expect(yield* f.send("admit", write(other))).toBe(503);
+        expect(yield* f.send("settle", delivery)).toBe(503);
+        expect(yield* f.send("admit", write(other, "33"))).toBe(202);
+        expect(yield* f.send("settle", other)).toBe(200);
+        f.token.previewSession.sessionId = a.session.id;
+        f.token.clientId = "client";
+        expect(yield* f.send("release-rejected", delivery)).toBe(503);
+        expect(yield* f.send("settle", delivery)).toBe(200);
+        expect(yield* f.send("settle", delivery)).toBe(200);
+        expect(yield* f.count()).toBe(0);
+        second();
+        const fresh = { ...delivery, admissionAttemptId: first.workId.slice(11) };
+        expect(yield* f.send("admit", write(fresh))).toBe(503);
+        expect(yield* f.send("admit", write({ ...fresh, workId: "bot-delivery:fresh" }))).toBe(202);
+        expect(yield* f.send("quarantine", delivery)).toBe(503);
+        expect((yield* f.api.status(b.session.id)).unsettled).toBe(1);
+      }),
+    ),
+);
+
+it.effect("keeps guild quarantine across stop, expiry and reopen without release evidence", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const filename = (yield* Path.Path).join(yield* fs.makeTempDirectoryScoped(), "guild.sqlite");
+    let time = 1000;
+    const now = () => time;
+    const { a, b } = yield* connect(filename, writers(now));
+    const id = a.session.id;
+    yield* connect(
+      filename,
+      Effect.gen(function* () {
+        const f = yield* open(id, now, guild.credentialIdentity);
+        expect(yield* f.send("admit", write(delivery))).toBe(202);
+        expect(yield* f.send("quarantine", delivery)).toBe(200);
+        yield* f.api.stop(id, a.ownerIdentity);
+      }),
+    );
+    yield* connect(
+      filename,
+      Effect.gen(function* () {
+        const f = yield* open(id, now, guild.credentialIdentity);
+        expect(yield* f.send("settle", delivery)).toBe(503);
+        expect(yield* f.send("release-rejected", delivery)).toBe(503);
+        expect(yield* Effect.isFailure(f.api.settle(id, 1))).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            f.api.authorizeCredentialRemoval({
+              id,
+              generation: 1,
+              role,
+              oauthClientId: "client",
+              serviceAccount: "local/runner",
+            }),
+          ),
+        ).toBe(true);
+        f.token.previewSession.sessionId = b.session.id;
+        f.token.clientId = "second";
+        expect(yield* f.send("admit", write(other))).toBe(503);
+        time += previewSessionLeaseMs;
+        expect(yield* f.count()).toBe(1);
+      }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("rolls back guild history on final expiry", () =>
+  connect(
+    ":memory:",
+    Effect.gen(function* () {
+      const { a } = yield* writers(() => 1000);
+      let samples = 0;
+      const f = yield* open(
+        a.session.id,
+        () => (++samples >= 3 ? 1000 + previewSessionLeaseMs : 1000),
+        guild.credentialIdentity,
+      );
+      samples = 0;
+      expect(yield* f.send("admit", write(delivery))).toBe(503);
+      const sql = yield* SqlClient.SqlClient;
+      expect(yield* sql`SELECT work_id FROM preview_target_reservation_attempts`).toEqual([]);
+      expect(yield* f.count()).toBe(0);
+      expect(yield* sql`SELECT work_id FROM preview_target_reservations`).toEqual([]);
+    }),
+  ),
+);
+
+it.effect("allows only exact settlement to drain an ended guild writer", () =>
+  connect(
+    ":memory:",
+    Effect.gen(function* () {
+      const { a } = yield* writers(() => 1000);
+      const f = yield* open(a.session.id, () => 1000, guild.credentialIdentity);
+      expect(yield* f.send("admit", write(delivery))).toBe(202);
+      yield* f.api.stop(a.session.id, a.ownerIdentity);
+      expect(yield* f.send("release-rejected", delivery)).toBe(503);
+      expect(yield* f.count()).toBe(1);
+      expect(yield* f.send("settle", delivery)).toBe(200);
+      expect(yield* f.count()).toBe(0);
+    }),
+  ),
 );
