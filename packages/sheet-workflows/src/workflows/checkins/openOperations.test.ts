@@ -509,11 +509,17 @@ describe("CheckinsOpen workflow operations", () => {
 
       const result = yield* operations.resolve({
         invocationId: execution.invocationId,
-        input: execution.input,
+        input: Schema.decodeUnknownSync(CheckinsOpen.input)({
+          ...execution.input,
+          admittedTarget: { spreadsheetId: "sheet-1", source: { kind: "owned", revisionId: "r1" } },
+        }),
         principal: execution.principal,
       });
 
       expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({
+        admittedTarget: { spreadsheetId: "sheet-1", source: { kind: "owned", revisionId: "r1" } },
+      });
       expect(result).toMatchObject({
         clientPlatform: client.platform,
         clientId: client.clientId,
@@ -821,7 +827,15 @@ describe("CheckinsOpen workflow operations", () => {
 
   it.effect("reconciles ambiguous tentative room-order persistence before finalizing", () =>
     Effect.gen(function* () {
-      const execution = makeExecution();
+      const original = makeExecution();
+      const admittedTarget = {
+        spreadsheetId: "sheet-1",
+        source: { kind: "owned", revisionId: "rev-1" },
+      };
+      const execution = Schema.decodeUnknownSync(CheckinsOpenResolvedExecution)({
+        ...original,
+        input: { ...original.input, admittedTarget },
+      });
       const generated = roomOrder();
       const sent = sendReceipt("deliver-tentative-room-order", "running-1");
       const finalized = editReceipt("deliver-tentative-room-order", "running-1");
@@ -850,7 +864,12 @@ describe("CheckinsOpen workflow operations", () => {
           editMessage: () => Effect.succeed(finalized),
           deleteMessage: () => Effect.sync(() => (deleted = true)),
         },
-        makeDataProvider({ generateRoomOrder: () => Effect.succeed(generated) }),
+        makeDataProvider({
+          generateRoomOrder: (input) => {
+            expect(input.admittedTarget).toEqual(admittedTarget);
+            return Effect.succeed(generated);
+          },
+        }),
       );
 
       const result = yield* operations.deliverTentativeRoomOrder(

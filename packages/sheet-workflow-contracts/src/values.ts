@@ -746,7 +746,11 @@ export const CheckinReview = Schema.Struct({
 });
 export type CheckinReview = typeof CheckinReview.Type;
 
+// Optional for historical executions and interactive requests. This only constrains reads.
 export const CheckinsOpenInput = Schema.Struct({
+  admittedTarget: Schema.optionalKey(
+    Schema.Struct({ spreadsheetId: SpreadsheetId, source: SheetConfigurationSource }),
+  ),
   reviewed: Schema.optional(CheckinReview),
   ...WorkspaceFields,
   responseReference: Schema.optional(ResponseReference),
