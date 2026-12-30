@@ -1596,6 +1596,59 @@ it.effect("checks the cluster snapshot, scope, migration and complete projection
     expect(stalled.commands.at(-1)?.query.toLowerCase()).toBe("rollback");
   }),
 );
+
+for (const fault of ["COMMIT", "ROLLBACK"])
+  it.effect("redacts activity finalizer failure on " + fault, () =>
+    Effect.gen(function* () {
+      const f = yield* activityFixture({ fault, wrongVersion: fault === "ROLLBACK" });
+      const result = yield* Effect.exit(f.read);
+      expect(f.events.slice(-3)).toEqual([fault, "returned", "closed"]);
+      expect(f.commands).toHaveLength(fault === "COMMIT" ? 12 : 10);
+      expect(f.commands.at(-1)?.query).toBe(fault);
+      expect(f.events.filter((q) => q === "BEGIN")).toHaveLength(1);
+      if (result._tag === "Success") return yield* Effect.die("unexpected activity evidence");
+      expect(Cause.pretty(result.cause)).not.toContain("private-activity-value");
+      expect(JSON.stringify(result.cause)).not.toMatch(
+        /private-activity-value|pg_catalog|workflow_state/,
+      );
+      expect(result.cause.reasons).toMatchObject([
+        { _tag: "Fail", error: { _tag: "ClusterActivityUnverified" } },
+      ]);
+    }),
+  );
+
+it.effect("keeps independent activity defects without exposing the SQL cause", () =>
+  Effect.gen(function* () {
+    const independent = new Error("independent");
+    const f = yield* activityFixture({ fault: "COMMIT", independent });
+    const result = yield* Effect.exit(f.read);
+    if (result._tag === "Success") return yield* Effect.die("unexpected activity evidence");
+    expect(result.cause.reasons.some((r) => Cause.isDieReason(r) && r.defect === independent)).toBe(
+      true,
+    );
+    expect(result.cause.reasons.filter(Cause.isFailReason)).toHaveLength(1);
+    expect(Cause.pretty(result.cause)).not.toContain("private-activity-value");
+    expect(f.events.slice(-3)).toEqual(["COMMIT", "returned", "closed"]);
+  }),
+);
+
+it.effect("never infers activity after stalled reads and failed rollback", () =>
+  Effect.gen(function* () {
+    for (const cancel of [true, false]) {
+      const f = yield* activityFixture({ stall: true, fault: "ROLLBACK" });
+      const fiber = yield* Effect.forkChild(f.read);
+      yield* TestClock.adjust("1 second");
+      if (cancel) yield* Fiber.interrupt(fiber);
+      else yield* TestClock.adjust("4 seconds");
+      const result = yield* Fiber.await(fiber);
+      if (result._tag === "Success") return yield* Effect.die("unexpected activity evidence");
+      expect(Cause.hasInterrupts(result.cause)).toBe(cancel);
+      expect(JSON.stringify(result.cause)).not.toContain("private-activity-value");
+      expect(f.events.slice(-3)).toEqual(["ROLLBACK", "returned", "closed"]);
+    }
+  }),
+);
+
 const requestRow = "(1,101,0,1,101,NULL,202,100,'s','t','e','run','{}','{}')";
 const ackRow = "(2,102,1,1,101,201,202,NULL,'s','t','e',NULL,NULL,NULL)";
 const interruptRow = "(3,103,2,1,101,NULL,202,NULL,'s','t','e',NULL,NULL,NULL)";
@@ -2395,57 +2448,5 @@ it.effect("holds expiry at writer admission and interruption after confirmation"
     expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
     expect(f.journal.oidBinding?.boundAt).toBe(12000);
     expect(f.writes).toHaveLength(1);
-  }),
-);
-
-for (const fault of ["COMMIT", "ROLLBACK"])
-  it.effect("redacts activity finalizer failure on " + fault, () =>
-    Effect.gen(function* () {
-      const f = yield* activityFixture({ fault, wrongVersion: fault === "ROLLBACK" });
-      const result = yield* Effect.exit(f.read);
-      expect(f.events.slice(-3)).toEqual([fault, "returned", "closed"]);
-      expect(f.commands).toHaveLength(fault === "COMMIT" ? 12 : 10);
-      expect(f.commands.at(-1)?.query).toBe(fault);
-      expect(f.events.filter((q) => q === "BEGIN")).toHaveLength(1);
-      if (result._tag === "Success") return yield* Effect.die("unexpected activity evidence");
-      expect(Cause.pretty(result.cause)).not.toContain("private-activity-value");
-      expect(JSON.stringify(result.cause)).not.toMatch(
-        /private-activity-value|pg_catalog|workflow_state/,
-      );
-      expect(result.cause.reasons).toMatchObject([
-        { _tag: "Fail", error: { _tag: "ClusterActivityUnverified" } },
-      ]);
-    }),
-  );
-
-it.effect("keeps independent activity defects without exposing the SQL cause", () =>
-  Effect.gen(function* () {
-    const independent = new Error("independent");
-    const f = yield* activityFixture({ fault: "COMMIT", independent });
-    const result = yield* Effect.exit(f.read);
-    if (result._tag === "Success") return yield* Effect.die("unexpected activity evidence");
-    expect(result.cause.reasons.some((r) => Cause.isDieReason(r) && r.defect === independent)).toBe(
-      true,
-    );
-    expect(result.cause.reasons.filter(Cause.isFailReason)).toHaveLength(1);
-    expect(Cause.pretty(result.cause)).not.toContain("private-activity-value");
-    expect(f.events.slice(-3)).toEqual(["COMMIT", "returned", "closed"]);
-  }),
-);
-
-it.effect("never infers activity after stalled reads and failed rollback", () =>
-  Effect.gen(function* () {
-    for (const cancel of [true, false]) {
-      const f = yield* activityFixture({ stall: true, fault: "ROLLBACK" });
-      const fiber = yield* Effect.forkChild(f.read);
-      yield* TestClock.adjust("1 second");
-      if (cancel) yield* Fiber.interrupt(fiber);
-      else yield* TestClock.adjust("4 seconds");
-      const result = yield* Fiber.await(fiber);
-      if (result._tag === "Success") return yield* Effect.die("unexpected activity evidence");
-      expect(Cause.hasInterrupts(result.cause)).toBe(cancel);
-      expect(JSON.stringify(result.cause)).not.toContain("private-activity-value");
-      expect(f.events.slice(-3)).toEqual(["ROLLBACK", "returned", "closed"]);
-    }
   }),
 );
