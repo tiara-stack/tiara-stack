@@ -6016,3 +6016,55 @@ for (const scenario of [
     ),
   );
 }
+
+for (const action of ["cancel", "replace"] as const) {
+  it.effect("lets a later " + action + " supersede a delayed discard review", () =>
+    Effect.gen(function* () {
+      const h = makeHarness("pending", true, north);
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let first = true;
+      const read = h.client.getSheetConfiguration;
+      const { invoke } = yield* sheetCommandHarness("discard").pipe(
+        Effect.provideService(Harness, {
+          ...h,
+          client: {
+            ...h.client,
+            getSheetConfiguration: (id) =>
+              Effect.gen(function* () {
+                if (first) {
+                  first = false;
+                  yield* Deferred.succeed(started, undefined);
+                  yield* Deferred.await(release);
+                }
+                return yield* read(id);
+              }),
+          },
+        }),
+      );
+      const slow = yield* invoke("9901", [publicationServer]).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      const next = yield* invoke(
+        "9902",
+        action === "cancel"
+          ? [publicationServer, { type: Kind.Boolean, name: "cancel", value: true }]
+          : [publicationServer],
+      );
+      expect(next).toContain(action === "cancel" ? "Cancelled" : "confirm:9902");
+      yield* Deferred.succeed(release, undefined);
+      const late = yield* Fiber.join(slow);
+      expect(late).not.toContain("confirm:");
+      expect(late).not.toContain("next-sheet");
+      expect(yield* invoke("9903", [publicationServer, namedOption("confirm", "9901")])).toContain(
+        "expired",
+      );
+      expect(h.queued).toEqual([]);
+      if (action === "replace") {
+        expect(
+          yield* invoke("9904", [publicationServer, namedOption("confirm", "9902")]),
+        ).toContain("discard queued");
+        expect(h.queued).toHaveLength(1);
+      }
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+  );
+}

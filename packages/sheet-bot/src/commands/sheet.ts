@@ -2550,7 +2550,7 @@ type DiscardApproval = {
   baseline: string | null;
 };
 const makeDiscardApprovals = Effect.gen(function* () {
-  const cache = yield* Cache.make<string, DiscardApproval>({
+  const cache = yield* Cache.make<string, DiscardApproval | symbol>({
     capacity: 2048,
     timeToLive: "5 minutes",
     lookup: () => Effect.die("Unknown approval"),
@@ -2558,7 +2558,16 @@ const makeDiscardApprovals = Effect.gen(function* () {
   const locked = (yield* Semaphore.make(1)).withPermits(1);
   return {
     cancel: (key: string) => locked(Cache.invalidate(cache, key)),
-    remember: (key: string, value: DiscardApproval) => locked(Cache.set(cache, key, value)),
+    reserve: (key: string, owner: symbol) => locked(Cache.set(cache, key, owner)),
+    publish: (key: string, owner: symbol, value: DiscardApproval) =>
+      locked(
+        Effect.gen(function* () {
+          const current = yield* Cache.getOption(cache, key);
+          if (Option.isNone(current) || current.value !== owner) return false;
+          yield* Cache.set(cache, key, value);
+          return true;
+        }),
+      ),
     consume: (key: string, value: DiscardApproval) =>
       locked(
         Effect.gen(function* () {
@@ -2590,16 +2599,22 @@ const makeDiscardSubCommand = Effect.gen(function* () {
         )
         .addStringOption(serverIdOption("The server to configure")),
     (command) =>
-      runOwnedServerCommand(
+      runDeferredCommand(
         command.optionValueOptional("server_id"),
-        zeroClient,
-        workflowClient,
-        Effect.fn("sheet.discard")(function* ({ workspaceId, state }, response) {
+        Effect.fn("sheet.discard")(function* (target, response) {
+          const workspaceId = yield* resolveWorkspace(target);
           const key = (yield* promptKey) + workspaceId;
+          const cancel = Option.getOrElse(command.optionValueOptional("cancel"), () => false);
+          const confirmation = Option.getOrUndefined(command.optionValueOptional("confirm"));
+          // Claim the slot before authorization and replica reads. A pending owner
+          // can be replaced or cancelled, but can never serve as an approval.
+          const owner = Symbol();
+          if (cancel) yield* approvals.cancel(key);
+          else if (confirmation === undefined) yield* approvals.reserve(key, owner);
+          const { state } = yield* loadOwnedCommandState(zeroClient, workflowClient, target);
           const reply = (content: string) =>
             response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
-          if (Option.getOrElse(command.optionValueOptional("cancel"), () => false)) {
-            yield* approvals.cancel(key);
+          if (cancel) {
             return yield* reply("Cancelled. The shared draft was left unchanged.");
           }
           const checkpoint = {
@@ -2607,9 +2622,7 @@ const makeDiscardSubCommand = Effect.gen(function* () {
             live: state.source.revisionId,
             baseline: state.baselineDigest,
           };
-          const confirmation = Option.getOrUndefined(command.optionValueOptional("confirm"));
           if (confirmation === undefined) {
-            yield* approvals.cancel(key);
             if (!state.configuration)
               return yield* reply("There is no Sheet Configuration draft to discard.");
             const { live } = yield* loadLiveStatus(zeroClient, workspaceId, state);
@@ -2630,7 +2643,8 @@ const makeDiscardSubCommand = Effect.gen(function* () {
               return yield* reply(
                 "The full diff is too long for Discord. Review and discard in SheetWeb. Nothing was discarded.",
               );
-            yield* approvals.remember(key, { id, ...checkpoint });
+            if (!(yield* approvals.publish(key, owner, { id, ...checkpoint })))
+              return yield* reply("Review cancelled, replaced or expired. Nothing was discarded.");
             return yield* reply(content);
           }
           const id = yield* requireString(confirmation, "confirm");

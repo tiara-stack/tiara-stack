@@ -309,6 +309,10 @@ const makePersistence = (options: {
               deletedAt: null,
             };
           }),
+        discardSheetConfigurationDraft: (args) =>
+          Effect.sync(() => {
+            verifiedWrites.push({ operation: "discard", ...args });
+          }),
         rollbackSheetConfiguration: (args) =>
           Effect.sync(() => {
             verifiedWrites.push({ operation: "rollback", ...args });
@@ -1674,4 +1678,30 @@ it.effect(
       makeSnapshotProvider(),
     );
   },
+);
+
+it.effect("rejects unreviewed v1 discard retries and forwards only explicit baselines", () =>
+  runWith(
+    Effect.gen(function* () {
+      const state = yield* ScheduleTimeReferenceTestState;
+      const operations = yield* SheetConfigurationWorkflowOperations;
+      const prior = { workspaceId, expectedDraftVersion: 4 };
+      for (const attempt of [prior, { ...prior }]) {
+        expect(yield* Effect.flip(operations.discardDraft(attempt, attribution))).toMatchObject({
+          _tag: "InvalidRequest",
+          code: "DiscardReviewRequired",
+        });
+      }
+      expect(state.verifiedWrites).toEqual([]);
+      yield* operations.discardDraft(
+        { ...prior, expectedBaselineDigest: null },
+        { ...attribution, invocationId: "fresh-review" },
+      );
+      expect(state.verifiedWrites).toMatchObject([
+        { operation: "discard", ...prior, expectedBaselineDigest: null },
+      ]);
+    }),
+    makePersistence({ row: makeSheetRow({ kind: "owned", revisionId: null }) }),
+    makeSnapshotProvider(),
+  ),
 );
