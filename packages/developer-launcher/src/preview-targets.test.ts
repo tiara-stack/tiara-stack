@@ -447,3 +447,103 @@ it.live("a temporary view cannot hide a committed physical collision or a peer s
     );
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+const shadowRegistry = (shadow: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`CREATE TEMP TABLE unrelated_registry_data (id INTEGER)`;
+    if (shadow !== "identity") {
+      yield* sql`CREATE TEMP TABLE preview_verified_targets (
+ target TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('spreadsheet','guild')),
+ resource_id TEXT NOT NULL, credential_identity TEXT NOT NULL,
+ can_read INTEGER NOT NULL, can_write INTEGER NOT NULL, verified_at INTEGER NOT NULL)`;
+      yield* sql`CREATE UNIQUE INDEX temp.preview_verified_target_resource ON preview_verified_targets(kind,resource_id)`;
+    }
+    if (shadow !== "targets")
+      yield* sql`CREATE TEMP TABLE preview_target_credential_identity (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1),identity TEXT NOT NULL)`;
+  });
+const proofs = [...exactSheets, bot];
+const inspectRegistration = (sessionId: string) =>
+  Effect.gen(function* () {
+    const registry = yield* makeDevelopmentTargetRegistry(account);
+    for (const proof of proofs)
+      expect(yield* registry.findVerifiedTarget(proof)).toBe(proof.target);
+    yield* registry.preflight(
+      {
+        sessionId,
+        generation: 1,
+        triggers: declaration.triggers,
+        botIdentity: bot.credentialIdentity,
+      },
+      () => 1000,
+    );
+  });
+for (const shadow of ["targets", "identity", "both"])
+  for (const fresh of [true, false])
+    it.live("durable registration under " + shadow + " shadow, fresh=" + fresh, () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const filename = (yield* Path.Path).join(
+          yield* fs.makeTempDirectoryScoped(),
+          "registration.sqlite",
+        );
+        const connect = <A, E>(op: Effect.Effect<A, E, SqlClient.SqlClient>) =>
+          Effect.scoped(op.pipe(Effect.provide(SqliteClient.layer({ filename }))));
+        const id = yield* connect(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const controller = yield* makePreviewSessionController(() => 1000);
+            const { session } = yield* controller.create(declaration);
+            if (fresh) yield* shadowRegistry(shadow);
+            const registry = yield* makeDevelopmentTargetRegistry(account);
+            if (!fresh) yield* shadowRegistry(shadow);
+            for (const proof of proofs) yield* registry.registerVerified(proof);
+            if (shadow !== "identity")
+              expect(yield* sql`SELECT target FROM temp.preview_verified_targets`).toEqual([]);
+            if (shadow !== "targets")
+              expect(
+                yield* sql`SELECT identity FROM temp.preview_target_credential_identity`,
+              ).toEqual([]);
+            expect(
+              yield* sql`SELECT identity FROM main.preview_target_credential_identity`,
+            ).toEqual([{ identity: account }]);
+            expect(
+              yield* sql`SELECT name FROM main.sqlite_schema WHERE type='index' AND name='preview_verified_target_resource'`,
+            ).toHaveLength(1);
+            yield* connect(inspectRegistration(session.id));
+            yield* registry.registerVerified({ ...bot, verifiedAt: 2 });
+            expect(
+              yield* Effect.isFailure(
+                registry.registerVerified({ ...bot, credentialIdentity: "wrong" }),
+              ),
+            ).toBe(true);
+            expect(
+              yield* Effect.isFailure(registry.registerVerified({ ...bot, target: "other" })),
+            ).toBe(true);
+            const foreign = yield* makeDevelopmentTargetRegistry("foreign");
+            expect(
+              yield* Effect.isFailure(
+                foreign.registerVerified({
+                  ...sheet,
+                  target: "another",
+                  resourceId: "another",
+                  credentialIdentity: "foreign",
+                }),
+              ),
+            ).toBe(true);
+            const rollback = sql.withTransaction(
+              registry
+                .registerVerified({ ...bot, verifiedAt: 3 })
+                .pipe(Effect.andThen(Effect.fail("rollback"))),
+            );
+            expect(yield* Effect.flip(rollback)).toBe("rollback");
+            expect(
+              yield* sql`SELECT verified_at FROM main.preview_verified_targets WHERE target=${bot.target}`,
+            ).toEqual([{ verified_at: 2 }]);
+            return session.id;
+          }),
+        );
+        yield* connect(inspectRegistration(id));
+      }).pipe(Effect.provide(NodeServices.layer)),
+    );

@@ -65,14 +65,14 @@ export const makeDevelopmentTargetRegistry = (approvedGoogleIdentity: string) =>
     yield* sql.withTransaction(
       Effect.gen(function* () {
         yield* requireOrdinaryStore(sql);
-        yield* sql`CREATE TABLE IF NOT EXISTS preview_verified_targets (
+        yield* sql`CREATE TABLE IF NOT EXISTS main.preview_verified_targets (
           target TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('spreadsheet','guild')),
           resource_id TEXT NOT NULL, credential_identity TEXT NOT NULL,
           can_read INTEGER NOT NULL, can_write INTEGER NOT NULL, verified_at INTEGER NOT NULL
         )`;
-        yield* sql`CREATE UNIQUE INDEX IF NOT EXISTS preview_verified_target_resource
+        yield* sql`CREATE UNIQUE INDEX IF NOT EXISTS main.preview_verified_target_resource
           ON preview_verified_targets(kind, resource_id)`;
-        yield* sql`CREATE TABLE IF NOT EXISTS preview_target_credential_identity (
+        yield* sql`CREATE TABLE IF NOT EXISTS main.preview_target_credential_identity (
           singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL
         )`;
       }),
@@ -83,14 +83,14 @@ export const makeDevelopmentTargetRegistry = (approvedGoogleIdentity: string) =>
         if (target.credentialIdentity !== approvedGoogleIdentity)
           return yield* fail("development-google-account-must-be-shared");
         const sharedAccount =
-          yield* sql`SELECT identity FROM preview_target_credential_identity WHERE singleton=1`;
+          yield* sql`SELECT identity FROM main.preview_target_credential_identity WHERE singleton=1`;
         if (sharedAccount.length > 0 && sharedAccount[0]?.identity !== target.credentialIdentity)
           return yield* fail("development-google-account-must-be-shared");
       });
     const requireRegisteredTargetIdentity = (target: VerifiedDevelopmentTarget) =>
       Effect.gen(function* () {
         const existing =
-          yield* sql`SELECT target, kind, resource_id, credential_identity FROM preview_verified_targets
+          yield* sql`SELECT target, kind, resource_id, credential_identity FROM main.preview_verified_targets
             WHERE target=${target.target} OR (kind=${target.kind} AND resource_id=${target.resourceId})`;
         if (existing.length === 0) return;
         const row = existing[0];
@@ -121,11 +121,11 @@ export const makeDevelopmentTargetRegistry = (approvedGoogleIdentity: string) =>
               return yield* fail("development-target-permission-unverified");
             yield* requireSharedGoogleAccount(target);
             yield* requireRegisteredTargetIdentity(target);
-            yield* sql`INSERT INTO preview_verified_targets (target, kind, resource_id, credential_identity, can_read, can_write, verified_at)
+            yield* sql`INSERT INTO main.preview_verified_targets (target, kind, resource_id, credential_identity, can_read, can_write, verified_at)
           VALUES (${target.target}, ${target.kind}, ${target.resourceId}, ${target.credentialIdentity}, 1, 1, ${target.verifiedAt})
           ON CONFLICT(target) DO UPDATE SET can_read=1, can_write=1, verified_at=excluded.verified_at`;
             if (target.kind === "spreadsheet")
-              yield* sql`INSERT INTO preview_target_credential_identity (singleton, identity) VALUES (1, ${target.credentialIdentity}) ON CONFLICT(singleton) DO NOTHING`;
+              yield* sql`INSERT INTO main.preview_target_credential_identity (singleton, identity) VALUES (1, ${target.credentialIdentity}) ON CONFLICT(singleton) DO NOTHING`;
           }),
         ),
       preflight: (input, now) =>
