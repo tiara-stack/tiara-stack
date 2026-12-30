@@ -1,5 +1,6 @@
-import { Effect, Option, Schema, type Scope } from "effect";
-import type { SqlClient } from "effect/unstable/sql/SqlClient";
+import { Cause, Effect, Option, Schema, type Scope } from "effect";
+import { SqlError, type SqlClient as Client } from "effect/unstable/sql";
+type SqlClient = Client.SqlClient;
 import { WorkflowDatabaseOid } from "./owned-workflow-postgres-credential-binding";
 import {
   ownedWorkflowPostgresIdentityForPlan,
@@ -183,5 +184,15 @@ export const inspectClusterActivity = ({
       () => new Unverified({}),
     ),
     Effect.timeout("5 seconds"),
-    Effect.mapError(() => new Unverified({})),
+    // Transaction finalizers promote SQL failures to defects. Keep all
+    // interrupt and independent defect reasons that reach the observer.
+    Effect.catchCause((cause) =>
+      Effect.failCause(Cause.fromReasons(cause.reasons.map(safeReason))),
+    ),
   );
+
+const safeReason = (reason: Cause.Reason<unknown>): Cause.Reason<Unverified> => {
+  if (Cause.isInterruptReason(reason)) return reason;
+  if (Cause.isDieReason(reason) && !SqlError.isSqlError(reason.defect)) return reason;
+  return Cause.makeFailReason(new Unverified({}));
+};

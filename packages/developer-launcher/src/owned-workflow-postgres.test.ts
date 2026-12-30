@@ -1461,8 +1461,15 @@ const activityFixture = Effect.fnUntraced(function* (
     now?: () => number;
     stall?: boolean;
     wrongVersion?: boolean;
+    fault?: string;
+    independent?: Error;
   } = {},
 ) {
+  const events: string[] = [];
+  const record = (event: string) =>
+    Effect.sync(() => {
+      events.push(event);
+    });
   const rows = options.rows ?? [];
   const f = yield* fixture(
     (query, args) => {
@@ -1504,18 +1511,31 @@ const activityFixture = Effect.fnUntraced(function* (
       return [];
     },
     {
+      release: record("returned"),
       afterStatement: (q) =>
-        options.stall && q.includes("AS linked") ? Effect.never : Effect.void,
+        Effect.suspend(() => {
+          events.push(q);
+          if (options.stall && q.includes("AS linked")) return Effect.never;
+          if (q.toUpperCase() !== options.fault) return Effect.void;
+          const driver = new SqlError.SqlError({
+            reason: new SqlError.UnknownError({ cause: new Error("private-activity-value") }),
+          });
+          if (options.independent)
+            return Effect.failCause(
+              Cause.combine(Cause.die(options.independent), Cause.die(driver)),
+            );
+          return Effect.fail(driver);
+        }),
     },
   );
   const input = {
     configuration: config,
     plan,
     databaseOid: "42",
-    connect: () => Effect.succeed(f.sql),
+    connect: () => Effect.acquireRelease(Effect.succeed(f.sql), () => record("closed")),
     now: options.now ?? (() => 100),
   };
-  return { ...f, input, read: inspectClusterActivity(input) };
+  return { ...f, events, input, read: inspectClusterActivity(input) };
 });
 it.effect("checks the cluster snapshot, scope, migration and complete projections", () =>
   Effect.gen(function* () {
@@ -2375,5 +2395,57 @@ it.effect("holds expiry at writer admission and interruption after confirmation"
     expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
     expect(f.journal.oidBinding?.boundAt).toBe(12000);
     expect(f.writes).toHaveLength(1);
+  }),
+);
+
+for (const fault of ["COMMIT", "ROLLBACK"])
+  it.effect("redacts activity finalizer failure on " + fault, () =>
+    Effect.gen(function* () {
+      const f = yield* activityFixture({ fault, wrongVersion: fault === "ROLLBACK" });
+      const result = yield* Effect.exit(f.read);
+      expect(f.events.slice(-3)).toEqual([fault, "returned", "closed"]);
+      expect(f.commands).toHaveLength(fault === "COMMIT" ? 12 : 10);
+      expect(f.commands.at(-1)?.query).toBe(fault);
+      expect(f.events.filter((q) => q === "BEGIN")).toHaveLength(1);
+      if (result._tag === "Success") return yield* Effect.die("unexpected activity evidence");
+      expect(Cause.pretty(result.cause)).not.toContain("private-activity-value");
+      expect(JSON.stringify(result.cause)).not.toMatch(
+        /private-activity-value|pg_catalog|workflow_state/,
+      );
+      expect(result.cause.reasons).toMatchObject([
+        { _tag: "Fail", error: { _tag: "ClusterActivityUnverified" } },
+      ]);
+    }),
+  );
+
+it.effect("keeps independent activity defects without exposing the SQL cause", () =>
+  Effect.gen(function* () {
+    const independent = new Error("independent");
+    const f = yield* activityFixture({ fault: "COMMIT", independent });
+    const result = yield* Effect.exit(f.read);
+    if (result._tag === "Success") return yield* Effect.die("unexpected activity evidence");
+    expect(result.cause.reasons.some((r) => Cause.isDieReason(r) && r.defect === independent)).toBe(
+      true,
+    );
+    expect(result.cause.reasons.filter(Cause.isFailReason)).toHaveLength(1);
+    expect(Cause.pretty(result.cause)).not.toContain("private-activity-value");
+    expect(f.events.slice(-3)).toEqual(["COMMIT", "returned", "closed"]);
+  }),
+);
+
+it.effect("never infers activity after stalled reads and failed rollback", () =>
+  Effect.gen(function* () {
+    for (const cancel of [true, false]) {
+      const f = yield* activityFixture({ stall: true, fault: "ROLLBACK" });
+      const fiber = yield* Effect.forkChild(f.read);
+      yield* TestClock.adjust("1 second");
+      if (cancel) yield* Fiber.interrupt(fiber);
+      else yield* TestClock.adjust("4 seconds");
+      const result = yield* Fiber.await(fiber);
+      if (result._tag === "Success") return yield* Effect.die("unexpected activity evidence");
+      expect(Cause.hasInterrupts(result.cause)).toBe(cancel);
+      expect(JSON.stringify(result.cause)).not.toContain("private-activity-value");
+      expect(f.events.slice(-3)).toEqual(["ROLLBACK", "returned", "closed"]);
+    }
   }),
 );
