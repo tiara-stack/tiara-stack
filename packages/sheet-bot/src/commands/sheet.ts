@@ -2482,9 +2482,10 @@ const makeDiscardSubCommand = Effect.gen(function* () {
 type EditServer = { id: string; name: string };
 type Target = Effect.Effect<EditServer | undefined, unknown, Ix.Interaction>;
 
-const previewHeading = (server: EditServer, pending: boolean) => {
+const previewHeading = (server: EditServer, pending: boolean, stale: boolean) => {
   const name = server.name === server.id ? "Current server" : server.name;
-  return `${name} · ${pending ? "Shared draft" : "Live"} · Preview only. Nothing was saved.`;
+  const notice = stale ? "Preview changed or expired. Nothing was saved.\n" : "";
+  return `${notice}${literalDraftText(name)} · ${pending ? "Shared draft" : "Live"} · Preview only. Nothing was saved.`;
 };
 
 type EditPreview = ReturnType<typeof entryPreview | typeof rangePreview | typeof eventPreview>;
@@ -2614,13 +2615,17 @@ const formatPrivatePreview = (
   const variants = "compact" in result ? [result.preview, ...result.compact] : [result.preview];
   for (const destination of [link, ""]) {
     const body = variants.find((candidate) => candidate.length + destination.length <= budget);
-    if (body) return `${heading}\n${body}${destination}\n${actions}`;
+    if (body)
+      return {
+        content: `${heading}\n${body}${destination}\n${actions}`,
+        full: body === result.preview,
+      };
   }
   return undefined;
 };
 
 const sharedReview = (
-  content: string,
+  { content, full }: { content: string; full: boolean },
   review: ReviewedEdit,
   live: SheetConfigurationState["configuration"],
   draft: typeof WebSheetConfiguration.Type,
@@ -2632,13 +2637,13 @@ const sharedReview = (
     content,
     "Review all changes · Draft v" + review.version,
     draftChanges(live, draft),
-    literalDraftText(warnings?.text ?? ""),
+    warnings?.text,
     "Your proposal will replace the pending value. Save to draft stages only your correction.",
     "Apply all changes with /sheet apply_all approval:" + review.id + " here within five minutes.",
   ]
     .filter(Boolean)
     .join("\n");
-  if (warnings?.complete && content.includes(result.preview) && all.length <= 2000) {
+  if (warnings?.complete && full && all.length <= 2000) {
     review.combined = combined;
     return all;
   }
@@ -2680,13 +2685,12 @@ const rememberPreview = (
       Match.when({ edit: Predicate.isNotUndefined }, () => identity),
       Match.orElse(() => undefined),
     );
-    const heading =
-      (stale ? "Preview changed or expired. Nothing was saved.\n" : "") +
-      previewHeading(server, draft !== null);
-    let content = formatPrivatePreview(heading, result, link, review);
-    if (review && draft && content) {
-      content = sharedReview(content, review, live, draft, result);
-    }
+    const heading = previewHeading(server, draft !== null, stale);
+    const formatted = formatPrivatePreview(heading, result, link, review);
+    const content =
+      review && draft && formatted
+        ? sharedReview(formatted, review, live, draft, result)
+        : formatted?.content;
     if (!(yield* remember(server, next, content ? review : undefined)))
       return "This prompt was cancelled, replaced or expired. Nothing was saved.";
     return (

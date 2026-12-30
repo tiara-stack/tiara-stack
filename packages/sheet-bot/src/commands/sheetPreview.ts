@@ -1,3 +1,4 @@
+import { literalDraftText } from "./sheetChanges";
 import {
   formatSheetRange,
   formatSheetRangeOption,
@@ -294,7 +295,7 @@ const proposedRange = (input: EditInput, title: string, sheetId: number) => {
   const parsed =
     range && sheetTitleFromRange(range) === title ? parseSheetRange(range, sheetId) : undefined;
   if (parsed) return { parsed, a1: formatSheetRange(title, parsed) };
-  return `${range ? "Invalid range. " : ""}Enter a tab-qualified range for ${title} in /sheet edit.`;
+  return `${range ? "Invalid range. " : ""}Enter a tab-qualified range for ${literalDraftText(title)} in /sheet edit.`;
 };
 
 const workspaceCheck = "Workspace readiness is separate. Check workspace with /sheet check.";
@@ -411,11 +412,11 @@ const renderSchedule = (
     : focusedCheck(needsRange ? row : { ...row, [path]: proposal.parsed }, tab, input.field);
   const change = needsRange
     ? rangePrompt(input.field, input.range) + proposal
-    : "Proposed: " + proposal.a1;
+    : "Proposed: " + literalDraftText(proposal.a1);
   const lines = [
     label + " · " + input.field,
-    "Live: " + display(liveTabs, current, path),
-    "Pending: " + display(tabs, draft ? row : undefined, path),
+    "Live: " + literalDraftText(display(liveTabs, current, path)),
+    "Pending: " + literalDraftText(display(tabs, draft ? row : undefined, path)),
     change,
     report,
   ];
@@ -501,7 +502,9 @@ const userRanges = (u: Users) => ({
 const userDisplay = (tabs: Tabs, range?: Users["userIds"]) => {
   if (!range) return "none";
   const tab = tabs.find((t) => t.sheetId === range.sheetId);
-  return tab ? (formatSheetRangeOption(tab.title, range) ?? "invalid") : "missing tab";
+  return tab
+    ? literalDraftText(formatSheetRangeOption(tab.title, range) ?? "invalid")
+    : "missing tab";
 };
 const userColumnHeight = (range: Users["userIds"] | undefined, tabs: Tabs) => {
   const tab = tabs.find((t) => t.sheetId === range?.sheetId);
@@ -586,7 +589,8 @@ const usersPreview = (
     "Expected " + (dependency.rows ?? "one or more") + " × 1 (rows × columns).",
     "Live: " + userDisplay(liveTabs, live ? userRanges(live.users)[field] : undefined),
     "Pending: " + userDisplay(tabs, draft ? ranges[field] : undefined),
-    "Proposed: " + (next.range?.trim() || "Enter a tab-qualified range, e.g. Users!C8:C."),
+    "Proposed: " +
+      literalDraftText(next.range?.trim() || "Enter a tab-qualified range, e.g. Users!C8:C."),
     "Dependencies: " + dependency.guidance,
     workspaceCheck,
   ];
@@ -696,9 +700,10 @@ const schedulePreview = (
       "No match. Correct the room, day, tab or hours in /sheet edit. Nothing was created.",
     );
   const labelForRoom = roomLabels(source.schedules);
-  const context = (r: SheetScheduleConfiguration) => `${labelForRoom(r.channel)} · Day ${r.day}`;
+  const context = (r: SheetScheduleConfiguration) =>
+    `${literalDraftText(labelForRoom(r.channel))} · Day ${r.day}`;
   const label = (r: SheetScheduleConfiguration) =>
-    `${context(r)} · hours ${display(tabs, r, "hourRange")}`;
+    `${context(r)} · hours ${literalDraftText(display(tabs, r, "hourRange"))}`;
   if (needsSelection) {
     const choices = new Map<number, string>();
     input.choices = choices;
