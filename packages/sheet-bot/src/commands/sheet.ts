@@ -3392,12 +3392,22 @@ const activateCombinedRevision = Effect.fn("sheet.activateCombinedRevision")(fun
   );
 });
 
+// Keep the matched approval only in this invocation. An early read failure must
+// leave no reusable authority, and the final consume still checks ownership.
+const claimCorrection = (save: ReviewedEdit | undefined, consume: EditSession["consume"]) =>
+  save?.applyNow && save.correction
+    ? consume("retain-input").pipe(
+        Effect.flatMap((claimed) => (claimed ? Effect.void : publicationError(stalePreview))),
+      )
+    : Effect.void;
+
 const recheckEdit = Effect.fn("sheet.recheckEdit")(function* (
   client: StatusClient,
   workflow: SheetConfigurationAuthorizationClient,
   workspaceId: typeof WorkspaceId.Type,
   state: OwnedSheetConfigurationState,
   save: ReviewedEdit | undefined,
+  consume: EditSession["consume"],
 ) {
   // Metadata reads can outlive a permission change.
   yield* requireSheetConfigurationManageAccess(
@@ -3406,9 +3416,7 @@ const recheckEdit = Effect.fn("sheet.recheckEdit")(function* (
     workspaceId,
   );
   if (save && !Equal.equals(state, yield* loadConfigurationState(client, workspaceId)))
-    return yield* publicationError(
-      "Draft changed. Nothing was saved. Use /sheet edit resume:true to review your proposal again.",
-    );
+    return yield* publicationError(yield* retainProposal(consume));
 });
 
 const shouldCheckCorrection = (
@@ -3486,6 +3494,7 @@ export const runSheetEdit = (
       const reply = (content: string) =>
         response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
       if (input.cancel) return yield* reply("Cancelled. Nothing was saved.");
+      yield* claimCorrection(save, consume);
       const server = yield* target;
       if (!server) return yield* reply("Choose an accessible server in /sheet edit.");
       const { workspaceId, state } = yield* loadOwnedCommandState(
@@ -3522,7 +3531,7 @@ export const runSheetEdit = (
         shouldCheckCorrection(publication, draft, save, stale) && live
           ? yield* checkedCorrection(state, live, result, () => read)
           : undefined;
-      yield* recheckEdit(client, workflow, workspaceId, state, save);
+      yield* recheckEdit(client, workflow, workspaceId, state, save, consume);
       if (!save || stale)
         return yield* reply(
           yield* rememberPreview(server, state, live, draft, result, remember, stale, correction),

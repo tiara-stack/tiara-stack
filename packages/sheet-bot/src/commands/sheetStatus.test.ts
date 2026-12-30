@@ -711,8 +711,8 @@ const makeHarness = (
       if (monitor) monitorColumns = { ids, names: userColumns.userSheetNames };
       else userColumns.userIds = ids;
     },
-    changeBaseline: () => {
-      baselineDigest = "other";
+    changeBaseline: (value: string | null = "other") => {
+      baselineDigest = value;
     },
     revisionSaved: (id: string) => {
       published = id;
@@ -5056,3 +5056,78 @@ for (const change of ["cancel", "replace", "expire"]) {
     }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
   );
 }
+
+const pendingCorrection = Effect.fnUntraced(function* () {
+  const session = yield* editCommandHarness;
+  const { h, invoke, resume, started } = session;
+  expect(yield* invoke("7001", [resume, fillOption, isolated])).toContain(
+    "apply_now approval:7001",
+  );
+  yield* TestClock.adjust("299 seconds");
+  h.blockNextSubmission = true;
+  const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+    Effect.forkChild,
+  );
+  yield* Deferred.await(started);
+  h.changeBaseline();
+  return { ...session, applying };
+});
+
+for (const recovery of ["resume", "deadline"]) {
+  it.effect("clears approval on mid-read configuration change before " + recovery, () =>
+    Effect.gen(function* () {
+      const { h, invoke, resume, release, applying } = yield* pendingCorrection();
+      yield* Deferred.succeed(release, undefined);
+      expect(yield* Fiber.join(applying)).toContain("resume:true");
+      h.changeBaseline(null);
+      expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
+      expect(yield* invoke("7004", [savePreview])).toContain("start a new");
+      if (recovery === "deadline") yield* TestClock.adjust("1 second");
+      const next = yield* invoke("7005", [resume]);
+      if (recovery === "resume") {
+        expect(next).toContain(isolated.value);
+        expect(next).toContain("apply_now approval:7005");
+      } else expect(next).toContain("start a new");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const race of ["cancel", "replace", "expiry", "access loss"]) {
+  it.effect("respects " + race + " after mid-read configuration change", () =>
+    Effect.gen(function* () {
+      const { h, invoke, resume, release, applying } = yield* pendingCorrection();
+      const replacement = { ...isolated, value: "'Day Two'!E8:E" };
+      if (race === "cancel")
+        expect(yield* invoke("7003", [{ ...resume, name: "cancel" }])).toContain("Cancelled");
+      if (race === "replace")
+        expect(yield* invoke("7003", [resume, replacement])).toContain("apply_now approval:7003");
+      if (race === "expiry") yield* TestClock.adjust("1 second");
+      if (race === "access loss") h.revoke();
+      yield* Deferred.succeed(release, undefined);
+      const stopped = yield* Fiber.join(applying);
+      expect(stopped).not.toContain("resume:true");
+      expect(stopped).not.toContain(isolated.value);
+      if (race === "access loss") expect(stopped).toContain("allowed");
+      const next = yield* invoke("7004", [resume]);
+      if (race === "replace") expect(next).toContain(replacement.value);
+      else expect(next).not.toContain(isolated.value);
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("rejects replay after mandatory metadata recovers during Apply now", () =>
+  Effect.gen(function* () {
+    const { h, invoke, resume } = yield* editCommandHarness;
+    yield* invoke("7001", [resume, fillOption, isolated]);
+    h.metadataFailure = true;
+    expect(yield* invoke("7002", [applyNow], "original", "apply_now")).not.toContain(
+      isolated.value,
+    );
+    h.metadataFailure = false;
+    expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
+    expect(yield* invoke("7004", [resume])).toContain(isolated.value);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
