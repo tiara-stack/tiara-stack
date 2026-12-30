@@ -448,11 +448,12 @@ export const entryPreview = (
   source: WebSheetConfiguration,
   tabs: Tabs,
   key: string,
+  previous?: EditInput,
 ): ReturnType<typeof singleEntryPreview> => {
   const retained = next.retainedEdit;
   if (retained && sameEntry(next, retained))
     return {
-      next: retained,
+      next: previous ?? retained,
       preview: "Cannot edit and remove the same entry. Resume with another name or cancel.",
     };
 

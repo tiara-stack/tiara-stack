@@ -94,5 +94,6 @@ to stage the change, or `/sheet edit cancel:true` to discard the preview.
 To combine changes, preview an edit to an entry you want to keep, such as
 `/sheet edit group:runners name:Kai hours:16-18`. Then use
 `/sheet edit resume:true group:teams name:Blue field:remove`. Review both
-changes and use the latest preview number once. You cannot edit and remove
+changes and use the latest preview number once. You can also preview a removal
+first, then resume with an edit to another entry. You cannot edit and remove
 the same entry. Cancel the private edit first if you only want to remove it.

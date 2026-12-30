@@ -2711,6 +2711,30 @@ const mergeEntryOptions = (group: string, input: EditInput, previous?: EditInput
   if (input.tags_json !== undefined) delete next.tags;
   return next;
 };
+// Keep the removal as the outer operation in either input order. An empty
+// resume (including confirmation) must replay the already reviewed pair.
+// A name alone can correct a removal target without starting a second edit.
+const resumesRemoval = (input: EditInput, previous?: EditInput) =>
+  previous?.field === "remove" &&
+  previous.name !== undefined &&
+  input.field !== "remove" &&
+  (hasEntryOptions({ ...input, name: undefined }) ||
+    (input.group !== undefined && input.group !== previous.group) ||
+    [input.tab, input.hours, input.field, input.range].some(Predicate.isNotUndefined));
+
+const namedPreviewInput = (
+  group: string,
+  input: EditInput,
+  previous: EditInput | undefined,
+  key: string,
+) => {
+  if (!previous || !resumesRemoval(input, previous))
+    return mergeEntryOptions(group, input, previous);
+  const editGroup = input.group ?? previous.retainedEdit?.group ?? group;
+  const edit = mergeEntryOptions(editGroup, input, previous.retainedEdit);
+  if (!edit) return;
+  return { ...previous, retainedEdit: { ...edit, entryKey: edit.entryKey ?? key } };
+};
 const needsEntryTabs = (next: EditInput) =>
   next.group === "teams" || next.retainedEdit?.group === "teams";
 const previewNamedGroup = (
@@ -2726,14 +2750,10 @@ const previewNamedGroup = (
       [input.room, input.choice, input.page, input.day].some(Predicate.isNotUndefined)
     )
       return { next: previous ?? {}, preview: "Choose one configuration group." };
-    const next = mergeEntryOptions(group, input, previous);
+    const key = previous?.entryKey ?? (yield* Random.nextUUIDv4);
+    const next = namedPreviewInput(group, input, previous, key);
     if (!next) return { next: previous ?? {}, preview: "Choose either tags or tags_json." };
-    return entryPreview(
-      next,
-      source,
-      needsEntryTabs(next) ? yield* describe() : [],
-      previous?.entryKey ?? (yield* Random.nextUUIDv4),
-    );
+    return entryPreview(next, source, needsEntryTabs(next) ? yield* describe() : [], key, previous);
   });
 export const runSheetEdit = (
   target: Target,
