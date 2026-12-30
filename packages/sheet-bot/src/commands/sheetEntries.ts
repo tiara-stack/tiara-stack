@@ -283,7 +283,122 @@ const runnerProposal = (
 
   return { configuration, preview, sheetId: undefined, warning: "" };
 };
-export const entryPreview = (
+export const namedActions = Schema.Literals(["before", "after", "remove"]);
+
+const moveRelativeToAnchor = <T extends Entry>(
+  rows: readonly T[],
+  index: number,
+  anchor: number,
+  after: boolean,
+) => {
+  const row = rows[index]!;
+  const rest = rows.filter((_, i) => i !== index);
+  rest.splice(anchor - Number(index < anchor) + Number(after), 0, row);
+  return rest;
+};
+
+const entryActionError = (next: EditInput, selected: Selected) => {
+  const action = next.field;
+  if (action !== undefined && !Schema.is(namedActions)(action))
+    return "Choose before, after or remove for Teams or Runners.";
+  if (!action && next.range !== undefined) return "Choose before or after to move an entry.";
+  if (action && !selected.old) return "Choose an existing team or runner to move or remove.";
+  if (action !== "remove") return;
+  if (
+    [
+      next.range,
+      next.copy_from,
+      next.rename,
+      next.tab,
+      next.users,
+      next.isv,
+      next.team_name,
+      next.tags,
+      next.tags_json,
+      next.oshi,
+      next.hours,
+    ].some(Predicate.isNotUndefined)
+  )
+    return "Choose one existing name without other changes to remove it.";
+};
+const removalPreview = (
+  next: EditInput,
+  source: WebSheetConfiguration,
+  tabs: Tabs,
+  selected: Selected,
+) => {
+  const fail = (preview: string) => ({ next, preview });
+
+  const team = source.teams.find((row) => row === selected.old);
+  const runner = source.runners.find((row) => row === selected.old);
+  if (!team && !runner) return fail("Choose an existing name.");
+  if (team && !tabs.some((tab) => tab.sheetId === team.sheetId))
+    return fail("Cannot verify the team tab. Nothing was removed.");
+  const hoursNotice = next.retainedEdit
+    ? "Runners outside these changes keep their hours."
+    : "Other runners keep their hours.";
+  const lost = team ? describeTeam(team, tabs) : describeRunner(runner!);
+  return {
+    next,
+    preview: "Remove: " + lost + "\nSpreadsheet data remains unchanged. " + hoursNotice,
+    sheetId: team?.sheetId,
+    warning: "",
+    configuration: team
+      ? { ...source, teams: source.teams.filter((row) => row !== team) }
+      : { ...source, runners: source.runners.filter((row) => row !== runner) },
+  };
+};
+const moveProposal = (
+  next: EditInput,
+  source: WebSheetConfiguration,
+  selected: Selected,
+  config: WebSheetConfiguration,
+) => {
+  const teams = next.group === "teams";
+  const rows = teams ? source.teams : source.runners;
+  const action = next.field;
+
+  const anchorName = next.range?.trim().toLowerCase();
+  const matches = rows.flatMap((row, i) =>
+    anchorName && row.name?.toLowerCase() === anchorName ? [i] : [],
+  );
+  // Copies are appended by the proposal. Their source must stay in place.
+  const index = selected.adding ? rows.length : rows.findIndex((row) => row === selected.old);
+  const anchor = matches[0];
+  if (matches.length !== 1 || anchor === undefined || index === anchor)
+    return "Choose a different, unique existing name in range for before or after.";
+
+  const moved = teams
+    ? { ...config, teams: moveRelativeToAnchor(config.teams, index, anchor, action === "after") }
+    : {
+        ...config,
+        runners: moveRelativeToAnchor(config.runners, index, anchor, action === "after"),
+      };
+  const order = (teams ? moved.teams : moved.runners)
+    .map((row) => row.name ?? "(unnamed)")
+    .join(" → ");
+  return { configuration: moved, order };
+};
+const proposalForEntry = (
+  next: EditInput,
+  source: WebSheetConfiguration,
+  tabs: Tabs,
+  selected: Selected,
+) => {
+  const proposal =
+    next.group === "teams"
+      ? teamProposal(next, source, tabs, selected)
+      : runnerProposal(next, source, selected);
+  if (typeof proposal === "string" || !next.field) return proposal;
+  const moved = moveProposal(next, source, selected, proposal.configuration);
+  if (typeof moved === "string") return moved;
+  return {
+    ...proposal,
+    configuration: moved.configuration,
+    preview: proposal.preview + "\nResulting order: " + moved.order,
+  };
+};
+const singleEntryPreview = (
   next: EditInput,
   source: WebSheetConfiguration,
   tabs: Tabs,
@@ -311,11 +426,48 @@ export const entryPreview = (
     );
   const selected = selectEntry(rows, next, target, key);
   if (!selected) return fail("Choose one existing source and a unique destination name.");
-  const proposal = teams
-    ? teamProposal(next, source, tabs, selected)
-    : runnerProposal(next, source, selected);
+  const action = next.field;
+  const error = entryActionError(next, selected);
+  if (error) return fail(error);
+  if (action === "remove") return removalPreview(next, source, tabs, selected);
+  const proposal = proposalForEntry(next, source, tabs, selected);
   if (typeof proposal === "string") return fail(proposal);
   if (!selected.adding && Equal.equals(source, proposal.configuration))
     return fail(proposal.preview + "\nNo changes. Resume with new values.");
   return { next: { ...next, entryKey: key }, ...proposal };
+};
+
+const sameEntry = (next: EditInput, retained: EditInput) =>
+  retained.group === next.group &&
+  (!next.name || next.name.trim().toLowerCase() === retained.name?.trim().toLowerCase());
+
+// Rebuild both changes from the current draft on every preview and confirmation.
+// Removing first keeps the order and shared-cell warnings about surviving rows accurate.
+export const entryPreview = (
+  next: EditInput,
+  source: WebSheetConfiguration,
+  tabs: Tabs,
+  key: string,
+  previous?: EditInput,
+): ReturnType<typeof singleEntryPreview> => {
+  const retained = next.retainedEdit;
+  if (retained && sameEntry(next, retained))
+    return {
+      next: previous ?? retained,
+      preview: "Cannot edit and remove the same entry. Resume with another name or cancel.",
+    };
+
+  const removal = singleEntryPreview(next, source, tabs, key);
+  if (!retained || !("configuration" in removal)) return removal;
+  if (next.field !== "remove" || !retained.entryKey)
+    return { next, preview: "Resume the removal or cancel this combined preview." };
+  const edit = singleEntryPreview(retained, removal.configuration, tabs, retained.entryKey);
+  if (!("configuration" in edit))
+    return { next, preview: "Cannot combine the pending edit with this removal. " + edit.preview };
+  return {
+    ...edit,
+    next,
+    preview: edit.preview + "\n" + removal.preview,
+    sheetId: edit.sheetId ?? removal.sheetId,
+  };
 };

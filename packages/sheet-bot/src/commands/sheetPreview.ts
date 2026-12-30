@@ -43,6 +43,7 @@ export type EditInput = {
   tags?: string | undefined;
   tags_json?: string | undefined;
   oshi?: string | undefined;
+  retainedEdit?: EditInput | undefined;
   entryKey?: string | undefined;
   target?: { key: string; title?: string | undefined; room: string; day: number } | undefined;
   choice?: number | undefined;
