@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 import { SqlClient, type SqlError } from "effect/unstable/sql";
 import { ownedInertSmokeTargetId } from "sheet-workflow-contracts";
 
@@ -18,7 +18,23 @@ class DevelopmentTargetError extends Schema.TaggedErrorClass<DevelopmentTargetEr
   "DevelopmentTargetError",
   { reason: Schema.String },
 ) {}
+const PreflightRequest = Schema.Struct({
+  sessionId: Identifier,
+  generation: Schema.Int.check(Schema.isGreaterThan(0)),
+  triggers: Schema.suspend(() => NamedTriggerSelection),
+  botIdentity: Schema.optionalKey(Identifier),
+});
 interface DevelopmentTargetRegistry {
+  /** A snapshot only. Never grants activation, credentials or ownership. */
+  readonly preflight: (
+    input: {
+      sessionId: string;
+      generation: number;
+      triggers: TriggerSelection;
+      botIdentity?: string;
+    },
+    now: () => number,
+  ) => Effect.Effect<void, DevelopmentTargetError | SqlError.SqlError>;
   /** Registration is reserved for the provider verifier/operator boundary. */
   readonly registerVerified: (
     input: VerifiedDevelopmentTarget,
@@ -112,6 +128,20 @@ export const makeDevelopmentTargetRegistry = (approvedGoogleIdentity: string) =>
               yield* sql`INSERT INTO preview_target_credential_identity (singleton, identity) VALUES (1, ${target.credentialIdentity}) ON CONFLICT(singleton) DO NOTHING`;
           }),
         ),
+      preflight: (input, now) =>
+        Effect.gen(function* () {
+          if (Option.isSome(yield* Effect.serviceOption(sql.transactionService)))
+            return yield* fail("trigger-preflight-uncommitted");
+          const request = yield* Schema.decodeUnknownEffect(PreflightRequest, {
+            onExcessProperty: "error",
+          })(input).pipe(
+            Effect.mapError(
+              () => new DevelopmentTargetError({ reason: "invalid-trigger-preflight" }),
+            ),
+          );
+          if (!request.triggers.length) return yield* fail("trigger-preflight-disabled");
+          return yield* sql.withTransaction(checkRegistration(sql, registry, request, now));
+        }),
       findVerifiedTarget: ({ kind, resourceId }) =>
         sql.withTransaction(
           Effect.gen(function* () {
@@ -204,3 +234,52 @@ export const verifyNamedTriggerIntent = (
         return yield* fail("trigger-target-not-allowed");
     }
   });
+
+const checkPhysicalTarget = (
+  sql: SqlClient.SqlClient,
+  registry: DevelopmentTargetRegistry,
+  kind: VerifiedDevelopmentTarget["kind"],
+  target: string,
+  botIdentity: string | undefined,
+) =>
+  Effect.gen(function* () {
+    const resolved = yield* registry.findVerifiedTarget({ kind, resourceId: target });
+    if (resolved !== target) return yield* fail("trigger-target-alias");
+    // A second logical or physical interpretation is ambiguous even across kinds.
+    const rows =
+      yield* sql`SELECT credential_identity,verified_at FROM preview_verified_targets WHERE target=${target} OR resource_id=${target}`;
+    if (
+      rows.length !== 1 ||
+      !Schema.is(VerifiedDevelopmentTarget.fields.verifiedAt)(rows[0]?.verified_at)
+    )
+      return yield* fail("ambiguous-trigger-target");
+    if (kind === "guild" && rows[0]?.credential_identity !== botIdentity)
+      return yield* fail("trigger-bot-identity-mismatch");
+  });
+const checkRegistration = (
+  sql: SqlClient.SqlClient,
+  registry: DevelopmentTargetRegistry,
+  request: typeof PreflightRequest.Type,
+  now: () => number,
+) =>
+  Effect.gen(function* () {
+    yield* requireOrdinaryStore(sql);
+    const unsupported =
+      yield* sql`SELECT 1 FROM sqlite_schema WHERE lower(name) IN ('preview_trigger_owners','preview_trigger_target_locks','preview_trigger_work','preview_verified_holds_v3','preview_owned_workflow_ledger_only_preparations')`;
+    if (unsupported.length) return yield* fail("unsupported-trigger-store");
+    const { sessionId, generation, triggers, botIdentity } = request;
+    yield* verifyNamedTriggerIntent(sql, sessionId, triggers);
+    for (const { name, targets } of triggers) {
+      const kind = name === "autoCheckin" ? "spreadsheet" : "guild";
+      for (const target of targets) {
+        yield* checkPhysicalTarget(sql, registry, kind, target, botIdentity);
+      }
+    }
+    const pending =
+      yield* sql`SELECT lease_deadline FROM preview_sessions WHERE id=${sessionId} AND generation=${generation} AND phase='pending' AND ended_at IS NULL`;
+    if (!liveDeadline(pending[0]?.lease_deadline, now()))
+      return yield* fail("trigger-session-not-pending");
+  });
+
+const liveDeadline = (deadline: unknown, time: number) =>
+  Schema.is(Schema.Int)(deadline) && Number.isSafeInteger(time) && time >= 0 && deadline > time;

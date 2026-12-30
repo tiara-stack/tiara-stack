@@ -108,6 +108,14 @@ it.live(
             yield* sql`CREATE TABLE preview_isolated_domain(singleton INTEGER PRIMARY KEY)`;
             for (const operation of [
               registry.findVerifiedTarget(sheet).pipe(Effect.asVoid),
+              registry.preflight(
+                {
+                  sessionId: "absent",
+                  generation: 1,
+                  triggers: [{ name: "autoCheckin", targets: [sheet.target] }],
+                },
+                () => 1000,
+              ),
               registry.registerVerified(sheet),
               makeDevelopmentTargetRegistry(account).pipe(Effect.asVoid),
             ])
@@ -201,4 +209,154 @@ it.live("rejects malformed or lost declaration evidence without treating it as e
     Effect.provide(SqliteClient.layer({ filename: ":memory:" })),
     Effect.provide(NodeServices.layer),
   ),
+);
+
+const exactSheets = [sheet, other].map((s) => ({ ...s, target: s.resourceId }));
+const bot = { ...guild, target: "12345", resourceId: "12345" };
+const checkin = { name: "autoCheckin" as const, targets: exactSheets.map((s) => s.target) };
+const cleanup = { name: "autoRoleCleanup" as const, targets: [bot.target] };
+const declaration = {
+  owner: "owner",
+  checkout: "/synthetic",
+  requestedRevision: "rev",
+  manifests: { "sheet-workflows-runner": "runner" },
+  targets: [...checkin.targets, ...cleanup.targets],
+  triggers: [checkin, cleanup],
+};
+
+it.live("checks both pending declarations on committed evidence without granting work", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const filename = (yield* Path.Path).join(
+      yield* fs.makeTempDirectoryScoped(),
+      "preflight.sqlite",
+    );
+    const connect = <A, E>(op: Effect.Effect<A, E, SqlClient.SqlClient>) =>
+      Effect.scoped(op.pipe(Effect.provide(SqliteClient.layer({ filename }))));
+    let time = 1000;
+    const now = () => time;
+    const created = yield* connect(
+      Effect.gen(function* () {
+        const api = yield* makePreviewSessionController(now);
+        const registry = yield* makeDevelopmentTargetRegistry(account);
+        const session = yield* api.create(declaration);
+        const input = {
+          sessionId: session.session.id,
+          generation: 1,
+          triggers: declaration.triggers,
+          botIdentity: bot.credentialIdentity,
+        };
+        const sql = yield* SqlClient.SqlClient;
+        for (const target of exactSheets) yield* registry.registerVerified(target);
+        expect(yield* Effect.isFailure(registry.preflight(input, now))).toBe(true);
+        const rollback = sql.withTransaction(
+          Effect.gen(function* () {
+            yield* registry.registerVerified(bot);
+            expect(yield* Effect.flip(registry.preflight(input, now))).toMatchObject({
+              reason: "trigger-preflight-uncommitted",
+            });
+            return yield* Effect.fail("rollback");
+          }),
+        );
+        expect(yield* Effect.flip(rollback)).toBe("rollback");
+        expect(yield* Effect.isFailure(registry.preflight(input, now))).toBe(true);
+        yield* registry.registerVerified(bot);
+        yield* registry.preflight(input, now);
+        return session;
+      }),
+    );
+    yield* connect(
+      Effect.gen(function* () {
+        const api = yield* makePreviewSessionController(now);
+        const registry = yield* makeDevelopmentTargetRegistry(account);
+        const { id } = created.session;
+        const input = {
+          sessionId: id,
+          generation: 1,
+          triggers: [cleanup, { ...checkin, targets: [...checkin.targets].reverse() }],
+          botIdentity: bot.credentialIdentity,
+        };
+        const before = yield* api.status(id);
+        yield* registry.preflight(input, now);
+        expect(yield* api.status(id)).toEqual(before);
+        for (const patch of [
+          { sessionId: "other" },
+          { generation: 2 },
+          { botIdentity: "foreign" },
+          { triggers: [] },
+          { triggers: [checkin] },
+          { triggers: [cleanup, { ...checkin, targets: [sheet.resourceId] }] },
+          { triggers: [cleanup, { ...checkin, targets: [...checkin.targets, "extra"] }] },
+        ])
+          expect(yield* Effect.isFailure(registry.preflight({ ...input, ...patch }, now))).toBe(
+            true,
+          );
+        expect(
+          yield* Effect.isFailure(
+            registry.preflight({ sessionId: id, generation: 1, triggers: input.triggers }, now),
+          ),
+        ).toBe(true);
+        const foreign = yield* makeDevelopmentTargetRegistry("other");
+        expect(yield* Effect.isFailure(foreign.preflight(input, now))).toBe(true);
+        expect(
+          yield* Effect.isFailure(api.authorizeCredentialIssue(id, 1, "sheet-workflows-runner")),
+        ).toBe(true);
+        expect(yield* Effect.isFailure(api.admit(id, 1))).toBe(true);
+        expect(
+          yield* Effect.isFailure(api.activate(id, 1, created.supervisorIdentity, "rev")),
+        ).toBe(true);
+        const sql = yield* SqlClient.SqlClient;
+        expect(
+          yield* sql`SELECT name FROM sqlite_schema WHERE name LIKE 'preview_trigger_%'`,
+        ).toEqual([]);
+        time += 31000;
+        const resumed = yield* api.resume(id, created.ownerIdentity);
+        expect(yield* Effect.isFailure(registry.preflight(input, now))).toBe(true);
+        const current = { ...input, generation: resumed.session.generation };
+        yield* registry.preflight(current, now);
+        yield* api.stop(id, created.ownerIdentity);
+        expect(yield* Effect.isFailure(registry.preflight(current, now))).toBe(true);
+      }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("rejects aliases, wrong kinds, invalid evidence and the exact deadline", () =>
+  Effect.gen(function* () {
+    const now = () => 1000;
+    const api = yield* makePreviewSessionController(now);
+    const registry = yield* makeDevelopmentTargetRegistry(account);
+    const check = (target: string) =>
+      Effect.gen(function* () {
+        const { session } = yield* api.create({
+          ...declaration,
+          targets: [target],
+          triggers: [{ ...checkin, targets: [target] }],
+        });
+        const input = {
+          sessionId: session.id,
+          generation: session.generation,
+          triggers: [{ ...checkin, targets: [target] }],
+        };
+        return (time = 1000) => registry.preflight(input, () => time);
+      });
+    yield* registry.registerVerified(sheet);
+    yield* registry.registerVerified(bot);
+    for (const name of [sheet.target, sheet.resourceId, bot.target])
+      expect(yield* Effect.isFailure((yield* check(name))())).toBe(true);
+    const exact = { ...other, target: other.resourceId };
+    const preflight = yield* check(exact.target);
+    expect(
+      yield* Effect.isFailure(
+        registry.registerVerified({ ...exact, permissionChecks: { read: true, write: false } }),
+      ),
+    ).toBe(true);
+    expect(yield* Effect.isFailure(preflight())).toBe(true);
+    yield* registry.registerVerified(exact);
+    yield* preflight(120999);
+    expect(yield* Effect.isFailure(preflight(Number.NaN))).toBe(true);
+    expect(yield* Effect.isFailure(preflight(121000))).toBe(true);
+    yield* registry.registerVerified({ ...guild, target: "another", resourceId: exact.resourceId });
+    expect(yield* Effect.isFailure(preflight())).toBe(true);
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );
