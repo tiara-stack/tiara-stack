@@ -182,6 +182,7 @@ const makeHarness = (
   capabilityWorkspace: string,
   storedDiagnostics?: ReadonlyArray<Record<string, string>>,
   previewEntry = longEntry,
+  savedRevisionIds: readonly string[] = ["saved"],
 ) => {
   const liveReference =
     mode === "chapter" || mode === "chapter-draft"
@@ -547,6 +548,15 @@ const makeHarness = (
     getSheetConfigurationRevisions: (id) => {
       reads.push(id);
       return Effect.succeed([
+        ...(mode === "pending"
+          ? savedRevisionIds.map((revisionId) => ({
+              ...row,
+              revisionId,
+              spreadsheetId: "next-sheet",
+              configuration: { ...candidate, spreadsheetId: "next-sheet" },
+              createdBy: "user",
+            }))
+          : []),
         {
           ...row,
           revisionId: "r1",
@@ -607,6 +617,20 @@ const makeHarness = (
     serverName: "North",
     tabName: "Day Two",
     includeEveningTab: mode === "multiple",
+    unverified: false,
+    additionalTabs:
+      mode === "unnamed-teams"
+        ? [
+            {
+              sheetId: 1,
+              title: "Evening",
+              rowCount: 100,
+              columnCount: 20,
+              hidden: false,
+              sheetType: "GRID",
+            },
+          ]
+        : [],
     tabId: 0,
     columnCount: 20,
     blockNextSubmission: false,
@@ -1332,7 +1356,7 @@ it.effect("narrows ambiguous schedules by tab and hours and opens a single live 
 );
 
 const sheetCommandHarness = Effect.fnUntraced(function* (
-  subcommand: "edit" | "check" | "save" | "status",
+  subcommand: "edit" | "check" | "save" | "status" | "review",
 ) {
   const requests: SheetsDescribeInput[] = [];
   const h = yield* Harness;
@@ -1409,7 +1433,9 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                   value: Schema.decodeUnknownSync(SheetsDescribe.success)({
                     workspaceId: north,
                     spreadsheetId:
-                      subcommand === "edit" ? "live-sheet" : requests.at(-1)?.spreadsheetId,
+                      subcommand === "edit" || h.unverified
+                        ? "live-sheet"
+                        : requests.at(-1)?.spreadsheetId,
                     metadataFetchedAtEpochMs: 1,
                     tabs: [
                       {
@@ -1432,6 +1458,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                             },
                           ]
                         : []),
+                      ...h.additionalTabs,
                     ],
                   }),
                   completedAt: new Date(),
@@ -1473,7 +1500,10 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
           options: [
             {
               type: Kind.Subcommand as const,
-              name: subcommand,
+              name:
+                subcommand === "review" && options.some((o) => o.name === "approval")
+                  ? "activate"
+                  : subcommand,
               options,
             },
           ],
@@ -3218,11 +3248,25 @@ it.effect("labels unnamed teams by draft position in focused warnings without re
   }).pipe(Effect.provide(unnamedTeamsLayer), Effect.provide(Unstorage.memoryLayer)),
 );
 
+it.effect(
+  "blocks revision save when another team's tab is missing despite a complete overlap warning",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("save");
+      h.additionalTabs = [];
+      const reply = yield* invoke("7022", [namedOption("server_id", north)]);
+      expect(reply).toContain("Spreadsheet bindings changed");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(unnamedTeamsLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
 it.effect("includes same-tab unnamed teams at revision save", () =>
   Effect.gen(function* () {
     const { invoke, h } = yield* sheetCommandHarness("save");
     const reply = yield* invoke("7020", [namedOption("server_id", north)]);
     expect(reply).toContain("Blue and Unnamed team 2 share cells B8:B");
+    expect(reply).toContain("Live unchanged");
+    expect(reply).toContain("/sheet review");
     expect(reply).not.toMatch(/Unnamed team 3|private-same-tab|private-other-tab/u);
     expect(h.queued).toHaveLength(1);
   }).pipe(Effect.provide(unnamedTeamsLayer), Effect.provide(Unstorage.memoryLayer)),
@@ -3340,3 +3384,220 @@ for (const grouped of [false, true]) {
       }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
   );
 }
+
+const publicationServer = { type: Kind.String as const, name: "server_id", value: north };
+it.effect("does not save an unchanged draft", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("save");
+    expect(yield* invoke("9900", [publicationServer])).toContain("No pending changes");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("active", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+const revisionLayer = (...revisionIds: string[]) =>
+  Layer.sync(Harness, () => makeHarness("pending", true, north, undefined, longEntry, revisionIds));
+
+for (const revisionId of ["release.1", "revision-" + "a".repeat(300), "release_2**@everyone**"]) {
+  it.effect("copies the exact reviewed ID into activation for " + revisionId.slice(0, 12), () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("review");
+      const review = yield* invoke("9901", [
+        publicationServer,
+        namedOption("revision_id", revisionId),
+      ]);
+      const content = replyContent(review);
+      const command = /\/sheet activate revision_id:(\S+) approval:(\d+) server_id:(\d+)/u.exec(
+        content,
+      );
+      expect(command?.slice(1)).toEqual([revisionId, "9901", north]);
+      expect(content).toContain("```\n" + command?.[0] + "\n```");
+      expect(review).toContain('"allowed_mentions":{"parse":[]}');
+      const result = yield* invoke("9902", [
+        namedOption("revision_id", command![1]!),
+        namedOption("approval", command![2]!),
+        namedOption("server_id", command![3]!),
+      ]);
+      expect(result).toContain("activation queued");
+      expect(h.queued).toMatchObject([{ workspaceId: north, revisionId }]);
+    }).pipe(Effect.provide(revisionLayer(revisionId)), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const revisionId of [
+  "x".repeat(2000),
+  "release\n```@everyone",
+  "name approval:fake",
+  "rtl\u202eabc",
+]) {
+  it.effect("offers manual activation for an unsafe or oversized ID " + revisionId.length, () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("review");
+      const options = [publicationServer, namedOption("revision_id", revisionId)];
+      const content = replyContent(yield* invoke("9901", options));
+      expect(content.length).toBeLessThanOrEqual(2000);
+      expect(content).not.toContain(revisionId);
+      expect(content).not.toContain("/sheet activate revision_id:");
+      expect(content).toContain("exact revision_id");
+      expect(content).toContain("approval:9901");
+      expect(content).toContain("server_id:" + north);
+      expect(yield* invoke("9902", [...options, namedOption("approval", "9901")])).toContain(
+        "activation queued",
+      );
+      expect(h.queued).toMatchObject([{ workspaceId: north, revisionId }]);
+    }).pipe(Effect.provide(revisionLayer(revisionId)), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+const reviewedRevision = [
+  publicationServer,
+  { type: Kind.String as const, name: "revision_id", value: "saved" },
+];
+const approval = [
+  ...reviewedRevision,
+  { type: Kind.String as const, name: "approval", value: "9901" },
+];
+
+it.effect(
+  "rejects a different revision ID with an identical snapshot and the original approval",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h, requests } = yield* sheetCommandHarness("review");
+      const other = namedOption("revision_id", "other");
+      expect(yield* invoke("9900", [publicationServer, other])).toContain("approval:9900");
+      expect(yield* invoke("9901", reviewedRevision)).toContain("approval:9901");
+
+      const substituted = approval.map((option) =>
+        option.name === "revision_id" ? other : option,
+      );
+      const rejected = yield* invoke("9902", substituted);
+      expect(replyContent(rejected)).toBe("Review changed or expired. Run /sheet review again.");
+      expect(requests).toEqual([]);
+      expect(h.queued).toEqual([]);
+
+      expect(yield* invoke("9903", approval)).toContain("activation queued");
+      expect(h.queued).toEqual([
+        {
+          workspaceId: north,
+          revisionId: "saved",
+          expectedDraftVersion: 4,
+          expectedBaselineDigest: null,
+        },
+      ]);
+    }).pipe(Effect.provide(revisionLayer("saved", "other")), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const scenario of [
+  "success",
+  "expired",
+  "stale",
+  "revoked",
+  "changed tab",
+  "unverified",
+  "wrong caller",
+  "wrong channel",
+] as const) {
+  it.effect("privately activates only the reviewed snapshot · " + scenario, () =>
+    Effect.gen(function* () {
+      const { invoke, h, requests } = yield* sheetCommandHarness("review");
+      const review = yield* invoke("9901", reviewedRevision);
+      expect(review).toContain("approval:9901");
+      expect(review).toContain("next-sheet");
+      expect(h.queued).toEqual([]);
+      if (scenario === "expired") yield* TestClock.adjust("6 minutes");
+      if (scenario === "stale") h.advanceDraft();
+      if (scenario === "revoked") h.revoke();
+      if (scenario === "changed tab") h.tabId = 9;
+      if (scenario === "unverified") h.unverified = true;
+      const scope = scenario === "wrong caller" ? "caller" : "original";
+      const result = yield* invoke(
+        "9902",
+        approval,
+        scenario === "wrong channel" ? "channel" : scope,
+      );
+      if (scenario === "success") {
+        expect(result).toContain("activation queued");
+        expect(h.queued).toEqual([
+          {
+            workspaceId: north,
+            revisionId: "saved",
+            expectedDraftVersion: 4,
+            expectedBaselineDigest: null,
+          },
+        ]);
+        expect(requests).toEqual([
+          { workspaceId: north, spreadsheetId: "next-sheet", readPolicy: "fresh" },
+        ]);
+        expect(yield* invoke("9903", approval)).toContain("expired");
+        expect(h.queued).toHaveLength(1);
+      } else {
+        expect(result).toMatch(/expired|allowed|bindings changed|unverified/);
+        expect(result).not.toContain("next-sheet");
+        expect(h.queued).toEqual([]);
+      }
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("pending", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+it.effect("rejects a different saved snapshot before issuing approval", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("review");
+    const result = yield* invoke("9910", [
+      publicationServer,
+      { type: Kind.String, name: "revision_id", value: "r1" },
+    ]);
+    expect(result).toContain("stale");
+    expect(result).not.toContain("approval:");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("pending", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+for (const scenario of ["unverified", "changed tab", "lost access"] as const) {
+  it.effect("blocks a revision save after " + scenario, () =>
+    Effect.gen(function* () {
+      const { invoke, h, started, release, requests } = yield* sheetCommandHarness("save");
+      h.unverified = scenario === "unverified";
+      if (scenario === "changed tab") h.tabId = 9;
+      h.blockNextSubmission = true;
+      const saving = yield* invoke("9911", [publicationServer]).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      if (scenario === "lost access") h.revoke();
+      yield* Deferred.succeed(release, undefined);
+      const result = yield* Fiber.join(saving);
+      expect(result).toMatch(/allowed|unverified|bindings changed/);
+      expect(result).not.toContain("next-sheet");
+      expect(requests).toEqual([
+        { workspaceId: north, spreadsheetId: "next-sheet", readPolicy: "fresh" },
+      ]);
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("pending", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+it.effect("expires approval while the activation check is running", () =>
+  Effect.gen(function* () {
+    const { invoke, h, started, release } = yield* sheetCommandHarness("review");
+    expect(yield* invoke("9901", reviewedRevision)).toContain("approval:9901");
+    h.blockNextSubmission = true;
+    yield* TestClock.adjust("295 seconds");
+    const running = yield* invoke("9902", approval).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    yield* TestClock.adjust("10 seconds");
+    yield* Deferred.succeed(release, undefined);
+    expect(yield* Fiber.join(running)).toContain("expired");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("pending", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);

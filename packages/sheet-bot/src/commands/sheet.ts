@@ -882,7 +882,7 @@ const pendingStatus = (context: StatusContext) => {
       lines.push("Finish configuring the user ranges in SheetWeb.");
     }
   } else if (!legacy) {
-    lines.push("Review and activate in SheetWeb when ready.");
+    lines.push("Save revision with /sheet save. Review and activate with /sheet review.");
   }
   return lines;
 };
@@ -1269,6 +1269,16 @@ const describeForCheck = SheetWorkflowHttpRequestContext.asInteractionUser(
     }),
 );
 
+const freshPublicationMetadata = (
+  workflow: CheckWorkflow,
+  workspaceId: typeof WorkspaceId.Type,
+  file: string,
+) =>
+  describeForCheck(workflow, workspaceId, file).pipe(
+    Effect.timeout("20 seconds"),
+    Effect.catch(() => Effect.succeed(undefined)),
+  );
+
 const checkFindings = (diagnostics: ReadonlyArray<typeof SheetConfigurationDiagnostic.Type>) =>
   diagnostics
     .slice(0, 4)
@@ -1413,10 +1423,7 @@ export const runSheetCheck = (
       if (!configuration) return yield* reply(missingLiveConfigurationMessage(revision));
       const local = localCheckDiagnostics(configuration, state.source, draft);
       const file = configuration.spreadsheetId;
-      const metadata = yield* describeForCheck(workflow, workspaceId, file).pipe(
-        Effect.timeout("20 seconds"),
-        Effect.catch(() => Effect.succeed(undefined)),
-      );
+      const metadata = yield* freshPublicationMetadata(workflow, workspaceId, file);
       if (metadata === "revoked")
         return yield* reply("Access lost. You aren't allowed to check this configuration.");
       yield* requireSheetConfigurationManageAccess(
@@ -2006,6 +2013,61 @@ const makeEntryEditSubCommand = Effect.gen(function* () {
   );
 });
 
+const publicationError = (message: string) => Effect.fail(new SheetCommandError({ message }));
+
+const pendingSnapshot = Effect.fn("sheet.pendingSnapshot")(function* (
+  client: StatusClient,
+  workspaceId: string,
+  state: OwnedSheetConfigurationState,
+) {
+  const draft = state.configuration;
+  const unchanged = "No pending changes. Nothing was saved.";
+  if (!draft) return yield* publicationError(unchanged);
+  const revision = state.source.revisionId;
+  const live = yield* loadActiveConfiguration(client, workspaceId, revision);
+  if (revision !== null && !live)
+    return yield* publicationError(missingLiveConfigurationMessage(revision));
+  const reference = scheduleTimeReferenceForDraft(draft.event, state.source);
+  const snapshot = {
+    ...draft,
+    schemaVersion: 2 as const,
+    event: { ...draft.event, scheduleTimeReference: reference },
+  };
+  if (Equal.equals(live, draft) || Equal.equals(live, snapshot))
+    return yield* publicationError(unchanged);
+  const blocker = publicationBlocker(state.diagnostics);
+  if (blocker) return yield* publicationError(blocker);
+  if (!reference || hasConfigurationErrors(validateDecodedWebSheetConfiguration(draft)))
+    return yield* publicationError("Resolve configuration errors with /sheet check.");
+  return { draft, snapshot, live };
+});
+
+const verifyPublication = Effect.fn("sheet.verifyPublication")(function* (
+  client: StatusClient,
+  workflow: CheckWorkflow,
+  workspaceId: typeof WorkspaceId.Type,
+  state: OwnedSheetConfigurationState,
+  configuration: typeof WebSheetConfiguration.Type,
+) {
+  const metadata = yield* freshPublicationMetadata(
+    workflow,
+    workspaceId,
+    configuration.spreadsheetId,
+  );
+  if (metadata === "revoked") return yield* publicationError("Access lost.");
+  yield* requireSheetConfigurationManageAccess(
+    workflow,
+    client.observeAuthorizationLoadWorkspaceCapabilities,
+    workspaceId,
+  );
+  if (!metadata) return yield* publicationError("Spreadsheet unverified. Retry /sheet check.");
+  if (hasConfigurationErrors(configurationBindingDiagnostics(configuration, metadata.tabs)))
+    return yield* publicationError("Spreadsheet bindings changed. Run /sheet check.");
+  const current = yield* loadConfigurationState(client, workspaceId, "publication");
+  if (!Equal.equals(state, current))
+    return yield* publicationError("Configuration changed. Retry /sheet status.");
+});
+
 const makeSaveSubCommand = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
@@ -2022,14 +2084,7 @@ const makeSaveSubCommand = Effect.gen(function* () {
         zeroClient,
         workflowClient,
         Effect.fn("sheet.save")(function* ({ workspaceId, state }, response) {
-          if (state.configuration === null) {
-            return yield* Effect.fail(
-              new SheetCommandError({ message: "There is no editable draft to save." }),
-            );
-          }
-          const blocker = publicationBlocker(state.diagnostics);
-          if (blocker) return yield* Effect.fail(new SheetCommandError({ message: blocker }));
-          const configuration = state.configuration;
+          const { draft: configuration } = yield* pendingSnapshot(zeroClient, workspaceId, state);
           const overlaps = sharedCells(configuration.teams);
           if (!overlaps.complete) {
             const review = yield* editorUrl(workspaceId, "teams").pipe(
@@ -2043,6 +2098,7 @@ const makeSaveSubCommand = Effect.gen(function* () {
               },
             });
           }
+          yield* verifyPublication(zeroClient, workflowClient, workspaceId, state, configuration);
           const revisionId = yield* Random.nextUUIDv4;
           return yield* enqueueAndReport(
             response,
@@ -2059,12 +2115,165 @@ const makeSaveSubCommand = Effect.gen(function* () {
                 },
                 options,
               ),
-            overlaps.text,
+            [
+              overlaps.text,
+              "Live unchanged. Check status for the saved revision ID, then use /sheet review.",
+            ]
+              .filter(Boolean)
+              .join("\n"),
           );
         }),
         "publication",
       ),
   );
+});
+
+const matchingRevision = Effect.fn("sheet.matchingRevision")(function* (
+  client: StatusClient,
+  workspaceId: string,
+  state: OwnedSheetConfigurationState,
+  revisionId: string,
+) {
+  const { snapshot, live } = yield* pendingSnapshot(client, workspaceId, state);
+  const candidate = yield* loadActiveConfiguration(client, workspaceId, revisionId);
+  if (
+    !candidate ||
+    !Equal.equals(snapshot, candidate) ||
+    hasConfigurationErrors(validateStoredSheetConfigurationRevision(candidate))
+  )
+    return yield* publicationError(
+      "Revision missing or stale. Save the current draft with /sheet save.",
+    );
+  return { candidate, live };
+});
+
+type Approval = { id: string; revisionId: string; version: number; live: string | null };
+const makeApprovals = Effect.gen(function* () {
+  const cache = yield* Cache.make<string, Approval>({
+    capacity: 2048,
+    timeToLive: "5 minutes",
+    lookup: () => Effect.die("Unknown approval"),
+  });
+  const locked = (yield* Semaphore.make(1)).withPermits(1);
+  return {
+    remember: (key: string, value: Approval) => locked(Cache.set(cache, key, value)),
+    check: (key: string, value: Approval, consume: boolean) =>
+      locked(
+        Effect.gen(function* () {
+          const current = yield* Cache.getOption(cache, key);
+          if (Option.isNone(current) || !Equal.equals(current.value, value))
+            return yield* publicationError("Review changed or expired. Run /sheet review again.");
+          if (consume) yield* Cache.invalidate(cache, key);
+        }),
+      ),
+  };
+});
+type Approvals = Effect.Success<typeof makeApprovals>;
+
+const activationInstructions = (
+  summary: string,
+  revisionId: string,
+  approval: string,
+  workspaceId: string,
+) => {
+  const options = `approval:${approval} server_id:${workspaceId}`;
+  // Keep the ID a single literal option without letting it escape the Discord code block.
+  if (/^[^\s`\p{Cc}\p{Cf}\p{Cs}]+$/u.test(revisionId)) {
+    const command = `/sheet activate revision_id:${revisionId} ${options}`;
+    const content = [summary, "```", command, "```"].join("\n");
+    if (content.length <= 2000) return content;
+  }
+  return `${summary}\nThe command cannot be displayed safely here. Open /sheet activate and enter the exact revision_id from your review, then ${options}.`;
+};
+
+const makeReviewSubCommand = (approvals: Approvals) =>
+  Effect.gen(function* () {
+    const client = yield* SheetZeroClient;
+    const workflow = yield* SheetWorkflowHttpClient;
+    return yield* CommandHelper.makeSubCommand(
+      (builder) =>
+        builder
+          .setName("review")
+          .setDescription("Review a saved revision privately before activation")
+          .addStringOption((o) =>
+            o.setName("revision_id").setDescription("Saved revision ID").setRequired(true),
+          )
+          .addStringOption(serverIdOption("The server to configure")),
+      (command) =>
+        runOwnedServerCommand(
+          command.optionValueOptional("server_id"),
+          client,
+          workflow,
+          Effect.fn("sheet.review")(function* ({ workspaceId, state }, response) {
+            const revisionId = yield* requireString(
+              command.optionValue("revision_id"),
+              "revision_id",
+            );
+            const { candidate, live } = yield* matchingRevision(
+              client,
+              workspaceId,
+              state,
+              revisionId,
+            );
+            yield* requireSheetConfigurationManageAccess(
+              workflow,
+              client.observeAuthorizationLoadWorkspaceCapabilities,
+              workspaceId,
+            );
+            const id = (yield* Ix.Interaction).id;
+            yield* approvals.remember((yield* promptKey) + workspaceId, {
+              id,
+              revisionId,
+              version: state.draftVersion,
+              live: state.source.revisionId,
+            });
+            return yield* response.editReply({
+              payload: {
+                allowed_mentions: { parse: [] },
+                content: activationInstructions(
+                  [
+                    `Server ${workspaceId} · Draft v${state.draftVersion}`,
+                    `Live: ${live ? statusId(live.spreadsheetId) : "none"} → ${statusId(candidate.spreadsheetId)}`,
+                    "Changed: " + changedSections(live, candidate).join(", "),
+                    formatSheetConfigurationSummary(candidate),
+                    "Live unchanged. To recheck and activate here within five minutes:",
+                  ].join("\n"),
+                  revisionId,
+                  id,
+                  workspaceId,
+                ),
+              },
+            });
+          }),
+          "publication",
+        ),
+    );
+  });
+
+const requireLegacyCandidate = Effect.fn("sheet.requireLegacyCandidate")(function* (
+  zeroClient: StatusClient,
+  workspaceId: typeof WorkspaceId.Type,
+  state: SheetConfigurationState,
+  revisionId: string,
+) {
+  if (!state.baselineDigest || !state.configuration || hasConfigurationErrors(state.diagnostics)) {
+    return yield* legacyHandoff(workspaceId, state);
+  }
+  const candidate = yield* loadActiveConfiguration(zeroClient, workspaceId, revisionId);
+  const draft = state.configuration;
+  const scheduleTimeReference = scheduleTimeReferenceMetadataForEventFromSource(
+    draft.event,
+    scheduleTimeReferenceMetadataForSource(state.source),
+  );
+  if (
+    !scheduleTimeReference ||
+    !Equal.equals(candidate, {
+      ...draft,
+      schemaVersion: 2,
+      event: { ...draft.event, scheduleTimeReference },
+    })
+  )
+    return yield* legacyHandoff(workspaceId, state);
 });
 
 export const runSheetActivation = (
@@ -2073,37 +2282,39 @@ export const runSheetActivation = (
   workflowClient: SheetConfigurationAuthorizationClient &
     Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationActivate">,
   revision: string,
+  confirmation?: { approvals: Approvals; id: string; workflow: CheckWorkflow },
 ) =>
   runDeferredCommand(server, (target, response) =>
     Effect.gen(function* () {
-      const { workspaceId, state } = yield* loadCommandState(zeroClient, workflowClient, target);
+      const { workspaceId, state } = yield* loadCommandState(
+        zeroClient,
+        workflowClient,
+        target,
+        "publication",
+      );
       const revisionId = yield* requireString(revision, "revision_id");
       const review = replacementBlocker(state.diagnostics);
       if (state.source.kind === "owned" && review)
         return yield* Effect.fail(new SheetCommandError({ message: review }));
       if (state.source.kind === "legacy") {
-        if (
-          !state.baselineDigest ||
-          !state.configuration ||
-          hasConfigurationErrors(state.diagnostics)
-        ) {
-          return yield* legacyHandoff(workspaceId, state);
-        }
-        const candidate = yield* loadActiveConfiguration(zeroClient, workspaceId, revisionId);
-        const draft = state.configuration;
-        const scheduleTimeReference = scheduleTimeReferenceMetadataForEventFromSource(
-          draft.event,
-          scheduleTimeReferenceMetadataForSource(state.source),
-        );
-        if (
-          !scheduleTimeReference ||
-          !Equal.equals(candidate, {
-            ...draft,
-            schemaVersion: 2,
-            event: { ...draft.event, scheduleTimeReference },
-          })
-        )
-          return yield* legacyHandoff(workspaceId, state);
+        if (confirmation?.id)
+          return yield* publicationError("Source changed. Retry /sheet status.");
+        yield* requireLegacyCandidate(zeroClient, workspaceId, state, revisionId);
+      } else {
+        if (!confirmation?.id)
+          return yield* publicationError("Run /sheet review before activation.");
+        const key = (yield* promptKey) + workspaceId;
+        const approval = {
+          id: confirmation.id,
+          revisionId,
+          version: state.draftVersion,
+          live: state.source.revisionId,
+        };
+        yield* confirmation.approvals.check(key, approval, false);
+        const owned = { ...state, source: state.source };
+        const { candidate } = yield* matchingRevision(zeroClient, workspaceId, owned, revisionId);
+        yield* verifyPublication(zeroClient, confirmation.workflow, workspaceId, owned, candidate);
+        yield* confirmation.approvals.check(key, approval, true);
       }
       return yield* enqueueAndReport(
         response,
@@ -2124,28 +2335,39 @@ export const runSheetActivation = (
     }),
   );
 
-const makeActivateSubCommand = Effect.gen(function* () {
-  const zeroClient = yield* SheetZeroClient;
-  const workflowClient = yield* SheetWorkflowHttpClient;
+const makeActivateSubCommand = (approvals: Approvals) =>
+  Effect.gen(function* () {
+    const zeroClient = yield* SheetZeroClient;
+    const workflowClient = yield* SheetWorkflowHttpClient;
 
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("activate")
-        .setDescription("Activate a saved Sheet Configuration revision")
-        .addStringOption((option) =>
-          option.setName("revision_id").setDescription("The revision ID").setRequired(true),
-        )
-        .addStringOption(serverIdOption("The server to configure")),
-    (command) =>
-      runSheetActivation(
-        command.optionValueOptional("server_id"),
-        zeroClient,
-        workflowClient,
-        command.optionValue("revision_id"),
-      ),
-  );
-});
+    return yield* CommandHelper.makeSubCommand(
+      (builder) =>
+        builder
+          .setName("activate")
+          .setDescription("Activate a saved Sheet Configuration revision")
+          .addStringOption((option) =>
+            option.setName("revision_id").setDescription("The revision ID").setRequired(true),
+          )
+          .addStringOption((o) =>
+            o
+              .setName("approval")
+              .setDescription("Number from your private /sheet review for owned configurations"),
+          )
+          .addStringOption(serverIdOption("The server to configure")),
+      (command) =>
+        runSheetActivation(
+          command.optionValueOptional("server_id"),
+          zeroClient,
+          workflowClient,
+          command.optionValue("revision_id"),
+          {
+            approvals,
+            id: Option.getOrElse(command.optionValueOptional("approval"), () => ""),
+            workflow: workflowClient,
+          },
+        ),
+    );
+  });
 
 const makeRollbackSubCommand = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
@@ -2904,7 +3126,9 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
     const rangeEditSubCommand = yield* makeRangeEditSubCommand;
     const entryEditSubCommand = yield* makeEntryEditSubCommand;
     const saveSubCommand = yield* makeSaveSubCommand;
-    const activateSubCommand = yield* makeActivateSubCommand;
+    const approvals = yield* makeApprovals;
+    const reviewSubCommand = yield* makeReviewSubCommand(approvals);
+    const activateSubCommand = yield* makeActivateSubCommand(approvals);
     const rollbackSubCommand = yield* makeRollbackSubCommand;
     const discardSubCommand = yield* makeDiscardSubCommand;
 
@@ -2933,6 +3157,7 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
           .addSubcommand(() => rangeEditSubCommand.data)
           .addSubcommand(() => entryEditSubCommand.data)
           .addSubcommand(() => saveSubCommand.data)
+          .addSubcommand(() => reviewSubCommand.data)
           .addSubcommand(() => activateSubCommand.data)
           .addSubcommand(() => rollbackSubCommand.data)
           .addSubcommand(() => discardSubCommand.data)
@@ -2952,6 +3177,7 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
             edit_range: rangeEditSubCommand.handler,
             edit_entry: entryEditSubCommand.handler,
             save: saveSubCommand.handler,
+            review: reviewSubCommand.handler,
             activate: activateSubCommand.handler,
             rollback: rollbackSubCommand.handler,
             discard: discardSubCommand.handler,
