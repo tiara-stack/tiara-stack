@@ -1142,7 +1142,7 @@ it.effect(
       expect(replies[5]).toEqual({
         content: "You aren't allowed to manage Sheet Configuration in that server.",
       });
-      expect(reads).toEqual([north, north, north]);
+      expect(reads).toEqual([north, north, north, north]);
       expect(session.downloads).toBe(1);
       expect(writes).toEqual([]);
     }).pipe(
@@ -1593,7 +1593,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
       | "enqueueSheetConfigurationActivate"
     >
   > = {},
-  upload?: { text: string; size: number; status: number },
+  upload?: { text: string; size: number; status: number; onDownload?: () => void },
 ) {
   const requests: SheetsDescribeInput[] = [];
   const h = yield* Harness;
@@ -1612,12 +1612,13 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
       HttpClient.make((request) =>
         !upload
           ? Effect.die("unexpected HTTP")
-          : Effect.succeed(
-              HttpClientResponse.fromWeb(
+          : Effect.sync(() => {
+              upload.onDownload?.();
+              return HttpClientResponse.fromWeb(
                 request,
                 new Response(upload.text, { status: upload.status }),
-              ),
-            ),
+              );
+            }),
       ),
     ),
     Effect.provide(
@@ -6257,6 +6258,39 @@ const transferLayer = Layer.merge(
   Unstorage.memoryLayer,
 );
 const portable = { format: "tiarastack.sheet-configuration", version: 1, configuration: live };
+
+it.effect("shows work saved during the initial download and requires Replace draft", () =>
+  Effect.gen(function* () {
+    const h = yield* Harness;
+    const upload = {
+      text: JSON.stringify(portable),
+      size: 100,
+      status: 200,
+      onDownload: () => {
+        if (h.simulation.concurrent) return;
+        h.simulation.concurrent = true;
+        h.advanceDraft();
+      },
+    };
+    const { invoke } = yield* sheetCommandHarness("import", {}, upload);
+    const preview = yield* invoke("100", [transferServer, transferFile]);
+    expect(preview).toContain("Draft v5");
+    expect(preview).toContain("Pending work displaced");
+    expect(preview).toContain("userNotes");
+    expect(preview).toContain("Replace draft");
+    expect(preview).not.toContain("Save to draft");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("101", transferAction("save", "100"))).toContain("Replace draft");
+    expect(h.queued).toEqual([]);
+    yield* invoke("102", transferAction("replace", "101"));
+    expect(h.queued).toEqual([
+      expect.objectContaining({ configuration: live, expectedDraftVersion: 5 }),
+    ]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("live-only", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
 
 it.effect("exports Live privately by default and never substitutes a missing revision", () =>
   Effect.gen(function* () {

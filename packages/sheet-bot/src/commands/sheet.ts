@@ -1178,10 +1178,9 @@ const readImportCheckpoint = Effect.fn("sheet.readImportCheckpoint")(function* (
   downloaded: boolean,
 ) {
   // An attachment download may outlast a concurrent edit or access change.
-  const state =
-    review && downloaded
-      ? (yield* loadOwnedCommandState(client, workflowClient, Option.some(workspaceId))).state
-      : initial;
+  const state = downloaded
+    ? (yield* loadOwnedCommandState(client, workflowClient, Option.some(workspaceId))).state
+    : initial;
   const { live } = yield* loadLiveStatus(client, workspaceId, state);
   yield* requireSheetConfigurationManageAccess(
     workflowClient,
