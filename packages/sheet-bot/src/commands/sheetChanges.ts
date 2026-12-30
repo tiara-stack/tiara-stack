@@ -15,8 +15,26 @@ import type { entryPreview } from "./sheetEntries";
 const isRange = Schema.is(SheetRangeCoordinates);
 const isGroup = (value: unknown): value is Record<string, unknown> =>
   Predicate.isObject(value) && !isRange(value);
-// Escape the serialized display copy, including nested strings and JSON backslashes.
-export const literalDraftText = (text: string) => text.replaceAll(/[\\*_`~|[\]()<>]/gu, "\\$&");
+// Escape each value before composing the message so only layout code can start a new line.
+const escapeDraftMarkdown = (text: string) =>
+  text
+    .replaceAll("\u0085", "\\u0085")
+    .replaceAll("\u2028", "\\u2028")
+    .replaceAll("\u2029", "\\u2029")
+    .replaceAll(/[\\*_`~|[\]()<>]/gu, "\\$&")
+    .replace(/^([ \t]*)([-+#])/u, "$1\\$2")
+    .replace(/^([ \t]*\d+)\./u, "$1\\.");
+
+// JSON already distinguishes line breaks from literal backslash sequences.
+export const literalDraftJson = (value: unknown) =>
+  escapeDraftMarkdown(
+    JSON.stringify(value, (key, field: unknown) => (key === "entryId" ? undefined : field)),
+  );
+
+export const literalDraftText = (text: string) =>
+  escapeDraftMarkdown(
+    text.replaceAll("\\", "\\\\").replaceAll("\r", "\\r").replaceAll("\n", "\\n"),
+  );
 
 const valueLabel = (value: unknown) => {
   if (value === undefined) return "unset";
@@ -26,9 +44,7 @@ const valueLabel = (value: unknown) => {
     const range = formatSheetRangeOption("Tab", { ...value, sheetId: sheetId ?? 0 });
     if (range) return (sheetId === undefined ? "" : "tab " + sheetId + " · ") + range.split("!")[1];
   }
-  return literalDraftText(
-    JSON.stringify(value, (key, field: unknown) => (key === "entryId" ? undefined : field)),
-  );
+  return literalDraftJson(value);
 };
 
 // Keep every changed field visible. A review that cannot fit is never actionable.

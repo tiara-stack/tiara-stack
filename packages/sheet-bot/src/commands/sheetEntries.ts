@@ -9,7 +9,7 @@ import {
   type SheetRangeCoordinates as Cells,
   type WebSheetConfiguration,
 } from "sheet-domain";
-import { literalDraftText } from "./sheetChanges";
+import { literalDraftJson, literalDraftText } from "./sheetChanges";
 import type { EditInput, Tabs } from "./sheetPreview";
 
 const literalTags = Schema.fromJsonString(Schema.Array(Schema.Trimmed.check(Schema.isNonEmpty())));
@@ -34,8 +34,7 @@ const mappings = (team: SheetTeamConfiguration) => ({
     Match.discriminator("kind")("ranges", ({ range }) => range),
     Match.discriminator("kind")(
       "constants",
-      ({ values }) =>
-        "[" + values.map((value) => literalDraftText(JSON.stringify(value))).join(",") + "]",
+      ({ values }) => "[" + values.map(literalDraftJson).join(",") + "]",
     ),
     Match.exhaustive,
   ),

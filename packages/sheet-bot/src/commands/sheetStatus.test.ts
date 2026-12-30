@@ -212,6 +212,7 @@ const makeHarness = (
       ? chapterReference
       : candidate.event.scheduleTimeReference;
   const removed = new Set<string>();
+  const namedRunner = { entryId: "original", name: "Mika", hours: [{ start: 8, end: 10 }] };
   let currentVersion = 4;
   const staging = { mismatch: false, restoresLive: false, versions: Array<number>(), reads: 0 };
   const readDraftVersion = () => {
@@ -447,9 +448,7 @@ const makeHarness = (
                   Match.when("named", () => ({
                     ...live,
                     teams: [{ ...team, name: "Blue" }],
-                    runners: [
-                      { entryId: "original", name: "Mika", hours: [{ start: 8, end: 10 }] },
-                    ],
+                    runners: [namedRunner],
                   })),
                   Match.when("historical", () => historical),
                   Match.when("chapter", () => null),
@@ -680,6 +679,7 @@ const makeHarness = (
   };
   return {
     removed,
+    namedRunner,
     staging,
     revisionReplica,
     setPair: (monitor: boolean, rows: number, columns = 1) => {
@@ -3545,6 +3545,40 @@ for (const group of ["teams", "runners"] as const) {
   );
 }
 
+for (const [name, displayed] of [
+  ["# Alpha", "\\# Alpha"],
+  ["- Alpha", "\\- Alpha"],
+  ["+ Alpha", "\\+ Alpha"],
+  ["* Alpha", "\\* Alpha"],
+  ["12. Alpha", "12\\. Alpha"],
+  ["-# Alpha", "\\-# Alpha"],
+] as const) {
+  it.effect("keeps runner line markers literal for " + name, () =>
+    Effect.gen(function* () {
+      const { invoke, start, h } = yield* editCommandHarness;
+      h.namedRunner.name = name;
+      const rename = "Beta\r\n# New\n- item\r3. list\\nLiteral";
+      const reply = yield* invoke("7001", [
+        start[0]!,
+        namedOption("group", "runners"),
+        namedOption("name", name),
+        namedOption("rename", rename),
+      ]);
+      const content = replyContent(reply);
+      expect(content).toContain("\n" + displayed + " · Schedule Hours");
+      expect(content).toContain(
+        "\nProposed: Beta\\\\r\\\\n# New\\\\n- item\\\\r3. list\\\\\\\\nLiteral · Schedule Hours",
+      );
+      expect(content).not.toContain(rename);
+      expect(content).toContain("/sheet apply_all approval:7001");
+      expect(yield* invoke("7002", [savePreview], "caller")).toContain("start a new");
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("7003", [savePreview])).toContain("Save to draft queued");
+      expect(h.queued).toMatchObject([{ configuration: { runners: [{ name: rename }] } }]);
+    }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
 it.effect("shows literal tab titles while staging the original schedule coordinates", () =>
   Effect.gen(function* () {
     const { invoke, resume, h } = yield* editCommandHarness;
@@ -3561,26 +3595,31 @@ it.effect("shows literal tab titles while staging the original schedule coordina
   }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
 );
 
-it.effect("withholds publication when escaping the runner proposal exceeds the review budget", () =>
-  Effect.gen(function* () {
-    const { invoke, start, h } = yield* editCommandHarness;
-    const options = [start[0]!, namedOption("group", "runners"), namedOption("name", "Mika")];
-    const plain = replyContent(
-      yield* invoke("7000", [...options, namedOption("rename", "123456789")]),
-    );
-    expect(plain).toContain("apply_all approval:7000");
-    h.serverName += "x".repeat(2000 - plain.length);
-    const limited = replyContent(
-      yield* invoke("7001", [...options, namedOption("rename", "**Alpha**")]),
-    );
-    expect(limited.length).toBeLessThanOrEqual(2000);
-    expect(limited).toContain("Review all changes in SheetWeb");
-    expect(limited).toContain("save_to_draft:7001");
-    expect(limited).not.toContain("apply_all");
-    expect(yield* invoke("7002", [applyAll])).toContain("changed or expired");
-    expect(h.queued).toEqual([]);
-  }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
-);
+for (const rename of ["**Alpha**", "Beta\nLine", "# Heading"]) {
+  it.effect(
+    "withholds publication when escaping the runner proposal exceeds the review budget " +
+      JSON.stringify(rename),
+    () =>
+      Effect.gen(function* () {
+        const { invoke, start, h } = yield* editCommandHarness;
+        const options = [start[0]!, namedOption("group", "runners"), namedOption("name", "Mika")];
+        const plain = replyContent(
+          yield* invoke("7000", [...options, namedOption("rename", "x".repeat(rename.length))]),
+        );
+        expect(plain).toContain("apply_all approval:7000");
+        h.serverName += "x".repeat(2000 - plain.length);
+        const limited = replyContent(
+          yield* invoke("7001", [...options, namedOption("rename", rename)]),
+        );
+        expect(limited.length).toBeLessThanOrEqual(2000);
+        expect(limited).toContain("Review all changes in SheetWeb");
+        expect(limited).toContain("save_to_draft:7001");
+        expect(limited).not.toContain("apply_all");
+        expect(yield* invoke("7002", [applyAll])).toContain("changed or expired");
+        expect(h.queued).toEqual([]);
+      }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
 
 it.effect("privately previews a new runner and stages only on explicit confirmation", () =>
   Effect.gen(function* () {
