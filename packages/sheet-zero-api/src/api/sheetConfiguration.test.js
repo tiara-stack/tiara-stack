@@ -305,3 +305,37 @@ it("keeps a deleted revision ID reserved so its history cannot transfer", async 
   expect(writes).toEqual([]);
   expect(audits).toEqual([]);
 });
+
+it("discard clears candidate eligibility and retains live state and history with value-free audit", async () => {
+  const { tx, current, revision, writes, audits, reads } = fixture(20);
+  current.activeRevisionId = "live";
+  const original = structuredClone(revision);
+  reads.splice(1, 1);
+  await endpoints.discardSheetConfigurationDraft.mutator({ tx, ctx, args });
+  expect(writes).toMatchObject([
+    {
+      source: current.source,
+      activeRevisionId: "live",
+      draftVersion: 5,
+      draft: null,
+      baseRevisionId: null,
+      baselineDigest: null,
+      diagnostics: [],
+    },
+  ]);
+  expect(revision).toEqual(original);
+  expect(audits).toMatchObject([{ operation: "discardDraft", metadata: { draftVersion: 5 } }]);
+  expect(JSON.stringify(audits)).not.toContain("private-file");
+});
+
+for (const changed of [{ draftVersion: 5 }, { baselineDigest: "other" }]) {
+  it("rejects discard after a change to " + Object.keys(changed)[0], async () => {
+    const { tx, current, writes, audits } = fixture(20);
+    Object.assign(current, changed);
+    await expect(
+      endpoints.discardSheetConfigurationDraft.mutator({ tx, ctx, args }),
+    ).rejects.toThrow();
+    expect(writes).toEqual([]);
+    expect(audits).toEqual([]);
+  });
+}

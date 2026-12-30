@@ -1578,7 +1578,7 @@ const simulatePublicationRead =
   };
 
 const sheetCommandHarness = Effect.fnUntraced(function* (
-  subcommand: "edit" | "check" | "save" | "status" | "review",
+  subcommand: "discard" | "edit" | "check" | "save" | "status" | "review",
   writes: Partial<
     Pick<
       SheetWorkflowHttpClientShape,
@@ -1654,6 +1654,13 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                 });
               return success({ draftVersion: 6, activeRevisionId: revisionId });
             }),
+          enqueueSheetConfigurationDiscardDraft: (input) => {
+            h.queued.push(input);
+            return Effect.succeed({
+              ...ref,
+              contractIdentity: "sheetConfiguration.discardDraft" as const,
+            });
+          },
           enqueueSheetConfigurationSaveRevision: (input, options) => {
             if (h.simulation.rejectRevision)
               return Effect.fail(new WorkflowInputRejected({ message: "private details" }));
@@ -5956,3 +5963,56 @@ it.effect("bounds retry metadata verification and invalidates the stalled retry"
     expect(h.queued).toHaveLength(3);
   }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
 );
+
+for (const scenario of [
+  "success",
+  "cancel",
+  "baseline",
+  "expired",
+  "revoked",
+  "stale",
+  "caller",
+  "channel",
+] as const) {
+  it.effect("privately discards only the reviewed shared draft · " + scenario, () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("discard");
+      const review = yield* invoke("9901", [publicationServer]);
+      expect(review).toContain("confirm:9901");
+      expect(review).toContain("next-sheet");
+      expect(review).toContain("Cancel");
+      expect(h.queued).toEqual([]);
+      if (scenario === "expired") yield* TestClock.adjust("6 minutes");
+      if (scenario === "revoked") h.revoke();
+      if (scenario === "stale") h.advanceDraft();
+      if (scenario === "baseline") h.changeBaseline();
+      if (scenario === "cancel")
+        expect(
+          yield* invoke("9902", [
+            publicationServer,
+            { type: Kind.Boolean, name: "cancel", value: true },
+          ]),
+        ).toContain("Cancelled");
+      const confirm = [publicationServer, namedOption("confirm", "9901")];
+      const reply = yield* invoke(
+        "9903",
+        confirm,
+        scenario === "caller" || scenario === "channel" ? scenario : "original",
+      );
+      if (scenario === "success") {
+        expect(reply).toContain("discard queued");
+        expect(yield* invoke("9904", confirm)).toContain("expired");
+        expect(h.queued).toEqual([
+          { workspaceId: north, expectedDraftVersion: 4, expectedBaselineDigest: null },
+        ]);
+      } else {
+        expect(reply).toMatch(/expired|allowed/);
+        expect(reply).not.toContain("next-sheet");
+        expect(h.queued).toEqual([]);
+      }
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("pending", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}

@@ -432,6 +432,7 @@ export type SheetConfigurationRollbackSuccess = Schema.Schema.Type<
 export const SheetConfigurationDiscardDraftInput = Schema.Struct({
   ...WorkspaceFields,
   expectedDraftVersion: Schema.Int,
+  expectedBaselineDigest: Schema.NullOr(Identifier),
 });
 export type SheetConfigurationDiscardDraftInput = Schema.Schema.Type<
   typeof SheetConfigurationDiscardDraftInput

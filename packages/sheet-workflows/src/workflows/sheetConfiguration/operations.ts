@@ -2325,6 +2325,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           .discardSheetConfigurationDraft({
             workspaceId: input.workspaceId,
             expectedDraftVersion: input.expectedDraftVersion,
+            expectedBaselineDigest: input.expectedBaselineDigest,
             ...attributionFields(attribution),
           })
           .pipe(Effect.mapError(mapPersistenceError("sheetConfiguration.discardDraft")));
