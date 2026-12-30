@@ -480,7 +480,7 @@ it.effect("leaves browser target work unmounted on the default controller", () =
     const handler = yield* HttpRouter.toHttpEffect(
       makeHandler(deadController(), () => Effect.die("unexpected authentication")),
     );
-    for (const path of ["admit", "settle", "quarantine"]) {
+    for (const path of ["admit", "settle", "quarantine", "release-rejected"]) {
       const request = new Request(
         "https://controller.invalid/_internal/preview/v1/target/work/" + path,
         { method: "POST" },
