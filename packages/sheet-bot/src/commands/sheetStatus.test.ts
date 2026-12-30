@@ -93,6 +93,25 @@ const live = {
   runners: [],
   event: { startTimeEpochMs: 0 },
 };
+const dayTwo = {
+  ...live,
+  schedules: [
+    { ...schedule, fillRange: { startRow: 3, endRow: 15, startColumn: 2, endColumn: 6 } },
+  ],
+};
+const dashboard = {
+  ...dayTwo,
+  users: { ...live.users, userNotes: { ...range, startColumn: 4, endColumn: 5 } },
+  schedules: [
+    { ...schedule, fillRange: { startRow: 3, endRow: 15, startColumn: 3, endColumn: 7 } },
+  ],
+};
+const merged = {
+  ...dashboard,
+  schedules: [
+    { ...schedule, fillRange: { startRow: 4, endRow: 16, startColumn: 2, endColumn: 6 } },
+  ],
+};
 const historical = {
   ...live,
   schedules: [{ ...schedule, visibleCell: { ...localRange, endColumn: 4 } }],
@@ -145,6 +164,7 @@ type Mode =
   | "many-related"
   | "chapter"
   | "chapter-draft"
+  | "competition"
   | "correction"
   | "users"
   | "candidate"
@@ -192,6 +212,8 @@ const makeHarness = (
       : candidate.event.scheduleTimeReference;
   const removed = new Set<string>();
   let draftVersion = 4;
+  let published: string | undefined;
+  let baselineDigest: string | null = null;
   const userColumns = {
     userNotes: { ...range, startColumn: 3, endColumn: 4, endRow: 47 },
     userIds: { ...range, endRow: 47 },
@@ -319,7 +341,7 @@ const makeHarness = (
               activeRevisionId: revisionId,
               draftVersion,
               baseRevisionId: revisionId,
-              baselineDigest: null,
+              baselineDigest,
               legacyBinding: null,
               updatedBy: null,
               diagnostics: storedDiagnostics ?? draftDiagnostics(mode, incomplete),
@@ -532,6 +554,10 @@ const makeHarness = (
                       ...(monitorColumns ? { monitors: monitorColumns } : {}),
                     },
                   })),
+                  Match.when(
+                    "competition",
+                    () => [dayTwo, dashboard, merged][draftVersion - 4] ?? dashboard,
+                  ),
                   Match.when("correction", () => ({
                     ...live,
                     schedules: [{ ...schedule, fillRange: { ...localRange, startRow: 8 } }],
@@ -562,6 +588,17 @@ const makeHarness = (
     getSheetConfigurationRevisions: (id) => {
       reads.push(id);
       return Effect.succeed([
+        ...(published
+          ? [
+              {
+                ...row,
+                revisionId: published,
+                spreadsheetId: live.spreadsheetId,
+                configuration: { ...merged, schemaVersion: 2, event: candidate.event },
+                createdBy: "user",
+              },
+            ]
+          : []),
         ...(mode === "pending"
           ? savedRevisionIds.map((revisionId) => ({
               ...row,
@@ -576,6 +613,7 @@ const makeHarness = (
           revisionId: "r1",
           spreadsheetId: live.spreadsheetId,
           configuration: Match.value(mode).pipe(
+            Match.when("competition", () => dayTwo),
             Match.whenOr("chapter", "chapter-draft", () => chapter),
             Match.when("candidate", () => candidate),
             Match.whenOr("historical", "historical-only", () => historical),
@@ -624,6 +662,12 @@ const makeHarness = (
       const ids = { ...range, endRow: 7 + rows, endColumn: range.startColumn + columns };
       if (monitor) monitorColumns = { ids, names: userColumns.userSheetNames };
       else userColumns.userIds = ids;
+    },
+    changeBaseline: () => {
+      baselineDigest = "other";
+    },
+    revisionSaved: (id: string) => {
+      published = id;
     },
     advanceDraft: () => {
       draftVersion++;
@@ -1392,6 +1436,26 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
       Layer.merge(
         Layer.mock(SheetWorkflowHttpClient, {
           ...h.workflow,
+          observeRequest: (reference) => {
+            const version = 6;
+            if (reference.contractIdentity === "sheetConfiguration.saveDraft") h.advanceDraft();
+            const saved = h.queued.at(-1);
+            const revision =
+              saved && typeof saved === "object" && "revisionId" in saved
+                ? { revisionId: String(saved.revisionId) }
+                : undefined;
+            if (revision) h.revisionSaved(revision.revisionId);
+            return Effect.succeed(
+              Option.some({
+                _tag: "Success" as const,
+                value: {
+                  workspaceId: north,
+                  draftVersion: version,
+                  ...(revision ? { revision } : {}),
+                },
+              }),
+            );
+          },
           enqueueSheetConfigurationSaveRevision: (input) => {
             h.queued.push(input);
             return Effect.succeed({
@@ -1502,6 +1566,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
     scope: "caller" | "channel" | "original" = "original",
   ) =>
     Effect.gen(function* () {
+      const followUp = subcommand === "review" ? "activate" : "apply_all";
       const interaction = {
         ...h.interaction,
         ...(scope === "caller" && h.interaction.user
@@ -1514,10 +1579,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
           options: [
             {
               type: Kind.Subcommand as const,
-              name:
-                subcommand === "review" && options.some((o) => o.name === "approval")
-                  ? "activate"
-                  : subcommand,
+              name: options.some((o) => o.name === "approval") ? followUp : subcommand,
               options,
             },
           ],
@@ -1534,7 +1596,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
       expect(destination.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
       return JSON.stringify(destination.replies[1]);
     }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))));
-  return { invoke, resume, start, h, started, release, requests };
+  return { invoke, resume, start, h, started, release, requests, data: command.data };
 });
 
 const editCommandHarness = Effect.gen(function* () {
@@ -2502,6 +2564,156 @@ for (const [mode, a1] of [
 const usersGroup = { type: Kind.String as const, name: "group", value: "users" };
 const usersLayer = Layer.sync(Harness, () => makeHarness("users", true, north));
 const correctionLayer = Layer.sync(Harness, () => makeHarness("correction", true, north));
+it.effect("registers the shared approval alongside moves and removals within Discord limits", () =>
+  Effect.gen(function* () {
+    const { data } = yield* sheetCommandHarness("edit");
+    const strings: string[] = [];
+    JSON.stringify(data, (key, value: unknown) => {
+      if (typeof value === "string" && ["name", "description", "value"].includes(key))
+        strings.push(value);
+      return value;
+    });
+    expect(strings.join("").length).toBeLessThanOrEqual(6000);
+    expect(data.options.length).toBeLessThanOrEqual(25);
+    expect(data.options).toContainEqual(
+      expect.objectContaining({
+        name: "apply_all",
+        options: [expect.objectContaining({ name: "approval", required: true })],
+      }),
+    );
+    const edit = data.options.find((o) => o.name === "edit");
+    expect(edit?.options.length).toBeLessThanOrEqual(25);
+    expect(edit?.options).toContainEqual(
+      expect.objectContaining({
+        name: "field",
+        choices: expect.arrayContaining(
+          ["before", "after", "remove"].map((value) => expect.objectContaining({ value })),
+        ),
+      }),
+    );
+  }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+const competitionLayer = Layer.sync(Harness, () => makeHarness("competition", true, north));
+const correction = { ...proposal, value: "'Day Two'!C5:F16" };
+it.effect(
+  "refreshes a stale correction privately with competing and unrelated dashboard edits",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      yield* invoke("7001", [resume, fillOption, correction]);
+      h.advanceDraft();
+      const review = yield* invoke("7002", [savePreview]);
+      for (const detail of [
+        "Review all changes",
+        "Day 2",
+        "C4:F15",
+        "D4:G15",
+        "C5:F16",
+        "users.userNotes",
+        "replace",
+        "Apply all changes",
+        "apply_all approval:7002",
+      ])
+        expect(review).toContain(detail);
+      expect(review).not.toContain("Apply now");
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("7003", [savePreview])).toContain("start a new");
+      expect(yield* invoke("7004", [{ ...savePreview, value: "7002" }])).toContain(
+        "Save to draft queued",
+      );
+      expect(h.queued).toEqual([
+        expect.objectContaining({
+          expectedDraftVersion: 5,
+          edit: expect.objectContaining({ a1: correction.value }),
+        }),
+      ]);
+    }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+const applyAll = { ...savePreview, name: "approval" };
+it.effect("applies the complete reviewed snapshot once without an override", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    h.advanceDraft();
+    expect(yield* invoke("7001", [resume, fillOption, correction])).toContain(
+      "apply_all approval:7001",
+    );
+    expect(yield* invoke("7002", [applyAll])).toContain("activation queued");
+    expect(h.queued).toEqual([
+      expect.objectContaining({ expectedDraftVersion: 5, configuration: merged }),
+      {
+        workspaceId: north,
+        expectedDraftVersion: 6,
+        revisionId: expect.any(String),
+        configuration: merged,
+      },
+      {
+        workspaceId: north,
+        expectedDraftVersion: 6,
+        revisionId: expect.any(String),
+        expectedBaselineDigest: null,
+      },
+    ]);
+    const saved = Schema.decodeUnknownSync(Schema.Struct({ revisionId: Schema.String }))(
+      h.queued[1],
+    );
+    expect(h.queued[2]).toMatchObject({ revisionId: saved.revisionId });
+    expect(yield* invoke("7003", [applyAll])).toContain("start a new");
+    expect(h.queued).toHaveLength(3);
+  }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const scenario of [
+  "expired",
+  "revoked",
+  "tab",
+  "baseline",
+  "checkpoint",
+  "caller",
+  "channel",
+] as const) {
+  it.effect("blocks a shared confirmation after " + scenario, () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      h.advanceDraft();
+      yield* invoke("7001", [resume, fillOption, correction]);
+      if (scenario === "expired") yield* TestClock.adjust("5 minutes");
+      if (scenario === "revoked") h.revoke();
+      if (scenario === "tab") h.tabId = 9;
+      if (scenario === "baseline") h.changeBaseline();
+      if (scenario === "checkpoint") h.advanceDraft();
+      const reply = yield* invoke(
+        "7002",
+        [applyAll],
+        scenario === "caller" || scenario === "channel" ? scenario : "original",
+      );
+      expect(reply).toMatch(/expired|allowed|changed/);
+      if (["baseline", "checkpoint"].includes(scenario)) expect(reply).toContain("C5:F16");
+      else expect(reply).not.toMatch(/C5:F16|D4:G15|userNotes/);
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("keeps the proposal when the dashboard changes during metadata verification", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h, started, release } = yield* editCommandHarness;
+    yield* invoke("7001", [resume, fillOption, correction]);
+    h.blockNextSubmission = true;
+    const saving = yield* invoke("7002", [savePreview]).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    h.advanceDraft();
+    yield* Deferred.succeed(release, undefined);
+    expect(yield* Fiber.join(saving)).toContain("resume:true");
+    expect(h.queued).toEqual([]);
+    const review = yield* invoke("7003", [resume]);
+    expect(review).toContain("D4:G15");
+    expect(review).toContain("C5:F16");
+    expect(review).toContain("apply_all approval:7003");
+  }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
 it.effect("rejects malformed, replaced and stale previews without writing", () =>
   Effect.gen(function* () {
     const { invoke, resume, h } = yield* editCommandHarness;
@@ -3999,7 +4211,11 @@ it.effect("corrects a removal target by name and rejects a stale combined save",
     expect(preview).toContain("Proposed: Mika · Schedule Hours 16–18");
     expect(preview).toContain("save_to_draft:7001");
     h.advanceDraft();
-    expect(yield* invoke("7002", [savePreview])).toContain("changed or expired");
+    const refreshed = yield* invoke("7002", [savePreview]);
+    expect(refreshed).toContain("changed or expired");
+    expect(refreshed).toContain("Remove: Kai");
+    expect(refreshed).toContain("Proposed: Mika · Schedule Hours 16–18");
+    expect(refreshed).toContain("apply_all approval:7002");
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(distinctLayer), Effect.provide(Unstorage.memoryLayer)),
 );
