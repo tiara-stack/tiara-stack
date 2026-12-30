@@ -3649,7 +3649,8 @@ const recheckEdit = Effect.fn("sheet.recheckEdit")(function* (
   workspaceId: typeof WorkspaceId.Type,
   state: OwnedSheetConfigurationState,
   save: ReviewedEdit | undefined,
-  consume: EditSession["consume"],
+  correction: Correction | undefined,
+  retain: EditSession["consume"],
 ) {
   // Metadata reads can outlive a permission change.
   yield* requireSheetConfigurationManageAccess(
@@ -3657,8 +3658,17 @@ const recheckEdit = Effect.fn("sheet.recheckEdit")(function* (
     client.observeAuthorizationLoadWorkspaceCapabilities,
     workspaceId,
   );
-  if (save && !Equal.equals(state, yield* loadConfigurationState(client, workspaceId)))
-    return yield* publicationError(yield* retainProposal(consume));
+  if (!save && !correction) return;
+  const current = yield* readWithAccessCheck(
+    client,
+    workflow,
+    workspaceId,
+    loadConfigurationState(client, workspaceId),
+  );
+  // Only a new preview may fall back to draft-only review when verification fails.
+  if (!save && Result.isFailure(current)) return;
+  if (Result.isSuccess(current) && Equal.equals(state, current.success)) return correction;
+  return yield* publicationError(yield* retainProposal(retain));
 });
 
 const shouldCheckCorrection = (
@@ -3769,11 +3779,19 @@ export const runSheetEdit = (
             : tabs;
         return rangePreview(input, draft, live, tabs, liveTabs, previous);
       });
-      const correction =
+      const candidate =
         shouldCheckCorrection(publication, draft, save, stale) && live
           ? yield* checkedCorrection(state, live, result, () => read)
           : undefined;
-      yield* recheckEdit(client, workflow, workspaceId, state, save, consume);
+      const correction = yield* recheckEdit(
+        client,
+        workflow,
+        workspaceId,
+        state,
+        save,
+        candidate,
+        save ? consume : () => remember(server, result.next),
+      );
       if (!save || stale)
         return yield* reply(
           yield* rememberPreview(server, state, live, draft, result, remember, stale, correction),

@@ -5146,6 +5146,66 @@ const eventCorrection = [
   namedOption("time_zone", "UTC"),
   namedOption("local_start", "1970-01-02 00:00"),
 ];
+it.effect(
+  "resumes a competing draft discovered during initial correction metadata as shared review",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h, start, started, release, resume } = yield* editCommandHarness;
+      h.blockNextSubmission = true;
+      const pending = yield* invoke("7001", [start[0]!, ...eventCorrection]).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      h.simulation.concurrent = true;
+      h.advanceDraft();
+      yield* Deferred.succeed(release, undefined);
+      const stopped = yield* Fiber.join(pending);
+      expect(stopped).toContain("resume:true");
+      expect(stopped).not.toMatch(/apply_now|save_to_draft/);
+      expect(yield* invoke("7002", [applyNow], "original", "apply_now")).toContain("expired");
+      expect(yield* invoke("7003", [savePreview])).toContain("start a new");
+      const shared = yield* invoke("7004", [resume]);
+      expect(shared).toContain("1440 minutes later");
+      expect(shared).toContain("users.userNotes");
+      expect(shared).toContain("apply_all approval:7004");
+      expect(shared).not.toContain("apply_now");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const revoke of [false, true]) {
+  it.effect(
+    "bounds initial correction verification with access " + (revoke ? "lost" : "retained"),
+    () =>
+      Effect.gen(function* () {
+        const { invoke, h, start, started, release } = yield* editCommandHarness;
+        h.blockNextSubmission = true;
+        const pending = yield* invoke("7001", [start[0]!, ...eventCorrection]).pipe(
+          Effect.forkChild,
+        );
+        yield* Deferred.await(started);
+        h.simulation.readsUntilStall = 1;
+        yield* Deferred.succeed(release, undefined);
+        yield* TestClock.adjust("4999 millis");
+        expect(h.simulation.stalled).toBe(true);
+        expect(pending.pollUnsafe()).toBeUndefined();
+        if (revoke) h.revoke();
+        yield* TestClock.adjust("1 millis");
+        expect(pending.pollUnsafe()).toBeDefined();
+        const preview = yield* Fiber.join(pending);
+        expect(preview).not.toContain("apply_now");
+        if (revoke) {
+          expect(preview).toContain("allowed");
+          expect(preview).not.toMatch(/1440 minutes|save_to_draft|resume:true/);
+          h.restoreAccess();
+        } else {
+          expect(preview).toContain("save_to_draft:7001");
+        }
+        expect(yield* invoke("7002", [applyNow], "original", "apply_now")).toContain("expired");
+        expect(h.queued).toEqual([]);
+        if (!revoke) expect(yield* invoke("7003", [savePreview])).toContain("Save to draft queued");
+      }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
 for (const failure of ["tab change", "metadata outage"]) {
   it.effect("keeps the original deadline after an early Apply now " + failure, () =>
     Effect.gen(function* () {
