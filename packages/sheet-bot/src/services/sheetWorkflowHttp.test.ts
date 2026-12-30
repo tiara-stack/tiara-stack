@@ -2,12 +2,23 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "@effect/vitest";
-import { Cause, Clock, ConfigProvider, Duration, Effect, Exit, Fiber, Schema } from "effect";
+import {
+  Cause,
+  Clock,
+  ConfigProvider,
+  Context,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Schema,
+} from "effect";
 import { TestClock } from "effect/testing";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import { messageRefFrom, ResponseReference } from "sheet-bot-api/references";
 import type { SheetAuthClient as SheetAuthClientApi } from "sheet-auth/client";
-import { WorkspaceId } from "sheet-workflow-contracts/values";
+import { SheetConfigurationSaveRevisionInput, WorkspaceId } from "sheet-workflow-contracts/values";
 import { makeSheetWorkflowHttpClients } from "sheet-workflow-http-client";
 import {
   type ServicesDeliverStatusInput,
@@ -441,6 +452,7 @@ describe("SheetWorkflowHttpClient protected enqueue boundary", () => {
     ),
   );
 
+  const ReplayStatuses = Context.Service<number[]>("ReplayStatuses");
   for (const [operation, status, tag, submit] of [
     [
       "check-in delivery",
@@ -449,6 +461,39 @@ describe("SheetWorkflowHttpClient protected enqueue boundary", () => {
       (client: SheetWorkflowHttpClientShape) =>
         client
           .enqueueCheckinsOpen({ workspaceId: slotsRefreshInput.workspaceId })
+          .pipe(Effect.asVoid),
+    ],
+    [
+      "revision save",
+      400,
+      "WorkflowInputRejected",
+      (client: SheetWorkflowHttpClientShape) =>
+        client
+          .enqueueSheetConfigurationSaveRevision(
+            Schema.decodeUnknownSync(SheetConfigurationSaveRevisionInput)({
+              workspaceId: slotsRefreshInput.workspaceId,
+              expectedDraftVersion: 5,
+              revisionId: "saved",
+              configuration: {
+                schemaVersion: 1,
+                spreadsheetId: "sheet",
+                users: {
+                  userIds: { sheetId: 0, startRow: 1, endRow: 3, startColumn: 0, endColumn: 1 },
+                  userSheetNames: {
+                    sheetId: 0,
+                    startRow: 1,
+                    endRow: 3,
+                    startColumn: 1,
+                    endColumn: 2,
+                  },
+                },
+                teams: [],
+                schedules: [],
+                runners: [],
+                event: { startTimeEpochMs: 0 },
+              },
+            }),
+          )
           .pipe(Effect.asVoid),
     ],
     [
@@ -470,7 +515,7 @@ describe("SheetWorkflowHttpClient protected enqueue boundary", () => {
       "keeps " + operation + " ambiguous when a replay is rejected after a lost acknowledgement",
       () =>
         Effect.gen(function* () {
-          const statuses = [503, status];
+          const statuses = yield* ReplayStatuses;
           const http = HttpClient.make((request) =>
             Effect.succeed(
               HttpClientResponse.fromWeb(
@@ -500,7 +545,7 @@ describe("SheetWorkflowHttpClient protected enqueue boundary", () => {
             expect(Cause.squash(denied.cause)).toMatchObject({
               _tag: tag,
             });
-        }),
+        }).pipe(Effect.provide(Layer.sync(ReplayStatuses, () => [503, status]))),
     );
 
   it.live("leaves an exhausted retryable transport failure ambiguous", () =>

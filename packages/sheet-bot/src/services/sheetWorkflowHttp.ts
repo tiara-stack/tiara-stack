@@ -712,7 +712,7 @@ export const makeSheetWorkflowHttpClientShape = (
   enqueueSheetConfigurationEditDraft: makeProtectedEnqueue(
     clients.sheetConfiguration.editDraft.enqueue,
   ),
-  enqueueSheetConfigurationSaveRevision: makeProtectedEnqueue(
+  enqueueSheetConfigurationSaveRevision: protectManualEnqueue(
     clients.sheetConfiguration.saveRevision.enqueue,
   ),
   enqueueSheetConfigurationActivate: protectManualEnqueue(

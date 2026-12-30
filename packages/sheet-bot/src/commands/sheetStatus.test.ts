@@ -35,10 +35,16 @@ import {
   AuthorizationLoadWorkspaceCapabilities as Access,
 } from "sheet-workflow-contracts";
 import {
+  makeSheetWorkflowHttpClients,
   WorkflowInputRejected,
   WorkflowTransportUnavailable,
   workflowInvocationIdFromString,
 } from "sheet-workflow-http-client";
+import {
+  makeSheetWorkflowHttpClientShape,
+  type SheetWorkflowHttpClientShape,
+} from "../services/sheetWorkflowHttp";
+import { requestKey } from "../utils/requestReceipt";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import {
@@ -1550,6 +1556,7 @@ const simulatePublicationRead =
 
 const sheetCommandHarness = Effect.fnUntraced(function* (
   subcommand: "edit" | "check" | "save" | "status" | "review",
+  saveRevision?: SheetWorkflowHttpClientShape["enqueueSheetConfigurationSaveRevision"],
 ) {
   const requests: SheetsDescribeInput[] = [];
   const h = yield* Harness;
@@ -1617,17 +1624,19 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                 });
               return success({ draftVersion: 6, activeRevisionId: revisionId });
             }),
-          enqueueSheetConfigurationSaveRevision: (input, options) => {
-            if (h.simulation.rejectRevision)
-              return Effect.fail(new WorkflowInputRejected({ message: "private details" }));
-            h.revisionSaved(input.revisionId);
-            h.queued.push(input);
-            return Effect.succeed({
-              ...ref,
-              invocationId: options?.invocationId ?? ref.invocationId,
-              contractIdentity: "sheetConfiguration.saveRevision" as const,
-            });
-          },
+          enqueueSheetConfigurationSaveRevision:
+            saveRevision ??
+            ((input, options) => {
+              if (h.simulation.rejectRevision)
+                return Effect.fail(new WorkflowInputRejected({ message: "private details" }));
+              h.revisionSaved(input.revisionId);
+              h.queued.push(input);
+              return Effect.succeed({
+                ...ref,
+                invocationId: options?.invocationId ?? ref.invocationId,
+                contractIdentity: "sheetConfiguration.saveRevision" as const,
+              });
+            }),
           sheetsVerifyMetadata: {
             enqueue: () => Effect.die("unexpected consent"),
             get: () => Stream.never,
@@ -5591,3 +5600,63 @@ for (const consumed of [false, true]) {
       }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
   );
 }
+
+const RevisionAttempts = Context.Service<string[]>("RevisionAttempts");
+it.effect("keeps the original private revision request when a save replay is rejected", () =>
+  Effect.gen(function* () {
+    const attempts = yield* RevisionAttempts;
+    const http = HttpClient.make((request) =>
+      Effect.sync(() => {
+        if (request.body._tag !== "Uint8Array") throw new Error("Expected JSON revision input");
+        attempts.push(new TextDecoder().decode(request.body.body));
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(null, { status: attempts.length === 1 ? 503 : 400 }),
+        );
+      }),
+    );
+    const clients = makeSheetWorkflowHttpClients(http, {
+      baseUrl: "https://workflows.example.test",
+    });
+    const { invoke, start, h } = yield* sheetCommandHarness(
+      "edit",
+      makeSheetWorkflowHttpClientShape(clients, clients).enqueueSheetConfigurationSaveRevision,
+    );
+    const opening = yield* invoke("7001", [...start, fillOption, isolated]).pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    expect(yield* Fiber.join(opening)).toContain("apply_now approval:7001");
+    const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+      Effect.forkChild,
+    );
+    yield* TestClock.adjust("1 second");
+    const reply = yield* Fiber.join(applying);
+    expect(reply).toContain("couldn't confirm whether Revision save was queued");
+    expect(reply).toContain("Request #7002");
+    expect(reply).toContain("/requests");
+    expect(reply).toContain("Activation never started");
+    expect(reply).not.toMatch(/Revision save rejected|Retry activation|\/sheet activate/);
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]).toBe(attempts[0]);
+    const original = Schema.decodeUnknownSync(
+      Schema.fromJsonString(Schema.Struct({ invocationId: Schema.String })),
+    )(attempts[0]);
+    const storage = yield* Unstorage;
+    expect(
+      yield* Effect.promise(() => storage.getItem(requestKey(h.interaction.user!.id, "7002"))),
+    ).toMatchObject({
+      workspaceId: north,
+      reference: {
+        invocationId: original.invocationId,
+        contractIdentity: "sheetConfiguration.saveRevision",
+      },
+    });
+    expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
+    expect(attempts).toHaveLength(2);
+    expect(h.queued).toHaveLength(1);
+    expect(h.simulation.activationAttempts).toBe(0);
+  }).pipe(
+    Effect.provide(Layer.sync(RevisionAttempts, () => [])),
+    Effect.provide(isolatedLayer),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);

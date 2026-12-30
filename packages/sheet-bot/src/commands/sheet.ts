@@ -3392,11 +3392,30 @@ const awaitSavedRevision = Effect.fn("sheet.awaitSavedRevision")(function* (
   return candidate;
 });
 
-const definitiveFailure = (result: Effect.Success<ReturnType<typeof observePublication>>) =>
-  result?._tag === "Failure" &&
-  result.failure._tag === "Declared" &&
-  ["InvalidRequest", "ResourceNotFound", "ConfigurationMissing", "BusinessRuleRejected"].includes(
-    result.failure.error._tag,
+const publicationFailure = (result: Effect.Success<ReturnType<typeof observePublication>>) =>
+  Match.value(result).pipe(
+    Match.when(
+      { _tag: "Failure", failure: { _tag: "Declared", error: { _tag: "AuthorizationRevoked" } } },
+      () => "revoked" as const,
+    ),
+    Match.when(
+      {
+        _tag: "Failure",
+        failure: {
+          _tag: "Declared",
+          error: {
+            _tag: Match.is(
+              "InvalidRequest",
+              "ResourceNotFound",
+              "ConfigurationMissing",
+              "BusinessRuleRejected",
+            ),
+          },
+        },
+      },
+      () => "definitive" as const,
+    ),
+    Match.orElse(() => undefined),
   );
 
 const submitCorrectionActivation = Effect.fn("sheet.submitCorrectionActivation")(function* (
@@ -3437,7 +3456,7 @@ const submitCorrectionActivation = Effect.fn("sheet.submitCorrectionActivation")
   );
   const result = reference && (yield* observePublication(workflow, reference));
   if (!receipt) return { result, failure: "Activation rejected." };
-  if (definitiveFailure(result)) return { result, failure: "Activation failed." };
+  if (publicationFailure(result) === "definitive") return { result, failure: "Activation failed." };
   // Transport, external and system failures may follow a committed write.
   return { receipt, result };
 });
@@ -3516,12 +3535,7 @@ const reauthorizePublication = Effect.fn("sheet.reauthorizePublication")(functio
   workspaceId: typeof WorkspaceId.Type,
   outcome: Effect.Success<ReturnType<typeof observePublication>>,
 ) {
-  if (
-    outcome?._tag === "Failure" &&
-    outcome.failure._tag === "Declared" &&
-    outcome.failure.error._tag === "AuthorizationRevoked"
-  )
-    return yield* publicationError("Access lost.");
+  if (publicationFailure(outcome) === "revoked") return yield* publicationError("Access lost.");
   yield* requireSheetConfigurationManageAccess(
     workflow,
     client.observeAuthorizationLoadWorkspaceCapabilities,
