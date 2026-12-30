@@ -1,3 +1,5 @@
+import { runnerStopPrecondition } from "./owned-runner-stop-precondition";
+import { admissionFixture } from "./runner-admission.fixture";
 import { inspect } from "node:util";
 import { expect, it } from "@effect/vitest";
 import { Cause, Effect, Fiber } from "effect";
@@ -382,5 +384,284 @@ it.effect("bounds reads and preserves interruption", () =>
       ),
     );
     expect(refused.reason).toBe("read-failed");
+  }),
+);
+
+const store = {
+  databaseOid: "42",
+  executionDatabaseIdentity: "sha256:" + "b".repeat(64),
+  groupDigest: "c".repeat(64),
+  runStore: "runs",
+  commandStore: "commands",
+};
+const settled = {
+  ...store,
+  observedAt: 20000,
+  readOnlySnapshot: true,
+  providerCessationProven: false,
+  runStatuses: { pending: 0, running: 0, failed: 0, cancelled: 0, succeeded: 1 },
+  commandStatuses: { pending: 0, delivering: 0, failed: 0, cancelled: 0, delivered: 1 },
+  unresolvedRunCount: 0,
+  unresolvedCommandCount: 0,
+  delayedCommands: 0,
+  delayedRuns: 0,
+  activeCommandLeases: 0,
+};
+const ready = {
+  ...dep,
+  status: {
+    observedGeneration: 3,
+    replicas: 1,
+    updatedReplicas: 1,
+    readyReplicas: 1,
+    availableReplicas: 1,
+    terminatingReplicas: 0,
+  },
+};
+const setItem = (uid: string, n: number) => ({
+  metadata: {
+    ...meta,
+    uid,
+    name: uid,
+    ownerReferences: [
+      { name: "runner", uid: "dep", kind: "Deployment", apiVersion: "apps/v1", controller: true },
+    ],
+  },
+  spec: { replicas: n },
+  status: { replicas: n, terminatingReplicas: 0 },
+});
+const running = {
+  metadata: {
+    ...meta,
+    name: "worker",
+    uid: "worker",
+    ownerReferences: [
+      {
+        name: "active",
+        uid: "active",
+        kind: "ReplicaSet",
+        apiVersion: "apps/v1",
+        controller: true,
+      },
+    ],
+  },
+  status: { phase: "Running" },
+};
+const frame = () => [
+  ns,
+  svc,
+  ready,
+  { ...pages[0], items: [setItem("active", 1), setItem("old", 0)] },
+  { ...pages[1], items: [running] },
+  pages[2],
+];
+const stopFixture = () => {
+  const guard = admissionFixture("ns");
+  const responses: unknown[] = structuredClone([
+    ...frame(),
+    ...frame(),
+    guard.namespaceObject,
+    guard.policy,
+    guard.binding,
+    pages[2],
+  ]);
+  const stores: unknown[] = [structuredClone(settled), structuredClone(settled)];
+  const calls: string[] = [];
+  const target = structuredClone(plan);
+  const scope = { ...store };
+  let index = 0;
+  let checks = 0;
+  const clock = { now: 20000 };
+  const input: Parameters<typeof runnerStopPrecondition>[0] = {
+    target,
+    store: scope,
+    now: () => clock.now,
+    inspect: (expected) =>
+      Effect.sync(() => {
+        expect(expected).toEqual(store);
+        calls.push("store");
+        return stores[checks++];
+      }),
+    read: (method, path) => {
+      expect(method).toBe("GET");
+      calls.push(path);
+      return Effect.succeed({ status: 200, body: responses[index++] });
+    },
+  };
+  return { input, responses, stores, calls, clock, target, scope, guard };
+};
+it.effect(
+  "compares sorted child identities and ends with fresh policy and namespace HPA reads",
+  () =>
+    Effect.gen(function* () {
+      const f = stopFixture();
+      f.responses[9] = {
+        ...pages[0],
+        metadata: { resourceVersion: "other-list" },
+        items: [setItem("old", 0), setItem("active", 1)],
+      };
+      const before = structuredClone(f.responses);
+      const check = runnerStopPrecondition(f.input);
+      f.scope.databaseOid = "99";
+      Object.assign(f.target, { name: "foreign" });
+      expect(yield* check).toEqual({ observedAt: 20000, providerCessationProven: false });
+      expect(f.responses).toEqual(before);
+      expect(f.calls).toEqual([
+        ...paths,
+        "store",
+        ...paths,
+        "store",
+        paths[0],
+        "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies/tiara-owned-runner-hpa-deny",
+        "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicybindings/tiara-owned-runner-hpa-deny-binding",
+        paths[5],
+      ]);
+    }),
+);
+it.effect("requires a current single ready runner in both observations", () =>
+  Effect.gen(function* () {
+    for (const i of [2, 8])
+      for (const patch of [
+        { observedGeneration: 2 },
+        { replicas: 2 },
+        { readyReplicas: 0 },
+        { updatedReplicas: 0 },
+        { availableReplicas: 0 },
+        { unavailableReplicas: 1 },
+        { unavailableReplicas: null },
+        { terminatingReplicas: 1 },
+        { terminatingReplicas: undefined },
+      ]) {
+        const f = stopFixture();
+        f.responses[i] = { ...ready, status: { ...ready.status, ...patch } };
+        expect(yield* Effect.isFailure(runnerStopPrecondition(f.input))).toBe(true);
+      }
+  }),
+);
+it.effect("refuses replacements, opaque version changes and incomplete child evidence", () =>
+  Effect.gen(function* () {
+    const active = setItem("active", 1);
+    for (const [i, value] of [
+      [6, { ...ns, metadata: { ...ns.metadata, uid: "other" } }],
+      [7, { ...svc, metadata: { ...svc.metadata, uid: "other" } }],
+      [8, { ...ready, metadata: { ...ready.metadata, uid: "other" } }],
+      [8, { ...ready, metadata: { ...ready.metadata, resourceVersion: "rv2" } }],
+      [
+        8,
+        {
+          ...ready,
+          metadata: { ...ready.metadata, generation: 4 },
+          status: { ...ready.status, observedGeneration: 4 },
+        },
+      ],
+      [9, { ...pages[0], items: [active, setItem("replacement", 0)] }],
+      [
+        9,
+        {
+          ...pages[0],
+          items: [
+            active,
+            { ...setItem("old", 0), status: { replicas: 0, terminatingReplicas: 1 } },
+          ],
+        },
+      ],
+      [9, { ...pages[0], metadata: { resourceVersion: "1", remainingItemCount: 1 } }],
+      ...[
+        { uid: "replacement" },
+        { deletionTimestamp: "pending" },
+        { ownerReferences: [] },
+        { resourceVersion: "rv2" },
+      ].map(
+        (patch) =>
+          [
+            10,
+            { ...pages[1], items: [{ ...running, metadata: { ...running.metadata, ...patch } }] },
+          ] as const,
+      ),
+      [10, pages[1]],
+    ] as const) {
+      const f = stopFixture();
+      f.responses[i] = value;
+      expect(yield* Effect.isFailure(runnerStopPrecondition(f.input))).toBe(true);
+    }
+  }),
+);
+it.effect("refuses missing, stale, changed and unsettled scoped store evidence", () =>
+  Effect.gen(function* () {
+    const { inspect: _inspect, ...missing } = stopFixture().input;
+    expect(yield* Effect.isFailure(runnerStopPrecondition(missing))).toBe(true);
+    for (const patch of [
+      { databaseOid: "43" },
+      { groupDigest: "d".repeat(64) },
+      { executionDatabaseIdentity: "sha256:" + "e".repeat(64) },
+      { commandStore: "other" },
+      { runStore: "other" },
+      { observedAt: 4999 },
+      { observedAt: 21001 },
+      { activeCommandLeases: 1 },
+      { unresolvedRunCount: 1 },
+      { delayedCommands: 1 },
+      { providerCessationProven: true },
+      { readOnlySnapshot: false },
+      { runStatuses: { ...settled.runStatuses, succeeded: 2 } },
+      { commandStatuses: { ...settled.commandStatuses, failed: 1 } },
+    ]) {
+      const f = stopFixture();
+      f.stores[1] = { ...settled, ...patch };
+      expect(yield* Effect.isFailure(runnerStopPrecondition(f.input))).toBe(true);
+      expect(f.calls.at(-1)).toBe("store");
+    }
+  }),
+);
+it.effect("fails closed on late HPA, changed admission and expired observation", () =>
+  Effect.gen(function* () {
+    const hpa = {
+      ...pages[2],
+      items: [
+        {
+          apiVersion: "autoscaling/v2",
+          kind: "HorizontalPodAutoscaler",
+          metadata: { namespace, name: "other", uid: "other", resourceVersion: "rv" },
+          spec: { scaleTargetRef: { apiVersion: "apps/v1", kind: "Deployment", name: "other" } },
+        },
+      ],
+    };
+    for (const i of [5, 11, 13, 14, 15]) {
+      const f = stopFixture();
+      f.responses[i] = i === 13 || i === 14 ? null : hpa;
+      expect(yield* Effect.isFailure(runnerStopPrecondition(f.input))).toBe(true);
+    }
+    const f = stopFixture();
+    const read: typeof f.input.read = (method, path) =>
+      f.input.read(method, path).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            if (f.calls.length === 18) f.clock.now += 15001;
+          }),
+        ),
+      );
+    expect((yield* Effect.flip(runnerStopPrecondition({ ...f.input, read }))).reason).toBe("stale");
+  }),
+);
+it.effect("bounds store waits, sanitizes errors and preserves cancellation", () =>
+  Effect.gen(function* () {
+    const stalled = yield* Effect.forkChild(
+      runnerStopPrecondition({ ...stopFixture().input, inspect: () => Effect.never }),
+    );
+    yield* TestClock.adjust("5 seconds");
+    expect((yield* Fiber.await(stalled))._tag).toBe("Failure");
+    for (const key of ["read", "inspect"]) {
+      const error = yield* Effect.flip(
+        runnerStopPrecondition({
+          ...stopFixture().input,
+          [key]: () => Effect.fail(new Error("private-marker")),
+        }),
+      );
+      expect(inspect(error)).not.toContain("private-marker");
+      const exit = yield* Effect.exit(
+        runnerStopPrecondition({ ...stopFixture().input, [key]: () => Effect.interrupt }),
+      );
+      expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+    }
   }),
 );

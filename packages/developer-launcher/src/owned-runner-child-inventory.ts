@@ -36,6 +36,7 @@ const metadata = Schema.Struct({
   uid: text,
   resourceVersion: text,
   labels: Schema.optionalKey(Schema.Record(text, Schema.String)),
+  deletionTimestamp: Schema.optionalKey(Schema.Unknown),
   ownerReferences: Schema.optionalKey(Schema.Array(reference)),
 });
 const child = Schema.Struct({ apiVersion: text, kind: text, metadata });
@@ -120,7 +121,8 @@ const children = <A>(
         kind === "Pod" ? "ReplicaSet" : "Deployment",
       );
       if (owner === undefined) continue;
-      const value = owner === null ? undefined : record(item, meta, owner);
+      const value =
+        owner === null || meta.deletionTimestamp != null ? undefined : record(item, meta, owner);
       if (value === undefined) ambiguous++;
       else records.push(value);
     }
