@@ -249,6 +249,7 @@ const makeHarness = (
     revokeOnSnapshot: false,
     rejectRevision: false,
     activationAttempts: 0,
+    beforeActivationResult: Effect.void,
     savedReadFailure: "",
     retryReadFailure: "",
     revokeOnFailedRead: false,
@@ -1571,7 +1572,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
         Layer.mock(SheetWorkflowHttpClient, {
           ...h.workflow,
           observeRequest: (reference) =>
-            Effect.sync(() => {
+            Effect.gen(function* () {
               const success = (value: {
                 draftVersion: number;
                 revision?: { revisionId: string };
@@ -1590,6 +1591,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                 return success({ draftVersion: h.simulation.version, revision: { revisionId } });
               }
               expect(reference.contractIdentity).toBe("sheetConfiguration.activate");
+              yield* h.simulation.beforeActivationResult;
               if (h.simulation.activation === "revoked") h.revoke();
               if (
                 ["failed", "retry-changed", "retry-missing", "external"].includes(
@@ -2758,6 +2760,9 @@ it.effect("registers the shared approval alongside moves and removals within Dis
         options: [expect.objectContaining({ name: "approval", required: true })],
       }),
     );
+    expect(data.options.find((o) => o.name === "status")?.options).toEqual([
+      expect.objectContaining({ name: "server" }),
+    ]);
     const edit = data.options.find((o) => o.name === "edit");
     expect(edit?.options.length).toBeLessThanOrEqual(25);
     expect(edit?.options).toContainEqual(
@@ -2775,7 +2780,7 @@ const expectStagedStop = (reply: string) => {
   expect(reply).toContain("Draft staged.");
   expect(reply).toContain("Activation never started.");
   expect(reply).toContain("live configuration unchanged");
-  expect(reply).toContain("View changes with /sheet status server_id:" + north);
+  expect(reply).toContain("View changes with /sheet status server:" + north);
   expect(reply).not.toContain("private details");
 };
 
@@ -5428,7 +5433,7 @@ for (const outcome of [
       }
       expect(response).toContain("Saved revision " + revisionId);
       expect(response).toContain("Previous live revision: r1");
-      expect(response).toContain("View changes with /sheet status");
+      expect(response).toContain("View changes with /sheet status server:" + north);
       if (outcome === "transport") {
         expect(response).toContain("Request #7003");
         expect(response).toContain("Check the original request");
@@ -5545,5 +5550,44 @@ for (const fault of [
       expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
       expect(h.queued).toHaveLength(2);
     }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const consumed of [false, true]) {
+  it.effect(
+    "preserves a newer " +
+      (consumed ? "consumed" : "pending") +
+      " review when an earlier activation fails",
+    () =>
+      Effect.gen(function* () {
+        const { invoke, h, resume, started, release } = yield* editCommandHarness;
+        h.simulation.activation = "failed";
+        h.simulation.beforeActivationResult = Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+        );
+        yield* invoke("7001", [resume, fillOption, isolated]);
+        const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+          Effect.forkChild,
+        );
+        yield* Deferred.await(started);
+        const revisionId = h.getRevision()!;
+        const review = [publicationServer, namedOption("revision_id", revisionId)];
+        expect(yield* invoke("7003", review, "original", "review")).toContain("approval:7003");
+        const replacement = [...review, namedOption("approval", "7003")];
+        if (consumed) expect(yield* invoke("7004", replacement)).toContain("activation queued");
+        yield* Deferred.succeed(release, undefined);
+        const failed = yield* Fiber.join(applying);
+        expect(failed).toContain("Saved revision " + revisionId);
+        expect(failed).toContain("Previous live revision: r1");
+        expect(failed).not.toMatch(/Retry activation|approval:7002/);
+        expect(failed).toContain("View changes with /sheet status server:" + north);
+        expect(yield* invoke("7005", [...review, namedOption("approval", "7002")])).toContain(
+          "expired",
+        );
+        if (!consumed) expect(yield* invoke("7006", replacement)).toContain("activation queued");
+        expect(yield* invoke("7007", replacement)).toContain("expired");
+        expect(h.simulation.activationAttempts).toBe(2);
+        expect(h.queued).toHaveLength(4);
+      }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
   );
 }

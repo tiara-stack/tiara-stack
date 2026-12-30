@@ -2207,10 +2207,28 @@ const makeApprovals = Effect.gen(function* () {
     timeToLive: "5 minutes",
     lookup: () => Effect.die("Unknown approval"),
   });
+  // Track the in-flight correction separately. Even a review that has since
+  // been consumed must prevent an older activation from issuing a retry.
+  const retryOwners = yield* Cache.make<string, string>({
+    capacity: 2048,
+    timeToLive: "5 minutes",
+    lookup: () => Effect.die("Unknown correction"),
+  });
   const locked = (yield* Semaphore.make(1)).withPermits(1);
   return {
+    beginCorrection: (key: string, id: string) => locked(Cache.set(retryOwners, key, id)),
     remember: (key: string, approval: Approval, tabs?: Tabs) =>
-      locked(Cache.set(cache, key, { approval, tabs })),
+      locked(
+        Effect.gen(function* () {
+          if (tabs) {
+            const owner = yield* Cache.getOption(retryOwners, key);
+            if (Option.isNone(owner) || owner.value !== approval.id) return false;
+          }
+          yield* Cache.invalidate(retryOwners, key);
+          yield* Cache.set(cache, key, { approval, tabs });
+          return true;
+        }),
+      ),
     // Re-read under the lock so a late failure cannot remove a newer review.
     invalidateRetry: (key: string, id: string, revisionId: string) =>
       locked(
@@ -3053,8 +3071,11 @@ const completedVersion = (
   if (value.workspaceId === workspace && value.draftVersion === version) return value;
 };
 
+const viewChanges = (workspaceId: string) =>
+  `View changes with /sheet status server:${workspaceId}.`;
+
 const stagedReceipt = (workspaceId: string, guidance: string) =>
-  `Draft staged. ${guidance} Activation never started. This request left the live configuration unchanged. View changes with /sheet status server_id:${workspaceId}.`;
+  `Draft staged. ${guidance} Activation never started. This request left the live configuration unchanged. ${viewChanges(workspaceId)}`;
 
 // A failed read must not bypass reauthorization. The caller decides which
 // receipt is accurate for the last confirmed write.
@@ -3189,6 +3210,11 @@ const publishCombinedDraft = Effect.fn("sheet.publishCombinedDraft")(function* (
     result,
     consume,
   );
+  if (save.applyNow)
+    yield* save.applyNow.beginCorrection(
+      (yield* promptKey) + workspaceId,
+      (yield* Ix.Interaction).id,
+    );
   let stageRef: typeof RequestRecord.Type.reference | undefined;
   const stageReceipt = yield* enqueueWithReceipt(
     workspaceId,
@@ -3431,7 +3457,7 @@ const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
 ) {
   const reply = (content: string) =>
     response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
-  const partial = `${saved} View changes with /sheet status server_id:${workspaceId}.`;
+  const partial = `${saved} ${viewChanges(workspaceId)}`;
   const eligible = Effect.gen(function* () {
     const tabs = yield* checkPublication(
       client,
@@ -3468,11 +3494,12 @@ const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
   );
   if (Result.isFailure(match) || !(yield* eligible)) return yield* reply(partial + " " + failure);
   const approval = (yield* Ix.Interaction).id;
-  yield* approvals.remember(
+  const stored = yield* approvals.remember(
     (yield* promptKey) + workspaceId,
     { id: approval, revisionId, version: current.draftVersion, live: current.source.revisionId },
     correction.tabs,
   );
+  if (!stored) return yield* reply(partial + " " + failure);
   return yield* reply(
     activationInstructions(
       partial + " " + failure + " Retry activation within five minutes:",
