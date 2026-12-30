@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { Effect, Option, Schema } from "effect";
-import { SqlClient } from "effect/unstable/sql";
+import { Cause, Effect, Option, Schema } from "effect";
+import { SqlClient, SqlError } from "effect/unstable/sql";
 import { previewCapacityDimensionsByGroup } from "./preview-allocations";
 import { digestIdentity } from "./preview-sessions";
 import {
@@ -392,4 +392,16 @@ export const readOwnedWorkflowPostgresInfisicalRoleBundlePreparation = (input: I
     const after = yield* observe(pinned);
     if (!isDeepStrictEqual(before, after)) return yield* deny("changed");
     return yield* makeRoleBundlePreparation(after);
-  }).pipe(Effect.mapError(() => new PreflightError({ reason: "role-bundle-preflight-unproved" })));
+  }).pipe(
+    Effect.catchCause((cause) =>
+      Effect.failCause(Cause.fromReasons(cause.reasons.map(preflightReason))),
+    ),
+  );
+
+// SqlClient uses orDie for transaction completion. Preserve observable
+// interrupts and unrelated defects, including those in a mixed cause.
+const preflightReason = (reason: Cause.Reason<unknown>): Cause.Reason<PreflightError> => {
+  if (Cause.isInterruptReason(reason)) return reason;
+  if (Cause.isDieReason(reason) && !SqlError.isSqlError(reason.defect)) return reason;
+  return Cause.makeFailReason(new PreflightError({ reason: "role-bundle-preflight-unproved" }));
+};
