@@ -211,7 +211,7 @@ const draftDiagnostics = (mode: Mode, incomplete: boolean) => {
 const makeHarness = (
   mode: Mode,
   manage: boolean,
-  capabilityWorkspace: string,
+  capabilityWorkspace: string | readonly string[],
   storedDiagnostics?: ReadonlyArray<Record<string, string>>,
   previewEntry = longEntry,
   savedRevisionIds: readonly string[] = ["saved"],
@@ -336,9 +336,11 @@ const makeHarness = (
     contractIdentity: Access.identity,
     wireVersion: Access.wireVersion,
   } as const;
+  let requestedWorkspace = north;
   const capabilities = () =>
     Schema.decodeUnknownSync(Access.success)({
-      workspaceId: capabilityWorkspace,
+      workspaceId:
+        typeof capabilityWorkspace === "string" ? capabilityWorkspace : requestedWorkspace,
       capabilities: manage ? ["manage"] : [],
     });
   const reads: string[] = [];
@@ -390,6 +392,7 @@ const makeHarness = (
           ? Option.none()
           : Option.some({
               ...row,
+              workspaceId: id,
               source: {
                 kind: "owned",
                 revisionId,
@@ -736,7 +739,9 @@ const makeHarness = (
     },
     authorizationLoadWorkspaceCapabilities: {
       enqueue: (input) => {
-        expect(input.workspaceId).toBe(north);
+        if (typeof capabilityWorkspace === "string") expect(input.workspaceId).toBe(north);
+        else expect(capabilityWorkspace).toContain(input.workspaceId);
+        requestedWorkspace = input.workspaceId;
         return Effect.succeed(reference);
       },
       get: () => Stream.never,
@@ -6248,8 +6253,8 @@ for (const mode of ["needs-review", "chapter"] as const) {
 
 const transferServer = { type: Kind.String as const, name: "server_id", value: north };
 const transferFile = { type: Kind.Attachment as const, name: "file", value: "1" };
-const transferAction = (action: string, approval: string) => [
-  transferServer,
+const transferAction = (action: string, approval: string, workspace = north) => [
+  { ...transferServer, value: workspace },
   { ...transferServer, name: "action", value: action },
   { ...transferServer, name: "approval", value: approval },
 ];
@@ -6258,6 +6263,28 @@ const transferLayer = Layer.merge(
   Unstorage.memoryLayer,
 );
 const portable = { format: "tiarastack.sheet-configuration", version: 1, configuration: live };
+
+it.effect("keeps import approval private to the previewed workspace for a manager of both", () =>
+  Effect.gen(function* () {
+    const upload = { text: JSON.stringify(portable), size: 100, status: 200 };
+    const { invoke, h, files } = yield* sheetCommandHarness("import", {}, upload);
+    const preview = yield* invoke("100", [transferServer, transferFile]);
+    expect(preview).toContain("Workspace " + north);
+    expect(preview).toContain("approval:100");
+    expect(preview).toContain("Replace draft");
+    const reply = yield* invoke("101", transferAction("replace", "100", south));
+    expect(h.reads).toContain(south);
+    expect(JSON.parse(reply)).toEqual({
+      content:
+        "Preview unavailable or expired. Re-upload the JSON file with /sheet import. Nothing was saved.",
+    });
+    expect(files).toEqual([]);
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("pending", true, [north, south]))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
 
 it.effect("shows work saved during the initial download and requires Replace draft", () =>
   Effect.gen(function* () {
