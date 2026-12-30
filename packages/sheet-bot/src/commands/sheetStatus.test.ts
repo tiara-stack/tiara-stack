@@ -740,6 +740,9 @@ const makeHarness = (
     tabId: 0,
     columnCount: 20,
     blockNextSubmission: false,
+    metadataFailure: false,
+    metadataDenial: "",
+    renameAtSubmission: 0,
     metadata: { submissions: 0, observations: 0 },
     queued,
     client,
@@ -1461,6 +1464,32 @@ it.effect("narrows ambiguous schedules by tab and hours and opens a single live 
   }),
 );
 
+const deniedMetadata = <Reference>(reference: Reference, spreadsheet: boolean) => {
+  const error = Schema.decodeUnknownSync(SheetsDescribe.declaredFailure)(
+    spreadsheet
+      ? {
+          _tag: "ExternalOperationRejected",
+          operation: "describe",
+          code: "AccessDenied",
+          message: "private details",
+        }
+      : { _tag: "AuthorizationRevoked", policy: "workspace.manage" },
+  );
+  const now = new Date();
+  return Stream.make(
+    Option.some({
+      reference,
+      result: {
+        _tag: "Failure" as const,
+        failure: { _tag: "Declared" as const, error },
+        completedAt: now,
+      },
+      submittedAt: now,
+      updatedAt: now,
+    }),
+  );
+};
+
 const sheetCommandHarness = Effect.fnUntraced(function* (
   subcommand: "edit" | "check" | "save" | "status" | "review",
 ) {
@@ -1553,6 +1582,14 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
             requests.push(input);
             h.metadata.submissions++;
             expect(input.workspaceId).toBe(north);
+            if (h.metadataFailure)
+              return Effect.fail(
+                new WorkflowTransportUnavailable({
+                  operation: "Enqueue",
+                  message: "private provider failure",
+                  retryable: false,
+                }),
+              );
             if (h.blockNextSubmission) {
               h.blockNextSubmission = false;
               return Deferred.succeed(started, undefined).pipe(
@@ -1565,6 +1602,8 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
           observeSheetsDescribe: (reference) => {
             expect(reference).toEqual(ref);
             h.metadata.observations++;
+            if (h.metadataDenial)
+              return deniedMetadata(reference, h.metadataDenial === "spreadsheet");
             if (subcommand === "edit" && h.metadata.observations === 1)
               return Stream.make(
                 Option.some({
@@ -1589,7 +1628,8 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                     tabs: [
                       {
                         sheetId: h.tabId,
-                        title: h.tabName,
+                        title:
+                          h.metadata.submissions === h.renameAtSubmission ? "Temporary" : h.tabName,
                         hidden: false,
                         sheetType: "GRID",
                         rowCount: 100,
@@ -2225,31 +2265,8 @@ const checkSheet = (mode: Mode, provider = "ok", liveOnly = false) =>
         observeSheetsDescribe: () => {
           if (provider === "revoked") h.revoke();
           changed = provider === "changed";
-          if (provider === "denied" || provider === "access-lost") {
-            const error = Schema.decodeUnknownSync(SheetsDescribe.declaredFailure)(
-              provider === "denied"
-                ? {
-                    _tag: "ExternalOperationRejected",
-                    operation: "describe",
-                    code: "AccessDenied",
-                    message: "private details",
-                  }
-                : { _tag: "AuthorizationRevoked", policy: "workspace.manage" },
-            );
-            const now = new Date();
-            return Stream.make(
-              Option.some({
-                reference,
-                result: {
-                  _tag: "Failure" as const,
-                  failure: { _tag: "Declared" as const, error },
-                  completedAt: now,
-                },
-                submittedAt: now,
-                updatedAt: now,
-              }),
-            );
-          }
+          if (provider === "denied" || provider === "access-lost")
+            return deniedMetadata(reference, provider === "denied");
           if (provider === "outage")
             return Stream.fail(
               new WorkflowTransportUnavailable({
@@ -4840,3 +4857,74 @@ it.effect("waits for both isolated writes to replicate without repeating them", 
     expect(h.revisionReplica.reads).toBe(3);
   }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
 );
+
+it.effect("invalidates Apply now after a final tab mismatch even when the tabs revert", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    expect(yield* invoke("7001", [resume, fillOption, isolated])).toContain(
+      "apply_now approval:7001",
+    );
+    h.renameAtSubmission = h.metadata.submissions + 2;
+    expect(yield* invoke("7002", [applyNow], "original", "apply_now")).toContain("expired");
+    expect(h.metadata.submissions).toBe(h.renameAtSubmission);
+    expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const [group, options, detail] of [
+  [
+    "event",
+    [namedOption("time_zone", "UTC"), namedOption("local_start", "1970-01-02 00:00")],
+    "1440 minutes later",
+  ],
+  [
+    "runner",
+    [namedOption("group", "runners"), namedOption("name", "Kai"), namedOption("hours", "8-10")],
+    "Proposed: Kai",
+  ],
+] as const) {
+  it.effect("keeps the " + group + " draft preview when optional metadata fails", () =>
+    Effect.gen(function* () {
+      const { invoke, h, start } = yield* editCommandHarness;
+      h.metadataFailure = true;
+      const preview = yield* invoke("7001", [start[0]!, ...options]);
+      expect(preview).toContain(detail);
+      expect(preview).toContain("save_to_draft:7001");
+      expect(preview).not.toMatch(/apply_now|private provider failure/);
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("7002", [applyNow], "original", "apply_now")).toContain("expired");
+      expect(yield* invoke("7003", [savePreview])).toContain("Save to draft queued");
+      expect(h.queued).toHaveLength(1);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("does not offer a range preview when mandatory metadata fails", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    h.metadataFailure = true;
+    const preview = yield* invoke("7001", [resume, fillOption, isolated]);
+    expect(preview).not.toMatch(/apply_now|save_to_draft|Proposed:|private provider failure/);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const denial of ["workspace", "spreadsheet"]) {
+  it.effect("fails closed on " + denial + " denial during optional metadata lookup", () =>
+    Effect.gen(function* () {
+      const { invoke, h, start } = yield* editCommandHarness;
+      h.metadataDenial = denial;
+      const result = yield* invoke("7001", [
+        start[0]!,
+        namedOption("group", "runners"),
+        namedOption("name", "Kai"),
+        namedOption("hours", "8-10"),
+      ]);
+      expect(result).toContain("Access lost");
+      expect(result).not.toMatch(/Kai|apply_now|save_to_draft|private details/);
+      expect(yield* invoke("7002", [savePreview])).toContain("start a new");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}

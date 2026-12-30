@@ -100,6 +100,7 @@ import { terminalRunFromSubscription } from "../utils/workflowObservation";
 class SheetCommandError extends Data.TaggedError("SheetCommandError")<{
   readonly message: string;
   readonly cause?: unknown;
+  readonly metadataUnavailable?: true;
 }> {}
 
 type SheetConfigurationState = {
@@ -2521,6 +2522,26 @@ const isolatedSource = (state: OwnedSheetConfigurationState, live: Correction["l
   state.source.revisionId === state.activeRevisionId &&
   Equal.equals(live, normalizeConfiguration(live));
 
+// Mandatory preview reads already succeeded before this optional publication check.
+const optionalCorrectionTabs = (
+  read: Effect.Effect<Tabs, unknown, Ix.Interaction>,
+  configuration: Correction["configuration"],
+) =>
+  read.pipe(
+    Effect.map((tabs) =>
+      hasConfigurationErrors(configurationBindingDiagnostics(configuration, tabs))
+        ? undefined
+        : tabs,
+    ),
+    Effect.catch((error) =>
+      Predicate.isTagged("WorkflowTransportUnavailable")(error) ||
+      Cause.isTimeoutError(error) ||
+      (isSheetCommandError(error) && error.metadataUnavailable)
+        ? Effect.succeed(undefined)
+        : Effect.fail(error),
+    ),
+  );
+
 const checkedCorrection = Effect.fn("sheet.checkedCorrection")(function* (
   state: OwnedSheetConfigurationState,
   live: Correction["live"],
@@ -2538,8 +2559,8 @@ const checkedCorrection = Effect.fn("sheet.checkedCorrection")(function* (
     hasConfigurationErrors(validateDecodedWebSheetConfiguration(configuration))
   )
     return;
-  const tabs = yield* read();
-  if (hasConfigurationErrors(configurationBindingDiagnostics(configuration, tabs))) return;
+  const tabs = yield* optionalCorrectionTabs(read(), configuration);
+  if (!tabs) return;
   return { state, live, configuration, tabs, preview: result.preview };
 });
 
@@ -3026,8 +3047,12 @@ const confirmPublication = Effect.fn("sheet.confirmPublication")(function* (
   const isolated = save.applyNow && save.correction;
   const configuration =
     isolated?.configuration ?? (yield* reviewedConfiguration(state, save, result));
-  const tabs = yield* verifyPublication(client, workflow, workspaceId, state, configuration);
-  if (isolated && !Equal.equals(tabs, isolated.tabs)) return yield* publicationError(stalePreview);
+  const tabs = yield* checkPublication(client, workflow, workspaceId, state, configuration);
+  if (isolated && !Equal.equals(tabs, isolated.tabs)) {
+    yield* consume();
+    return yield* publicationError(stalePreview);
+  }
+  if (Predicate.isString(tabs)) return yield* publicationError(tabs);
   if (!(yield* consume())) return yield* publicationError(stalePreview);
 
   return configuration;
@@ -3662,6 +3687,25 @@ const continueEdit =
       );
     });
 
+const metadataAccessDenied = (result: unknown) =>
+  Match.value(result).pipe(
+    Match.when(
+      { _tag: "Failure", failure: { _tag: "Declared", error: { _tag: "AuthorizationRevoked" } } },
+      () => true,
+    ),
+    Match.when(
+      {
+        _tag: "Failure",
+        failure: {
+          _tag: "Declared",
+          error: { _tag: "ExternalOperationRejected", code: "AccessDenied" },
+        },
+      },
+      () => true,
+    ),
+    Match.orElse(() => false),
+  );
+
 const makeEditSubCommand = (resolve: (value: string | undefined) => Target, approvals: Approvals) =>
   Effect.gen(function* () {
     const client = yield* SheetZeroClient;
@@ -3683,6 +3727,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target, appr
               ),
             workflowObservationTimeout,
           );
+          if (metadataAccessDenied(result)) return yield* publicationError("Access lost.");
           if (
             result._tag !== "Success" ||
             reference.invocationId !== ref.invocationId ||
@@ -3693,6 +3738,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target, appr
             return yield* Effect.fail(
               new SheetCommandError({
                 message: "Could not verify schedule tabs. Retry /sheet edit.",
+                metadataUnavailable: true,
               }),
             );
           return result.value.tabs;
