@@ -1,4 +1,4 @@
-import { Equal, Predicate, Schema } from "effect";
+import { Equal, Match, Predicate, Schema } from "effect";
 import {
   normalizeConfiguration,
   parseSheetRange,
@@ -50,32 +50,37 @@ export const draftChanges = (live: WebSheetConfiguration | null, draft: WebSheet
 export const combinedDraft = (
   draft: WebSheetConfiguration,
   result: ReturnType<typeof rangePreview | typeof eventPreview | typeof entryPreview>,
-): WebSheetConfiguration | undefined => {
-  if ("configuration" in result && result.configuration)
-    return normalizeConfiguration(result.configuration);
-  if (!("edit" in result) || !result.edit) return;
-  const edit = result.edit;
-  if (edit.kind === "setEventStartTime") {
-    const event = { startTimeEpochMs: edit.value };
-    return normalizeConfiguration({
-      ...draft,
-      schemaVersion: 2,
-      event: { ...event, scheduleTimeReference: scheduleTimeReferenceMetadataForEvent(event) },
-    });
-  }
-  const range = parseSheetRange(edit.a1, edit.expectedSheetId);
-  if (!range) return;
-  if (edit.entryId === null) {
-    const [, field, monitor] = edit.path.split(".");
-    if (!field) return;
-    const value = monitor ? { ...draft.users.monitors, [monitor]: range } : range;
-    return normalizeConfiguration({ ...draft, users: { ...draft.users, [field]: value } });
-  }
-  const field = edit.path.slice("schedules.".length);
-  return normalizeConfiguration({
-    ...draft,
-    schedules: draft.schedules.map((row) =>
-      row.entryId === edit.entryId ? { ...row, [field]: sheetRangeCoordinatesFrom(range) } : row,
+): WebSheetConfiguration | undefined =>
+  Match.value(result).pipe(
+    Match.when({ configuration: Predicate.isNotUndefined }, ({ configuration }) =>
+      normalizeConfiguration(configuration),
     ),
-  });
-};
+    Match.when({ edit: { kind: "setEventStartTime" } }, ({ edit }) => {
+      const event = { startTimeEpochMs: edit.value };
+      return normalizeConfiguration({
+        ...draft,
+        schemaVersion: 2,
+        event: { ...event, scheduleTimeReference: scheduleTimeReferenceMetadataForEvent(event) },
+      });
+    }),
+    Match.when({ edit: { kind: "setRange" } }, ({ edit }) => {
+      const range = parseSheetRange(edit.a1, edit.expectedSheetId);
+      if (!range) return;
+      if (edit.entryId === null) {
+        const [, field, monitor] = edit.path.split(".");
+        if (!field) return;
+        const value = monitor ? { ...draft.users.monitors, [monitor]: range } : range;
+        return normalizeConfiguration({ ...draft, users: { ...draft.users, [field]: value } });
+      }
+      const field = edit.path.slice("schedules.".length);
+      return normalizeConfiguration({
+        ...draft,
+        schedules: draft.schedules.map((row) =>
+          row.entryId === edit.entryId
+            ? { ...row, [field]: sheetRangeCoordinatesFrom(range) }
+            : row,
+        ),
+      });
+    }),
+    Match.orElse(() => undefined),
+  );
