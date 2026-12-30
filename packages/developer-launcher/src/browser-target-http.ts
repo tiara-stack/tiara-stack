@@ -1,4 +1,6 @@
-import { Effect, Layer, Schema } from "effect";
+import { PreviewSessionBindingSchema } from "sheet-auth/preview-session";
+import { connectedPreviewRoles } from "./types";
+import { Effect, Layer, Schema, type Redacted } from "effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
 import { InvocationId } from "effect-zero-workflow/contract";
 import type { OAuthResourceTokenAuthorizerApi } from "sheet-auth/oauth-resource-authorization";
@@ -11,6 +13,7 @@ import {
 } from "sheet-workflow-contracts";
 import {
   authenticatePreviewWorkload,
+  tokenMatches,
   type PreviewWorkloadAuthenticatedIdentity,
 } from "./preview-session-http";
 
@@ -147,12 +150,26 @@ const selectBackend = (body: typeof attempt.Type, browser: Backend, guild?: Guil
   return { backend: guild, guild };
 };
 const available = (authority: Authority, selected: NonNullable<ReturnType<typeof selectBackend>>) =>
+  typeof authority.requireAuthorizedHeadersForTargetWork === "function" &&
   !incomplete(authority, selected.backend) &&
   (!selected.guild || typeof selected.guild.releaseIfNotExecuted === "function");
+const directRequest = Schema.Struct({
+  ...attempt.fields,
+  binding: PreviewSessionBindingSchema,
+  clientId: Schema.NonEmptyString,
+});
+const acceptedRequest = Schema.Struct({
+  ...directRequest.fields,
+  kind: Schema.Literal("external-target"),
+});
 export const browserTargetRoutes = (
   authority: Authority,
   browser: Backend,
   guild?: GuildBackend,
+  lookup?: {
+    token: Redacted.Redacted<string>;
+    check: (p: Principal, mode: "read" | "write") => Effect.Effect<boolean, unknown>;
+  },
 ) => {
   const route = (op: Operation) =>
     HttpRouter.add(
@@ -186,5 +203,40 @@ export const browserTargetRoutes = (
       }).pipe(Effect.catchDefect(() => Effect.succeed(empty(503)))),
     );
   const routes = Layer.mergeAll(route("admit"), route("settle"), route("quarantine"));
-  return guild ? Layer.merge(routes, route("releaseRejected")) : routes;
+  const mutations = guild ? Layer.merge(routes, route("releaseRejected")) : routes;
+  if (!lookup) return mutations;
+  const authorize = (preferred: boolean) =>
+    HttpRouter.add(
+      "POST",
+      preferred
+        ? "/_internal/preview/v1/accepted-work/authorize-transition"
+        : "/_internal/preview/v1/target/work/authorize-transition",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        if (!tokenMatches(request.headers, lookup.token)) return empty(401);
+        const body = yield* Effect.result(
+          HttpServerRequest.schemaBodyJson(preferred ? acceptedRequest : directRequest, strict),
+        );
+        if (body._tag === "Failure") return empty(400);
+        const { binding, clientId, workId, admissionAttemptId } = body.success;
+        const selected = selectBackend(body.success, browser, guild);
+        const role = connectedPreviewRoles.find((r) => r === binding.role);
+        if (!role || !selected || !available(authority, selected)) return empty(403);
+        const principal = {
+          sessionId: binding.sessionId,
+          generation: binding.generation,
+          role,
+          oauthClientId: clientId,
+          workId,
+          admissionAttemptId,
+        };
+        const write = selected.guild !== undefined;
+        if (!allowedPrincipal(principal, write)) return empty(403);
+        const authorized = yield* lookup
+          .check(principal, write ? "write" : "read")
+          .pipe(Effect.catch(() => Effect.succeed(false)));
+        return yield* HttpServerResponse.json({ authorized });
+      }).pipe(Effect.catchDefect(() => Effect.succeed(empty(503)))),
+    );
+  return Layer.mergeAll(mutations, authorize(false), authorize(true));
 };

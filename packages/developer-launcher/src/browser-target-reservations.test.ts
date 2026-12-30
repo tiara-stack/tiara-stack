@@ -1,3 +1,6 @@
+import { makeHttpPreviewSessionAuthority } from "sheet-auth/preview-session";
+import { Redacted } from "effect";
+import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http";
 import { expect, it } from "@effect/vitest";
 import { NodeServices } from "@effect/platform-node";
 import { SqliteClient } from "@effect/sql-sqlite-node";
@@ -58,7 +61,13 @@ const setup = (now: () => number, client = "client", targets = ["logical"]) =>
     yield* api.activate(id, generation, created.supervisorIdentity, "revision");
     return created;
   });
-const open = (id: string, now: () => number, issuer?: string, clientId = "client") =>
+const open = (
+  id: string,
+  now: () => number,
+  issuer?: string,
+  clientId = "client",
+  secret?: string,
+) =>
   Effect.gen(function* () {
     const binding = { sessionId: id, generation: 1, role };
     const token = {
@@ -85,6 +94,7 @@ const open = (id: string, now: () => number, issuer?: string, clientId = "client
       account,
       now,
       issuer === undefined ? undefined : { credentialIdentity: issuer },
+      secret === undefined ? undefined : Redacted.make(secret),
     );
     const handler = yield* HttpRouter.toHttpEffect(
       routes.pipe(Layer.provide(HttpRouter.layer)),
@@ -110,7 +120,13 @@ const open = (id: string, now: () => number, issuer?: string, clientId = "client
         return response.status;
       });
     const api = yield* makePreviewSessionController(now);
-    return { send, api, token, count: () => api.status(id).pipe(Effect.map((s) => s.unsettled)) };
+    return {
+      handler,
+      send,
+      api,
+      token,
+      count: () => api.status(id).pipe(Effect.map((s) => s.unsettled)),
+    };
   });
 const connect = <A, E>(
   filename: string,
@@ -644,4 +660,205 @@ it.effect("excludes guild writers across independent connections to one file", (
       }),
     );
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+const authorityFixture = (id: string, now: () => number, issuer?: string) =>
+  Effect.gen(function* () {
+    const f = yield* open(id, now, issuer, "client", "private-authority");
+    const execute = (req: Request) =>
+      f.handler.pipe(
+        Effect.provideService(HttpServerRequest.HttpServerRequest, HttpServerRequest.fromWeb(req)),
+        Effect.map(HttpServerResponse.toWeb),
+        Effect.scoped,
+        Effect.orDie,
+      );
+    const httpClient = HttpClient.make((req) =>
+      Effect.gen(function* () {
+        const response = yield* execute(yield* HttpClientRequest.toWeb(req));
+        return HttpClientResponse.fromWeb(req, response);
+      }).pipe(Effect.orDie),
+    );
+    const client = makeHttpPreviewSessionAuthority({
+      controllerUrl: "https://controller.invalid",
+      authorityToken: Redacted.make("private-authority"),
+      httpClient,
+    });
+    const direct = client.authorizeExternalTargetWorkTransition;
+    const accepted = client.authorizeAcceptedWorkTransition;
+    if (!direct || !accepted) return yield* Effect.die("missing client");
+    const identity = { binding: { ...f.token.previewSession }, clientId: f.token.clientId };
+    const check = (work: typeof first, principal = identity) =>
+      Effect.promise(async () =>
+        Promise.all([
+          direct({ ...principal, ...work }),
+          accepted({ ...principal, ...work, kind: "external-target" }),
+        ]),
+      );
+    return { ...f, identity, check, execute };
+  });
+for (const kind of ["guild", "browser"])
+  it.live("checks exact committed " + kind + " authority on both HTTP paths", () =>
+    connect(
+      ":memory:",
+      Effect.gen(function* () {
+        const now = () => 1000;
+        const created = kind === "guild" ? (yield* writers(now)).a : yield* setup(now);
+        const id = created.session.id;
+        const f = yield* authorityFixture(
+          id,
+          now,
+          kind === "guild" ? guild.credentialIdentity : undefined,
+        );
+        const work = kind === "guild" ? delivery : first;
+        expect(yield* f.check(work)).toEqual([false, false]);
+        expect(yield* f.send("admit", kind === "guild" ? write(work) : read(work))).toBe(202);
+        expect(yield* f.check(work)).toEqual([true, true]);
+        const sql = yield* SqlClient.SqlClient;
+        const raw = { ...work, ...f.identity };
+        const outer = yield* sql.withTransaction(
+          f.execute(
+            new Request(
+              "https://controller.invalid/_internal/preview/v1/target/work/authorize-transition",
+              {
+                method: "POST",
+                headers: {
+                  authorization: "Bearer private-authority",
+                  "content-type": "application/json",
+                },
+                body: JSON.stringify(raw),
+              },
+            ),
+          ),
+        );
+        expect(yield* Effect.promise(() => outer.json())).toEqual({ authorized: false });
+        for (const patch of [{ sessionId: "foreign" }, { generation: 2 }, { role: "sheet-web" }]) {
+          expect(
+            yield* f.check(work, { ...f.identity, binding: { ...f.identity.binding, ...patch } }),
+          ).toEqual([false, false]);
+        }
+        expect(yield* f.check(work, { ...f.identity, clientId: "other" })).toEqual([false, false]);
+        expect(yield* f.check({ ...work, admissionAttemptId: next.admissionAttemptId })).toEqual([
+          false,
+          false,
+        ]);
+        expect(yield* f.count()).toBe(1);
+        yield* f.api.stop(id, created.ownerIdentity);
+        expect(yield* f.check(work)).toEqual([true, true]);
+        expect(yield* f.send("settle", work)).toBe(200);
+        expect(yield* f.check(work)).toEqual([true, true]);
+        expect(yield* f.send("settle", work)).toBe(200);
+        expect(yield* f.count()).toBe(0);
+      }),
+    ),
+  );
+it.live("does not transfer a prior authority decision to a replacement", () =>
+  connect(
+    ":memory:",
+    Effect.gen(function* () {
+      let time = 1000;
+      const now = () => time;
+      const {
+        session: { id },
+      } = yield* setup(now);
+      const f = yield* authorityFixture(id, now);
+      expect(yield* f.send("admit", read(first))).toBe(202);
+      expect(yield* f.check(first)).toEqual([true, true]);
+      expect(yield* f.send("settle", first)).toBe(200);
+      expect(yield* f.send("admit", read(next))).toBe(202);
+      expect(yield* f.check(first)).toEqual([false, false]);
+      expect(yield* f.send("settle", first)).toBe(503);
+      time += previewSessionLeaseMs;
+      expect(yield* f.check(next)).toEqual([false, false]);
+      expect(yield* f.count()).toBe(1);
+      expect(yield* f.check(next)).toEqual([true, true]);
+      expect(yield* f.send("quarantine", next)).toBe(200);
+      expect(yield* f.check(next)).toEqual([true, true]);
+      expect(yield* f.send("settle", next)).toBe(503);
+      expect(yield* f.count()).toBe(1);
+    }),
+  ),
+);
+
+it.live("refuses untrusted authority headers and non-target work without echoing credentials", () =>
+  connect(
+    ":memory:",
+    Effect.gen(function* () {
+      const now = () => 1000;
+      const {
+        session: { id },
+      } = yield* setup(now);
+      expect(yield* Effect.isFailure(open(id, now, undefined, "client", "  "))).toBe(true);
+      const f = yield* authorityFixture(id, now);
+      expect(yield* f.send("admit", read(first))).toBe(202);
+      const body = { ...first, ...f.identity, kind: "external-target" };
+      const post = (data: unknown, authorization = "Bearer private-authority") =>
+        Effect.gen(function* () {
+          const response = yield* f.execute(
+            new Request(
+              "https://controller.invalid/_internal/preview/v1/accepted-work/authorize-transition",
+              {
+                method: "POST",
+                headers: { authorization, "content-type": "application/json" },
+                body: JSON.stringify(data),
+              },
+            ),
+          );
+          expect(yield* Effect.promise(() => response.text())).not.toContain("private-authority");
+          return response.status;
+        });
+      for (const auth of ["", "Bearer ", "Bearer synthetic", "Bearer wrong"])
+        expect(yield* post(body, auth)).toBe(401);
+      for (const patch of [
+        { kind: "trigger" },
+        { kind: "smoke" },
+        { kind: "job" },
+        { admissionAttemptId: undefined },
+        { extra: true },
+        { binding: { ...f.identity.binding, other: true } },
+      ])
+        expect(yield* post({ ...body, ...patch })).toBe(400);
+      expect(yield* f.count()).toBe(1);
+    }),
+  ),
+);
+
+it.live("rejects a changed issuer and stale generation after actual resume", () =>
+  connect(
+    ":memory:",
+    Effect.gen(function* () {
+      let time = 1000;
+      const now = () => time;
+      const { a } = yield* writers(now);
+      const f = yield* authorityFixture(a.session.id, now, guild.credentialIdentity);
+      expect(yield* f.send("admit", write(delivery))).toBe(202);
+      const otherIssuer = yield* authorityFixture(a.session.id, now, "foreign");
+      expect(yield* otherIssuer.check(delivery)).toEqual([false, false]);
+      expect(yield* f.check(delivery)).toEqual([true, true]);
+      time += 31000;
+      const resumed = yield* f.api.resume(a.session.id, a.ownerIdentity);
+      expect(resumed.session.generation).toBe(2);
+      expect(yield* f.check(delivery)).toEqual([false, false]);
+      expect(yield* f.send("settle", delivery)).toBe(503);
+      expect(yield* f.count()).toBe(1);
+    }),
+  ),
+);
+
+it.live("denies both lookup paths after reservation schema drift", () =>
+  connect(
+    ":memory:",
+    Effect.gen(function* () {
+      const now = () => 1000;
+      const {
+        session: { id },
+      } = yield* setup(now);
+      const f = yield* authorityFixture(id, now);
+      expect(yield* f.send("admit", read(first))).toBe(202);
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DROP INDEX preview_browser_attempt_v1`;
+      expect(yield* f.check(first)).toEqual([false, false]);
+      expect(yield* f.send("settle", first)).toBe(503);
+      expect(yield* f.count()).toBe(1);
+    }),
+  ),
 );

@@ -131,7 +131,7 @@ export interface PreviewSessionControllerHttpOptions {
   ) => Effect.Effect<PreviewWorkloadAuthenticatedIdentity, PreviewSessionError>;
 }
 
-const tokenMatches = (headers: Headers.Headers, expected: Redacted.Redacted<string>) => {
+export const tokenMatches = (headers: Headers.Headers, expected: Redacted.Redacted<string>) => {
   const supplied =
     getBearerToken(Option.getOrUndefined(Headers.get(headers, "authorization"))) ?? "";
   const expectedToken = Redacted.value(expected);

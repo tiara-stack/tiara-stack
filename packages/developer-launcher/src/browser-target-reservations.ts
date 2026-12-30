@@ -1,4 +1,4 @@
-import { Effect, Option, Schema } from "effect";
+import { Redacted, Effect, Option, Schema } from "effect";
 import { SqlClient } from "effect/unstable/sql";
 import { browserTargetRoutes } from "./browser-target-http";
 import { makePreviewSessionController } from "./preview-sessions";
@@ -117,8 +117,11 @@ export const makeBrowserReservationRoutes = (
   account: string,
   now: () => number,
   guild?: { readonly credentialIdentity: string },
+  authorityToken?: Redacted.Redacted<string>,
 ) =>
   Effect.gen(function* () {
+    if (authorityToken !== undefined && !Redacted.value(authorityToken).trim())
+      return yield* denied;
     const issuer = guild?.credentialIdentity;
     const sql = yield* SqlClient.SqlClient;
     yield* standalone(sql);
@@ -138,17 +141,34 @@ export const makeBrowserReservationRoutes = (
           }),
         );
       });
+    const predicate = (p: Principal, mode: Mode) => {
+      const issuerGuard =
+        mode === "read"
+          ? sql`EXISTS (SELECT 1 FROM preview_verified_targets v WHERE v.target=preview_target_reservations.target AND v.kind='spreadsheet' AND v.credential_identity=${account} AND v.credential_identity=(SELECT identity FROM preview_target_credential_identity WHERE singleton=1))`
+          : sql`EXISTS (SELECT 1 FROM preview_verified_targets v WHERE v.target=preview_target_reservations.target AND v.kind='guild' AND v.credential_identity=${issuer ?? null})`;
+      return sql`${issuerGuard} AND ${scope(sql, p, mode)} AND admission_attempt_id=${p.admissionAttemptId}
+ AND EXISTS (SELECT 1 FROM preview_session_workload_identities WHERE session_id=${p.sessionId} AND generation=${p.generation} AND role=${p.role} AND oauth_client_id=${p.oauthClientId})
+ AND EXISTS (SELECT 1 FROM preview_sessions WHERE id=${p.sessionId} AND ((generation=${p.generation} AND phase='active' AND lease_deadline>${now()}) OR (generation>=${p.generation} AND ended_at IS NOT NULL)))`;
+    };
+    // An advisory snapshot only. Mutations independently recheck under the writer lock.
+    const check = (p: Principal, mode: Mode) =>
+      Effect.gen(function* () {
+        yield* standalone(sql);
+        return yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* verifyStore(sql);
+            yield* verifyNamedTriggerIntent(sql, p.sessionId, []);
+            const rows =
+              yield* sql`SELECT 1 FROM preview_target_reservations WHERE ${predicate(p, mode)} AND state IN ('active','quarantined','settled')`;
+            return rows.length === 1;
+          }),
+        );
+      });
     const transition = (p: Principal, mode: Mode, state: "settled" | "quarantined") =>
       transaction(
         p,
         Effect.gen(function* () {
-          const issuerGuard =
-            mode === "read"
-              ? sql`1`
-              : sql`EXISTS (SELECT 1 FROM preview_verified_targets v WHERE v.target=preview_target_reservations.target AND v.kind='guild' AND v.credential_identity=${issuer ?? null})`;
-          const exact = sql`${issuerGuard} AND ${scope(sql, p, mode)} AND admission_attempt_id=${p.admissionAttemptId}
- AND EXISTS (SELECT 1 FROM preview_session_workload_identities WHERE session_id=${p.sessionId} AND generation=${p.generation} AND role=${p.role} AND oauth_client_id=${p.oauthClientId})
- AND EXISTS (SELECT 1 FROM preview_sessions WHERE id=${p.sessionId} AND ((generation=${p.generation} AND phase='active' AND lease_deadline>${now()}) OR (generation>=${p.generation} AND ended_at IS NOT NULL)))`;
+          const exact = predicate(p, mode);
           const changed =
             yield* sql`UPDATE preview_target_reservations SET state=${state} WHERE ${exact} AND state='active' RETURNING work_id`;
           if (!changed.length) {
@@ -191,5 +211,10 @@ export const makeBrowserReservationRoutes = (
     });
     // No trusted pre-write rejection witness exists on the ordinary store.
     const writer = guild ? { ...backend("write"), releaseIfNotExecuted: () => denied } : undefined;
-    return browserTargetRoutes(authority, backend("read"), writer);
+    return browserTargetRoutes(
+      authority,
+      backend("read"),
+      writer,
+      authorityToken ? { token: authorityToken, check } : undefined,
+    );
   }).pipe(Effect.mapError(() => new ReservationDenied()));
