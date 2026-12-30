@@ -194,3 +194,54 @@ it.effect("keeps transport uncertainty and cancellation distinct from rejection"
     expect(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
   }),
 );
+
+for (const [key, duplicate] of [
+  ['"resourceId":', '"resourceId":"foreign","resourceId":'],
+  ['"credentialIdentity":', '"credentialIdentity":"foreign","credentialIdentity":'],
+  ['"write":', '"write":false,"write":'],
+  ['"read":', String.raw`"r\u0065ad":false,"read":`],
+  ['"target":', '"target":"alias","target":'],
+] as const)
+  it.effect("rejects duplicate evidence " + key, () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const raw = JSON.stringify(sheet).replace(key, duplicate);
+      expect((yield* f.raw("Bearer workload", raw)).status).toBe(401);
+      const response = yield* f.raw("Bearer synthetic-admin", raw);
+      const sql = yield* SqlClient.SqlClient;
+      expect({
+        status: response.status,
+        rows: yield* sql`SELECT target FROM main.preview_verified_targets`,
+      }).toEqual({ status: 400, rows: [] });
+      expect(yield* sql`SELECT identity FROM main.preview_target_credential_identity`).toEqual([]);
+      yield* f.register(sheet);
+    }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+for (const key of ["registered", String.raw`regist\u0065red`])
+  it.effect("rejects duplicate acknowledgement " + key, () =>
+    Effect.gen(function* () {
+      let calls = 0;
+      const register = targetRegistrationClient({
+        ...config,
+        controllerUrl,
+        httpClient: HttpClient.make((req) =>
+          Effect.sync(() => {
+            calls++;
+            const body = '{"' + key + '":false,"registered":true}';
+            return HttpClientResponse.fromWeb(
+              req,
+              new Response(body, { headers: { "content-type": "application/json" } }),
+            );
+          }),
+        ),
+      });
+      const result = yield* Effect.exit(register(sheet));
+      expect(calls).toBe(1);
+      if (result._tag === "Success") return yield* Effect.die("ambiguous success");
+      expect(result.cause.reasons).toMatchObject([
+        { _tag: "Fail", error: { reason: "invalid-controller-response" } },
+      ]);
+      expect(Cause.pretty(result.cause)).not.toMatch(/synthetic-admin|registered|sheet-1/);
+    }),
+  );

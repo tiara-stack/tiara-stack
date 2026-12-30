@@ -1,3 +1,4 @@
+import { parseJsonWithoutDuplicateKeys } from "./owned-workflow-postgres-infisical";
 import { Effect, Option, Redacted, Schema } from "effect";
 import { SqlClient } from "effect/unstable/sql";
 import {
@@ -14,6 +15,12 @@ import {
 } from "./preview-session-http";
 import { makeDevelopmentTargetRegistry, VerifiedDevelopmentTarget } from "./preview-targets";
 
+// Decode the original wire text before duplicate fields can be collapsed.
+const registrationJson = (text: string) =>
+  Effect.try({
+    try: () => parseJsonWithoutDuplicateKeys(text),
+    catch: () => new Error("invalid-registration-json"),
+  });
 const path = "/target/register";
 const registered = Schema.Struct({ registered: Schema.Literal(true) });
 const configured = Schema.is(Schema.NonEmptyString.check(Schema.isTrimmed()));
@@ -52,9 +59,12 @@ export const targetRegistrationRoutes = ({
         const request = yield* HttpServerRequest.HttpServerRequest;
         if (!tokenMatches(request.headers, administrationToken)) return empty(401);
         const decoded = yield* Effect.result(
-          HttpServerRequest.schemaBodyJson(VerifiedDevelopmentTarget, {
-            onExcessProperty: "error",
-          }),
+          request.text.pipe(
+            Effect.flatMap(registrationJson),
+            Effect.flatMap(
+              Schema.decodeUnknownEffect(VerifiedDevelopmentTarget, { onExcessProperty: "error" }),
+            ),
+          ),
         );
         if (decoded._tag === "Failure") return empty(400);
         const proof = decoded.success;
@@ -103,6 +113,7 @@ export const targetRegistrationClient = ({
           requestSchema: VerifiedDevelopmentTarget,
           responseSchema: registered,
           exactStatus: 200,
+          parseResponse: registrationJson,
         }),
       ),
       Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),

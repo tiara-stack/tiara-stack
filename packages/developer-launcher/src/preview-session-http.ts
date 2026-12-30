@@ -504,6 +504,7 @@ export const controllerPost = (options: {
   const root = `${base.origin}/_internal/preview/v1`;
   const post = <I, O>(input: {
     readonly exactStatus?: number;
+    readonly parseResponse?: (text: string) => Effect.Effect<unknown, Error>;
     readonly path: string;
     readonly token: Redacted.Redacted<string>;
     readonly requestSchema: Schema.Codec<I, unknown, never, never>;
@@ -554,10 +555,15 @@ export const controllerPost = (options: {
               }),
           ),
         );
-        return yield* HttpClientResponse.schemaBodyJson(
-          input.responseSchema,
-          status === undefined ? undefined : { onExcessProperty: "error" },
-        )(withCancellableHttpClientResponseJson(ok)).pipe(
+        const body = withCancellableHttpClientResponseJson(ok);
+        const strict = status === undefined ? undefined : { onExcessProperty: "error" as const };
+        const decoded = input.parseResponse
+          ? body.text.pipe(
+              Effect.flatMap(input.parseResponse),
+              Effect.flatMap(Schema.decodeUnknownEffect(input.responseSchema, strict)),
+            )
+          : HttpClientResponse.schemaBodyJson(input.responseSchema, strict)(body);
+        return yield* decoded.pipe(
           Effect.mapError(
             () =>
               new PreviewSessionControllerHttpClientError({
