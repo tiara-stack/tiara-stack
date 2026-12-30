@@ -2149,7 +2149,7 @@ const matchesSnapshot = (
   candidate: SheetConfigurationState["configuration"],
   snapshot: ReviewedSnapshot,
 ): candidate is typeof WebSheetConfiguration.Type =>
-  candidate !== null &&
+  Predicate.isNotNull(candidate) &&
   Equal.equals(snapshot, candidate) &&
   !hasConfigurationErrors(validateStoredSheetConfigurationRevision(candidate));
 
