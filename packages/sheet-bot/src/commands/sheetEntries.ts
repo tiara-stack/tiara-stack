@@ -9,6 +9,7 @@ import {
   type SheetRangeCoordinates as Cells,
   type WebSheetConfiguration,
 } from "sheet-domain";
+import { literalDraftJson, literalDraftText } from "./sheetChanges";
 import type { EditInput, Tabs } from "./sheetPreview";
 
 const literalTags = Schema.fromJsonString(Schema.Array(Schema.Trimmed.check(Schema.isNonEmpty())));
@@ -31,8 +32,9 @@ const mappings = (team: SheetTeamConfiguration) => ({
   ),
   Tags: Match.value(team.tags).pipe(
     Match.discriminator("kind")("ranges", ({ range }) => range),
-    Match.discriminator("kind")("constants", ({ values }) =>
-      Schema.encodeSync(literalTags)(values),
+    Match.discriminator("kind")(
+      "constants",
+      ({ values }) => "[" + values.map(literalDraftJson).join(",") + "]",
     ),
     Match.exhaustive,
   ),
@@ -41,7 +43,8 @@ const mappings = (team: SheetTeamConfiguration) => ({
 const a1 = (team: SheetTeamConfiguration, cells: Cells, tabs: Tabs) => {
   const title = tabs.find((t) => t.sheetId === team.sheetId)?.title;
   const value = formatSheetRangeOption(title ?? "Tab", { ...cells, sheetId: team.sheetId });
-  return title ? value : value?.split("!")[1];
+  if (!value) return;
+  return title ? literalDraftText(value) : value.split("!")[1];
 };
 const end = (r: Cells) => (r.endRow === "sheet-end" ? Infinity : r.endRow);
 const ranges = (team: SheetTeamConfiguration) =>
@@ -49,6 +52,8 @@ const ranges = (team: SheetTeamConfiguration) =>
 // Label the full draft before filtering peers. Never persist these display names.
 const warningTeams = (teams: WebSheetConfiguration["teams"]) =>
   teams.map((team, index) => (team.name ? team : { ...team, name: `Unnamed team ${index + 1}` }));
+const displayName = (row: { readonly name?: string | undefined }) =>
+  literalDraftText(row.name ?? "(unnamed)");
 const overlapLine = (left: SheetTeamConfiguration, right: SheetTeamConfiguration, tabs: Tabs) => {
   if (left.sheetId !== right.sheetId) return;
   const shared = new Set<string>();
@@ -68,7 +73,14 @@ const overlapLine = (left: SheetTeamConfiguration, right: SheetTeamConfiguration
       if (value) shared.add(value);
     }
   if (!shared.size) return;
-  return "Warning: " + left.name + " and " + right.name + " share cells " + [...shared].join(", ");
+  return (
+    "Warning: " +
+    displayName(left) +
+    " and " +
+    displayName(right) +
+    " share cells " +
+    [...shared].join(", ")
+  );
 };
 function* teamPairs(teams: WebSheetConfiguration["teams"], focus?: SheetTeamConfiguration) {
   if (focus) {
@@ -193,11 +205,11 @@ const runnerEdit = (
     : { ...runner, hours: normalizeRunnerIntervals(runner.hours) };
 };
 const describeRunner = (runner: SheetRunnerConfiguration) =>
-  runner.name +
+  displayName(runner) +
   " · Schedule Hours " +
   (runner.hours.map((h) => h.start + "–" + h.end).join(", ") || "none");
 const describeTeam = (team: SheetTeamConfiguration, tabs: Tabs) =>
-  team.name +
+  displayName(team) +
   " · " +
   Object.entries(mappings(team))
     .map(
@@ -374,9 +386,7 @@ const moveProposal = (
         ...config,
         runners: moveRelativeToAnchor(config.runners, index, anchor, action === "after"),
       };
-  const order = (teams ? moved.teams : moved.runners)
-    .map((row) => row.name ?? "(unnamed)")
-    .join(" → ");
+  const order = (teams ? moved.teams : moved.runners).map(displayName).join(" → ");
   return { configuration: moved, order };
 };
 const proposalForEntry = (
@@ -421,7 +431,8 @@ const singleEntryPreview = (
       "Choose name to edit or add, or copy_from and a new name. Entries: " +
         rows
           .map((r) => r.name)
-          .filter(Boolean)
+          .filter(Predicate.isNotUndefined)
+          .map(literalDraftText)
           .join(", "),
     );
   const selected = selectEntry(rows, next, target, key);
