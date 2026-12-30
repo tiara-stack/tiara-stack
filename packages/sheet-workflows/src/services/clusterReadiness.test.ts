@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import { ConfigProvider, Effect } from "effect";
-import { SqlClient } from "effect/unstable/sql";
+import { SqlClient, Statement } from "effect/unstable/sql";
 import {
   isBrowserRunnerFleetReady,
   isClusterRunnerFleetReady,
@@ -29,6 +29,24 @@ const fakeSql = (
     return Effect.succeed(rows);
   }) as unknown /* oxlint-disable typescript/no-unsafe-type-assertion -- inherited master site */ as SqlClient.SqlClient /* oxlint-enable typescript/no-unsafe-type-assertion -- inherited master site */;
 
+// Preserve the existing template recorder, rendering identifier fragments
+// separately from value parameters as the SQL compiler does.
+const recordIdentifiers = (queries: string[] = [], sets: unknown[][] = []) => {
+  for (const [i, params] of sets.entries()) {
+    const query = queries[i];
+    if (!query) continue;
+    let index = 0;
+    queries[i] = query.replaceAll("?", () => {
+      const param = params[index++];
+      if (!Statement.isFragment(param)) return "?";
+      const name = param.segments[0];
+      if (name?._tag !== "Identifier") throw new Error("Unexpected SQL fragment");
+      return '"' + name.value.replaceAll('"', '""') + '"';
+    });
+    sets[i] = params.filter((param) => !Statement.isFragment(param));
+  }
+};
+
 const runReadiness = (
   effect: Effect.Effect<boolean, unknown, SqlClient.SqlClient>,
   rows: readonly unknown[],
@@ -38,13 +56,14 @@ const runReadiness = (
     readonly queries?: string[];
   } = {},
 ) =>
-  effect.pipe(
-    Effect.provideService(
-      SqlClient.SqlClient,
-      fakeSql(rows, options.queries, options.parameterSets),
-    ),
-    Effect.provide(configLayer(options.env)),
-  );
+  Effect.suspend(() => {
+    const sets = options.parameterSets ?? [];
+    return effect.pipe(
+      Effect.provideService(SqlClient.SqlClient, fakeSql(rows, options.queries, sets)),
+      Effect.provide(configLayer(options.env)),
+      Effect.tap(() => Effect.sync(() => recordIdentifiers(options.queries, sets))),
+    );
+  });
 
 describe("cluster readiness", () => {
   // This synthetic SqlClient fixture models the count equality; it is not database execution.

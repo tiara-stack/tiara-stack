@@ -18,7 +18,7 @@ const binding = {
   generation: 7,
   attemptId: "attempt-7",
   sourceRevision: git,
-  workflowClusterStorePrefix: "fixture_cluster",
+  workflowClusterStorePrefix: "wf6911c4b5799f2e1821dbc8c_cluster",
   controllerUrl: "https://controller.fixture.invalid/owned%23route",
   triggers: [],
   smokeEnabled: true,
@@ -30,6 +30,9 @@ const env = (role: string, revision = git) => ({
   WORKFLOWS_STATE_PLANE_POLICY: "owned-admission",
   WORKFLOWS_PREVIEW_SESSION_ID: sessionId,
   WORKFLOWS_PREVIEW_GENERATION: "7",
+  WORKFLOWS_PREVIEW_GROUP_TARGET: "workflow-execution:" + "c".repeat(64),
+  WORKFLOWS_PREVIEW_STATE_BINDING_DIGEST: "c".repeat(64),
+  WORKFLOWS_PREVIEW_EXECUTION_DATABASE_IDENTITY: digest,
   WORKFLOWS_PREVIEW_ATTEMPT_ID: "attempt-7",
   WORKFLOWS_SOURCE_REVISION: revision,
   WORKFLOWS_TRIGGER_CONTROLLER_URL: binding.controllerUrl,
@@ -195,7 +198,7 @@ const extra = {
   "x-tiara-preview-execution-database": digest,
   "x-tiara-preview-database-oid": "42",
   "x-tiara-preview-state-binding": group,
-  "x-tiara-preview-workflow-cluster-store-prefix": "fixture_cluster",
+  "x-tiara-preview-workflow-cluster-store-prefix": "wf6911c4b5799f2e1821dbc8c_cluster",
   "x-tiara-preview-runner-service-uid": uid(1),
   "x-tiara-preview-runner-workload-uid": uid(2),
   "x-tiara-preview-runner-manifest": "d".repeat(64),
@@ -249,7 +252,15 @@ it.effect("withholds the entire owned set for incomplete, unsafe or inconsistent
       (k) => k.startsWith("WORKFLOWS_PREVIEW_") && !/_(SESSION_ID|GENERATION|ATTEMPT_ID)$/.test(k),
     )) {
       const response = yield* readiness({ ...values, [key]: undefined }, true);
-      expect(response.status).toBe(200);
+      expect(response.status).toBe(
+        [
+          "WORKFLOWS_PREVIEW_GROUP_TARGET",
+          "WORKFLOWS_PREVIEW_STATE_BINDING_DIGEST",
+          "WORKFLOWS_PREVIEW_EXECUTION_DATABASE_IDENTITY",
+        ].includes(key)
+          ? 503
+          : 200,
+      );
       withheld(response.headers);
     }
     for (const patch of [

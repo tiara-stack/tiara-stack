@@ -1,3 +1,4 @@
+import { clusterStorageLayer } from "./storage";
 import { NodeHttpServer } from "@effect/platform-node";
 import { Duration, Effect, FileSystem, Layer, Match, Option, Ref } from "effect";
 import type { ConfigError } from "effect/Config";
@@ -16,7 +17,6 @@ import {
   clientOnlyShardingConfig,
   clusterWorkflowEngineClientLayer as makeClusterWorkflowEngineClientLayer,
   clusterWorkflowEngineRunnerLayer,
-  clusterWorkflowStorageLayer,
   reconcileWorkflowRuns,
   runWorkflowCommandDispatcher,
   WorkflowStore,
@@ -202,10 +202,6 @@ export const shardingConfigLayer = Layer.unwrap(
     });
   }),
 ).pipe(Layer.withSpan("sheet-workflows.shardingConfig"));
-
-const clusterStorageLayer = clusterWorkflowStorageLayer({
-  prefix: "sheet_workflows",
-}).pipe(Layer.withSpan("sheet-workflows.clusterStorage"));
 
 const runnerHealthLayer = Layer.unwrap(
   Effect.gen(function* () {

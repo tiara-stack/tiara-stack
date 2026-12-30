@@ -1,5 +1,6 @@
+import { clusterSelection, withClusterSelection } from "../cluster/storage";
 import { Effect, Schema } from "effect";
-import { SqlClient } from "effect/unstable/sql";
+import { SqlClient, Statement } from "effect/unstable/sql";
 import { config } from "@/config";
 import {
   browserRunnerCapabilityGroup,
@@ -26,9 +27,12 @@ const shardLockCountByRole = {
   runner: ORDINARY_SHARD_LOCK_COUNT,
 } satisfies Record<"api" | "browser-runner" | "combined" | "producer" | "runner", number>;
 
-const expectedCurrentShardLockCount = config.sheetWorkflowsRole.pipe(
-  Effect.map((role) => shardLockCountByRole[role]),
-);
+const tables = Effect.gen(function* () {
+  const { role, prefix } = yield* clusterSelection;
+  const table = (suffix: string) =>
+    Statement.fragment([Statement.identifier(prefix + "_" + suffix)]);
+  return { runners: table("runners"), locks: table("locks"), role };
+});
 
 const ClusterRunnerReadinessSnapshotRowSchema = Schema.Struct({
   address: Schema.String,
@@ -53,27 +57,28 @@ const configuredRunnerAddress = Effect.gen(function* () {
 });
 
 export const isCurrentClusterRunnerReady = Effect.gen(function* () {
+  const { runners, locks, role } = yield* tables;
   const sql = yield* SqlClient.SqlClient;
   const address = yield* configuredRunnerAddress;
-  const expectedShardLockCount = yield* expectedCurrentShardLockCount;
+  const expectedShardLockCount = shardLockCountByRole[role];
   const [row] = yield* sql<ClusterReadinessRow>`
     SELECT EXISTS (
       SELECT 1
-      FROM "sheet_workflows_runners"
-      WHERE "sheet_workflows_runners".address = ${address}
-        AND "sheet_workflows_runners".healthy = TRUE
-        AND "sheet_workflows_runners".last_heartbeat > NOW() - (${HEARTBEAT_WINDOW_SECONDS} * INTERVAL '1 second')
+      FROM ${runners}
+      WHERE ${runners}.address = ${address}
+        AND ${runners}.healthy = TRUE
+        AND ${runners}.last_heartbeat > NOW() - (${HEARTBEAT_WINDOW_SECONDS} * INTERVAL '1 second')
         AND EXISTS (
           SELECT 1
-          FROM "sheet_workflows_locks"
-          WHERE "sheet_workflows_locks".address = ${address}
-            AND "sheet_workflows_locks".acquired_at > NOW() - (${SHARD_LOCK_WINDOW_SECONDS} * INTERVAL '1 second')
+          FROM ${locks}
+          WHERE ${locks}.address = ${address}
+            AND ${locks}.acquired_at > NOW() - (${SHARD_LOCK_WINDOW_SECONDS} * INTERVAL '1 second')
         )
         AND (
           SELECT COUNT(*)
-          FROM "sheet_workflows_locks"
-          WHERE "sheet_workflows_locks".address = ${address}
-            AND "sheet_workflows_locks".acquired_at > NOW() - (${SHARD_LOCK_WINDOW_SECONDS} * INTERVAL '1 second')
+          FROM ${locks}
+          WHERE ${locks}.address = ${address}
+            AND ${locks}.acquired_at > NOW() - (${SHARD_LOCK_WINDOW_SECONDS} * INTERVAL '1 second')
         ) = ${expectedShardLockCount}
     ) AS ready
   `;
@@ -88,24 +93,25 @@ export const isCurrentClusterRunnerReady = Effect.gen(function* () {
 );
 
 export const isClusterRunnerFleetReady = Effect.gen(function* () {
+  const { runners, locks } = yield* tables;
   const sql = yield* SqlClient.SqlClient;
   const [row] = yield* sql<ClusterReadinessRow>`
     SELECT EXISTS (
       SELECT 1
-      FROM "sheet_workflows_runners" AS runner
+      FROM ${runners} AS runner
       WHERE runner.healthy = TRUE
         AND runner.last_heartbeat > NOW() - (${HEARTBEAT_WINDOW_SECONDS} * INTERVAL '1 second')
         AND EXISTS (
           SELECT 1
-          FROM "sheet_workflows_locks"
-          WHERE "sheet_workflows_locks".address = runner.address
-            AND "sheet_workflows_locks".acquired_at > NOW() - (${SHARD_LOCK_WINDOW_SECONDS} * INTERVAL '1 second')
+          FROM ${locks}
+          WHERE ${locks}.address = runner.address
+            AND ${locks}.acquired_at > NOW() - (${SHARD_LOCK_WINDOW_SECONDS} * INTERVAL '1 second')
         )
         AND (
           SELECT COUNT(*)
-          FROM "sheet_workflows_locks"
-          WHERE "sheet_workflows_locks".address = runner.address
-            AND "sheet_workflows_locks".acquired_at > NOW() - (${SHARD_LOCK_WINDOW_SECONDS} * INTERVAL '1 second')
+          FROM ${locks}
+          WHERE ${locks}.address = runner.address
+            AND ${locks}.acquired_at > NOW() - (${SHARD_LOCK_WINDOW_SECONDS} * INTERVAL '1 second')
         ) = ${ORDINARY_SHARD_LOCK_COUNT}
     ) AS ready
   `;
@@ -121,28 +127,29 @@ export const isClusterRunnerFleetReady = Effect.gen(function* () {
 
 /** Browser workflows remain unaccepted until one compatible runner owns both browser groups. */
 export const isBrowserRunnerFleetReady = Effect.gen(function* () {
+  const { runners, locks } = yield* tables;
   const sql = yield* SqlClient.SqlClient;
   const browserCapabilityGroup = yield* browserRunnerCapabilityGroup;
   const browserActionShardPattern = `${screenshotShardGroups.browser}:%`;
   const [row] = yield* sql<ClusterReadinessRow>`
     SELECT EXISTS (
       SELECT 1
-      FROM "sheet_workflows_runners" AS runner
+      FROM ${runners} AS runner
       WHERE runner.healthy = TRUE
         AND runner.last_heartbeat > NOW() - (${HEARTBEAT_WINDOW_SECONDS} * INTERVAL '1 second')
         AND (
           SELECT COUNT(*)
-          FROM "sheet_workflows_locks"
-          WHERE "sheet_workflows_locks".address = runner.address
-            AND "sheet_workflows_locks".shard_id LIKE ${browserActionShardPattern}
-            AND "sheet_workflows_locks".acquired_at > NOW() - (${SHARD_LOCK_WINDOW_SECONDS} * INTERVAL '1 second')
+          FROM ${locks}
+          WHERE ${locks}.address = runner.address
+            AND ${locks}.shard_id LIKE ${browserActionShardPattern}
+            AND ${locks}.acquired_at > NOW() - (${SHARD_LOCK_WINDOW_SECONDS} * INTERVAL '1 second')
         ) = ${BROWSER_SHARD_LOCK_COUNT}
         AND (
           SELECT COUNT(*)
-          FROM "sheet_workflows_locks"
-          WHERE "sheet_workflows_locks".address = runner.address
-            AND "sheet_workflows_locks".shard_id LIKE ${browserRunnerCapabilityShardPattern(browserCapabilityGroup)}
-            AND "sheet_workflows_locks".acquired_at > NOW() - (${SHARD_LOCK_WINDOW_SECONDS} * INTERVAL '1 second')
+          FROM ${locks}
+          WHERE ${locks}.address = runner.address
+            AND ${locks}.shard_id LIKE ${browserRunnerCapabilityShardPattern(browserCapabilityGroup)}
+            AND ${locks}.acquired_at > NOW() - (${SHARD_LOCK_WINDOW_SECONDS} * INTERVAL '1 second')
         ) = ${BROWSER_SHARD_LOCK_COUNT}
     ) AS ready
   `;
@@ -163,7 +170,7 @@ const isWorkflowProducerReady = Effect.gen(function* () {
 }).pipe(Effect.withSpan("sheet-workflows.producer.ready"));
 
 export const isWorkflowApiReady = Effect.gen(function* () {
-  const role = yield* config.sheetWorkflowsRole;
+  const { role } = yield* clusterSelection;
   if (role === "producer") {
     return yield* isWorkflowProducerReady;
   }
@@ -173,6 +180,7 @@ export const isWorkflowApiReady = Effect.gen(function* () {
 
   return yield* isCurrentClusterRunnerReady;
 }).pipe(
+  withClusterSelection,
   Effect.catchCause((cause) =>
     Effect.logWarning("Failed to verify sheet-workflows API readiness", cause).pipe(
       Effect.as(false),
@@ -182,6 +190,7 @@ export const isWorkflowApiReady = Effect.gen(function* () {
 );
 
 export const getClusterRunnerReadinessSnapshot = Effect.gen(function* () {
+  const { runners, locks } = yield* tables;
   const sql = yield* SqlClient.SqlClient;
   const address = yield* configuredRunnerAddress;
   const [row] = yield* sql<ClusterRunnerReadinessSnapshotDbRow>`
@@ -189,23 +198,23 @@ export const getClusterRunnerReadinessSnapshot = Effect.gen(function* () {
       ${address} AS address,
       EXISTS (
         SELECT 1
-        FROM "sheet_workflows_runners"
-        WHERE "sheet_workflows_runners".address = ${address}
-          AND "sheet_workflows_runners".healthy = TRUE
-          AND "sheet_workflows_runners".last_heartbeat > NOW() - (${HEARTBEAT_WINDOW_SECONDS} * INTERVAL '1 second')
+        FROM ${runners}
+        WHERE ${runners}.address = ${address}
+          AND ${runners}.healthy = TRUE
+          AND ${runners}.last_heartbeat > NOW() - (${HEARTBEAT_WINDOW_SECONDS} * INTERVAL '1 second')
       ) AS "hasRecentHealthyRunner",
       (
         SELECT COUNT(*)::int
-        FROM "sheet_workflows_locks"
-        WHERE "sheet_workflows_locks".address = ${address}
+        FROM ${locks}
+        WHERE ${locks}.address = ${address}
       ) AS "heldLockCount",
       (
         SELECT COUNT(*)::int
-        FROM "sheet_workflows_runners"
+        FROM ${runners}
       ) AS "totalRunnerCount",
       (
         SELECT COUNT(*)::int
-        FROM "sheet_workflows_locks"
+        FROM ${locks}
       ) AS "totalLockCount"
   `;
   return yield* Schema.decodeUnknownEffect(ClusterRunnerReadinessSnapshotRowSchema)(row);
