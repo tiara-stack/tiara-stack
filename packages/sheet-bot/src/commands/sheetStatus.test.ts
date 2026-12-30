@@ -2632,6 +2632,32 @@ it.effect(
 );
 
 const applyAll = { ...savePreview, name: "approval" };
+it.effect("retains a stale private proposal without save authority while its tab is missing", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    yield* invoke("7001", [resume, fillOption, correction]);
+    h.advanceDraft();
+    h.tabId = 9;
+    const missing = yield* invoke("7002", [savePreview]);
+    expect(missing).toContain("Schedule tab unavailable");
+    expect(missing).toContain("resume:true");
+    expect(missing).not.toMatch(/save_to_draft:|apply_all approval:/);
+    h.tabId = 0;
+    expect(yield* invoke("7003", [savePreview])).toContain("start a new");
+    expect(yield* invoke("7004", [{ ...applyAll, value: "7002" }])).toContain("expired");
+    expect(yield* invoke("7005", [resume], "caller")).not.toContain("C5:F16");
+    const refreshed = yield* invoke("7006", [resume]);
+    expect(refreshed).toContain("Proposed: 'Day Two'!C5:F16");
+    expect(refreshed).toContain("Pending: 'Day Two'!D4:G15");
+    expect(refreshed).toContain("apply_all approval:7006");
+    expect(h.queued).toEqual([]);
+    const fresh = { ...savePreview, value: "7006" };
+    expect(yield* invoke("7007", [fresh])).toContain("Save to draft queued");
+    expect(yield* invoke("7008", [fresh])).toContain("start a new");
+    expect(h.queued).toMatchObject([{ expectedDraftVersion: 5, edit: { a1: correction.value } }]);
+  }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
 it.effect("applies the complete reviewed snapshot once without an override", () =>
   Effect.gen(function* () {
     const { invoke, resume, h } = yield* editCommandHarness;

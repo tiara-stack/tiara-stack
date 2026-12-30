@@ -2486,6 +2486,11 @@ type RememberEdit = (
   review?: ReviewedEdit,
 ) => Effect.Effect<boolean>;
 
+type EditSession = {
+  remember: RememberEdit;
+  consume: () => Effect.Effect<boolean>;
+};
+
 const stalePreview = "This preview changed or expired. Start a new /sheet edit. Nothing was saved.";
 const sameEditTarget = (next: EditInput, previous?: EditInput) =>
   next.target?.key === previous?.target?.key && next.userKey === previous?.userKey;
@@ -3026,7 +3031,10 @@ export const runSheetEdit = (
     spreadsheet: string,
   ) => Effect.Effect<Tabs, unknown, Ix.Interaction>,
   input: EditInput,
-  remember: RememberEdit = () => Effect.succeed(true),
+  { remember, consume }: EditSession = {
+    remember: () => Effect.succeed(true),
+    consume: () => Effect.succeed(false),
+  },
   previous?: EditInput,
   save?: ReviewedEdit,
   publication?: PublicationWorkflow,
@@ -3072,7 +3080,6 @@ export const runSheetEdit = (
         return yield* reply(
           yield* rememberPreview(server, state, live, draft, result, remember, stale),
         );
-      const consume = () => remember(server, result.next);
       if (!save.applyAll)
         return yield* saveEditPreview(
           response,
@@ -3142,16 +3149,20 @@ const makePrompts = Effect.gen(function* () {
         else if (existing) existing.owner = owner;
         else yield* Cache.set(prompts, key, { prompt: undefined, owner });
         // Consume a confirmed preview under the same lock as cancellation and replacement.
-        const remember = (prompt: EditPrompt) =>
+        const update = (prompt: EditPrompt | undefined) =>
           locked(
             Effect.gen(function* () {
               if ((yield* current(key))?.owner !== owner) return false;
-              if (saveId !== undefined && !prompt.review) yield* Cache.invalidate(prompts, key);
+              if (prompt === undefined) yield* Cache.invalidate(prompts, key);
               else yield* Cache.set(prompts, key, { prompt, owner });
               return true;
             }),
           );
-        return { previous, remember };
+        return {
+          previous,
+          remember: (prompt: EditPrompt) => update(prompt),
+          consume: () => update(undefined),
+        };
       }),
     );
 });
@@ -3196,7 +3207,7 @@ const continueEdit =
     run: (
       target: Target,
       input: EditInput,
-      remember: RememberEdit,
+      session: EditSession,
       previous?: EditInput,
       save?: ReviewedEdit,
     ) => ReturnType<typeof runSheetEdit>,
@@ -3223,7 +3234,7 @@ const continueEdit =
         const content = promptInstructions(saving, applyAll);
         return yield* runDeferredCommand(input, (_, r) => r.editReply({ payload: { content } }));
       }
-      const { previous, remember } = request;
+      const { previous, remember, consume } = request;
       const selected = previous?.choice ?? choice;
       const target = resolve(selected).pipe(
         Effect.map((server) => (previous && previous.serverId !== server?.id ? undefined : server)),
@@ -3231,8 +3242,11 @@ const continueEdit =
       return yield* run(
         target,
         input,
-        (server, next, review) =>
-          remember({ choice: selected, serverId: server.id, input: next, review }),
+        {
+          remember: (server, next, review) =>
+            remember({ choice: selected, serverId: server.id, input: next, review }),
+          consume,
+        },
         previous?.input,
         confirmedReview(previous, saving, applyAll),
       );
@@ -3275,8 +3289,8 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
     const edit = continueEdit(
       yield* makePrompts,
       resolve,
-      (target, input, remember, previous, save) =>
-        runSheetEdit(target, client, workflow, describe, input, remember, previous, save, workflow),
+      (target, input, session, previous, save) =>
+        runSheetEdit(target, client, workflow, describe, input, session, previous, save, workflow),
     );
     const applyAll = yield* CommandHelper.makeSubCommand(
       (b) =>
