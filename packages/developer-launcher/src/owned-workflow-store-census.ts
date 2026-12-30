@@ -1,5 +1,5 @@
-import { Effect, Option, Schema, type Scope } from "effect";
-import type { SqlClient } from "effect/unstable/sql";
+import { Cause, Effect, Option, Schema, type Scope } from "effect";
+import { SqlError, type SqlClient } from "effect/unstable/sql";
 import {
   WorkflowCommandStatus,
   WorkflowRunStatus,
@@ -198,7 +198,22 @@ export const inspectWorkflowStore = ({
       return Effect.succeed(result);
     }),
     Effect.timeout("5 seconds"),
-    Effect.mapError(() => new Unproved({})),
+    // SqlClient promotes failed COMMIT and ROLLBACK statements to defects.
+    // Replace only driver defects and typed failures, preserving other reasons.
+    Effect.catchCause((cause) =>
+      Effect.failCause(
+        Cause.fromReasons(
+          cause.reasons.map((reason) => {
+            if (
+              Cause.isFailReason(reason) ||
+              (Cause.isDieReason(reason) && SqlError.isSqlError(reason.defect))
+            )
+              return Cause.makeFailReason(new Unproved({}));
+            return reason;
+          }),
+        ),
+      ),
+    ),
   );
 };
 export const workflowStoreSettled = (input: Dependencies) =>

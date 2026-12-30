@@ -126,7 +126,7 @@ const relation = (name: string) => ({
   inherited: false,
 });
 type Rows = readonly Record<string, unknown>[];
-const harness = () => {
+const harness = (otherDefect?: Error) => {
   const events: string[] = [];
   const params: Array<readonly unknown[]> = [];
   const rows: Rows[] = [
@@ -145,12 +145,14 @@ const harness = () => {
       events.push(query);
       params.push(parameters);
       if (state.hang === n) return Effect.never;
-      if (state.fault === n)
-        return Effect.fail(
-          new SqlError.SqlError({
-            reason: new SqlError.UnknownError({ cause: new Error("private-catalog-value") }),
-          }),
-        );
+      if (state.fault === n) {
+        const error = new SqlError.SqlError({
+          reason: new SqlError.UnknownError({ cause: new Error("private-catalog-value") }),
+        });
+        if (otherDefect)
+          return Effect.failCause(Cause.combine(Cause.die(error), Cause.die(otherDefect)));
+        return Effect.fail(error);
+      }
       return Effect.succeed(rows[n] ?? []);
     });
   const conn: Connection = {
@@ -372,3 +374,64 @@ it.effect("refuses stale evidence after release, clock rollback and ambient tran
     expect(f.events).toEqual(["BEGIN", "ROLLBACK", "returned"]);
   }),
 );
+
+for (const action of ["COMMIT", "ROLLBACK"])
+  for (const caller of ["inspect", "settled"])
+    it.effect("sanitizes finalization " + action + " for " + caller, () =>
+      Effect.gen(function* () {
+        const f = harness();
+        f.state.fault = 6;
+        if (action === "ROLLBACK") f.rows[5] = [command("invalid")];
+        const exit = yield* Effect.exit(
+          caller === "inspect"
+            ? inspectWorkflowStore(f.input).pipe(Effect.asVoid)
+            : workflowStoreSettled(f.input).pipe(Effect.asVoid),
+        );
+        expect(f.events).toHaveLength(9);
+        expect(f.events.slice(6)).toEqual([action, "returned", "closed"]);
+        if (exit._tag === "Success") return yield* Effect.die("unexpected settlement");
+        expect(Cause.pretty(exit.cause)).not.toContain("private-catalog-value");
+        expect(JSON.stringify(exit.cause)).not.toMatch(
+          /private-catalog-value|workflow_state|pg_catalog/,
+        );
+        expect(exit.cause.reasons).toHaveLength(1);
+        expect(exit.cause.reasons[0]).toMatchObject({
+          _tag: "Fail",
+          error: { _tag: "WorkflowStoreCensusUnproved" },
+        });
+      }),
+    );
+
+it.effect("keeps unrelated defects alongside sanitized transaction failures", () =>
+  Effect.gen(function* () {
+    const sentinel = new Error("fixture defect");
+    const f = harness(sentinel);
+    f.state.fault = 6;
+    const exit = yield* Effect.exit(inspectWorkflowStore(f.input));
+    if (exit._tag === "Success") return yield* Effect.die("unexpected census");
+    expect(exit.cause.reasons.some((r) => Cause.isDieReason(r) && r.defect === sentinel)).toBe(
+      true,
+    );
+    expect(Cause.pretty(exit.cause)).not.toContain("private-catalog-value");
+    expect(exit.cause.reasons.filter(Cause.isFailReason)).toHaveLength(1);
+    expect(f.events.slice(-3)).toEqual(["COMMIT", "returned", "closed"]);
+  }),
+);
+
+for (const cancel of [true, false])
+  it.effect("failed rollback after " + (cancel ? "cancellation" : "timeout"), () =>
+    Effect.gen(function* () {
+      const f = harness();
+      f.state.hang = 5;
+      f.state.fault = 6;
+      const fiber = yield* Effect.forkChild(workflowStoreSettled(f.input));
+      yield* TestClock.adjust("1 second");
+      if (cancel) yield* Fiber.interrupt(fiber);
+      else yield* TestClock.adjust("4 seconds");
+      const exit = yield* Fiber.await(fiber);
+      if (exit._tag === "Success") return yield* Effect.die("unexpected settlement");
+      expect(f.events.slice(-3)).toEqual(["ROLLBACK", "returned", "closed"]);
+      expect(Cause.pretty(exit.cause)).not.toContain("private-catalog-value");
+      expect(Cause.hasInterrupts(exit.cause)).toBe(cancel);
+    }),
+  );
