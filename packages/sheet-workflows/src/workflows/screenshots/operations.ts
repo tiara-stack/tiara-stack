@@ -23,7 +23,11 @@ import {
   makeScreenshotLogicalRequest,
   makeScreenshotSemanticFileIdentity,
 } from "./keys";
-import type { ScreenshotCaptureExecution } from "./schema";
+import {
+  ScreenshotRenderTargetSchema,
+  normalizeScreenshotReplayTarget,
+  type ScreenshotCaptureExecution,
+} from "./schema";
 import {
   ScreenshotCaptureOperations,
   ScreenshotSourceOperations,
@@ -168,9 +172,19 @@ export const screenshotSourceOperationsLayer = Layer.effect(
           `${resolveOperation}.source`,
           operationError,
         );
+        const expectedId = active.spreadsheetId;
         return yield* provider
-          .resolve(active.spreadsheetId, input.conversationName, input.day, active.configuration)
+          .resolve(expectedId, input.conversationName, input.day, active.configuration)
           .pipe(
+            Effect.flatMap((result) =>
+              Schema.decodeUnknownEffect(ScreenshotRenderTargetSchema)(result).pipe(
+                Effect.mapError(() => sourceResolutionFailure("InvalidRenderTarget")),
+                Effect.filterOrFail(
+                  (target) => target.spreadsheetId === expectedId,
+                  () => sourceResolutionFailure("InvalidRenderTarget"),
+                ),
+              ),
+            ),
             Effect.catchTag("ScreenshotSourceResolutionError", ({ code }) =>
               Effect.fail(sourceResolutionFailure(code)),
             ),
@@ -268,10 +282,11 @@ export const screenshotCaptureOperationsLayer = Layer.effect(
           ScreenshotsCaptureAndDeliver,
           execution.input,
         );
+        const target = yield* normalizeScreenshotReplayTarget(execution.target).pipe(
+          Effect.mapError(() => operationError(captureOperation, "invalid screenshot target")),
+        );
         const content = yield* semaphore.withPermit(
-          browser
-            .capture(execution.target)
-            .pipe(Effect.catchTag("ScreenshotBrowserError", browserFailure)),
+          browser.capture(target).pipe(Effect.catchTag("ScreenshotBrowserError", browserFailure)),
         );
         const deliveryKey = makeScreenshotDeliveryKey(execution.invocationId);
         const binding = fileBindingFor(execution.invocationId, input);

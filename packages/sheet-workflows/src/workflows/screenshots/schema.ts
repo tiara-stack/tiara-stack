@@ -1,24 +1,30 @@
-import { Schema } from "effect";
+import { allowed, legacyId, spreadsheetId } from "./target";
+import { Effect, Schema } from "effect";
 import { RespondReceipt } from "sheet-bot-api";
 import { ScreenshotsCaptureAndDeliver } from "sheet-workflow-contracts";
 import { workflowContractExecutionSchema } from "../shared/execution";
 
-const BoundedRenderUrl = Schema.String.check(Schema.isMaxLength(2_048)).check(
-  Schema.makeFilter((value) => {
-    try {
-      return new URL(value).origin === "https://docs.google.com"
-        ? undefined
-        : "Expected an HTTPS URL on the docs.google.com origin";
-    } catch {
-      return "Expected an HTTPS URL on the docs.google.com origin";
-    }
-  }),
+const url = Schema.String.check(Schema.isMaxLength(2048));
+export const ScreenshotRenderTargetSchema = Schema.Struct({ spreadsheetId, url }).check(
+  Schema.makeFilter((t) => allowed(t.spreadsheetId, t.url)),
 );
-
-export const ScreenshotRenderTargetSchema = Schema.Struct({
-  url: BoundedRenderUrl,
-});
 export type ScreenshotRenderTarget = typeof ScreenshotRenderTargetSchema.Type;
+// Version 2 also persisted URL-only results. Only the historical generator
+// can supply a missing ID. A present field must validate independently.
+const replay = Schema.Struct({ spreadsheetId: Schema.optionalKey(spreadsheetId), url }).check(
+  Schema.makeFilter((t) =>
+    t.spreadsheetId === undefined ? legacyId(t.url) !== undefined : allowed(t.spreadsheetId, t.url),
+  ),
+);
+export const normalizeScreenshotReplayTarget = (raw: unknown) =>
+  Schema.decodeUnknownEffect(replay)(raw).pipe(
+    Effect.flatMap((t) =>
+      Schema.decodeUnknownEffect(ScreenshotRenderTargetSchema)({
+        spreadsheetId: t.spreadsheetId ?? legacyId(t.url),
+        url: t.url,
+      }),
+    ),
+  );
 
 export const maximumScreenshotPngByteLength = 8 * 1024 * 1024;
 
@@ -26,7 +32,7 @@ export const ScreenshotExecution = workflowContractExecutionSchema(ScreenshotsCa
 
 export const ScreenshotCaptureExecution = Schema.Struct({
   ...ScreenshotExecution.fields,
-  target: ScreenshotRenderTargetSchema,
+  target: replay,
 });
 
 export const ScreenshotCaptureResult = Schema.Struct({

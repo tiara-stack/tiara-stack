@@ -106,7 +106,8 @@ layer(clusterServicesLayer, { excludeTestServices: true })(
                   Effect.sync(() => {
                     effects.push("resolve");
                     return Schema.decodeUnknownSync(ScreenshotRenderTargetSchema)({
-                      url: "https://docs.google.com/render",
+                      spreadsheetId: "sheet_1",
+                      url: "https://docs.google.com/spreadsheets/d/sheet_1/htmlembed",
                     });
                   }),
               }),

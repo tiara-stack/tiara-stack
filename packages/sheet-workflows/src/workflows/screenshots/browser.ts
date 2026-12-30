@@ -1,7 +1,13 @@
 import type { Browser, BrowserContext, Locator, Page } from "playwright";
-import { Context, Data, Effect, Layer, Predicate } from "effect";
+import { Context, Data, Effect, Layer, Predicate, Schema } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
-import { maximumScreenshotPngByteLength, type ScreenshotRenderTarget } from "./schema";
+import { allowed } from "./target";
+import { contextOptions, routeScreenshotRequest } from "./navigation";
+import {
+  ScreenshotRenderTargetSchema,
+  maximumScreenshotPngByteLength,
+  type ScreenshotRenderTarget,
+} from "./schema";
 
 export const screenshotBrowserBounds = Object.freeze({
   navigationTimeoutMillis: 30_000,
@@ -158,7 +164,7 @@ const captureTable = (page: Page, table: Locator, css: string) =>
 const captureWithBrowser = (browser: Browser, target: ScreenshotRenderTarget, css: string) =>
   Effect.acquireUseRelease(
     timedPromise("create-context", screenshotBrowserBounds.tableTimeoutMillis, () =>
-      browser.newContext({ permissions: ["local-fonts"] }),
+      browser.newContext(contextOptions()),
     ),
     (context) =>
       Effect.gen(function* () {
@@ -168,21 +174,39 @@ const captureWithBrowser = (browser: Browser, target: ScreenshotRenderTarget, cs
           () => context.newPage(),
         );
         page.setDefaultTimeout(nativeTimeoutMillis(screenshotBrowserBounds.tableTimeoutMillis));
+        const controller = yield* Effect.acquireRelease(
+          Effect.sync(() => new AbortController()),
+          (c) => Effect.sync(() => c.abort()),
+        );
+        const deadline =
+          performance.now() + nativeTimeoutMillis(screenshotBrowserBounds.navigationTimeoutMillis);
+        yield* timedPromise("navigate", screenshotBrowserBounds.tableTimeoutMillis, () =>
+          context.route("**/*", (route) =>
+            Effect.runPromise(routeScreenshotRequest(route, target.spreadsheetId, deadline), {
+              signal: controller.signal,
+            }).catch(() => undefined),
+          ),
+        );
         yield* timedPromise("navigate", screenshotBrowserBounds.navigationTimeoutMillis, () =>
           page.goto(target.url, {
             timeout: nativeTimeoutMillis(screenshotBrowserBounds.navigationTimeoutMillis),
             waitUntil: "load",
           }),
         );
+        if (!allowed(target.spreadsheetId, page.url()))
+          return yield* browserError("navigate")(new Error("Unexpected spreadsheet target"));
         return yield* captureTable(page, page.locator("table").first(), css);
-      }),
+      }).pipe(Effect.scoped),
     (context) => closeContext(context),
   );
 
 const makeScreenshotBrowser = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
-  const capture: ScreenshotBrowserShape["capture"] = (target) =>
+  const capture: ScreenshotBrowserShape["capture"] = (input) =>
     Effect.gen(function* () {
+      const target = yield* Schema.decodeUnknownEffect(ScreenshotRenderTargetSchema)(input).pipe(
+        Effect.mapError(() => browserError("navigate")(new Error("Invalid screenshot target"))),
+      );
       const css = yield* httpClient.get(googleFontCssUrl).pipe(
         Effect.flatMap(HttpClientResponse.filterStatusOk),
         Effect.flatMap((response) => response.text),
