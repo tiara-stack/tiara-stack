@@ -5227,3 +5227,53 @@ it.effect("expires the activation retry during a slow verification", () =>
     expect(h.queued).toHaveLength(3);
   }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
 );
+
+for (const failure of [
+  "outage",
+  "bindings",
+  "configuration",
+  "renamed",
+  "revoked",
+  "workspace",
+  "spreadsheet",
+]) {
+  it.effect("reports post-staging verification " + failure + " without another write", () =>
+    Effect.gen(function* () {
+      const { invoke, h, resume, started, release } = yield* editCommandHarness;
+      expect(yield* invoke("7001", [resume, fillOption, isolated])).toContain(
+        "apply_now approval:7001",
+      );
+      h.blockAtSubmission = h.metadata.submissions + 3;
+      if (failure === "outage") h.failAtSubmission = h.blockAtSubmission;
+      const pending = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+        Effect.forkChild,
+      );
+      yield* Deferred.await(started);
+      expect(h.simulation.saved).toBe(true);
+      if (failure === "bindings") h.tabId = 1;
+      if (failure === "configuration") h.advanceDraft();
+      if (failure === "renamed") h.tabName = "Renamed";
+      if (failure === "revoked") h.revoke();
+      if (failure === "workspace" || failure === "spreadsheet") h.metadataDenial = failure;
+      yield* Deferred.succeed(release, undefined);
+      const result = yield* Fiber.join(pending);
+      if (["revoked", "workspace", "spreadsheet"].includes(failure)) {
+        expect(result).toMatch(/allowed|Access lost/);
+        expect(result).not.toMatch(/Draft staged|r1|sheet status|Day Two|private details/);
+      } else {
+        expect(result).toContain("Draft staged");
+        expect(result).toContain("Activation never started");
+        expect(result).toContain("live configuration unchanged");
+        expect(result).toContain("View changes with /sheet status server_id:" + north);
+        expect(result).not.toContain("private provider failure");
+      }
+      expect(h.queued).toMatchObject([
+        {
+          expectedDraftVersion: 4,
+          configuration: { schedules: [{ fillRange: { startColumn: 3 } }] },
+        },
+      ]);
+      expect(h.getRevision()).toBeUndefined();
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}

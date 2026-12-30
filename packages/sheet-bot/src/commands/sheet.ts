@@ -1243,7 +1243,12 @@ type CheckWorkflow = SheetConfigurationAuthorizationClient &
   Pick<SheetWorkflowHttpClientShape, "enqueueSheetsDescribe" | "observeSheetsDescribe">;
 
 const describeForCheck = SheetWorkflowHttpRequestContext.asInteractionUser(
-  (reader: CheckWorkflow, workspaceId: typeof WorkspaceId.Type, file: string) =>
+  (
+    reader: CheckWorkflow,
+    workspaceId: typeof WorkspaceId.Type,
+    file: string,
+    mode: "check" | "publication",
+  ) =>
     Effect.gen(function* () {
       const spreadsheetId = yield* decodeCommandValue(SpreadsheetId, file, "spreadsheet ID");
       const reference = yield* reader.enqueueSheetsDescribe({
@@ -1257,12 +1262,7 @@ const describeForCheck = SheetWorkflowHttpRequestContext.asInteractionUser(
         ),
       );
       if (run.reference.invocationId !== reference.invocationId) return undefined;
-      if (
-        run.result._tag === "Failure" &&
-        run.result.failure._tag === "Declared" &&
-        run.result.failure.error._tag === "AuthorizationRevoked"
-      )
-        return "revoked" as const;
+      if (metadataAccessDenied(run.result, mode)) return "revoked" as const;
       if (run.result._tag !== "Success") return undefined;
       const result = run.result.value;
       return result.workspaceId === workspaceId &&
@@ -1277,10 +1277,18 @@ const freshPublicationMetadata = (
   workflow: CheckWorkflow,
   workspaceId: typeof WorkspaceId.Type,
   file: string,
+  mode: "check" | "publication" = "publication",
 ) =>
-  describeForCheck(workflow, workspaceId, file).pipe(
+  describeForCheck(workflow, workspaceId, file, mode).pipe(
     Effect.timeout("20 seconds"),
-    Effect.catch(() => Effect.succeed(undefined)),
+    Effect.catch((error) =>
+      Effect.succeed(
+        Predicate.isTagged("WorkflowInvocationUnauthorized")(error) ||
+          Predicate.isTagged("WorkflowObservationUnauthorized")(error)
+          ? ("revoked" as const)
+          : undefined,
+      ),
+    ),
   );
 
 const checkFindings = (diagnostics: ReadonlyArray<typeof SheetConfigurationDiagnostic.Type>) =>
@@ -1427,7 +1435,7 @@ export const runSheetCheck = (
       if (!configuration) return yield* reply(missingLiveConfigurationMessage(revision));
       const local = localCheckDiagnostics(configuration, state.source, draft);
       const file = configuration.spreadsheetId;
-      const metadata = yield* freshPublicationMetadata(workflow, workspaceId, file);
+      const metadata = yield* freshPublicationMetadata(workflow, workspaceId, file, "check");
       if (metadata === "revoked")
         return yield* reply("Access lost. You aren't allowed to check this configuration.");
       yield* requireSheetConfigurationManageAccess(
@@ -2059,6 +2067,8 @@ const pendingSnapshot = Effect.fn("sheet.pendingSnapshot")(function* (
   return changed;
 });
 
+const configurationChanged = "Configuration changed. Retry /sheet status.";
+
 const checkPublication = Effect.fn("sheet.checkPublication")(function* (
   client: StatusClient,
   workflow: CheckWorkflow,
@@ -2081,7 +2091,7 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
   if (hasConfigurationErrors(configurationBindingDiagnostics(configuration, metadata.tabs)))
     return "Spreadsheet bindings changed. Run /sheet check.";
   const current = yield* loadConfigurationState(client, workspaceId, "publication");
-  if (!Equal.equals(state, current)) return "Configuration changed. Retry /sheet status.";
+  if (!Equal.equals(state, current)) return configurationChanged;
   return metadata.tabs;
 });
 
@@ -3165,6 +3175,14 @@ const publishCombinedDraft = Effect.fn("sheet.publishCombinedDraft")(function* (
   );
 });
 
+const stagedVerificationFailure = (tabs: Tabs | string, save: ReviewedEdit, now: number) => {
+  if (tabs === configurationChanged) return "Configuration changed.";
+  if (Predicate.isString(tabs)) return tabs;
+  if (save.correction && !Equal.equals(tabs, save.correction.tabs)) return "Spreadsheet changed.";
+  if (now >= save.expiresAt) return "Review expired.";
+  return undefined;
+};
+
 const saveReviewedDraft = Effect.fn("sheet.saveReviewedDraft")(function* (
   response: Pick<CommandInteractionResponseContext, "editReply">,
   client: StatusClient,
@@ -3182,19 +3200,12 @@ const saveReviewedDraft = Effect.fn("sheet.saveReviewedDraft")(function* (
         content: "Correction staged. Live already matches. No revision or activation needed.",
       },
     });
-  const stagedTabs = yield* verifyPublication(
-    client,
-    workflow,
-    workspaceId,
-    current,
-    configuration,
-  );
-  if (save.correction && !Equal.equals(stagedTabs, save.correction.tabs))
+  const stagedTabs = yield* checkPublication(client, workflow, workspaceId, current, configuration);
+  const stopped = stagedVerificationFailure(stagedTabs, save, yield* Clock.currentTimeMillis);
+  if (stopped)
     return yield* publicationError(
-      "Draft saved. Spreadsheet changed. View changes with /sheet status.",
+      `Draft staged. Activation never started. This request left the live configuration unchanged. ${stopped} View changes with /sheet status server_id:${workspaceId}.`,
     );
-  if ((yield* Clock.currentTimeMillis) >= save.expiresAt)
-    return yield* publicationError("Review expired. Draft staged. Review /sheet status.");
   const revisionId = yield* Random.nextUUIDv4;
   let revisionRef: typeof RequestRecord.Type.reference | undefined;
   const receipt = yield* enqueueWithReceipt(
@@ -3732,7 +3743,7 @@ const continueEdit =
       );
     });
 
-const metadataAccessDenied = (result: unknown) =>
+const metadataAccessDenied = (result: unknown, mode: "check" | "publication" = "publication") =>
   Match.value(result).pipe(
     Match.when(
       { _tag: "Failure", failure: { _tag: "Declared", error: { _tag: "AuthorizationRevoked" } } },
@@ -3746,7 +3757,8 @@ const metadataAccessDenied = (result: unknown) =>
           error: { _tag: "ExternalOperationRejected", code: "AccessDenied" },
         },
       },
-      () => true,
+      // A standalone check can still report local diagnostics when Sheets denies access.
+      () => mode === "publication",
     ),
     Match.orElse(() => false),
   );
