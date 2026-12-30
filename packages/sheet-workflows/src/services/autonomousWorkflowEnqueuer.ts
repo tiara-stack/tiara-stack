@@ -1,6 +1,6 @@
 import { Context, Duration, Effect, Layer, Predicate, Schedule, Schema } from "effect";
 import { SqlError } from "effect/unstable/sql";
-import { WorkflowStore, type WorkflowDefinition } from "effect-zero-workflow";
+import { WorkflowStore, type EnqueueWorkflow, type WorkflowDefinition } from "effect-zero-workflow";
 import { InvocationId } from "effect-zero-workflow/contract";
 import type { ActorProvenance, EffectivePrincipal } from "sheet-auth/identity";
 import { ownerKeyForEffectivePrincipal } from "sheet-auth/identity/server";
@@ -38,6 +38,23 @@ type WorkflowPayload<TWorkflow extends WorkflowDefinition> = Schema.Schema.Type<
   TWorkflow["payloadSchema"]
 >;
 
+// A member invocation key identifies the sweep slot, not its selected sheet.
+// Only the store can compare the owner, encoded run and original start command.
+const replayRun = (
+  store: typeof WorkflowStore.Service,
+  input: EnqueueWorkflow,
+  error: SqlError.SqlError,
+) => {
+  if (input.workflowName !== membersKickWorkflow.name) return store.getRun(input.runId);
+  return store.getRunForEnqueueReplay(input).pipe(
+    Effect.mapError(() => error),
+    Effect.filterOrFail(
+      (run) => run?.runId === input.runId,
+      () => error,
+    ),
+  );
+};
+
 const enqueueWorkflow = <TWorkflow extends WorkflowDefinition>(options: {
   readonly store: typeof WorkflowStore.Service;
   readonly workflow: TWorkflow;
@@ -67,18 +84,16 @@ const enqueueWorkflow = <TWorkflow extends WorkflowDefinition>(options: {
       }),
       Effect.catch((error) =>
         isUniqueViolation(error)
-          ? options.store
-              .getRun(input.runId)
-              .pipe(
-                Effect.flatMap((run) =>
-                  !Predicate.isUndefined(run) &&
-                  run.workflowName === input.workflowName &&
-                  run.definitionVersion === input.definitionVersion &&
-                  run.executionId === input.executionId
-                    ? Effect.void
-                    : Effect.fail(error),
-                ),
-              )
+          ? replayRun(options.store, input, error).pipe(
+              Effect.flatMap((run) =>
+                !Predicate.isUndefined(run) &&
+                run.workflowName === input.workflowName &&
+                run.definitionVersion === input.definitionVersion &&
+                run.executionId === input.executionId
+                  ? Effect.void
+                  : Effect.fail(error),
+              ),
+            )
           : Effect.fail(error),
       ),
     );

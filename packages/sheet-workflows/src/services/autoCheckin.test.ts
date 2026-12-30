@@ -1,5 +1,6 @@
+import { makeMemberKickAutonomousInvocationId } from "@/workflows/members/keys";
 import { describe, expect, it } from "@effect/vitest";
-import { Cause, ConfigProvider, DateTime, Effect, Exit, Option, Schema } from "effect";
+import { Cause, ConfigProvider, DateTime, Effect, Equal, Exit, Option, Schema } from "effect";
 import { SqlError } from "effect/unstable/sql";
 import { ServicePrincipal } from "sheet-auth/identity";
 import {
@@ -10,7 +11,7 @@ import {
 import { scheduleTimeReferenceFromLegacy } from "sheet-domain/compatibility";
 import { TrustedSheetPersistence } from "sheet-zero-server/persistence";
 import { WorkflowStore } from "effect-zero-workflow";
-import { CheckinsOpen, WorkspaceId } from "sheet-workflow-contracts";
+import { CheckinsOpen, MembersKick, WorkspaceId } from "sheet-workflow-contracts";
 import {
   canonicalScheduledHourBucket,
   scheduledHourMillis,
@@ -959,3 +960,224 @@ describe("AutonomousTriggerService", () => {
     }),
   );
 });
+
+type AcceptedInput = Parameters<typeof WorkflowStore.Service.enqueue>[0];
+const replayFixture = Effect.gen(function* () {
+  const attempts: AcceptedInput[] = [];
+  const lookups: AcceptedInput[] = [];
+  const events: string[] = [];
+  const conflict = new SqlError.SqlError({
+    reason: new SqlError.UniqueViolation({
+      cause: new Error("duplicate"),
+      constraint: "workflow_run_run_id_pk",
+    }),
+  });
+  const state = { mode: "exact", commands: 0, loose: 0 };
+  let accepted: AcceptedInput | undefined;
+  const row = () =>
+    accepted && {
+      runId: accepted.runId,
+      workflowName: accepted.workflowName,
+      definitionVersion: accepted.definitionVersion,
+      executionId: accepted.executionId,
+      status: "pending" as const,
+      result: null,
+      error: null,
+      updatedAt: new Date(0),
+    };
+  const unused = () => Effect.die("unexpected store operation");
+  const store: typeof WorkflowStore.Service = {
+    enqueue: (request) =>
+      Effect.suspend(() => {
+        events.push("enqueue");
+        attempts.push(structuredClone(request));
+        if (accepted) return Effect.fail(conflict);
+        accepted = structuredClone(request);
+        state.commands++;
+        if (state.mode === "lost") return Effect.fail(conflict);
+        return Effect.succeed({
+          runId: request.runId,
+          executionId: request.executionId,
+          createdAt: new Date(0),
+        });
+      }),
+    getRun: () =>
+      Effect.sync(() => {
+        state.loose++;
+        return row();
+      }),
+    getRunForEnqueueReplay: (request) =>
+      Effect.suspend(() => {
+        events.push("exact");
+        lookups.push(structuredClone(request));
+        if (state.mode === "interrupt") return Effect.interrupt;
+        if (state.mode === "error")
+          return Effect.fail(
+            new SqlError.SqlError({
+              reason: new SqlError.UnknownError({ cause: new Error("private-marker") }),
+            }),
+          );
+        const result = row();
+        if (!result || state.mode === "missing" || !Equal.equals(request, accepted))
+          return Effect.succeed(undefined);
+        return Effect.succeed(state.mode === "foreign" ? { ...result, runId: "other" } : result);
+      }),
+    enqueueCommand: unused,
+    claim: unused,
+    getRunForReconciliation: unused,
+    getRunForCurrentCancellationAcknowledgement: unused,
+    hasCancellationRequest: unused,
+    beginClaimedStart: unused,
+    suppressUnclaimedStart: unused,
+    suppressClaimedStart: unused,
+    markAcceptedStart: unused,
+    listRuns: unused,
+    getRunForOwner: unused,
+    listRunsForOwner: unused,
+    markCommandDelivered: unused,
+    retryCommand: unused,
+    failCommand: unused,
+    markRun: unused,
+    markRunFromReconciliation: unused,
+    markRunBeforeDeadline: unused,
+  };
+  const enqueuer = yield* AutonomousWorkflowEnqueuer.make.pipe(
+    Effect.provideService(WorkflowStore, store),
+    Effect.provideService(ReadOnlyWorkflowAuthorization, {
+      authorize: () =>
+        Effect.sync(() => {
+          events.push("authorize");
+        }),
+      authorizeSlotOpen: unused,
+      authorizeCheckinRespond: unused,
+      authorizeRoomOrdersNavigate: unused,
+      authorizeRoomOrdersPinTentative: unused,
+      authorizeRoomOrdersSend: unused,
+      workspaceCapabilities: unused,
+    }),
+  );
+  return { state, attempts, events, lookups, enqueuer, conflict };
+});
+it.effect("does not count a conflicting member target under an accepted sweep identity", () =>
+  Effect.gen(function* () {
+    const f = yield* replayFixture;
+    const sweep = (sheet: string) =>
+      runService<AutonomousSweepResult>(
+        (service) => service.sweepAutoRoleCleanup(Date.UTC(2026, 3, 1, 13)),
+        {
+          workspaces: [workspace("workspace-1", sheet)],
+          conversations: [conversation("managed", "main", "role")],
+          enqueuer: f.enqueuer,
+          firstEventHour: 1,
+        },
+      );
+    expect((yield* sweep("sheet-1")).acceptedInvocationCount).toBe(1);
+    expect((yield* sweep("sheet-1")).acceptedInvocationCount).toBe(1);
+    const changed = yield* sweep("sheet-2");
+    expect(f.attempts).toHaveLength(3);
+    expect(f.attempts[0]?.payload).toMatchObject({
+      input: { admittedTarget: { spreadsheetId: "sheet-1", source: { kind: "legacy" } } },
+    });
+    expect(f.attempts[2]?.payload).toMatchObject({
+      input: { admittedTarget: { spreadsheetId: "sheet-2" } },
+    });
+    expect(f.attempts[2]?.executionId).toBe(f.attempts[0]?.executionId);
+    expect(f.attempts[2]?.runId).toBe(f.attempts[0]?.runId);
+    expect(f.state.commands).toBe(1);
+    expect(changed.acceptedInvocationCount).toBe(0);
+    expect(f.state.loose).toBe(0);
+    expect(f.lookups).toEqual(f.attempts.slice(1));
+  }),
+);
+
+const memberRequest = (revisionId?: string) => {
+  const acceptedAt = Date.UTC(2026, 3, 1, 13);
+  const conversationId = "managed";
+  return {
+    invocationId: makeMemberKickAutonomousInvocationId(
+      acceptedAt,
+      "discord-main",
+      workspaceId,
+      conversationId,
+      2,
+    ),
+    acceptedAt,
+    principal: Schema.decodeUnknownSync(ServicePrincipal)({
+      kind: "service",
+      serviceId: "auto-role-cleanup",
+      oauthClientId: "sheet-auto-role-cleanup",
+    }),
+    input: Schema.decodeUnknownSync(MembersKick.input)({
+      workspaceId,
+      conversationId,
+      hour: 2,
+      ...(revisionId
+        ? { admittedTarget: { spreadsheetId: "sheet-1", source: { kind: "owned", revisionId } } }
+        : {}),
+    }),
+  };
+};
+it.effect("rejects different member evidence and accepts exact retries after a lost reply", () =>
+  Effect.gen(function* () {
+    const f = yield* replayFixture;
+    const request = memberRequest("rev-1");
+    f.state.mode = "lost";
+    yield* f.enqueuer.enqueueMembersKick(request);
+    expect(f.events).toEqual(["authorize", "enqueue", "exact"]);
+    expect(f.lookups[0]).toEqual(f.attempts[0]);
+    expect(f.lookups[0]?.payload).toMatchObject({
+      input: {
+        admittedTarget: {
+          spreadsheetId: "sheet-1",
+          source: { kind: "owned", revisionId: "rev-1" },
+        },
+      },
+    });
+    for (const other of [
+      memberRequest("rev-2"),
+      memberRequest(),
+      {
+        ...request,
+        principal: Schema.decodeUnknownSync(ServicePrincipal)({
+          ...request.principal,
+          oauthClientId: "another",
+        }),
+      },
+      {
+        ...request,
+        input: { ...request.input, workspaceId: Schema.decodeUnknownSync(WorkspaceId)("other") },
+      },
+    ]) {
+      expect(yield* Effect.flip(f.enqueuer.enqueueMembersKick(other))).toBe(f.conflict);
+    }
+    yield* f.enqueuer.enqueueMembersKick(request);
+    expect(f.state.commands).toBe(1);
+    expect(f.state.loose).toBe(0);
+    expect(f.attempts).toHaveLength(6);
+    expect(f.lookups).toEqual(f.attempts);
+  }),
+);
+it.effect("does not upgrade unbound member jobs or accept unreadable replay evidence", () =>
+  Effect.gen(function* () {
+    const f = yield* replayFixture;
+    const old = memberRequest();
+    yield* f.enqueuer.enqueueMembersKick(old);
+    yield* f.enqueuer.enqueueMembersKick(old);
+    expect(yield* Effect.flip(f.enqueuer.enqueueMembersKick(memberRequest("rev-1")))).toBe(
+      f.conflict,
+    );
+    for (const mode of ["foreign", "missing", "error"]) {
+      f.state.mode = mode;
+      const failure = yield* Effect.flip(f.enqueuer.enqueueMembersKick(old));
+      expect(failure).toBe(f.conflict);
+      expect(Cause.pretty(Cause.fail(failure))).not.toContain("private-marker");
+    }
+    f.state.mode = "interrupt";
+    const exit = yield* Effect.exit(f.enqueuer.enqueueMembersKick(old));
+    expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+    expect(f.attempts).toHaveLength(7);
+    expect(f.lookups).toHaveLength(6);
+    expect(f.state.commands).toBe(1);
+    expect(f.state.loose).toBe(0);
+  }),
+);
