@@ -1,3 +1,4 @@
+import { CleanupUnproved, type Launch } from "./browserCleanup";
 import { expect, it } from "@effect/vitest";
 import { Cause, Deferred, Effect, Exit, Fiber, Redacted } from "effect";
 import { TestClock } from "effect/testing";
@@ -14,19 +15,31 @@ const token = {
   expiresIn: 1000,
   accessToken: Redacted.make("synthetic-private"),
 };
-const completed = { bytes: new Uint8Array([1]), cleanupConfirmed: true } as const;
+const completed = new Uint8Array([1]);
+const resources =
+  <E>(
+    capture: (actual: typeof target) => Effect.Effect<Uint8Array, E>,
+    contextClose: () => Effect.Effect<void, unknown> = () => Effect.void,
+    browserClose: () => Effect.Effect<void, unknown> = () => Effect.void,
+  ) =>
+  () =>
+    Effect.succeed({
+      newContext: () => Effect.succeed({ route: () => Effect.void, capture, close: contextClose }),
+      close: browserClose,
+    });
 const fixture = () => {
   const events: string[] = [];
   const bodies: unknown[] = [];
   const host = {
     controller: "https://controller.invalid/nested",
     credential: () => Effect.succeed(token),
-    capture: (actual: typeof target) =>
+    launch: resources((actual: typeof target) =>
       Effect.sync(() => {
         events.push("capture");
         expect(actual).toEqual(target);
         return completed;
       }),
+    ),
     http: HttpClient.make((request) =>
       Effect.gen(function* () {
         expect(request.method).toBe("POST");
@@ -151,7 +164,7 @@ it.effect("holds cleanup uncertainty and preserves capture failure when quaranti
     expect(
       yield* Effect.flip(
         capturePreviewScreenshot(
-          { ...f.host, capture: () => Effect.fail(original) },
+          { ...f.host, launch: resources(() => Effect.fail(original)) },
           invocation,
           target,
         ),
@@ -162,7 +175,13 @@ it.effect("holds cleanup uncertainty and preserves capture failure when quaranti
     expect(
       yield* Effect.isFailure(
         capturePreviewScreenshot(
-          { ...f.host, capture: () => Effect.succeed(missing) },
+          {
+            ...f.host,
+            launch: resources(
+              () => Effect.succeed(missing),
+              () => Effect.die("close failed"),
+            ),
+          },
           invocation,
           target,
         ),
@@ -179,7 +198,9 @@ it.effect("quarantines interrupted capture without losing cancellation", () =>
       capturePreviewScreenshot(
         {
           ...f.host,
-          capture: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
+          launch: resources(() =>
+            Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
+          ),
         },
         invocation,
         target,
@@ -234,7 +255,7 @@ it.effect("does not settle late capture or lose the primary failure to stalled q
         ),
       );
     const fiber = yield* Effect.forkChild(
-      capturePreviewScreenshot({ ...f.host, capture }, invocation, target),
+      capturePreviewScreenshot({ ...f.host, launch: resources(capture) }, invocation, target),
     );
     yield* Deferred.await(entered);
     yield* TestClock.adjust("120 seconds");
@@ -253,7 +274,7 @@ it.effect("does not settle late capture or lose the primary failure to stalled q
             ++calls === 1
               ? Effect.succeed(token)
               : Deferred.succeed(blocked, undefined).pipe(Effect.andThen(Effect.never)),
-          capture: () => Effect.fail(original),
+          launch: resources(() => Effect.fail(original)),
         },
         invocation,
         target,
@@ -323,5 +344,139 @@ it.effect("holds interrupted admission and settlement using the same attempt", (
       expect(f.bodies[0]).toMatchObject(f.bodies.at(-1) ?? {});
       expect(cancelled).toBe(1);
     }
+  }),
+);
+
+it.effect(
+  "requires both closes in order even when ordinary capture would warn and return bytes",
+  () =>
+    Effect.gen(function* () {
+      for (const fault of ["none", "context", "browser", "stall", "primary"]) {
+        const f = fixture();
+        const original = new Error("primary");
+        const closing = yield* Deferred.make<void>();
+        const close = (name: string) => () =>
+          Effect.suspend(() => {
+            f.events.push(name);
+            if (fault === "stall" && name === "context")
+              return Deferred.succeed(closing, undefined).pipe(Effect.andThen(Effect.never));
+            if (fault === name || fault === "primary") return Effect.fail("private-close");
+            return Effect.void;
+          });
+        const launch = resources(
+          () => (fault === "primary" ? Effect.fail(original) : Effect.succeed(completed)),
+          close("context"),
+          close("browser"),
+        );
+        const fiber = yield* Effect.forkChild(
+          capturePreviewScreenshot({ ...f.host, launch }, invocation, target),
+        );
+        if (fault === "stall") {
+          yield* Deferred.await(closing);
+          yield* TestClock.adjust("6 seconds");
+        }
+        const exit = yield* Fiber.await(fiber);
+        expect(f.events).toEqual([
+          "admit",
+          "context",
+          "browser",
+          fault === "none" ? "settle" : "quarantine",
+        ]);
+        expect(Exit.isSuccess(exit)).toBe(fault === "none");
+        if (fault !== "none" && fault !== "primary")
+          expect(yield* Effect.flip(Fiber.join(fiber))).toBeInstanceOf(CleanupUnproved);
+        if (fault === "primary") expect(yield* Effect.flip(Fiber.join(fiber))).toBe(original);
+        expect(JSON.stringify(f.bodies)).not.toContain("private-close");
+      }
+    }),
+);
+
+it.effect("closes late acquisitions without using them or settling", () =>
+  Effect.gen(function* () {
+    for (const late of ["launch", "context", "failure"]) {
+      const f = fixture();
+      const ready = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const closed = yield* Deferred.make<void>();
+      const delay = Deferred.succeed(ready, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+      );
+      const close = (name: string) => () =>
+        Effect.sync(() => {
+          f.events.push(name);
+        }).pipe(
+          Effect.andThen(name === late ? Deferred.succeed(closed, undefined) : Effect.void),
+          Effect.asVoid,
+        );
+      const context = {
+        route: () => Effect.die("unexpected route"),
+        capture: () => Effect.die("unexpected capture"),
+        close: close("context"),
+      };
+      const browser = {
+        newContext: () =>
+          late === "failure" ? Effect.fail("context") : delay.pipe(Effect.as(context)),
+        close: close("launch"),
+      };
+      const launch = () =>
+        late === "launch" ? delay.pipe(Effect.as(browser)) : Effect.succeed(browser);
+      const fiber = yield* Effect.forkChild(
+        capturePreviewScreenshot({ ...f.host, launch }, invocation, target),
+      );
+      if (late !== "failure") {
+        yield* Deferred.await(ready);
+        yield* TestClock.adjust("31 seconds");
+      }
+      expect(Exit.isFailure(yield* Fiber.await(fiber))).toBe(true);
+      expect(f.events).toEqual(
+        late === "launch" ? ["admit", "quarantine"] : ["admit", "launch", "quarantine"],
+      );
+      yield* Deferred.succeed(release, undefined);
+      if (late !== "failure") {
+        yield* Deferred.await(closed);
+        expect(f.events.at(-1)).toBe(late);
+      }
+    }
+  }),
+);
+
+it.effect("quarantines a rejected redirect even if the page returns bytes", () =>
+  Effect.gen(function* () {
+    const f = fixture();
+    const launch: Launch<never> = () =>
+      Effect.succeed({
+        close: () => Effect.void,
+        newContext: () =>
+          Effect.succeed({
+            close: () => Effect.void,
+            route: (_, handle) =>
+              Effect.promise(() =>
+                handle({
+                  request: () => ({
+                    url: () => target.url,
+                    isNavigationRequest: () => true,
+                    frame: () => ({ parentFrame: () => null }),
+                  }),
+                  fetch: () =>
+                    Promise.resolve({
+                      status: () => 302,
+                      headersArray: () => [{ name: "location", value: "https://other.invalid/" }],
+                      dispose: () => Promise.resolve(),
+                    }),
+                  abort: () => {
+                    f.events.push("abort");
+                    return Promise.resolve();
+                  },
+                  continue: () => Promise.reject(new Error("unexpected continuation")),
+                  fulfill: () => Promise.reject(new Error("unexpected fulfillment")),
+                }),
+              ),
+            capture: () => Effect.succeed(completed),
+          }),
+      });
+    expect(
+      yield* Effect.isFailure(capturePreviewScreenshot({ ...f.host, launch }, invocation, target)),
+    ).toBe(true);
+    expect(f.events).toEqual(["admit", "abort", "quarantine"]);
   }),
 );

@@ -1,5 +1,6 @@
+import { bounded, strictCapture, type Launch } from "./browserCleanup";
 import { randomUUID } from "node:crypto";
-import { Cause, Clock, Effect, Exit, Fiber, Redacted, Schema } from "effect";
+import { Cause, Clock, Effect, Exit, Redacted, Schema } from "effect";
 import {
   FetchHttpClient,
   HttpClientRequest,
@@ -19,7 +20,7 @@ import {
   PreviewExternalTargetWorkSettledResponse,
   PreviewExternalTargetWorkQuarantinedResponse,
 } from "sheet-workflow-contracts";
-import { normalizeScreenshotReplayTarget, type ScreenshotRenderTarget } from "./schema";
+import { normalizeScreenshotReplayTarget } from "./schema";
 
 class Unproved extends Schema.TaggedErrorClass<Unproved>()("PreviewCaptureUnproved", {
   phase: Schema.Literals(["input", "credential", "denied", "unknown", "cleanup"]),
@@ -37,11 +38,7 @@ type Host<E> = {
   readonly controller: string;
   readonly http: HttpClient.HttpClient;
   readonly credential: () => Effect.Effect<OAuthClientCredentialsToken, unknown>;
-  // A trusted preview implementation must confirm all resource cleanup.
-  // The ordinary warning-only ScreenshotBrowser is deliberately incompatible.
-  readonly capture: (
-    target: ScreenshotRenderTarget,
-  ) => Effect.Effect<{ bytes: Uint8Array; cleanupConfirmed: true }, E>;
+  readonly launch: Launch<E>;
 };
 const origin = (raw: string) => {
   if (!/^https:\/\/[^/?#@\\\s]+(?:\/[^?#\\\s]*)?$/.test(raw)) return;
@@ -74,15 +71,6 @@ const tokenFor = Effect.fnUntraced(function* (credential: Host<never>["credentia
 });
 // Interrupt outstanding I/O without joining an uncooperative backend. A late
 // completion of this one operation cannot advance the outer lifecycle.
-const bounded = <A, E>(effect: Effect.Effect<A, E>, ms: number) =>
-  Effect.uninterruptibleMask((restore) =>
-    Effect.gen(function* () {
-      const fiber = yield* Effect.forkDetach(Effect.interruptible(effect));
-      return yield* restore(Effect.interruptible(Fiber.join(fiber)).pipe(Effect.timeout(ms))).pipe(
-        Effect.onError(() => Effect.sync(() => fiber.interruptUnsafe())),
-      );
-    }),
-  );
 const controllerCall =
   (base: string, http: HttpClient.HttpClient, credential: Host<never>["credential"]) =>
   <I, A>(
@@ -147,10 +135,10 @@ export const capturePreviewScreenshot = <E>(
 ) => {
   const base = origin(host.controller);
   if (!base || !Schema.is(InvocationId)(invocationId)) return Effect.fail(failure("input"));
-  if (typeof host.credential !== "function" || typeof host.capture !== "function")
+  if (typeof host.credential !== "function" || typeof host.launch !== "function")
     return Effect.fail(failure("input"));
   const call = controllerCall(base, host.http, host.credential.bind(host));
-  const capture = host.capture.bind(host);
+  const launch = host.launch.bind(host);
   const snapshot = Effect.runSyncExit(normalizeScreenshotReplayTarget(input));
   if (Exit.isFailure(snapshot)) return Effect.fail(failure("input"));
   const target = Object.freeze(snapshot.value);
@@ -197,12 +185,8 @@ export const capturePreviewScreenshot = <E>(
         const result = yield* Effect.exit(
           restore(
             Effect.gen(function* () {
-              const completed = yield* bounded(
-                Effect.suspend(() => capture(target)),
-                120000,
-              );
-              if (completed.cleanupConfirmed !== true || !(completed.bytes instanceof Uint8Array))
-                return yield* Effect.fail(failure("cleanup"));
+              const completed = yield* bounded(strictCapture(launch, target), 120000);
+              if (!(completed instanceof Uint8Array)) return yield* Effect.fail(failure("cleanup"));
               yield* call(
                 paths.settle,
                 transition,
@@ -210,7 +194,7 @@ export const capturePreviewScreenshot = <E>(
                 200,
                 PreviewExternalTargetWorkSettledResponse,
               );
-              return completed.bytes;
+              return completed;
             }),
           ),
         );
