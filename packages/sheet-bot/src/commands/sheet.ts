@@ -1,4 +1,4 @@
-import { combinedDraft, draftChanges } from "./sheetChanges";
+import { combinedDraft, draftChanges, literalDraftText } from "./sheetChanges";
 import { entryPreview, namedActions, sharedCells } from "./sheetEntries";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { Ix } from "dfx";
@@ -2632,7 +2632,7 @@ const sharedReview = (
     content,
     "Review all changes · Draft v" + review.version,
     draftChanges(live, draft),
-    warnings?.text,
+    literalDraftText(warnings?.text ?? ""),
     "Your proposal will replace the pending value. Save to draft stages only your correction.",
     "Apply all changes with /sheet apply_all approval:" + review.id + " here within five minutes.",
   ]

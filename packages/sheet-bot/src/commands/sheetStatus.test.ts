@@ -164,6 +164,7 @@ type Mode =
   | "many-related"
   | "chapter"
   | "chapter-draft"
+  | "literal-draft"
   | "competition"
   | "correction"
   | "users"
@@ -376,6 +377,11 @@ const makeHarness = (
                       { ...team, entryId: "private-same-tab" },
                       { ...team, entryId: "private-other-tab", sheetId: 1 },
                     ],
+                  })),
+                  Match.when("literal-draft", () => ({
+                    ...live,
+                    teams: [{ ...team, name: "**Alpha**" }, ...live.teams.slice(1)],
+                    runners: [literalRunner],
                   })),
                   Match.when("tagged-team", () => ({
                     ...live,
@@ -2651,6 +2657,52 @@ it.effect(
 );
 
 const applyAll = { ...savePreview, name: "approval" };
+const literalRunner = {
+  entryId: "private-runner-id",
+  name: "_Kai_ ~~~~ ||hidden|| [link](url) `tick` <@123> \\",
+  hours: [{ start: 8, end: 10 }],
+};
+const literalLayer = Layer.sync(Harness, () => makeHarness("literal-draft", true, north));
+
+it.effect("shows literal draft values and nested names without changing the staged data", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    const reply = yield* invoke("7001", [resume, fillOption, correction]);
+    const content = replyContent(reply);
+    expect(reply).toContain('"allowed_mentions":{"parse":[]}');
+    expect(content).toContain(String.raw`\*\*Alpha\*\*`);
+    expect(content).not.toContain("**Alpha**");
+    expect(content).toContain(String.raw`\_Kai\_ \~\~\~\~ \|\|hidden\|\| \[link\]\(url\)`);
+    expect(content).toContain("\\`tick\\` \\<@123\\> \\\\\\\\");
+    expect(content).not.toContain("private-runner-id");
+    expect(content).toContain("apply_all approval:7001");
+    yield* invoke("7002", [applyAll]);
+    expect(h.queued[0]).toMatchObject({
+      configuration: {
+        teams: [expect.objectContaining({ name: "**Alpha**" }), expect.anything()],
+        runners: [literalRunner],
+      },
+    });
+  }).pipe(Effect.provide(literalLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("budgets escaped draft values before granting publication", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    const original = replyContent(yield* invoke("7000", [resume, fillOption, correction]));
+    expect(original).toContain("apply_all approval:7000");
+    const rawLength = original.replaceAll(String.raw`\*\*Alpha\*\*`, "**Alpha**").length;
+    h.serverName += "x".repeat(2000 - rawLength);
+    const limited = replyContent(yield* invoke("7001", [resume]));
+    expect(limited.length).toBeLessThanOrEqual(2000);
+    expect(limited).toContain("Review all changes in SheetWeb");
+    expect(limited).toContain("save_to_draft:7001");
+    expect(limited).not.toContain("apply_all");
+    expect(yield* invoke("7002", [applyAll])).toContain("changed or expired");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(literalLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
 for (const length of [2000, 2001]) {
   it.effect("keeps the SheetWeb handoff for a shared review of length " + length, () =>
     Effect.gen(function* () {

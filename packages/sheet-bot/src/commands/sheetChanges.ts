@@ -15,6 +15,9 @@ import type { entryPreview } from "./sheetEntries";
 const isRange = Schema.is(SheetRangeCoordinates);
 const isGroup = (value: unknown): value is Record<string, unknown> =>
   Predicate.isObject(value) && !isRange(value);
+// Escape the serialized display copy, including nested strings and JSON backslashes.
+export const literalDraftText = (text: string) => text.replaceAll(/[\\*_`~|[\]()<>]/gu, "\\$&");
+
 const valueLabel = (value: unknown) => {
   if (value === undefined) return "unset";
   if (isRange(value)) {
@@ -23,7 +26,9 @@ const valueLabel = (value: unknown) => {
     const range = formatSheetRangeOption("Tab", { ...value, sheetId: sheetId ?? 0 });
     if (range) return (sheetId === undefined ? "" : "tab " + sheetId + " · ") + range.split("!")[1];
   }
-  return JSON.stringify(value, (key, field: unknown) => (key === "entryId" ? undefined : field));
+  return literalDraftText(
+    JSON.stringify(value, (key, field: unknown) => (key === "entryId" ? undefined : field)),
+  );
 };
 
 // Keep every changed field visible. A review that cannot fit is never actionable.
