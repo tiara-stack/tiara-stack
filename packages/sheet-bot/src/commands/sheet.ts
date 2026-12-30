@@ -2632,6 +2632,11 @@ const makeDiscardSubCommand = Effect.gen(function* () {
           if (cancel) {
             return yield* reply("Cancelled. The shared draft was left unchanged.");
           }
+          const recheckAccess = requireSheetConfigurationManageAccess(
+            workflowClient,
+            zeroClient.observeAuthorizationLoadWorkspaceCapabilities,
+            workspaceId,
+          );
           const checkpoint = {
             version: state.draftVersion,
             live: state.source.revisionId,
@@ -2641,11 +2646,7 @@ const makeDiscardSubCommand = Effect.gen(function* () {
             const changes = yield* discardChanges(zeroClient, workspaceId, state);
             if (changes === undefined)
               return yield* reply("There is no Sheet Configuration draft to discard.");
-            yield* requireSheetConfigurationManageAccess(
-              workflowClient,
-              zeroClient.observeAuthorizationLoadWorkspaceCapabilities,
-              workspaceId,
-            );
+            yield* recheckAccess;
             const id = (yield* Ix.Interaction).id;
             const content = [
               `Server ${workspaceId} · Shared draft v${state.draftVersion} · Live → draft`,
@@ -2663,6 +2664,7 @@ const makeDiscardSubCommand = Effect.gen(function* () {
             return yield* reply(content);
           }
           const id = yield* requireString(confirmation, "confirm");
+          yield* recheckAccess;
           yield* approvals.consume(key, { id, ...checkpoint });
           return yield* enqueueAndReport(
             response,

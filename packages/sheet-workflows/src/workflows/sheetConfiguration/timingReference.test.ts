@@ -1,7 +1,7 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { SqlClient } from "effect/unstable/sql";
 import { mappingFingerprint } from "../../services/sheetReplacement";
-import { Context, Effect, Exit, Layer, Logger, Option, Schema } from "effect";
+import { Cause, Context, Effect, Exit, Layer, Logger, Option, Schema } from "effect";
 import { describe, expect, it } from "@effect/vitest";
 import {
   SheetConfigurationSource,
@@ -1687,10 +1687,13 @@ it.effect("rejects unreviewed v1 discard retries and forwards only explicit base
       const operations = yield* SheetConfigurationWorkflowOperations;
       const prior = { workspaceId, expectedDraftVersion: 4 };
       for (const attempt of [prior, { ...prior }]) {
-        expect(yield* Effect.flip(operations.discardDraft(attempt, attribution))).toMatchObject({
-          _tag: "InvalidRequest",
-          code: "DiscardReviewRequired",
-        });
+        const exit = yield* Effect.exit(operations.discardDraft(attempt, attribution));
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit))
+          expect(Option.getOrThrow(Cause.findErrorOption(exit.cause))).toMatchObject({
+            _tag: "InvalidRequest",
+            code: "DiscardReviewRequired",
+          });
       }
       expect(state.verifiedWrites).toEqual([]);
       yield* operations.discardDraft(

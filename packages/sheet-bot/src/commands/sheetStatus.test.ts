@@ -6017,31 +6017,88 @@ for (const scenario of [
   );
 }
 
+const delayedDiscard = Effect.fnUntraced(function* (readNumber: number) {
+  const started = yield* Deferred.make<void>();
+  const release = yield* Deferred.make<void>();
+  const harness = Layer.sync(Harness, () => {
+    const h = makeHarness("pending", true, north);
+    let reads = 0;
+    return {
+      ...h,
+      client: {
+        ...h.client,
+        getSheetConfiguration: (id: string) =>
+          Effect.gen(function* () {
+            if (++reads === readNumber) {
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(release);
+            }
+            return yield* h.client.getSheetConfiguration(id);
+          }),
+      },
+    };
+  });
+  const { invoke, h } = yield* sheetCommandHarness("discard").pipe(Effect.provide(harness));
+  return { invoke, h, started, release };
+});
+
+it.effect("denies discard privately when access is revoked during confirmation", () =>
+  Effect.gen(function* () {
+    const { invoke, h, started, release } = yield* delayedDiscard(2);
+    expect(yield* invoke("9901", [publicationServer])).toContain("confirm:9901");
+    const confirming = yield* invoke("9902", [
+      publicationServer,
+      namedOption("confirm", "9901"),
+    ]).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    h.revoke();
+    yield* Deferred.succeed(release, undefined);
+    const denial = yield* Fiber.join(confirming);
+    expect(denial).toContain("aren't allowed");
+    expect(denial).not.toMatch(/next-sheet|live-sheet|confirm:|queued|Shared draft/);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("shows pending team and runner changes and shared discard consequences", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("discard");
+    const review = yield* invoke("9901", [publicationServer]);
+    expect(review).toContain("teams[0].name");
+    expect(review).toContain("Blue");
+    expect(review).toContain("teams[1]");
+    expect(review).toContain("runners[0]");
+    expect(review).toContain("Mika");
+    expect(review).toContain("removes all pending changes for everyone");
+    expect(review).toContain("invalidates draft candidates");
+    expect(review).toContain("Live settings and saved revisions stay unchanged");
+    expect(review).toContain("cancel:true");
+    expect(review).toContain("confirm:9901");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("redirects oversized discard reviews to SheetWeb without issuing approval", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("discard");
+    const review = yield* invoke("9901", [publicationServer]);
+    expect(review).toContain("full diff is too long");
+    expect(review).toContain("Review and discard in SheetWeb");
+    expect(review).not.toMatch(/confirm:|Blue|Later team/);
+    expect(yield* invoke("9902", [publicationServer, namedOption("confirm", "9901")])).toContain(
+      "expired",
+    );
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("overflow-teams", true, north, []))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
 for (const action of ["cancel", "replace"] as const) {
   it.effect("lets a later " + action + " supersede a delayed discard review", () =>
     Effect.gen(function* () {
-      const h = makeHarness("pending", true, north);
-      const started = yield* Deferred.make<void>();
-      const release = yield* Deferred.make<void>();
-      let first = true;
-      const read = h.client.getSheetConfiguration;
-      const { invoke } = yield* sheetCommandHarness("discard").pipe(
-        Effect.provideService(Harness, {
-          ...h,
-          client: {
-            ...h.client,
-            getSheetConfiguration: (id) =>
-              Effect.gen(function* () {
-                if (first) {
-                  first = false;
-                  yield* Deferred.succeed(started, undefined);
-                  yield* Deferred.await(release);
-                }
-                return yield* read(id);
-              }),
-          },
-        }),
-      );
+      const { invoke, h, started, release } = yield* delayedDiscard(1);
       const slow = yield* invoke("9901", [publicationServer]).pipe(Effect.forkChild);
       yield* Deferred.await(started);
       const next = yield* invoke(
