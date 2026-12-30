@@ -2016,7 +2016,7 @@ const makeEntryEditSubCommand = Effect.gen(function* () {
 
 const publicationError = (message: string) => Effect.fail(new SheetCommandError({ message }));
 
-const pendingSnapshot = Effect.fn("sheet.pendingSnapshot")(function* (
+const changedSnapshot = Effect.fn("sheet.changedSnapshot")(function* (
   client: StatusClient,
   workspaceId: string,
   state: OwnedSheetConfigurationState,
@@ -2034,13 +2034,22 @@ const pendingSnapshot = Effect.fn("sheet.pendingSnapshot")(function* (
     schemaVersion: 2 as const,
     event: { ...draft.event, scheduleTimeReference: reference },
   };
-  if (Equal.equals(live, draft) || Equal.equals(live, snapshot))
-    return yield* publicationError(unchanged);
+  if (Equal.equals(live, draft) || Equal.equals(live, snapshot)) return;
   const blocker = publicationBlocker(state.diagnostics);
   if (blocker) return yield* publicationError(blocker);
   if (!reference || hasConfigurationErrors(validateDecodedWebSheetConfiguration(draft)))
     return yield* publicationError("Resolve configuration errors with /sheet check.");
   return { draft, snapshot, live };
+});
+
+const pendingSnapshot = Effect.fn("sheet.pendingSnapshot")(function* (
+  client: StatusClient,
+  workspaceId: string,
+  state: OwnedSheetConfigurationState,
+) {
+  const changed = yield* changedSnapshot(client, workspaceId, state);
+  if (!changed) return yield* publicationError("No pending changes. Nothing was saved.");
+  return changed;
 });
 
 const verifyPublication = Effect.fn("sheet.verifyPublication")(function* (
@@ -2861,6 +2870,48 @@ const completedVersion = (
   if (value.workspaceId === workspace && value.draftVersion === version) return value;
 };
 
+// Workflow success can precede replication. Only the read may repeat.
+const awaitStagedDraft = Effect.fn("sheet.awaitStagedDraft")(function* (
+  client: StatusClient,
+  workflow: PublicationWorkflow,
+  workspaceId: typeof WorkspaceId.Type,
+  state: OwnedSheetConfigurationState,
+  configuration: typeof WebSheetConfiguration.Type,
+  version: number,
+) {
+  const authorize = requireSheetConfigurationManageAccess(
+    workflow,
+    client.observeAuthorizationLoadWorkspaceCapabilities,
+    workspaceId,
+  );
+  yield* authorize;
+  const observed = yield* loadConfigurationState(client, workspaceId, "publication").pipe(
+    Effect.repeat({
+      schedule: Schedule.spaced("500 millis"),
+      while: (row) => row.source.kind === "owned" && row.draftVersion < version,
+    }),
+    Effect.timeoutOption("5 seconds"),
+  );
+  yield* authorize;
+  if (Option.isNone(observed))
+    return yield* publicationError(
+      "Draft staged. Timed out waiting for the saved version. Activation stopped. Check /sheet status.",
+    );
+  const row = observed.value;
+  if (row.source.kind === "legacy") return yield* legacyHandoff(workspaceId, row);
+  const current = { ...row, source: row.source };
+  if (
+    !Equal.equals(current, {
+      ...state,
+      draftVersion: version,
+      configuration,
+      diagnostics: current.diagnostics,
+    })
+  )
+    return yield* publicationError("Draft changed. Activation stopped. Review /sheet status.");
+  return current;
+});
+
 const publishCombinedDraft = Effect.fn("sheet.publishCombinedDraft")(function* (
   response: Pick<CommandInteractionResponseContext, "editReply">,
   client: StatusClient,
@@ -2908,22 +2959,20 @@ const publishCombinedDraft = Effect.fn("sheet.publishCombinedDraft")(function* (
   const version = state.draftVersion + 1;
   if (!completedVersion(stage, workspaceId, version))
     return yield* response.editReply({ payload: stageReceipt });
-  const { state: current } = yield* loadOwnedCommandState(
+  const current = yield* awaitStagedDraft(
     client,
     workflow,
-    Option.some(workspaceId),
-    "publication",
+    workspaceId,
+    state,
+    configuration,
+    version,
   );
-  if (
-    !Equal.equals(current, {
-      ...state,
-      draftVersion: version,
-      configuration,
-      diagnostics: current.diagnostics,
-    })
-  )
-    return yield* publicationError("Draft changed. Activation stopped. Review /sheet status.");
-  yield* pendingSnapshot(client, workspaceId, current);
+  if (!(yield* changedSnapshot(client, workspaceId, current)))
+    return yield* response.editReply({
+      payload: {
+        content: "Correction staged. Live already matches. No revision or activation needed.",
+      },
+    });
   yield* verifyPublication(client, workflow, workspaceId, current, configuration);
   if ((yield* Clock.currentTimeMillis) >= save.expiresAt)
     return yield* publicationError("Review expired. Draft staged. Review /sheet status.");

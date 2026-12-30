@@ -211,7 +211,14 @@ const makeHarness = (
       ? chapterReference
       : candidate.event.scheduleTimeReference;
   const removed = new Set<string>();
-  let draftVersion = 4;
+  let currentVersion = 4;
+  const staging = { restoresLive: false, versions: Array<number>(), reads: 0 };
+  const readDraftVersion = () => {
+    if (currentVersion !== 6) return currentVersion;
+    const version = staging.versions[staging.reads];
+    staging.reads++;
+    return version ?? currentVersion;
+  };
   let published: string | undefined;
   let baselineDigest: string | null = null;
   const userColumns = {
@@ -299,6 +306,7 @@ const makeHarness = (
       ),
     getSheetConfiguration: (id) => {
       reads.push(id);
+      const draftVersion = readDraftVersion();
       if (["candidate", "needs-review", "changed"].includes(mode)) {
         return Effect.succeed(
           Option.some({
@@ -554,10 +562,12 @@ const makeHarness = (
                       ...(monitorColumns ? { monitors: monitorColumns } : {}),
                     },
                   })),
-                  Match.when(
-                    "competition",
-                    () => [dayTwo, dashboard, merged][draftVersion - 4] ?? dashboard,
-                  ),
+                  Match.when("competition", () => {
+                    const drafts = staging.restoresLive
+                      ? [dayTwo, { ...dayTwo, schedules: dashboard.schedules }, dayTwo]
+                      : [dayTwo, dashboard, merged];
+                    return drafts[draftVersion - 4] ?? dashboard;
+                  }),
                   Match.when("correction", () => ({
                     ...live,
                     schedules: [{ ...schedule, fillRange: { ...localRange, startRow: 8 } }],
@@ -658,6 +668,7 @@ const makeHarness = (
   };
   return {
     removed,
+    staging,
     setPair: (monitor: boolean, rows: number, columns = 1) => {
       const ids = { ...range, endRow: 7 + rows, endColumn: range.startColumn + columns };
       if (monitor) monitorColumns = { ids, names: userColumns.userSheetNames };
@@ -670,7 +681,7 @@ const makeHarness = (
       published = id;
     },
     advanceDraft: () => {
-      draftVersion++;
+      currentVersion++;
     },
     serverName: "North",
     tabName: "Day Two",
@@ -2657,6 +2668,80 @@ it.effect("retains a stale private proposal without save authority while its tab
     expect(h.queued).toMatchObject([{ expectedDraftVersion: 5, edit: { a1: correction.value } }]);
   }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
 );
+
+it.effect(
+  "reports a staged correction that restores live without saving or activating a revision",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      h.staging.restoresLive = true;
+      h.advanceDraft();
+      const restore = { ...proposal, value: "'Day Two'!C4:F15" };
+      expect(yield* invoke("7001", [resume, fillOption, restore])).toContain(
+        "apply_all approval:7001",
+      );
+      const reply = yield* invoke("7002", [applyAll]);
+      expect(reply).toContain("Correction staged. Live already matches");
+      expect(reply).not.toContain("Nothing was saved");
+      expect(h.queued).toMatchObject([{ expectedDraftVersion: 5, configuration: dayTwo }]);
+    }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const scenario of ["catch-up", "timeout", "conflict"] as const) {
+  it.effect("checks the saved draft version without repeating writes on " + scenario, () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      h.advanceDraft();
+      h.staging.versions = {
+        "catch-up": [5, 5],
+        timeout: Array<number>(100).fill(5),
+        conflict: [5, 7],
+      }[scenario];
+      yield* invoke("7001", [resume, fillOption, correction]);
+      const applying = yield* invoke("7002", [applyAll]).pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 seconds");
+      const reply = yield* Fiber.join(applying);
+      const expected = {
+        "catch-up": "activation queued",
+        timeout: "Draft staged. Timed out",
+        conflict: "Draft changed. Activation stopped",
+      };
+      expect(reply).toContain(expected[scenario]);
+      expect(h.queued).toHaveLength(scenario === "catch-up" ? 3 : 1);
+      expect(h.queued[0]).toMatchObject({ expectedDraftVersion: 5, configuration: merged });
+      if (scenario === "conflict") expect(h.staging.reads).toBe(2);
+      if (scenario === "catch-up")
+        expect(h.queued[2]).toMatchObject({
+          expectedDraftVersion: 6,
+          expectedBaselineDigest: null,
+        });
+    }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const change of ["access", "expiry", "baseline"] as const) {
+  it.effect("stops after staging when " + change + " changes during replica catch-up", () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      h.advanceDraft();
+      h.staging.versions = [5, 5];
+      yield* invoke("7001", [resume, fillOption, correction]);
+      if (change === "expiry") yield* TestClock.adjust("299 seconds");
+      const applying = yield* invoke("7002", [applyAll]).pipe(Effect.forkChild);
+      yield* TestClock.adjust("250 millis");
+      expect(h.staging.reads).toBe(1);
+      if (change === "access") h.revoke();
+      if (change === "baseline") h.changeBaseline();
+      yield* TestClock.adjust("2 seconds");
+      const reply = yield* Fiber.join(applying);
+      expect(reply).toContain(
+        { access: "allowed", expiry: "Review expired", baseline: "Draft changed" }[change],
+      );
+      expect(reply).not.toMatch(/C5:F16|D4:G15|userNotes/);
+      expect(h.queued).toMatchObject([{ expectedDraftVersion: 5, configuration: merged }]);
+    }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
 
 it.effect("applies the complete reviewed snapshot once without an override", () =>
   Effect.gen(function* () {
