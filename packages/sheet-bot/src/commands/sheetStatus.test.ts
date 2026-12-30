@@ -237,6 +237,7 @@ const makeHarness = (
     stagedDiagnostics: Array<Record<string, string>>(),
     revokeOnSnapshot: false,
     rejectRevision: false,
+    activationAttempts: 0,
     activation: "success",
     saved: false,
     version: mode === "live-only" ? 5 : 6,
@@ -690,6 +691,21 @@ const makeHarness = (
       });
     },
     enqueueSheetConfigurationActivate: (input, options) => {
+      simulation.activationAttempts++;
+      if (simulation.activation === "transport")
+        return Effect.fail(
+          new WorkflowTransportUnavailable({
+            operation: "Enqueue",
+            retryable: false,
+            message: "private details",
+          }),
+        );
+      if (simulation.activation.startsWith("reject")) {
+        if (simulation.activation === "reject-revoked") manage = false;
+        if (simulation.activation === "reject-changed") currentVersion++;
+        if (simulation.activation === "reject-revision") revisionReplica.mismatch = true;
+        return Effect.fail(new WorkflowInputRejected({ message: "private details" }));
+      }
       queued.push(input);
       return Effect.succeed({
         ...reference,
@@ -5343,3 +5359,54 @@ it.effect("reports the staged draft if the revision submission is rejected", () 
     expect(h.getRevision()).toBeUndefined();
   }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
 );
+
+for (const outcome of [
+  "reject",
+  "reject-revoked",
+  "reject-changed",
+  "reject-revision",
+  "transport",
+]) {
+  it.effect("reports activation submission " + outcome + " after saving once", () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      h.simulation.activation = outcome;
+      yield* invoke("7001", [resume, fillOption, isolated]);
+      const response = yield* invoke("7003", [applyNow], "original", "apply_now");
+      const revisionId = h.getRevision()!;
+      expect(h.queued).toHaveLength(2);
+      expect(h.simulation.activationAttempts).toBe(1);
+      expect(response).not.toContain("private details");
+      if (outcome === "reject-revoked") {
+        expect(response).toContain("allowed");
+        expect(response).not.toContain(revisionId);
+        expect(response).not.toMatch(/r1|View changes|approval:/);
+        return;
+      }
+      expect(response).toContain("Saved revision " + revisionId);
+      expect(response).toContain("Previous live revision: r1");
+      expect(response).toContain("View changes with /sheet status");
+      if (outcome === "transport") {
+        expect(response).toContain("Request #7003");
+        expect(response).toContain("Check the original request");
+      } else expect(response).not.toContain("Request #");
+      if (outcome !== "reject") {
+        expect(response).not.toContain("/sheet activate");
+        return;
+      }
+      expect(response).toContain("/sheet activate revision_id:" + revisionId + " approval:7003");
+      h.simulation.activation = "success";
+      const retry = [
+        publicationServer,
+        namedOption("revision_id", revisionId),
+        namedOption("approval", "7003"),
+      ];
+      expect(yield* invoke("7004", retry)).toContain("activation queued");
+      expect(yield* invoke("7005", retry)).toContain("expired");
+      expect(h.simulation.activationAttempts).toBe(2);
+      expect(h.queued.slice(2)).toEqual([
+        { workspaceId: north, expectedDraftVersion: 5, revisionId, expectedBaselineDigest: null },
+      ]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}

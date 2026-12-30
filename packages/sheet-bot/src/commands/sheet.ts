@@ -3357,28 +3357,13 @@ const definitiveFailure = (result: Effect.Success<ReturnType<typeof observePubli
     result.failure.error._tag,
   );
 
-const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
-  response: Pick<CommandInteractionResponseContext, "editReply">,
-  client: StatusClient,
+const submitCorrectionActivation = Effect.fn("sheet.submitCorrectionActivation")(function* (
   workflow: PublicationWorkflow,
   workspaceId: typeof WorkspaceId.Type,
   current: OwnedSheetConfigurationState,
   revisionId: string,
-  candidate: typeof WebSheetConfiguration.Type,
-  correction: Correction,
-  approvals: Approvals,
-  expiresAt: number,
+  partial: string,
 ) {
-  const reply = (content: string) =>
-    response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
-  const saved = `Saved revision ${revisionId}. Previous live revision: ${statusId(current.source.revisionId ?? "none")}.`;
-  const partial = `${saved} View changes with /sheet status server_id:${workspaceId}.`;
-  const eligible = Effect.fnUntraced(function* (phase: "standard" | "staged") {
-    const tabs = yield* checkPublication(client, workflow, workspaceId, current, candidate, phase);
-    return Equal.equals(tabs, correction.tabs) && (yield* Clock.currentTimeMillis) < expiresAt;
-  });
-  if (!(yield* eligible("staged")))
-    return yield* reply(stagedReceipt(workspaceId, `${saved} Run /sheet review again.`));
   let reference: typeof RequestRecord.Type.reference | undefined;
   const receipt = yield* enqueueWithReceipt(
     workspaceId,
@@ -3403,8 +3388,47 @@ const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
           ),
         ),
     partial + " Check the original request before retrying.",
+  ).pipe(
+    // Rejected replays are transport uncertainty. Only a first-attempt rejection
+    // reaches this branch, with no queued request to observe.
+    Effect.catchIf(Predicate.isTagged("WorkflowInputRejected"), () => Effect.succeed(undefined)),
   );
   const result = reference && (yield* observePublication(workflow, reference));
+  if (!receipt) return { result, failure: "Activation rejected." };
+  if (definitiveFailure(result)) return { result, failure: "Activation failed." };
+  // Transport, external and system failures may follow a committed write.
+  return { receipt, result };
+});
+
+const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
+  response: Pick<CommandInteractionResponseContext, "editReply">,
+  client: StatusClient,
+  workflow: PublicationWorkflow,
+  workspaceId: typeof WorkspaceId.Type,
+  current: OwnedSheetConfigurationState,
+  revisionId: string,
+  candidate: typeof WebSheetConfiguration.Type,
+  correction: Correction,
+  approvals: Approvals,
+  expiresAt: number,
+) {
+  const reply = (content: string) =>
+    response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
+  const saved = `Saved revision ${revisionId}. Previous live revision: ${statusId(current.source.revisionId ?? "none")}.`;
+  const partial = `${saved} View changes with /sheet status server_id:${workspaceId}.`;
+  const eligible = Effect.fnUntraced(function* (phase: "standard" | "staged") {
+    const tabs = yield* checkPublication(client, workflow, workspaceId, current, candidate, phase);
+    return Equal.equals(tabs, correction.tabs) && (yield* Clock.currentTimeMillis) < expiresAt;
+  });
+  if (!(yield* eligible("staged")))
+    return yield* reply(stagedReceipt(workspaceId, `${saved} Run /sheet review again.`));
+  const { receipt, result, failure } = yield* submitCorrectionActivation(
+    workflow,
+    workspaceId,
+    current,
+    revisionId,
+    partial,
+  );
   yield* reauthorizePublication(client, workflow, workspaceId, result);
   if (
     completedVersion(result, workspaceId, current.draftVersion + 1)?.activeRevisionId === revisionId
@@ -3413,10 +3437,12 @@ const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
     const report = heading + "\nReviewed change:\n" + correction.preview;
     return yield* reply(report.length <= 2000 ? report : heading);
   }
-  // External and system failures can follow a committed write. Keep the original lookup.
-  if (!definitiveFailure(result))
+  if (receipt)
     return yield* response.editReply({ payload: { ...receipt, allowed_mentions: { parse: [] } } });
-  if (!(yield* eligible("standard"))) return yield* reply(partial);
+  const matches = yield* matchingRevision(client, workspaceId, current, revisionId).pipe(
+    Effect.isSuccess,
+  );
+  if (!(yield* eligible("standard")) || !matches) return yield* reply(partial + " " + failure);
   const approval = (yield* Ix.Interaction).id;
   yield* approvals.remember(
     (yield* promptKey) + workspaceId,
@@ -3425,7 +3451,7 @@ const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
   );
   return yield* reply(
     activationInstructions(
-      partial + " Activation failed. Retry activation within five minutes:",
+      partial + " " + failure + " Retry activation within five minutes:",
       revisionId,
       approval,
       workspaceId,
