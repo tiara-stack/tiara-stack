@@ -34,6 +34,7 @@ import {
   AuthorizationLoadWorkspaceCapabilities as Access,
 } from "sheet-workflow-contracts";
 import {
+  WorkflowInputRejected,
   WorkflowTransportUnavailable,
   workflowInvocationIdFromString,
 } from "sheet-workflow-http-client";
@@ -233,6 +234,9 @@ const makeHarness = (
 
   const simulation = {
     concurrent: false,
+    stagedDiagnostics: Array<Record<string, string>>(),
+    revokeOnSnapshot: false,
+    rejectRevision: false,
     activation: "success",
     saved: false,
     version: mode === "live-only" ? 5 : 6,
@@ -369,7 +373,9 @@ const makeHarness = (
               baselineDigest,
               legacyBinding: null,
               updatedBy: null,
-              diagnostics: storedDiagnostics ?? draftDiagnostics(mode, incomplete),
+              diagnostics: simulation.saved
+                ? simulation.stagedDiagnostics
+                : (storedDiagnostics ?? draftDiagnostics(mode, incomplete)),
               draft: Match.value(mode)
                 .pipe(
                   Match.whenOr("wide-visibility", "tall-visibility", (kind) => ({
@@ -622,6 +628,7 @@ const makeHarness = (
     },
     getSheetConfigurationRevisions: (id) => {
       reads.push(id);
+      if (simulation.saved && simulation.revokeOnSnapshot) manage = false;
       return Effect.succeed([
         ...(published && ++revisionReplica.reads > revisionReplica.missingReads
           ? [
@@ -1564,6 +1571,8 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
               return success({ draftVersion: 6, activeRevisionId: revisionId });
             }),
           enqueueSheetConfigurationSaveRevision: (input, options) => {
+            if (h.simulation.rejectRevision)
+              return Effect.fail(new WorkflowInputRejected({ message: "private details" }));
             h.revisionSaved(input.revisionId);
             h.queued.push(input);
             return Effect.succeed({
@@ -2704,6 +2713,14 @@ it.effect("registers the shared approval alongside moves and removals within Dis
   }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
 );
 
+const expectStagedStop = (reply: string) => {
+  expect(reply).toContain("Draft staged.");
+  expect(reply).toContain("Activation never started.");
+  expect(reply).toContain("live configuration unchanged");
+  expect(reply).toContain("View changes with /sheet status server_id:" + north);
+  expect(reply).not.toContain("private details");
+};
+
 const competitionLayer = Layer.sync(Harness, () => makeHarness("competition", true, north));
 const correction = { ...proposal, value: "'Day Two'!C5:F16" };
 it.effect(
@@ -2829,7 +2846,7 @@ it.effect("rejects a changed range even at the expected upgraded draft version",
     h.advanceDraft();
     h.staging.mismatch = true;
     yield* invoke("7001", [resume, fillOption, correction]);
-    expect(yield* invoke("7002", [applyAll])).toContain("Draft changed. Activation stopped");
+    expect(yield* invoke("7002", [applyAll])).toContain("Draft changed. Review the latest draft");
     expect(h.queued).toMatchObject([{ expectedDraftVersion: 5, configuration: merged }]);
   }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
 );
@@ -2895,9 +2912,10 @@ for (const scenario of ["catch-up", "timeout", "conflict"] as const) {
       const expected = {
         "catch-up": "activation queued",
         timeout: "Draft staged. Timed out",
-        conflict: "Draft changed. Activation stopped",
+        conflict: "Draft changed. Review the latest draft",
       };
       expect(reply).toContain(expected[scenario]);
+      if (scenario !== "catch-up") expectStagedStop(reply);
       expect(h.queued).toHaveLength(scenario === "catch-up" ? 3 : 1);
       expect(h.queued[0]).toMatchObject({ expectedDraftVersion: 5, configuration: merged });
       if (scenario === "conflict") expect(h.staging.reads).toBe(2);
@@ -2952,6 +2970,7 @@ for (const scenario of ["catch-up", "timeout", "mismatch"] as const) {
           mismatch: "Saved revision does not match",
         }[scenario],
       );
+      if (scenario !== "catch-up") expectStagedStop(reply);
       expect(reply).not.toContain("/sheet save");
       expect(h.queued).toHaveLength(scenario === "catch-up" ? 3 : 2);
       expect(h.queued[0]).toMatchObject({ expectedDraftVersion: 5, configuration: merged });
@@ -5261,10 +5280,7 @@ for (const failure of [
         expect(result).toMatch(/allowed|Access lost/);
         expect(result).not.toMatch(/Draft staged|r1|sheet status|Day Two|private details/);
       } else {
-        expect(result).toContain("Draft staged");
-        expect(result).toContain("Activation never started");
-        expect(result).toContain("live configuration unchanged");
-        expect(result).toContain("View changes with /sheet status server_id:" + north);
+        expectStagedStop(result);
         expect(result).not.toContain("private provider failure");
       }
       expect(h.queued).toMatchObject([
@@ -5277,3 +5293,53 @@ for (const failure of [
     }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
   );
 }
+
+for (const [code, guidance] of [
+  ["SheetMissing", "Retry verification"],
+  ["SheetOutOfBounds", "expanding the grid"],
+  ["InvalidRange", "Resolve configuration errors"],
+  ["InvalidSchema", "Resolve configuration errors"],
+  ["Conflict", "Resume with /sheet connect"],
+  ["revoked", "allowed"],
+] as const) {
+  it.effect(
+    "reports a confirmed stage with stored " + code + " diagnostics and no further writes",
+    () =>
+      Effect.gen(function* () {
+        const { invoke, h, resume } = yield* editCommandHarness;
+        expect(yield* invoke("7001", [resume, fillOption, isolated])).toContain(
+          "apply_now approval:7001",
+        );
+        h.simulation.stagedDiagnostics = [
+          {
+            ...storedBindingError(code === "revoked" ? "SheetMissing" : code),
+            path: code === "Conflict" ? "spreadsheetId" : "users.userIds",
+          },
+        ];
+        h.simulation.revokeOnSnapshot = code === "revoked";
+        const result = yield* invoke("7002", [applyNow], "original", "apply_now");
+        if (code === "revoked")
+          expect(result).not.toMatch(
+            /Draft staged|Retry verification|sheet status|Day Two|private details/,
+          );
+        else expectStagedStop(result);
+        expect(result).toContain(guidance);
+        expect(h.simulation.saved).toBe(true);
+        expect(h.queued).toHaveLength(1);
+        expect(h.getRevision()).toBeUndefined();
+      }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("reports the staged draft if the revision submission is rejected", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    yield* invoke("7001", [resume, fillOption, isolated]);
+    h.simulation.rejectRevision = true;
+    const reply = yield* invoke("7002", [applyNow], "original", "apply_now");
+    expectStagedStop(reply);
+    expect(reply).toContain("Revision save rejected");
+    expect(h.queued).toHaveLength(1);
+    expect(h.getRevision()).toBeUndefined();
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);

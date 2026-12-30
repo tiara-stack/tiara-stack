@@ -35,6 +35,7 @@ import {
   Option,
   Predicate,
   Random,
+  Result,
   Schedule,
   Semaphore,
   Schema,
@@ -2075,6 +2076,7 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
   workspaceId: typeof WorkspaceId.Type,
   state: OwnedSheetConfigurationState,
   configuration: typeof WebSheetConfiguration.Type,
+  phase: "staged" | "standard" = "standard",
 ) {
   const metadata = yield* freshPublicationMetadata(
     workflow,
@@ -2090,7 +2092,10 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
   if (!metadata) return "Spreadsheet unverified. Retry /sheet check.";
   if (hasConfigurationErrors(configurationBindingDiagnostics(configuration, metadata.tabs)))
     return "Spreadsheet bindings changed. Run /sheet check.";
-  const current = yield* loadConfigurationState(client, workspaceId, "publication");
+  const read = loadConfigurationState(client, workspaceId, "publication");
+  const current = yield* phase === "staged"
+    ? readAfterStaging(client, workflow, workspaceId, read)
+    : read;
   if (!Equal.equals(state, current)) return configurationChanged;
   return metadata.tabs;
 });
@@ -3040,6 +3045,37 @@ const completedVersion = (
   if (value.workspaceId === workspace && value.draftVersion === version) return value;
 };
 
+const stagedReceipt = (workspaceId: string, guidance: string) =>
+  `Draft staged. ${guidance} Activation never started. This request left the live configuration unchanged. View changes with /sheet status server_id:${workspaceId}.`;
+
+// Only wrap reads made after staging and before activation. A failed read must
+// not bypass the permission check or expose a provider's raw error.
+const readAfterStaging = <A, E>(
+  client: StatusClient,
+  workflow: CheckWorkflow,
+  workspaceId: typeof WorkspaceId.Type,
+  read: Effect.Effect<A, E>,
+) =>
+  Effect.gen(function* () {
+    const result = yield* Effect.result(read);
+    yield* requireSheetConfigurationManageAccess(
+      workflow,
+      client.observeAuthorizationLoadWorkspaceCapabilities,
+      workspaceId,
+    );
+    if (Result.isSuccess(result)) return result.success;
+    const error = result.failure;
+    if (
+      Predicate.isTagged("WorkflowInvocationUnauthorized")(error) ||
+      Predicate.isTagged("WorkflowObservationUnauthorized")(error)
+    )
+      return yield* publicationError("Access lost.");
+    const guidance = isSheetCommandError(error)
+      ? error.message
+      : "Could not verify the saved configuration. Retry /sheet check.";
+    return yield* publicationError(stagedReceipt(workspaceId, guidance));
+  });
+
 // Workflow success can precede replication. Only the read may repeat.
 const awaitStagedDraft = Effect.fn("sheet.awaitStagedDraft")(function* (
   client: StatusClient,
@@ -3049,26 +3085,32 @@ const awaitStagedDraft = Effect.fn("sheet.awaitStagedDraft")(function* (
   configuration: typeof WebSheetConfiguration.Type,
   version: number,
 ) {
-  const authorize = requireSheetConfigurationManageAccess(
+  yield* requireSheetConfigurationManageAccess(
     workflow,
     client.observeAuthorizationLoadWorkspaceCapabilities,
     workspaceId,
   );
-  yield* authorize;
-  const observed = yield* loadConfigurationState(client, workspaceId, "publication").pipe(
-    Effect.repeat({
-      schedule: Schedule.spaced("500 millis"),
-      while: (row) => row.source.kind === "owned" && row.draftVersion < version,
-    }),
-    Effect.timeoutOption("5 seconds"),
+  const observed = yield* readAfterStaging(
+    client,
+    workflow,
+    workspaceId,
+    loadConfigurationState(client, workspaceId, "publication").pipe(
+      Effect.repeat({
+        schedule: Schedule.spaced("500 millis"),
+        while: (row) => row.source.kind === "owned" && row.draftVersion < version,
+      }),
+      Effect.timeoutOption("5 seconds"),
+    ),
   );
-  yield* authorize;
   if (Option.isNone(observed))
     return yield* publicationError(
-      "Draft staged. Timed out waiting for the saved version. Activation stopped. Check /sheet status.",
+      stagedReceipt(workspaceId, "Timed out waiting for the saved version."),
     );
   const row = observed.value;
-  if (row.source.kind === "legacy") return yield* legacyHandoff(workspaceId, row);
+  if (row.source.kind === "legacy")
+    return yield* publicationError(
+      stagedReceipt(workspaceId, "Source changed. Review the legacy settings in SheetWeb."),
+    );
   const current = { ...row, source: row.source };
   if (
     !Equal.equals(current, {
@@ -3078,7 +3120,12 @@ const awaitStagedDraft = Effect.fn("sheet.awaitStagedDraft")(function* (
       diagnostics: current.diagnostics,
     })
   )
-    return yield* publicationError("Draft changed. Activation stopped. Review /sheet status.");
+    return yield* publicationError(
+      stagedReceipt(
+        workspaceId,
+        "Draft changed. Review the latest draft before saving a revision.",
+      ),
+    );
   return current;
 });
 
@@ -3193,19 +3240,28 @@ const saveReviewedDraft = Effect.fn("sheet.saveReviewedDraft")(function* (
   configuration: typeof WebSheetConfiguration.Type,
 ) {
   const version = current.draftVersion;
-  const reviewed = yield* changedSnapshot(client, workspaceId, current);
+  const reviewed = yield* readAfterStaging(
+    client,
+    workflow,
+    workspaceId,
+    changedSnapshot(client, workspaceId, current),
+  );
   if (!reviewed)
     return yield* response.editReply({
       payload: {
         content: "Correction staged. Live already matches. No revision or activation needed.",
       },
     });
-  const stagedTabs = yield* checkPublication(client, workflow, workspaceId, current, configuration);
+  const stagedTabs = yield* checkPublication(
+    client,
+    workflow,
+    workspaceId,
+    current,
+    configuration,
+    "staged",
+  );
   const stopped = stagedVerificationFailure(stagedTabs, save, yield* Clock.currentTimeMillis);
-  if (stopped)
-    return yield* publicationError(
-      `Draft staged. Activation never started. This request left the live configuration unchanged. ${stopped} View changes with /sheet status server_id:${workspaceId}.`,
-    );
+  if (stopped) return yield* publicationError(stagedReceipt(workspaceId, stopped));
   const revisionId = yield* Random.nextUUIDv4;
   let revisionRef: typeof RequestRecord.Type.reference | undefined;
   const receipt = yield* enqueueWithReceipt(
@@ -3230,7 +3286,15 @@ const saveReviewedDraft = Effect.fn("sheet.saveReviewedDraft")(function* (
             }),
           ),
         ),
-    "Live unchanged. Check /sheet status before continuing.",
+    stagedReceipt(workspaceId, "Check the revision save request before continuing."),
+  ).pipe(
+    Effect.catchIf(Predicate.isTagged("WorkflowInputRejected"), () =>
+      reauthorizePublication(client, workflow, workspaceId, undefined).pipe(
+        Effect.andThen(
+          publicationError(stagedReceipt(workspaceId, "Revision save rejected. Run /sheet check.")),
+        ),
+      ),
+    ),
   );
   const saved = revisionRef && (yield* observePublication(workflow, revisionRef));
   yield* reauthorizePublication(client, workflow, workspaceId, saved);
@@ -3257,25 +3321,31 @@ const awaitSavedRevision = Effect.fn("sheet.awaitSavedRevision")(function* (
   revisionId: string,
   snapshot: ReviewedSnapshot,
 ) {
-  const authorize = requireSheetConfigurationManageAccess(
+  yield* requireSheetConfigurationManageAccess(
     workflow,
     client.observeAuthorizationLoadWorkspaceCapabilities,
     workspaceId,
   );
-  yield* authorize;
-  const observed = yield* loadActiveConfiguration(client, workspaceId, revisionId).pipe(
-    Effect.repeat({ schedule: Schedule.spaced("500 millis"), while: Predicate.isNull }),
-    Effect.timeoutOption("5 seconds"),
+  const observed = yield* readAfterStaging(
+    client,
+    workflow,
+    workspaceId,
+    loadActiveConfiguration(client, workspaceId, revisionId).pipe(
+      Effect.repeat({ schedule: Schedule.spaced("500 millis"), while: Predicate.isNull }),
+      Effect.timeoutOption("5 seconds"),
+    ),
   );
-  yield* authorize;
   if (Option.isNone(observed))
     return yield* publicationError(
-      "Revision saved. Timed out waiting for it to appear. Live unchanged. Check /sheet status.",
+      stagedReceipt(workspaceId, "Revision saved. Timed out waiting for it to appear."),
     );
   const candidate = observed.value;
   if (!matchesSnapshot(candidate, snapshot))
     return yield* publicationError(
-      "Saved revision does not match the review. Activation stopped. Check /sheet status.",
+      stagedReceipt(
+        workspaceId,
+        "Saved revision does not match the review. Review the saved configuration.",
+      ),
     );
   return candidate;
 });
@@ -3301,12 +3371,14 @@ const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
 ) {
   const reply = (content: string) =>
     response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
-  const partial = `Saved revision ${revisionId}. Previous live revision: ${statusId(current.source.revisionId ?? "none")}. View changes with /sheet status server_id:${workspaceId}.`;
-  const eligible = Effect.gen(function* () {
-    const tabs = yield* checkPublication(client, workflow, workspaceId, current, candidate);
+  const saved = `Saved revision ${revisionId}. Previous live revision: ${statusId(current.source.revisionId ?? "none")}.`;
+  const partial = `${saved} View changes with /sheet status server_id:${workspaceId}.`;
+  const eligible = Effect.fnUntraced(function* (phase: "standard" | "staged") {
+    const tabs = yield* checkPublication(client, workflow, workspaceId, current, candidate, phase);
     return Equal.equals(tabs, correction.tabs) && (yield* Clock.currentTimeMillis) < expiresAt;
   });
-  if (!(yield* eligible)) return yield* reply(partial);
+  if (!(yield* eligible("staged")))
+    return yield* reply(stagedReceipt(workspaceId, `${saved} Run /sheet review again.`));
   let reference: typeof RequestRecord.Type.reference | undefined;
   const receipt = yield* enqueueWithReceipt(
     workspaceId,
@@ -3344,7 +3416,7 @@ const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
   // External and system failures can follow a committed write. Keep the original lookup.
   if (!definitiveFailure(result))
     return yield* response.editReply({ payload: { ...receipt, allowed_mentions: { parse: [] } } });
-  if (!(yield* eligible)) return yield* reply(partial);
+  if (!(yield* eligible("standard"))) return yield* reply(partial);
   const approval = (yield* Ix.Interaction).id;
   yield* approvals.remember(
     (yield* promptKey) + workspaceId,
@@ -3405,9 +3477,10 @@ const activateCombinedRevision = Effect.fn("sheet.activateCombinedRevision")(fun
       save.applyNow,
       save.expiresAt,
     );
-  yield* verifyPublication(client, workflow, workspaceId, current, candidate);
-  if ((yield* Clock.currentTimeMillis) >= save.expiresAt)
-    return yield* publicationError("Review expired. Live unchanged. Review /sheet status.");
+  const tabs = yield* checkPublication(client, workflow, workspaceId, current, candidate, "staged");
+  const stopped = stagedVerificationFailure(tabs, save, yield* Clock.currentTimeMillis);
+  if (stopped)
+    return yield* publicationError(stagedReceipt(workspaceId, "Revision saved. " + stopped));
   return yield* enqueueAndReport(
     response,
     workspaceId,
