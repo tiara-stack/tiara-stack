@@ -216,7 +216,7 @@ const makeHarness = (
   let currentVersion = 4;
   const staging = { mismatch: false, restoresLive: false, versions: Array<number>(), reads: 0 };
   const readDraftVersion = () => {
-    if (currentVersion !== 6) return currentVersion;
+    if (currentVersion !== simulation.version || !simulation.saved) return currentVersion;
     const version = staging.versions[staging.reads];
     staging.reads++;
     return version ?? currentVersion;
@@ -224,6 +224,20 @@ const makeHarness = (
   const revisionReplica = { missingReads: 0, reads: 0, mismatch: false };
   let published: string | undefined;
   let baselineDigest: string | null = null;
+
+  const applied = {
+    ...live,
+    schemaVersion: 2,
+    schedules: [{ ...schedule, fillRange: { ...localRange, startColumn: 3, endColumn: 4 } }],
+  };
+
+  const simulation = {
+    concurrent: false,
+    activation: "success",
+    saved: false,
+    version: mode === "live-only" ? 5 : 6,
+  };
+  const stagedConfiguration = () => (simulation.saved ? applied : null);
   const userColumns = {
     userNotes: { ...range, startColumn: 3, endColumn: 4, endRow: 47 },
     userIds: { ...range, endRow: 47 },
@@ -464,7 +478,9 @@ const makeHarness = (
                       },
                     },
                   })),
-                  Match.whenOr("live-only", "historical-only", () => null),
+                  Match.whenOr("live-only", "historical-only", () =>
+                    simulation.concurrent ? dashboard : stagedConfiguration(),
+                  ),
                   Match.whenOr("long-rooms", "middle-rooms", (kind) => ({
                     ...live,
                     schedules: ["East", "West"].map((direction) => ({
@@ -615,7 +631,11 @@ const makeHarness = (
                 spreadsheetId: live.spreadsheetId,
                 configuration: revisionReplica.mismatch
                   ? candidate
-                  : { ...merged, schemaVersion: 2, event: candidate.event },
+                  : {
+                      ...(mode === "live-only" ? applied : merged),
+                      schemaVersion: 2,
+                      event: candidate.event,
+                    },
                 createdBy: "user",
               },
             ]
@@ -647,10 +667,11 @@ const makeHarness = (
   };
   const queued: unknown[] = [];
   const workflow: Parameters<typeof runSheetEdit>[2] & Parameters<typeof runSheetActivation>[2] = {
-    enqueueSheetConfigurationSaveDraft: (input) => {
+    enqueueSheetConfigurationSaveDraft: (input, options) => {
       queued.push(input);
       return Effect.succeed({
         ...reference,
+        invocationId: options?.invocationId ?? reference.invocationId,
         contractIdentity: "sheetConfiguration.saveDraft" as const,
       });
     },
@@ -661,10 +682,11 @@ const makeHarness = (
         contractIdentity: "sheetConfiguration.editDraft" as const,
       });
     },
-    enqueueSheetConfigurationActivate: (input) => {
+    enqueueSheetConfigurationActivate: (input, options) => {
       queued.push(input);
       return Effect.succeed({
         ...reference,
+        invocationId: options?.invocationId ?? reference.invocationId,
         contractIdentity: "sheetConfiguration.activate" as const,
       });
     },
@@ -682,6 +704,8 @@ const makeHarness = (
     namedRunner,
     staging,
     revisionReplica,
+    simulation,
+    getRevision: () => published,
     setPair: (monitor: boolean, rows: number, columns = 1) => {
       const ids = { ...range, endRow: 7 + rows, endColumn: range.startColumn + columns };
       if (monitor) monitorColumns = { ids, names: userColumns.userSheetNames };
@@ -1460,30 +1484,53 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
       Layer.merge(
         Layer.mock(SheetWorkflowHttpClient, {
           ...h.workflow,
-          observeRequest: (reference) => {
-            const version = 6;
-            if (reference.contractIdentity === "sheetConfiguration.saveDraft") h.advanceDraft();
-            const saved = h.queued.at(-1);
-            const revision =
-              saved && typeof saved === "object" && "revisionId" in saved
-                ? { revisionId: String(saved.revisionId) }
-                : undefined;
-            if (revision) h.revisionSaved(revision.revisionId);
-            return Effect.succeed(
-              Option.some({
-                _tag: "Success" as const,
-                value: {
-                  workspaceId: north,
-                  draftVersion: version,
-                  ...(revision ? { revision } : {}),
-                },
-              }),
-            );
-          },
-          enqueueSheetConfigurationSaveRevision: (input) => {
+          observeRequest: (reference) =>
+            Effect.sync(() => {
+              const success = (value: {
+                draftVersion: number;
+                revision?: { revisionId: string };
+                activeRevisionId?: string;
+              }) =>
+                Option.some({ _tag: "Success" as const, value: { workspaceId: north, ...value } });
+              if (reference.contractIdentity === "sheetConfiguration.saveDraft") {
+                h.simulation.saved = true;
+                h.advanceDraft();
+                return success({ draftVersion: h.simulation.version });
+              }
+              const revisionId = h.getRevision()!;
+              if (reference.contractIdentity === "sheetConfiguration.saveRevision") {
+                if (h.simulation.activation === "missing-tab") h.tabId = 1;
+                if (h.simulation.activation === "access-lost") h.revoke();
+                return success({ draftVersion: h.simulation.version, revision: { revisionId } });
+              }
+              expect(reference.contractIdentity).toBe("sheetConfiguration.activate");
+              if (h.simulation.activation === "revoked") h.revoke();
+              if (["failed", "retry-changed", "external"].includes(h.simulation.activation))
+                return Option.some({
+                  _tag: "Failure" as const,
+                  failure: {
+                    _tag: "Declared" as const,
+                    error: {
+                      _tag:
+                        h.simulation.activation === "external"
+                          ? "ExternalOperationRejected"
+                          : "BusinessRuleRejected",
+                    },
+                  },
+                });
+              if (h.simulation.activation === "unknown")
+                return Option.some({
+                  _tag: "Failure" as const,
+                  failure: { _tag: "System" as const },
+                });
+              return success({ draftVersion: 6, activeRevisionId: revisionId });
+            }),
+          enqueueSheetConfigurationSaveRevision: (input, options) => {
+            h.revisionSaved(input.revisionId);
             h.queued.push(input);
             return Effect.succeed({
               ...ref,
+              invocationId: options?.invocationId ?? ref.invocationId,
               contractIdentity: "sheetConfiguration.saveRevision" as const,
             });
           },
@@ -1588,9 +1635,12 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
       | { type: Kind.Integer; name: string; value: number }
     >,
     scope: "caller" | "channel" | "original" = "original",
+    approvalCommand: "apply_now" | "apply_all" = "apply_all",
   ) =>
     Effect.gen(function* () {
-      const followUp = subcommand === "review" ? "activate" : "apply_all";
+      const confirmationCommand = options.some((o) => o.name === "revision_id")
+        ? "activate"
+        : approvalCommand;
       const interaction = {
         ...h.interaction,
         ...(scope === "caller" && h.interaction.user
@@ -1603,7 +1653,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
           options: [
             {
               type: Kind.Subcommand as const,
-              name: options.some((o) => o.name === "approval") ? followUp : subcommand,
+              name: options.some((o) => o.name === "approval") ? confirmationCommand : subcommand,
               options,
             },
           ],
@@ -2606,6 +2656,12 @@ it.effect("registers the shared approval alongside moves and removals within Dis
         options: [expect.objectContaining({ name: "approval", required: true })],
       }),
     );
+    expect(data.options).toContainEqual(
+      expect.objectContaining({
+        name: "apply_now",
+        options: [expect.objectContaining({ name: "approval", required: true })],
+      }),
+    );
     const edit = data.options.find((o) => o.name === "edit");
     expect(edit?.options.length).toBeLessThanOrEqual(25);
     expect(edit?.options).toContainEqual(
@@ -3237,7 +3293,10 @@ for (const mode of ["chapter", "chapter-draft"] as const) {
       expect(equivalent).not.toContain("save_to_draft");
       expect(h.queued).toEqual([]);
       if (mode === "chapter") {
-        const preview = yield* invoke("7001", [resume, anchor]);
+        const pending = yield* invoke("7001", [resume, anchor]).pipe(Effect.forkChild);
+        yield* TestClock.adjust("1 second");
+        const preview = yield* Fiber.join(pending);
+        expect(preview).toContain("apply_now");
         expect(preview).toContain("2880 minutes later");
         expect(yield* invoke("7004", [savePreview])).toContain("Live is unchanged");
         expect(h.queued).toMatchObject([{ edit: { kind: "setEventStartTime", value: 172800000 } }]);
@@ -4611,4 +4670,173 @@ it.effect("corrects a removal target by name and rejects a stale combined save",
     expect(refreshed).toContain("apply_all approval:7002");
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(distinctLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+const isolated = { ...proposal, value: "'Day Two'!D8:D" };
+const applyNow = { ...savePreview, name: "approval" };
+const checkActivationResult = Effect.fnUntraced(function* (
+  outcome: string,
+  result: string,
+  revisionId: string,
+  invoke: Effect.Success<typeof editCommandHarness>["invoke"],
+  h: ReturnType<typeof makeHarness>,
+) {
+  if (outcome === "success") {
+    expect(result).toContain("Now live");
+    expect(result).toContain(revisionId);
+    expect(result).toContain(isolated.value);
+  } else if (outcome === "revoked") {
+    expect(result).not.toContain(revisionId);
+    expect(result).not.toContain("r1");
+    expect(result).toContain("allowed");
+  } else if (outcome === "unknown" || outcome === "external") {
+    expect(result).toContain("Request #7003");
+    expect(result).toContain("/requests");
+    expect(result).not.toContain("/sheet activate");
+  } else {
+    expect(result).toContain("Previous live revision: r1");
+    expect(result).toContain("View changes");
+    expect(result).toContain("/sheet activate revision_id:" + revisionId + " approval:7003");
+    const retry = [
+      { ...applyNow, value: "7003" },
+      { ...applyNow, name: "server_id", value: north },
+      { ...applyNow, name: "revision_id", value: revisionId },
+    ];
+    if (outcome === "retry-changed") {
+      h.tabName = "Renamed";
+      expect(yield* invoke("7005", retry)).toContain("Spreadsheet changed");
+      h.tabName = "Day Two";
+      expect(yield* invoke("7006", retry)).toContain("expired");
+      expect(h.queued).toHaveLength(3);
+      return;
+    }
+    expect(yield* invoke("7005", retry)).toContain("activation queued");
+    expect(h.queued.slice(3)).toEqual([
+      { workspaceId: north, expectedDraftVersion: 5, revisionId, expectedBaselineDigest: null },
+    ]);
+  }
+});
+
+it.effect("offers Apply now privately for a checked isolated correction", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    const preview = yield* invoke("7001", [resume, fillOption, isolated]);
+    expect(preview).toContain("Proposed: 'Day Two'!D8:D");
+    expect(preview).toContain("Checks passed");
+    expect(preview).toContain("/sheet apply_now approval:7001");
+    expect(h.queued).toEqual([]);
+    yield* TestClock.adjust("5 minutes");
+    expect(yield* invoke("7002", [applyNow], "original", "apply_now")).toContain("expired");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("live-only", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+for (const outcome of [
+  "success",
+  "failed",
+  "missing-tab",
+  "retry-changed",
+  "external",
+  "access-lost",
+  "unknown",
+  "revoked",
+  "changed",
+  "renamed",
+  "pending",
+]) {
+  it.effect("Apply now handles " + outcome, () =>
+    Effect.gen(function* () {
+      const { invoke, h, resume } = yield* editCommandHarness;
+      const preview = yield* invoke("7001", [resume, fillOption, isolated]);
+      if (outcome === "pending") {
+        expect(preview).not.toContain("apply_now");
+      } else expect(preview).toContain("apply_now");
+      h.simulation.activation = outcome;
+      for (const scope of ["channel", "caller"] as const)
+        expect(yield* invoke("7002", [applyNow], scope, "apply_now")).toContain("expired");
+      if (outcome === "changed") h.advanceDraft();
+      if (outcome === "renamed") h.tabName = "Other";
+      const result = yield* invoke("7003", [applyNow], "original", "apply_now");
+      if (["changed", "pending", "renamed"].includes(outcome)) {
+        expect(result).toContain("expired");
+        h.tabName = "Day Two";
+        expect(yield* invoke("7004", [applyNow], "original", "apply_now")).toContain("expired");
+        expect(h.queued).toEqual([]);
+        return;
+      }
+      const revisionId = h.getRevision();
+      expect(revisionId).toBeDefined();
+      if (outcome === "missing-tab" || outcome === "access-lost") {
+        expect(h.queued).toHaveLength(2);
+        expect(result).not.toContain("/sheet activate");
+        if (outcome === "access-lost") {
+          expect(result).not.toContain(revisionId);
+          expect(result).toContain("allowed");
+        } else {
+          expect(result).toContain("Saved revision " + revisionId);
+          expect(result).toContain("Previous live revision: r1");
+          expect(result).toContain("View changes");
+        }
+        return;
+      }
+      expect(h.queued).toMatchObject([
+        {
+          expectedDraftVersion: 4,
+          configuration: { schedules: [{ fillRange: { startColumn: 3, endColumn: 4 } }] },
+        },
+        { expectedDraftVersion: 5, revisionId },
+        { expectedDraftVersion: 5, revisionId, expectedBaselineDigest: null },
+      ]);
+      expect(yield* invoke("7004", [applyNow], "original", "apply_now")).toContain("expired");
+      expect(h.queued).toHaveLength(3);
+      yield* checkActivationResult(outcome, result, revisionId!, invoke, h);
+    }).pipe(
+      Effect.provide(
+        Layer.sync(Harness, () =>
+          makeHarness(outcome === "pending" ? "correction" : "live-only", true, north),
+        ),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+const isolatedLayer = Layer.sync(Harness, () => makeHarness("live-only", true, north));
+it.effect("keeps a stale isolated proposal for shared review without granting Apply now", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    const preview = yield* invoke("7001", [resume, fillOption, isolated]);
+    expect(preview).toContain("apply_now approval:7001");
+    expect(preview).not.toContain("apply_all");
+    h.simulation.concurrent = true;
+    h.advanceDraft();
+    const refreshed = yield* invoke("7002", [applyNow], "original", "apply_now");
+    expect(refreshed).toContain("Proposed: " + isolated.value);
+    expect(refreshed).toContain("users.userNotes");
+    expect(refreshed).toContain("apply_all approval:7002");
+    expect(refreshed).not.toContain("apply_now");
+    expect(
+      yield* invoke("7003", [{ ...applyNow, value: "7002" }], "original", "apply_now"),
+    ).toContain("expired");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("waits for both isolated writes to replicate without repeating them", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    yield* invoke("7001", [resume, fillOption, isolated]);
+    h.staging.versions = [4, 4, 5];
+    h.revisionReplica.missingReads = 2;
+    const applying = yield* invoke("7002", [applyNow], "original", "apply_now").pipe(
+      Effect.forkChild,
+    );
+    yield* TestClock.adjust("3 seconds");
+    expect(yield* Fiber.join(applying)).toContain("Now live");
+    expect(h.queued).toHaveLength(3);
+    expect(h.revisionReplica.reads).toBe(3);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
 );
