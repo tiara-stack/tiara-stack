@@ -1,7 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import { NodeServices } from "@effect/platform-node";
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { Effect, Layer, type Scope, FileSystem, Path } from "effect";
+import { Deferred, Effect, Fiber, Layer, type Scope, FileSystem, Path } from "effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
 import { SqlClient } from "effect/unstable/sql";
 import { makePreviewSessionController, previewSessionLeaseMs } from "./preview-sessions";
@@ -58,12 +58,12 @@ const setup = (now: () => number, client = "client", targets = ["logical"]) =>
     yield* api.activate(id, generation, created.supervisorIdentity, "revision");
     return created;
   });
-const open = (id: string, now: () => number, issuer?: string) =>
+const open = (id: string, now: () => number, issuer?: string, clientId = "client") =>
   Effect.gen(function* () {
     const binding = { sessionId: id, generation: 1, role };
     const token = {
       previewSession: binding,
-      clientId: "client",
+      clientId,
       accountId: undefined,
       actorClientId: undefined,
       sub: undefined,
@@ -78,7 +78,7 @@ const open = (id: string, now: () => number, issuer?: string) =>
         requireAuthorizedHeadersForTargetWork: (h, w, a) =>
           h.authorization === "Bearer synthetic" &&
           (w === first.workId || (issuer !== undefined && w.startsWith("bot-delivery:"))) &&
-          [first.admissionAttemptId, next.admissionAttemptId].includes(a)
+          [first.admissionAttemptId, next.admissionAttemptId, first.workId.slice(11)].includes(a)
             ? Effect.succeed(token)
             : Effect.fail("missing"),
       },
@@ -86,7 +86,9 @@ const open = (id: string, now: () => number, issuer?: string) =>
       now,
       issuer === undefined ? undefined : { credentialIdentity: issuer },
     );
-    const handler = yield* HttpRouter.toHttpEffect(routes.pipe(Layer.provide(HttpRouter.layer)));
+    const handler = yield* HttpRouter.toHttpEffect(
+      routes.pipe(Layer.provide(HttpRouter.layer)),
+    ).pipe(Effect.provideService(Layer.CurrentMemoMap, yield* Layer.makeMemoMap));
     const send = (op: string, body: unknown) =>
       Effect.gen(function* () {
         const request = new Request(
@@ -535,4 +537,111 @@ it.effect("allows only exact settlement to drain an ended guild writer", () =>
       expect(yield* f.count()).toBe(0);
     }),
   ),
+);
+
+const contender = (id: string, client: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`PRAGMA busy_timeout=0`;
+    const router = yield* open(id, () => 1000, guild.credentialIdentity, client);
+    return {
+      ...router,
+      sql,
+      history: () =>
+        sql`SELECT admission_attempt_id FROM preview_target_reservation_attempts ORDER BY admission_attempt_id`.pipe(
+          Effect.map((rows) => rows.map((r) => r.admission_attempt_id)),
+        ),
+    };
+  });
+type Contender = Effect.Success<ReturnType<typeof contender>>;
+const distinct = { workId: "bot-delivery:disjoint", admissionAttemptId: first.workId.slice(11) };
+const compete = (left: Contender, right: Contender) =>
+  Effect.gen(function* () {
+    expect(left.sql).not.toBe(right.sql);
+    const start = yield* Deferred.make<void>();
+    const ready = yield* Deferred.make<void>();
+    const rival = yield* Effect.forkChild(
+      Effect.gen(function* () {
+        yield* Deferred.succeed(ready, undefined);
+        yield* Deferred.await(start);
+        return yield* right.send("admit", write(other));
+      }),
+    );
+    yield* Deferred.await(ready);
+    yield* Deferred.succeed(start, undefined);
+    const status = yield* left.send("admit", write(delivery));
+    const peer = yield* Fiber.join(rival);
+    expect([status, peer].sort((a, b) => a - b)).toEqual([202, 503]);
+    const a = { ...left, work: delivery };
+    const b = { ...right, work: other };
+    return status === 202 ? ([a, b] as const) : ([b, a] as const);
+  });
+
+it.effect("excludes guild writers across independent connections to one file", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const filename = (yield* Path.Path).join(yield* fs.makeTempDirectoryScoped(), "writers.sqlite");
+    const { a, b } = yield* connect(
+      filename,
+      writers(() => 1000),
+    );
+    const held = yield* connect(
+      filename,
+      Effect.gen(function* () {
+        const left = yield* contender(a.session.id, "client");
+        return yield* connect(
+          filename,
+          Effect.gen(function* () {
+            const right = yield* contender(b.session.id, "second");
+            // A real heartbeat takes the file writer lock without creating a
+            // reservation. The peer must fail promptly and leave no history.
+            yield* left.sql.withTransaction(
+              Effect.gen(function* () {
+                yield* left.api.heartbeat(a.session.id, a.supervisorIdentity, 1);
+                expect(yield* right.send("admit", write(other))).toBe(503);
+              }),
+            );
+            expect(yield* right.history()).toEqual([]);
+            expect(yield* right.count()).toBe(0);
+            const [winner, loser] = yield* compete(left, right);
+            expect(yield* winner.count()).toBe(1);
+            expect(yield* loser.count()).toBe(0);
+            // All writer transactions have completed. The losing handle can write
+            // elsewhere, but must still observe this committed reservation.
+            expect(yield* loser.send("admit", write(loser.work))).toBe(503);
+            expect(yield* loser.history()).toEqual([winner.work.admissionAttemptId]);
+            expect(yield* loser.send("admit", write(distinct, "33"))).toBe(202);
+            expect(yield* loser.send("settle", distinct)).toBe(200);
+            expect(yield* loser.send("settle", winner.work)).toBe(503);
+            expect(yield* winner.send("settle", winner.work)).toBe(200);
+            expect(yield* winner.send("settle", winner.work)).toBe(200);
+            expect(yield* winner.count()).toBe(0);
+            expect(
+              yield* loser.send(
+                "admit",
+                write({ ...winner.work, admissionAttemptId: loser.work.admissionAttemptId }),
+              ),
+            ).toBe(503);
+            expect(yield* loser.send("admit", write(loser.work))).toBe(202);
+            expect(yield* winner.send("settle", winner.work)).toBe(200);
+            expect(yield* loser.count()).toBe(1);
+            expect(yield* loser.send("quarantine", loser.work)).toBe(200);
+            const owner = loser.work === delivery ? a : b;
+            yield* loser.api.stop(owner.session.id, owner.ownerIdentity);
+            return { id: owner.session.id, client: loser.token.clientId, work: loser.work };
+          }),
+        );
+      }),
+    );
+    yield* connect(
+      filename,
+      Effect.gen(function* () {
+        const owner = yield* contender(held.id, held.client);
+        expect(yield* owner.send("release-rejected", held.work)).toBe(503);
+        expect(yield* owner.send("settle", held.work)).toBe(503);
+        expect(yield* owner.count()).toBe(1);
+        expect(yield* owner.history()).toHaveLength(3);
+      }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
