@@ -22,27 +22,58 @@ const ordinary = (sql: SqlClient.SqlClient) =>
       yield* sql`SELECT name FROM sqlite_schema WHERE lower(name) IN ('preview_isolated_domain','preview_trigger_owners','preview_trigger_target_locks','preview_verified_holds_v3','preview_owned_workflow_ledger_only_preparations')`;
     if (markers.length) return yield* denied;
   });
-// Only create the pair together on an ordinary store. Never infer attempt
-// history from legacy current rows or adopt a partially migrated store.
-const initialize = (sql: SqlClient.SqlClient) =>
-  sql.withTransaction(
-    Effect.gen(function* () {
-      yield* ordinary(sql);
-      const tables =
-        yield* sql`SELECT name FROM sqlite_schema WHERE lower(name) IN ('preview_target_reservations','preview_target_reservation_attempts','preview_browser_attempt_v1')`;
-      if (tables.length === 3) return;
-      if (tables.length) return yield* denied;
-      yield* sql`CREATE TABLE preview_target_reservations (
+// Only this version's exact DDL is supported. Keep the persisted text stable:
+// even semantically similar schemas need a separately reviewed migration.
+const definitions = [
+  {
+    name: "preview_target_reservations",
+    type: "table",
+    ddl: `CREATE TABLE preview_target_reservations (
  work_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, generation INTEGER NOT NULL,
  target TEXT NOT NULL REFERENCES preview_verified_targets(target), mode TEXT NOT NULL CHECK(mode IN ('read','write')),
  state TEXT NOT NULL CHECK(state IN ('active','settled','quarantined')),
  admitting_role TEXT, admitting_oauth_client_id TEXT, admission_attempt_id TEXT,
- definitive_rejection INTEGER NOT NULL DEFAULT 0 CHECK(definitive_rejection IN (0,1)))`;
-      yield* sql`CREATE TABLE preview_target_reservation_attempts (
- work_id TEXT NOT NULL, admission_attempt_id TEXT NOT NULL, PRIMARY KEY(work_id,admission_attempt_id))`;
-      yield* sql`CREATE UNIQUE INDEX preview_browser_attempt_v1 ON preview_target_reservation_attempts(admission_attempt_id) WHERE work_id LIKE 'preview-external-target:%'`;
-    }),
-  );
+ definitive_rejection INTEGER NOT NULL DEFAULT 0 CHECK(definitive_rejection IN (0,1)))`,
+  },
+  {
+    name: "preview_target_reservation_attempts",
+    type: "table",
+    ddl: `CREATE TABLE preview_target_reservation_attempts (
+ work_id TEXT NOT NULL, admission_attempt_id TEXT NOT NULL, PRIMARY KEY(work_id,admission_attempt_id))`,
+  },
+  {
+    name: "preview_browser_attempt_v1",
+    type: "index",
+    ddl: `CREATE UNIQUE INDEX preview_browser_attempt_v1 ON preview_target_reservation_attempts(admission_attempt_id) WHERE work_id LIKE 'preview-external-target:%'`,
+  },
+];
+const verifyStore = (sql: SqlClient.SqlClient, create = false) =>
+  Effect.gen(function* () {
+    yield* ordinary(sql);
+    const objects = yield* sql`SELECT name,type,sql FROM main.sqlite_schema
+ WHERE lower(name) IN ('preview_target_reservations','preview_target_reservation_attempts','preview_browser_attempt_v1')
+ OR (type='trigger' AND lower(tbl_name) IN ('preview_target_reservations','preview_target_reservation_attempts'))
+ UNION ALL SELECT name,type,sql FROM temp.sqlite_schema
+ WHERE lower(name) IN ('preview_target_reservations','preview_target_reservation_attempts','preview_browser_attempt_v1')
+ OR lower(tbl_name) IN ('preview_target_reservations','preview_target_reservation_attempts')`;
+    if (create && objects.length === 0) {
+      for (const definition of definitions) yield* sql.unsafe(definition.ddl);
+      return;
+    }
+    if (
+      objects.length !== definitions.length ||
+      !definitions.every((d) =>
+        objects.some((row) => row.name === d.name && row.type === d.type && row.sql === d.ddl),
+      )
+    )
+      return yield* denied;
+    // Rebuilding history from current rows would lose earlier attempts.
+    const missing = yield* sql`SELECT 1 FROM preview_target_reservations r
+ WHERE r.work_id LIKE 'preview-external-target:%' AND NOT EXISTS (
+ SELECT 1 FROM preview_target_reservation_attempts h WHERE h.work_id=r.work_id AND h.admission_attempt_id=r.admission_attempt_id
+ ) LIMIT 1`;
+    if (missing.length) return yield* denied;
+  });
 const scope = (
   sql: SqlClient.SqlClient,
   p: Principal,
@@ -73,7 +104,7 @@ export const makeBrowserReservationRoutes = (
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* standalone(sql);
-    yield* initialize(sql);
+    yield* sql.withTransaction(verifyStore(sql, true));
     const registry = yield* makeDevelopmentTargetRegistry(account);
     const sessions = yield* makePreviewSessionController(now);
     const transaction = <A, E>(p: Principal, operation: Effect.Effect<A, E>) =>
@@ -83,7 +114,7 @@ export const makeBrowserReservationRoutes = (
           Effect.gen(function* () {
             // Take SQLite writer ownership before reading fences or sampling time.
             yield* sql`UPDATE preview_sessions SET unsettled=unsettled WHERE id=${p.sessionId}`;
-            yield* ordinary(sql);
+            yield* verifyStore(sql);
             yield* verifyNamedTriggerIntent(sql, p.sessionId, []);
             return yield* operation;
           }),
