@@ -360,3 +360,90 @@ it.live("rejects aliases, wrong kinds, invalid evidence and the exact deadline",
     expect(yield* Effect.isFailure(preflight())).toBe(true);
   }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );
+
+const pendingFixture = Effect.gen(function* () {
+  const now = () => 1000;
+  const api = yield* makePreviewSessionController(now);
+  const registry = yield* makeDevelopmentTargetRegistry(account);
+  const created = yield* api.create(declaration);
+  for (const target of [...exactSheets, bot]) yield* registry.registerVerified(target);
+  const input = {
+    sessionId: created.session.id,
+    generation: created.session.generation,
+    triggers: declaration.triggers,
+    botIdentity: bot.credentialIdentity,
+  };
+  const check = registry.preflight(input, now);
+  yield* check;
+  return { registry, created, input, check, sql: yield* SqlClient.SqlClient };
+});
+
+for (const table of [
+  "preview_sessions",
+  "preview_session_trigger_intents",
+  "preview_session_allowed_work",
+  "preview_verified_targets",
+  "preview_target_credential_identity",
+]) {
+  it.live("ignores empty temporary shadow of " + table, () =>
+    Effect.gen(function* () {
+      const { sql, check } = yield* pendingFixture;
+      yield* sql`CREATE TEMP TABLE ${sql(table)} AS SELECT * FROM main.${sql(table)} WHERE 0`;
+      yield* check;
+    }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+  );
+}
+
+it.live("a temporary view cannot hide a committed physical collision or a peer stop", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const filename = (yield* Path.Path).join(yield* fs.makeTempDirectoryScoped(), "main.sqlite");
+    const connect = <A, E>(op: Effect.Effect<A, E, SqlClient.SqlClient>) =>
+      Effect.scoped(op.pipe(Effect.provide(SqliteClient.layer({ filename }))));
+    yield* connect(
+      Effect.gen(function* () {
+        const { registry, created, input, check, sql } = yield* pendingFixture;
+        yield* sql`CREATE TEMP TABLE unrelated(value TEXT)`;
+        yield* check;
+        yield* sql`CREATE TEMP VIEW preview_verified_targets AS SELECT * FROM main.preview_verified_targets WHERE target=resource_id`;
+        yield* check;
+        yield* connect(
+          Effect.gen(function* () {
+            const peer = yield* SqlClient.SqlClient;
+            expect(peer).not.toBe(sql);
+            const peerRegistry = yield* makeDevelopmentTargetRegistry(account);
+            yield* peerRegistry.registerVerified({ ...guild, resourceId: sheet.resourceId });
+            expect(yield* Effect.isFailure(peerRegistry.preflight(input, () => 1000))).toBe(true);
+          }),
+        );
+        expect(yield* Effect.isFailure(check)).toBe(true);
+        const clean = yield* connect(
+          Effect.gen(function* () {
+            const api = yield* makePreviewSessionController(() => 1000);
+            return yield* api.create({ ...declaration, triggers: [cleanup] });
+          }),
+        );
+        const botOnly = registry.preflight(
+          { ...input, sessionId: clean.session.id, triggers: [cleanup] },
+          () => 1000,
+        );
+        yield* botOnly;
+        yield* sql`CREATE TEMP VIEW preview_sessions AS SELECT * FROM main.preview_sessions`;
+        yield* connect(
+          Effect.gen(function* () {
+            const api = yield* makePreviewSessionController(() => 1000);
+            yield* api.stop(clean.session.id, clean.ownerIdentity);
+          }),
+        );
+        expect(yield* Effect.isFailure(botOnly)).toBe(true);
+        expect(yield* sql`SELECT * FROM main.preview_session_credential_issuances`).toEqual([]);
+        expect(
+          yield* sql`SELECT name FROM main.sqlite_schema WHERE name LIKE 'preview_trigger_%'`,
+        ).toEqual([]);
+        expect(
+          yield* sql`SELECT phase,unsettled FROM main.preview_sessions WHERE id=${created.session.id}`,
+        ).toEqual([{ phase: "pending", unsettled: 0 }]);
+      }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
