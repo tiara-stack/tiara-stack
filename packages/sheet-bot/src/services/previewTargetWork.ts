@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { Cause, Effect, Exit, Fiber, Redacted, Schema } from "effect";
+import { Clock, Cause, Effect, Exit, Fiber, Redacted, Schema } from "effect";
 import {
   FetchHttpClient,
   HttpClientRequest,
@@ -100,6 +100,8 @@ const controllerClient = (http: HttpClient.HttpClient, origin: string, bearer: s
     );
 };
 
+const unexpired = (exp: number | undefined, now: number) =>
+  exp === undefined || (Number.isFinite(exp) && exp * 1000 > now);
 const authenticate = (verify: Host["authority"]["requireAuthorizedBearerToken"], bearer: string) =>
   Effect.gen(function* () {
     const token = yield* verify(bearer);
@@ -113,7 +115,23 @@ const authenticate = (verify: Host["authority"]["requireAuthorizedBearerToken"],
       !["sheet-bot", "sheet-workflows-runner"].includes(session.role)
     )
       return yield* Effect.fail(refused);
+    if (!unexpired(token.exp, yield* Clock.currentTimeMillis)) return yield* Effect.fail(refused);
+    // Copy scalar claims: an authorizer may reuse a mutable cached binding.
+    return {
+      clientId: token.clientId,
+      sessionId: session.sessionId,
+      generation: session.generation,
+      role: session.role,
+      exp: token.exp,
+    };
   });
+type Caller = Effect.Success<ReturnType<typeof authenticate>>;
+const sameCaller = (a: Caller, b: Caller) =>
+  a.clientId === b.clientId &&
+  a.sessionId === b.sessionId &&
+  a.generation === b.generation &&
+  a.role === b.role &&
+  a.exp === b.exp;
 const matches = (receipt: SendMessageReceipt, input: SendMessageInput) => {
   const actual = receipt.target.message.conversation;
   const expected = input.conversation;
@@ -194,7 +212,7 @@ export const deliverPreviewGuildMessage = (
       const result = yield* Effect.exit(
         restore(
           Effect.gen(function* () {
-            yield* bounded(authenticate(verify, bearer));
+            const original = yield* bounded(authenticate(verify, bearer));
             submitted = true;
             const ack = yield* call(
               paths.admit,
@@ -210,7 +228,18 @@ export const deliverPreviewGuildMessage = (
               yield* call(paths.releaseRejected, transition, work, 200, released);
               return undefined;
             }
-            const receipt = yield* bounded(Effect.suspend(() => send(structuredClone(input))));
+            // Live authority is required to start a write, not to finish its exact receipt.
+            // Keep dispatch outside the detached verifier so a late result cannot send.
+            const message = structuredClone(input);
+            const current = yield* bounded(authenticate(verify, bearer));
+            if (!sameCaller(original, current)) return yield* Effect.fail(refused);
+            const receipt = yield* bounded(
+              Effect.gen(function* () {
+                if (!unexpired(original.exp, yield* Clock.currentTimeMillis))
+                  return yield* Effect.fail(refused);
+                return yield* send(message);
+              }),
+            );
             const verified = Schema.decodeUnknownSync(
               SendMessageReceipt,
               strict,

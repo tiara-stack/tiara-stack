@@ -236,3 +236,125 @@ it.effect("bounds an unacknowledged quarantine after ambiguous submission", () =
     expect(f.events).toEqual(["admit", "lookup", "write", "quarantine"]);
   }),
 );
+
+for (const change of ["revoked", "client", "generation", "session", "role", "scope", "expiry"])
+  it.effect("rejects changed live authority after lookup: " + change, () =>
+    Effect.gen(function* () {
+      const f = yield* fixture();
+      const token = yield* f.host.authority.requireAuthorizedBearerToken("synthetic-token");
+      const binding = { sessionId: "session", generation: 1, role: "sheet-workflows-runner" };
+      const scopes = new Set(token.scopes);
+      const current = { ...token, previewSession: binding, scopes, exp: 20 };
+      let revoked = false;
+      const host = {
+        ...f.host,
+        authority: {
+          requireAuthorizedBearerToken: () =>
+            revoked ? Effect.fail("private-text") : Effect.succeed(current),
+        },
+        channel: (id: string) =>
+          f.host.channel(id).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                switch (change) {
+                  case "client":
+                    current.clientId = "other";
+                    break;
+                  case "generation":
+                    binding.generation++;
+                    break;
+                  case "role":
+                    binding.role = "sheet-bot";
+                    break;
+                  case "session":
+                    binding.sessionId = "other";
+                    break;
+                  case "scope":
+                    scopes.clear();
+                    break;
+                  case "expiry":
+                    current.exp = 0;
+                    break;
+                  default:
+                    revoked = true;
+                }
+              }),
+            ),
+          ),
+      };
+      const result = yield* Effect.exit(deliverPreviewGuildMessage(host, credential, payload()));
+      expect(f.events).toEqual(["admit", "lookup", "quarantine"]);
+      expect(Exit.isFailure(result)).toBe(true);
+      expect(f.bodies[0]).toMatchObject(f.bodies[1] ?? {});
+    }),
+  );
+
+for (const mode of ["timeout", "interrupt", "expiry", "valid"] as const)
+  it.effect("fences final verification: " + mode, () =>
+    Effect.gen(function* () {
+      const f = yield* fixture();
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let checks = 0;
+      const authority = {
+        requireAuthorizedBearerToken: (b: string | undefined) =>
+          Effect.gen(function* () {
+            const token = yield* f.host.authority.requireAuthorizedBearerToken(b);
+            checks++;
+            if (checks === 2) {
+              yield* Deferred.succeed(entered, undefined);
+              yield* Effect.uninterruptible(Deferred.await(release));
+            }
+            if (checks > 2) return yield* Effect.fail("revoked");
+            return { ...token, exp: 3 };
+          }),
+      };
+      const fiber = yield* Effect.forkChild(
+        deliverPreviewGuildMessage({ ...f.host, authority }, credential, payload()),
+      );
+      yield* Deferred.await(entered);
+      const delays = { valid: 2999, expiry: 3000, timeout: 6000, interrupt: 0 };
+      if (mode === "interrupt") fiber.interruptUnsafe();
+      else yield* TestClock.adjust(delays[mode]);
+      if (["valid", "expiry"].includes(mode)) yield* Deferred.succeed(release, undefined);
+      const exit = yield* Fiber.await(fiber);
+      yield* Deferred.succeed(release, undefined);
+      yield* Effect.yieldNow;
+      expect(Exit.isSuccess(exit)).toBe(mode === "valid");
+      if (mode === "interrupt")
+        expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+      expect(checks).toBe(2);
+      expect(f.events).toEqual(
+        mode === "valid"
+          ? ["admit", "lookup", "write", "settle"]
+          : ["admit", "lookup", "quarantine"],
+      );
+      expect(f.bodies[0]).toMatchObject(f.bodies[1] ?? {});
+    }),
+  );
+
+it.effect("settles the exact receipt even after the live session stops", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture();
+    let live = true;
+    const host = {
+      ...f.host,
+      authority: {
+        requireAuthorizedBearerToken: (bearer: string | undefined) =>
+          live ? f.host.authority.requireAuthorizedBearerToken(bearer) : Effect.fail("stopped"),
+      },
+      sendMessage: (input: Parameters<typeof f.host.sendMessage>[0]) =>
+        f.host.sendMessage(input).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              live = false;
+            }),
+          ),
+        ),
+    };
+    yield* deliverPreviewGuildMessage(host, credential, payload());
+    expect(live).toBe(false);
+    expect(f.events).toEqual(["admit", "lookup", "write", "settle"]);
+    expect(f.bodies[0]).toMatchObject(f.bodies[1] ?? {});
+  }),
+);
