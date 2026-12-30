@@ -219,6 +219,7 @@ const makeHarness = (
     staging.reads++;
     return version ?? currentVersion;
   };
+  const revisionReplica = { missingReads: 0, reads: 0, mismatch: false };
   let published: string | undefined;
   let baselineDigest: string | null = null;
   const userColumns = {
@@ -598,13 +599,15 @@ const makeHarness = (
     getSheetConfigurationRevisions: (id) => {
       reads.push(id);
       return Effect.succeed([
-        ...(published
+        ...(published && ++revisionReplica.reads > revisionReplica.missingReads
           ? [
               {
                 ...row,
                 revisionId: published,
                 spreadsheetId: live.spreadsheetId,
-                configuration: { ...merged, schemaVersion: 2, event: candidate.event },
+                configuration: revisionReplica.mismatch
+                  ? candidate
+                  : { ...merged, schemaVersion: 2, event: candidate.event },
                 createdBy: "user",
               },
             ]
@@ -669,6 +672,7 @@ const makeHarness = (
   return {
     removed,
     staging,
+    revisionReplica,
     setPair: (monitor: boolean, rows: number, columns = 1) => {
       const ids = { ...range, endRow: 7 + rows, endColumn: range.startColumn + columns };
       if (monitor) monitorColumns = { ids, names: userColumns.userSheetNames };
@@ -2739,6 +2743,72 @@ for (const change of ["access", "expiry", "baseline"] as const) {
       );
       expect(reply).not.toMatch(/C5:F16|D4:G15|userNotes/);
       expect(h.queued).toMatchObject([{ expectedDraftVersion: 5, configuration: merged }]);
+    }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const scenario of ["catch-up", "timeout", "mismatch"] as const) {
+  it.effect("waits only for the newly saved revision on " + scenario, () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      h.advanceDraft();
+      h.revisionReplica.missingReads = { "catch-up": 2, timeout: Infinity, mismatch: 0 }[scenario];
+      h.revisionReplica.mismatch = scenario === "mismatch";
+      yield* invoke("7001", [resume, fillOption, correction]);
+      const applying = yield* invoke("7002", [applyAll]).pipe(Effect.forkChild);
+      yield* TestClock.adjust("6 seconds");
+      const reply = yield* Fiber.join(applying);
+      expect(reply).toContain(
+        {
+          "catch-up": "activation queued",
+          timeout: "Revision saved. Timed out",
+          mismatch: "Saved revision does not match",
+        }[scenario],
+      );
+      expect(reply).not.toContain("/sheet save");
+      expect(h.queued).toHaveLength(scenario === "catch-up" ? 3 : 2);
+      expect(h.queued[0]).toMatchObject({ expectedDraftVersion: 5, configuration: merged });
+      const saved = Schema.decodeUnknownSync(Schema.Struct({ revisionId: Schema.String }))(
+        h.queued[1],
+      );
+      if (scenario === "mismatch") expect(h.revisionReplica.reads).toBe(1);
+      if (scenario === "catch-up")
+        expect(h.queued[2]).toMatchObject({
+          revisionId: saved.revisionId,
+          expectedDraftVersion: 6,
+        });
+    }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const change of ["access", "expiry", "baseline", "checkpoint", "binding"] as const) {
+  it.effect("blocks activation when " + change + " changes during revision catch-up", () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      h.advanceDraft();
+      h.revisionReplica.missingReads = 2;
+      yield* invoke("7001", [resume, fillOption, correction]);
+      if (change === "expiry") yield* TestClock.adjust("299 seconds");
+      const applying = yield* invoke("7002", [applyAll]).pipe(Effect.forkChild);
+      yield* TestClock.adjust("250 millis");
+      expect(h.revisionReplica.reads).toBe(1);
+      if (change === "access") h.revoke();
+      if (change === "baseline") h.changeBaseline();
+      if (change === "checkpoint") h.advanceDraft();
+      if (change === "binding") h.tabId = 9;
+      yield* TestClock.adjust("2 seconds");
+      const reply = yield* Fiber.join(applying);
+      expect(reply).toContain(
+        {
+          access: "allowed",
+          expiry: "Review expired",
+          baseline: "Configuration changed",
+          checkpoint: "Configuration changed",
+          binding: "bindings changed",
+        }[change],
+      );
+      expect(reply).not.toMatch(/C5:F16|D4:G15|userNotes/);
+      expect(h.queued).toHaveLength(2);
     }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
   );
 }

@@ -2138,6 +2138,16 @@ const makeSaveSubCommand = Effect.gen(function* () {
   );
 });
 
+type ReviewedSnapshot = Effect.Success<ReturnType<typeof pendingSnapshot>>["snapshot"];
+
+const matchesSnapshot = (
+  candidate: SheetConfigurationState["configuration"],
+  snapshot: ReviewedSnapshot,
+): candidate is typeof WebSheetConfiguration.Type =>
+  candidate !== null &&
+  Equal.equals(snapshot, candidate) &&
+  !hasConfigurationErrors(validateStoredSheetConfigurationRevision(candidate));
+
 const matchingRevision = Effect.fn("sheet.matchingRevision")(function* (
   client: StatusClient,
   workspaceId: string,
@@ -2146,11 +2156,7 @@ const matchingRevision = Effect.fn("sheet.matchingRevision")(function* (
 ) {
   const { snapshot, live } = yield* pendingSnapshot(client, workspaceId, state);
   const candidate = yield* loadActiveConfiguration(client, workspaceId, revisionId);
-  if (
-    !candidate ||
-    !Equal.equals(snapshot, candidate) ||
-    hasConfigurationErrors(validateStoredSheetConfigurationRevision(candidate))
-  )
+  if (!matchesSnapshot(candidate, snapshot))
     return yield* publicationError(
       "Revision missing or stale. Save the current draft with /sheet save.",
     );
@@ -2967,7 +2973,8 @@ const publishCombinedDraft = Effect.fn("sheet.publishCombinedDraft")(function* (
     configuration,
     version,
   );
-  if (!(yield* changedSnapshot(client, workspaceId, current)))
+  const reviewed = yield* changedSnapshot(client, workspaceId, current);
+  if (!reviewed)
     return yield* response.editReply({
       payload: {
         content: "Correction staged. Live already matches. No revision or activation needed.",
@@ -3012,8 +3019,41 @@ const publishCombinedDraft = Effect.fn("sheet.publishCombinedDraft")(function* (
     workspaceId,
     current,
     revisionId,
+    reviewed.snapshot,
     save,
   );
+});
+
+// Only the just-saved ID can be temporarily absent. Never retry a different
+// snapshot, a decode failure, or either of the preceding writes.
+const awaitSavedRevision = Effect.fn("sheet.awaitSavedRevision")(function* (
+  client: StatusClient,
+  workflow: PublicationWorkflow,
+  workspaceId: typeof WorkspaceId.Type,
+  revisionId: string,
+  snapshot: ReviewedSnapshot,
+) {
+  const authorize = requireSheetConfigurationManageAccess(
+    workflow,
+    client.observeAuthorizationLoadWorkspaceCapabilities,
+    workspaceId,
+  );
+  yield* authorize;
+  const observed = yield* loadActiveConfiguration(client, workspaceId, revisionId).pipe(
+    Effect.repeat({ schedule: Schedule.spaced("500 millis"), while: Predicate.isNull }),
+    Effect.timeoutOption("5 seconds"),
+  );
+  yield* authorize;
+  if (Option.isNone(observed))
+    return yield* publicationError(
+      "Revision saved. Timed out waiting for it to appear. Live unchanged. Check /sheet status.",
+    );
+  const candidate = observed.value;
+  if (!matchesSnapshot(candidate, snapshot))
+    return yield* publicationError(
+      "Saved revision does not match the review. Activation stopped. Check /sheet status.",
+    );
+  return candidate;
 });
 
 const activateCombinedRevision = Effect.fn("sheet.activateCombinedRevision")(function* (
@@ -3023,10 +3063,11 @@ const activateCombinedRevision = Effect.fn("sheet.activateCombinedRevision")(fun
   workspaceId: typeof WorkspaceId.Type,
   current: OwnedSheetConfigurationState,
   revisionId: string,
+  snapshot: ReviewedSnapshot,
   save: ReviewedEdit,
 ) {
   const version = current.draftVersion;
-  const { candidate } = yield* matchingRevision(client, workspaceId, current, revisionId);
+  const candidate = yield* awaitSavedRevision(client, workflow, workspaceId, revisionId, snapshot);
   yield* verifyPublication(client, workflow, workspaceId, current, candidate);
   if ((yield* Clock.currentTimeMillis) >= save.expiresAt)
     return yield* publicationError("Review expired. Live unchanged. Review /sheet status.");
