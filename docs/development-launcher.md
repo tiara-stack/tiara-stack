@@ -398,6 +398,27 @@ for the source and development manifest under review.
 }
 ```
 
+### Development target registration
+
+The private administrator adapter is **unmounted**. No launcher command enables
+it. Registration records evidence only. It grants no provider permissions,
+credentials, reservations, trigger ownership or activation.
+
+For separately authorized live verification, use dedicated test targets.
+Share every approved test spreadsheet with the same approved development
+Google account. Verify a read and a reversible write in a disposable cell.
+For a dedicated test guild, verify the configured development bot identity
+and effective permissions for the intended operations, including role
+hierarchy where applicable. Record the logical target, kind, exact resource
+ID, credential identity, read and write results and verification time in
+epoch milliseconds. Never include tokens or secrets in the evidence.
+Trigger preflight requires the logical name to equal the physical ID.
+
+A lost acknowledgement leaves registration uncertain. Verify the stored
+identity or retry the identical evidence. Never substitute another resource.
+Label synthetic fixtures **controlled/local**. Reserve **authorized live** for
+operator-approved checks completed against the actual provider.
+
 ### Workflow producer ownership boundary
 
 The workflow runtime also exposes a producer-only API role for composition

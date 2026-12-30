@@ -5,7 +5,7 @@ import { ownedInertSmokeTargetId } from "sheet-workflow-contracts";
 const Identifier = Schema.NonEmptyString.check(Schema.isTrimmed());
 
 /** Evidence returned by an operator-controlled provider permission check. */
-const VerifiedDevelopmentTarget = Schema.Struct({
+export const VerifiedDevelopmentTarget = Schema.Struct({
   target: Identifier,
   kind: Schema.Literals(["spreadsheet", "guild"]),
   resourceId: Identifier,
