@@ -245,3 +245,80 @@ for (const key of ["registered", String.raw`regist\u0065red`])
       expect(Cause.pretty(result.cause)).not.toMatch(/synthetic-admin|registered|sheet-1/);
     }),
   );
+
+for (const proof of [sheet, guild])
+  it.effect(
+    "preserves newer " + proof.kind + " verification across a lost reply and delayed retry",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const filename = (yield* Path.Path).join(
+          yield* fs.makeTempDirectoryScoped(),
+          "retry.sqlite",
+        );
+        const layer = () => SqliteClient.layer({ filename });
+        const newer = { ...proof, verifiedAt: proof.verifiedAt + 1 };
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const original = yield* fixture;
+            original.lose(true);
+            expect((yield* Effect.flip(original.register(proof))).reason).toBe(
+              "controller-request-failed",
+            );
+            expect(original.calls()).toBe(1);
+            original.lose(false);
+            const sql = yield* SqlClient.SqlClient;
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                expect(yield* SqlClient.SqlClient).not.toBe(sql);
+                const peer = yield* fixture.pipe(
+                  Effect.provideService(Layer.CurrentMemoMap, yield* Layer.makeMemoMap),
+                );
+                yield* peer.register(newer);
+                yield* peer.register(newer);
+              }).pipe(Effect.provide(layer())),
+            );
+            yield* original.register(proof);
+            expect(original.calls()).toBe(2);
+          }).pipe(Effect.provide(layer())),
+        );
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const registry = yield* makeDevelopmentTargetRegistry(config.googleIdentity);
+            expect(yield* registry.findVerifiedTarget(proof)).toBe(proof.target);
+            const sql = yield* SqlClient.SqlClient;
+            expect(
+              yield* sql`SELECT verified_at FROM main.preview_verified_targets WHERE target=${proof.target}`,
+            ).toEqual([{ verified_at: newer.verifiedAt }]);
+          }).pipe(Effect.provide(layer())),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+it.effect("keeps the latest valid verification across competing refreshes", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const refresh = (verifiedAt: number) => f.register({ ...sheet, verifiedAt });
+    yield* refresh(100);
+    yield* Effect.all([refresh(300), refresh(200)], { concurrency: 2 });
+    for (const patch of [
+      { credentialIdentity: "other" },
+      { resourceId: "other" },
+      { permissionChecks: { read: false, write: true } },
+    ]) {
+      const error = yield* Effect.flip(f.register({ ...sheet, ...patch, verifiedAt: 400 }));
+      expect(error.reason).toBe("controller-request-denied");
+    }
+    const sql = yield* SqlClient.SqlClient;
+    const registry = yield* makeDevelopmentTargetRegistry(config.googleIdentity);
+    const rollback = sql.withTransaction(
+      registry
+        .registerVerified({ ...sheet, verifiedAt: 500 })
+        .pipe(Effect.andThen(Effect.fail("rollback"))),
+    );
+    expect(yield* Effect.flip(rollback)).toBe("rollback");
+    expect(yield* sql`SELECT verified_at FROM main.preview_verified_targets`).toEqual([
+      { verified_at: 300 },
+    ]);
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);

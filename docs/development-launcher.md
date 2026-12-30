@@ -416,6 +416,9 @@ Trigger preflight requires the logical name to equal the physical ID.
 
 A lost acknowledgement leaves registration uncertain. Verify the stored
 identity or retry the identical evidence. Never substitute another resource.
+For the same resource and credential, only a later verification time updates
+the record. An older or identical retry can succeed without changing it.
+The acknowledgement does not establish current provider access.
 Label synthetic fixtures **controlled/local**. Reserve **authorized live** for
 operator-approved checks completed against the actual provider.
 
