@@ -48,6 +48,7 @@ import {
   HttpClientResponse,
 } from "effect/unstable/http";
 import {
+  migrateWebSheetConfiguration,
   normalizeScheduleTimeReference,
   scheduleTimeReferenceFromMetadata,
   scheduleTimeReferenceForDraft,
@@ -2034,7 +2035,11 @@ const changedSnapshot = Effect.fn("sheet.changedSnapshot")(function* (
     schemaVersion: 2 as const,
     event: { ...draft.event, scheduleTimeReference: reference },
   };
-  if (Equal.equals(live, draft) || Equal.equals(live, snapshot)) return;
+  if (
+    Equal.equals(migrateWebSheetConfiguration(live), migrateWebSheetConfiguration(draft)) ||
+    Equal.equals(live, snapshot)
+  )
+    return;
   const blocker = publicationBlocker(state.diagnostics);
   if (blocker) return yield* publicationError(blocker);
   if (!reference || hasConfigurationErrors(validateDecodedWebSheetConfiguration(draft)))
@@ -2592,6 +2597,10 @@ const previewRepairLink = (workspaceId: string, result: EditPreview) => {
   );
 };
 
+const sheetWebHandoff = "Review all changes in SheetWeb before publishing.";
+const resumeInstructions =
+  "Use /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.";
+
 const formatPrivatePreview = (
   heading: string,
   result: EditPreview,
@@ -2599,9 +2608,7 @@ const formatPrivatePreview = (
   review?: ReviewedEdit,
 ) => {
   const save = review ? `Save to draft with /sheet edit save_to_draft:${review.id}.\n` : "";
-  const actions =
-    save +
-    "Use /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.";
+  const actions = save + resumeInstructions;
   const budget = 2000 - heading.length - actions.length - 2;
   // Drop whole optional details before sacrificing a link. Never slice a URL, A1 value or command.
   const variants = "compact" in result ? [result.preview, ...result.compact] : [result.preview];
@@ -2635,8 +2642,14 @@ const sharedReview = (
     review.combined = combined;
     return all;
   }
-  const fallback = content + "\nReview all changes in SheetWeb before publishing.";
-  return fallback.length <= 2000 ? fallback : content;
+  const fallback = content + "\n" + sheetWebHandoff;
+  if (fallback.length <= 2000) return fallback;
+  // Replace only the fixed footer, keeping the proposal, links and staging command intact.
+  return (
+    content.slice(0, -resumeInstructions.length) +
+    "/sheet edit resume:true or cancel:true within 5 minutes.\n" +
+    sheetWebHandoff
+  );
 };
 
 const rememberPreview = (
@@ -2678,7 +2691,8 @@ const rememberPreview = (
       return "This prompt was cancelled, replaced or expired. Nothing was saved.";
     return (
       content ??
-      "Preview too long. Nothing was saved. Use /sheet edit resume:true to narrow your selection or cancel:true to clear it."
+      "Preview too long. Nothing was saved. Use /sheet edit resume:true to narrow your selection or cancel:true to clear it." +
+        (draft ? "\n" + sheetWebHandoff : "")
     );
   });
 
@@ -2910,7 +2924,7 @@ const awaitStagedDraft = Effect.fn("sheet.awaitStagedDraft")(function* (
     !Equal.equals(current, {
       ...state,
       draftVersion: version,
-      configuration,
+      configuration: migrateWebSheetConfiguration(configuration),
       diagnostics: current.diagnostics,
     })
   )

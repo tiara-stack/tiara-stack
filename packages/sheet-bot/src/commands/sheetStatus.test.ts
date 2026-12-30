@@ -212,7 +212,7 @@ const makeHarness = (
       : candidate.event.scheduleTimeReference;
   const removed = new Set<string>();
   let currentVersion = 4;
-  const staging = { restoresLive: false, versions: Array<number>(), reads: 0 };
+  const staging = { mismatch: false, restoresLive: false, versions: Array<number>(), reads: 0 };
   const readDraftVersion = () => {
     if (currentVersion !== 6) return currentVersion;
     const version = staging.versions[staging.reads];
@@ -567,7 +567,10 @@ const makeHarness = (
                     const drafts = staging.restoresLive
                       ? [dayTwo, { ...dayTwo, schedules: dashboard.schedules }, dayTwo]
                       : [dayTwo, dashboard, merged];
-                    return drafts[draftVersion - 4] ?? dashboard;
+                    const draft = drafts[draftVersion - 4] ?? dashboard;
+                    if (draftVersion !== 6) return draft;
+                    // Zero upgrades the stored schema marker on draft upsert.
+                    return { ...(staging.mismatch ? dashboard : draft), schemaVersion: 2 };
                   }),
                   Match.when("correction", () => ({
                     ...live,
@@ -1973,6 +1976,7 @@ for (const size of [140, 256]) {
         h.serverName = "🕐".repeat(1001);
         const fallback = yield* invoke("8132", options);
         expect(fallback).toContain("Preview too long");
+        expect(fallback).toContain("Review all changes in SheetWeb");
         expect(fallback).not.toContain("save_to_draft");
         for (const value of ["8132", "8131"])
           expect(yield* invoke("8133", [{ ...savePreview, value }])).toContain("start a new");
@@ -2647,6 +2651,52 @@ it.effect(
 );
 
 const applyAll = { ...savePreview, name: "approval" };
+for (const length of [2000, 2001]) {
+  it.effect("keeps the SheetWeb handoff for a shared review of length " + length, () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      h.advanceDraft();
+      const original = replyContent(yield* invoke("7000", [resume, fillOption, correction]));
+      expect(original).toContain("apply_all approval:7000");
+      h.serverName += "x".repeat(length - original.length);
+      const review = replyContent(yield* invoke("7001", [resume]));
+      expect(review).toContain("save_to_draft:7001");
+      if (length === 2000) {
+        expect(review.length).toBe(2000);
+        expect(review).toContain("apply_all approval:7001");
+      } else {
+        expect(review).toContain("Review all changes in SheetWeb");
+        expect(review).not.toContain("apply_all");
+        h.serverName += "x".repeat(2000 - review.length + 1);
+        const limited = replyContent(yield* invoke("7002", [resume]));
+        expect(limited.length).toBeLessThanOrEqual(2000);
+        expect(limited).toContain("Review all changes in SheetWeb");
+        expect(limited).toContain("save_to_draft:7002");
+        expect(limited).not.toContain("apply_all");
+        expect(yield* invoke("7003", [{ ...applyAll, value: "7002" }])).toContain(
+          "changed or expired",
+        );
+        expect(h.queued).toEqual([]);
+        expect(yield* invoke("7004", [{ ...savePreview, value: "7002" }])).toContain(
+          "Save to draft queued",
+        );
+        expect(h.queued).toHaveLength(1);
+      }
+    }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("rejects a changed range even at the expected upgraded draft version", () =>
+  Effect.gen(function* () {
+    const { invoke, resume, h } = yield* editCommandHarness;
+    h.advanceDraft();
+    h.staging.mismatch = true;
+    yield* invoke("7001", [resume, fillOption, correction]);
+    expect(yield* invoke("7002", [applyAll])).toContain("Draft changed. Activation stopped");
+    expect(h.queued).toMatchObject([{ expectedDraftVersion: 5, configuration: merged }]);
+  }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
 it.effect("retains a stale private proposal without save authority while its tab is missing", () =>
   Effect.gen(function* () {
     const { invoke, resume, h } = yield* editCommandHarness;
@@ -2813,36 +2863,38 @@ for (const change of ["access", "expiry", "baseline", "checkpoint", "binding"] a
   );
 }
 
-it.effect("applies the complete reviewed snapshot once without an override", () =>
-  Effect.gen(function* () {
-    const { invoke, resume, h } = yield* editCommandHarness;
-    h.advanceDraft();
-    expect(yield* invoke("7001", [resume, fillOption, correction])).toContain(
-      "apply_all approval:7001",
-    );
-    expect(yield* invoke("7002", [applyAll])).toContain("activation queued");
-    expect(h.queued).toEqual([
-      expect.objectContaining({ expectedDraftVersion: 5, configuration: merged }),
-      {
-        workspaceId: north,
-        expectedDraftVersion: 6,
-        revisionId: expect.any(String),
-        configuration: merged,
-      },
-      {
-        workspaceId: north,
-        expectedDraftVersion: 6,
-        revisionId: expect.any(String),
-        expectedBaselineDigest: null,
-      },
-    ]);
-    const saved = Schema.decodeUnknownSync(Schema.Struct({ revisionId: Schema.String }))(
-      h.queued[1],
-    );
-    expect(h.queued[2]).toMatchObject({ revisionId: saved.revisionId });
-    expect(yield* invoke("7003", [applyAll])).toContain("start a new");
-    expect(h.queued).toHaveLength(3);
-  }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
+it.effect(
+  "applies the complete reviewed v1 snapshot once after persistence upgrades it to v2",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      h.advanceDraft();
+      expect(yield* invoke("7001", [resume, fillOption, correction])).toContain(
+        "apply_all approval:7001",
+      );
+      expect(yield* invoke("7002", [applyAll])).toContain("activation queued");
+      expect(h.queued).toEqual([
+        expect.objectContaining({ expectedDraftVersion: 5, configuration: merged }),
+        {
+          workspaceId: north,
+          expectedDraftVersion: 6,
+          revisionId: expect.any(String),
+          configuration: merged,
+        },
+        {
+          workspaceId: north,
+          expectedDraftVersion: 6,
+          revisionId: expect.any(String),
+          expectedBaselineDigest: null,
+        },
+      ]);
+      const saved = Schema.decodeUnknownSync(Schema.Struct({ revisionId: Schema.String }))(
+        h.queued[1],
+      );
+      expect(h.queued[2]).toMatchObject({ revisionId: saved.revisionId });
+      expect(yield* invoke("7003", [applyAll])).toContain("start a new");
+      expect(h.queued).toHaveLength(3);
+    }).pipe(Effect.provide(competitionLayer), Effect.provide(Unstorage.memoryLayer)),
 );
 
 for (const scenario of [
