@@ -1535,16 +1535,18 @@ it.effect("narrows ambiguous schedules by tab and hours and opens a single live 
   }),
 );
 
-const deniedMetadata = <Reference>(reference: Reference, spreadsheet: boolean) => {
+const deniedMetadata = <Reference>(reference: Reference, reason: string) => {
   const error = Schema.decodeUnknownSync(SheetsDescribe.declaredFailure)(
-    spreadsheet
-      ? {
-          _tag: "ExternalOperationRejected",
-          operation: "describe",
-          code: "AccessDenied",
-          message: "private details",
-        }
-      : { _tag: "AuthorizationRevoked", policy: "workspace.manage" },
+    Match.value(reason).pipe(
+      Match.when("missing", () => ({ _tag: "ConfigurationMissing", configuration: "spreadsheet" })),
+      Match.when("spreadsheet", () => ({
+        _tag: "ExternalOperationRejected",
+        operation: "describe",
+        code: "AccessDenied",
+        message: "private details",
+      })),
+      Match.orElse(() => ({ _tag: "AuthorizationRevoked", policy: "workspace.manage" })),
+    ),
   );
   const now = new Date();
   return Stream.make(
@@ -1771,8 +1773,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
           observeSheetsDescribe: (reference) => {
             expect(reference).toEqual(ref);
             h.metadata.observations++;
-            if (h.metadataDenial)
-              return deniedMetadata(reference, h.metadataDenial === "spreadsheet");
+            if (h.metadataDenial) return deniedMetadata(reference, h.metadataDenial);
             if (subcommand === "edit" && h.metadata.observations === 1)
               return Stream.make(
                 Option.some({
@@ -2494,7 +2495,7 @@ const checkSheet = (mode: Mode, provider = "ok", liveOnly = false) =>
           if (provider === "revoked") h.revoke();
           changed = provider === "changed";
           if (provider === "denied" || provider === "access-lost")
-            return deniedMetadata(reference, provider === "denied");
+            return deniedMetadata(reference, provider === "denied" ? "spreadsheet" : "workspace");
           if (provider === "outage")
             return Stream.fail(
               new WorkflowTransportUnavailable({
@@ -6694,6 +6695,53 @@ it.effect(
     }).pipe(Effect.provide(historyLayer)),
 );
 
+for (const evidence of ["missing", "unconfirmed"]) {
+  it.effect("offers a targeted saved candidate review when prior activation is " + evidence, () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("history");
+      const revisionId = "release.1";
+      if (evidence === "missing") h.metadataDenial = "missing";
+      else h.previouslyLiveRevisionId = undefined;
+      const reply = yield* invoke("100", [transferServer, namedOption("revision_id", revisionId)]);
+      expect(reply).toContain("If this saved revision matches the current draft");
+      expect(reply).toContain("revision_id:" + revisionId + " approval:100");
+      expect(reply).toContain("/sheet review revision_id:" + revisionId + " server_id:" + north);
+      expect(reply).toContain("Restore disabled");
+      expect(reply).not.toContain("action:restore");
+      if (evidence === "missing") expect(reply).toContain("Could not verify");
+      expect(replyContent(reply).length).toBeLessThanOrEqual(2000);
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        Layer.sync(Harness, () => makeHarness("active", true, north, [], longEntry, ["release.1"])),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+it.effect("keeps history recovery guidance bounded without inventing a truncated revision ID", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("history");
+    h.metadataDenial = "missing";
+    const content = replyContent(
+      yield* invoke("100", [transferServer, namedOption("revision_id", "x".repeat(2000))]),
+    );
+    expect(content.length).toBeLessThanOrEqual(2000);
+    expect(content).toContain("enter the exact revision_id");
+    expect(content).not.toContain("revision_id:xxx");
+    expect(content).not.toContain("action:restore");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(
+      Layer.sync(Harness, () =>
+        makeHarness("active", true, north, [], longEntry, ["x".repeat(2000)]),
+      ),
+    ),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
 it.effect("rechecks prior activation for the exact retained revision before dispatch", () =>
   Effect.gen(function* () {
     const { invoke, h, requests } = yield* sheetCommandHarness("history");
@@ -6803,7 +6851,7 @@ for (const destination of ["remote", "DM"]) {
       const review = yield* invoke("100", historyOptions);
       expect(review).toContain("/sheet export source:draft server_id:" + north);
       expect(review).toContain("/sheet discard server_id:" + north);
-      expect(review).toContain("/sheet connect server:" + north);
+      expect(review).toContain("/sheet connect server:" + north + " spreadsheet:<ID>");
       const blocked = yield* invoke("101", historyAction("restore", "100"));
       expect(blocked).toContain("/sheet discard server_id:" + north);
       expect(blocked).toContain("/sheet history server_id:" + north);

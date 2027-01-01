@@ -2700,6 +2700,12 @@ const makeActivateSubCommand = (approvals: Approvals) =>
     );
   });
 
+// Never present a sanitized or truncated ID as a usable command argument.
+const historyRevisionArgument = (revisionId: string) =>
+  /^[a-zA-Z0-9._-]{1,320}$/u.test(revisionId)
+    ? revisionId
+    : "<enter the exact revision_id from history>";
+
 const makeRollbackSubCommand = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
@@ -2729,7 +2735,7 @@ const makeRollbackSubCommand = Effect.gen(function* () {
           if (revisionText.toLowerCase() !== "legacy")
             return yield* publicationError(
               "Review the rollback first with /sheet history revision_id:" +
-                statusId(revisionText) +
+                historyRevisionArgument(revisionText) +
                 " server_id:" +
                 workspaceId,
             );
@@ -2851,10 +2857,13 @@ const historyBindings = (
   row: { spreadsheetId: string; revisionId: string },
   metadata: Exclude<Effect.Success<ReturnType<typeof freshPublicationMetadata>>, "revoked">,
 ) => {
+  const guidance = `Copy to draft for repair. If this saved revision matches the current draft, use /sheet review revision_id:${historyRevisionArgument(row.revisionId)} server_id:${workspaceId}`;
   if (!metadata || row.spreadsheetId !== revision.spreadsheetId)
-    return "Could not verify the spreadsheet or confirm this revision was previously live. Compare or copy to draft for repair.";
+    return (
+      "Could not verify the spreadsheet or confirm this revision was previously live. " + guidance
+    );
   if (metadata.previouslyLiveRevisionId !== row.revisionId)
-    return `Only previously live revisions can be restored. Copy to draft or use /sheet review server_id:${workspaceId} for a saved candidate.`;
+    return "Only previously live revisions can be restored. " + guidance;
   if (hasConfigurationErrors(configurationBindingDiagnostics(revision, metadata.tabs)))
     return "A tab or range is unavailable. Copy to draft for repair.";
   return undefined;
@@ -2902,7 +2911,7 @@ const historyInstructions = (
     "Within five minutes use /sheet history server_id:" +
       workspaceId +
       " revision_id:" +
-      statusId(revisionId) +
+      historyRevisionArgument(revisionId) +
       " approval:" +
       id,
     copyAction === "replace"
@@ -2913,7 +2922,7 @@ const historyInstructions = (
           `Back up with /sheet export source:draft server_id:${workspaceId}. Export leaves pending work in place.`,
         ]
       : []),
-    `Copy preserves live and history. For a different file, use /sheet connect server:${workspaceId} before editing or publishing.`,
+    `Copy preserves live and history. For a different file, use /sheet connect server:${workspaceId} spreadsheet:<ID> before editing or publishing.`,
     blocker
       ? "Restore disabled. " + blocker
       : "Restore live (action:restore) rolls back live settings and resets the shared draft. Only previously live revisions qualify.",
