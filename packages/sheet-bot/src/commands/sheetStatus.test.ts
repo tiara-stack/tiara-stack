@@ -67,7 +67,6 @@ import {
   makeSheetCommand,
   runSheetImport,
   makeImportReviews,
-  runSheetActivation,
   runSheetRange,
   runSheetStatus,
 } from "./sheet";
@@ -115,23 +114,30 @@ const live = {
   runners: [],
   event: { startTimeEpochMs: 0 },
 };
+const twelveHours = { ...localRange, startRow: 3, endRow: 15 };
+const twelveHourSchedule = {
+  ...schedule,
+  hourRange: twelveHours,
+  overfillRange: twelveHours,
+  standbyRange: twelveHours,
+};
 const dayTwo = {
   ...live,
   schedules: [
-    { ...schedule, fillRange: { startRow: 3, endRow: 15, startColumn: 2, endColumn: 6 } },
+    { ...twelveHourSchedule, fillRange: { startRow: 3, endRow: 15, startColumn: 2, endColumn: 6 } },
   ],
 };
 const dashboard = {
   ...dayTwo,
   users: { ...live.users, userNotes: { ...range, startColumn: 4, endColumn: 5 } },
   schedules: [
-    { ...schedule, fillRange: { startRow: 3, endRow: 15, startColumn: 3, endColumn: 7 } },
+    { ...twelveHourSchedule, fillRange: { startRow: 3, endRow: 15, startColumn: 3, endColumn: 7 } },
   ],
 };
 const merged = {
   ...dashboard,
   schedules: [
-    { ...schedule, fillRange: { startRow: 4, endRow: 16, startColumn: 2, endColumn: 6 } },
+    { ...twelveHourSchedule, fillRange: { startRow: 4, endRow: 16, startColumn: 2, endColumn: 6 } },
   ],
 };
 const historical = {
@@ -445,7 +451,7 @@ const makeHarness = (
                     ],
                   })),
                   Match.when("literal-draft", () => ({
-                    ...live,
+                    ...dayTwo,
                     teams: [{ ...team, name: "**Alpha**" }, ...live.teams.slice(1)],
                     runners: [literalRunner],
                   })),
@@ -530,7 +536,9 @@ const makeHarness = (
                     },
                   })),
                   Match.whenOr("live-only", "historical-only", () =>
-                    simulation.concurrent ? dashboard : stagedConfiguration(),
+                    simulation.concurrent
+                      ? { ...live, users: dashboard.users }
+                      : stagedConfiguration(),
                   ),
                   Match.whenOr("long-rooms", "middle-rooms", (kind) => ({
                     ...live,
@@ -718,7 +726,8 @@ const makeHarness = (
     },
   };
   const queued: unknown[] = [];
-  const workflow: Parameters<typeof runSheetEdit>[2] & Parameters<typeof runSheetActivation>[2] = {
+  const workflow: Parameters<typeof runSheetEdit>[2] &
+    Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationActivate"> = {
     enqueueSheetConfigurationSaveDraft: (input, options) => {
       queued.push(input);
       return Effect.succeed({
@@ -811,6 +820,7 @@ const makeHarness = (
           ]
         : [],
     tabId: 0,
+    rowCount: 100,
     columnCount: 20,
     blockNextSubmission: false,
     metadataFailure: false,
@@ -998,24 +1008,30 @@ it.effect("only queues a matching legacy revision with the current version and b
       ["candidate", "r1", false],
       ["candidate", "r1", true],
     ] as const) {
-      const { client, workflow, response, interaction, replies, reads, queued } =
-        yield* Harness.pipe(
-          Effect.provide(Layer.sync(Harness, () => makeHarness(mode, manage, north))),
-        );
-      yield* runSheetActivation(Option.some(north), client, workflow, revision).pipe(
+      const {
+        invoke,
+        h: { reads, queued },
+        requests,
+      } = yield* sheetCommandHarness("review").pipe(
+        Effect.provide(Layer.sync(Harness, () => makeHarness(mode, manage, north))),
+      );
+      const reply = yield* invoke("1000", [
+        publicationServer,
+        namedOption("action", "activate"),
+        namedOption("revision_id", revision),
+      ]).pipe(
         Effect.provide(
           ConfigProvider.layer(
             ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
           ),
         ),
-        Effect.provideService(Ix.Interaction, interaction),
-        Effect.provideService(InteractionResponse, response),
-        Effect.provide(Unstorage.memoryLayer),
       );
-      expect(replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
-      const reply = JSON.stringify(replies[1]);
+
       expect(reply).not.toContain("private-baseline");
       if (mode === "candidate" && revision === "r1" && manage) {
+        expect(requests).toMatchObject([
+          { workspaceId: north, spreadsheetId: "live-sheet", readPolicy: "fresh" },
+        ]);
         expect(queued).toEqual([
           {
             workspaceId: north,
@@ -1027,11 +1043,12 @@ it.effect("only queues a matching legacy revision with the current version and b
         expect(reply).toContain("activation");
       } else {
         expect(queued).toEqual([]);
+        expect(requests).toEqual([]);
         expect(reply).toContain(manage ? "sheetSection=overview" : "allowed");
         if (!manage) expect(reads).toEqual([]);
       }
     }
-  }),
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
 it.effect("does not open User IDs when the requested notes range is absent", () =>
   Effect.gen(function* () {
@@ -1821,7 +1838,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                           h.metadata.submissions === h.renameAtSubmission ? "Temporary" : h.tabName,
                         hidden: false,
                         sheetType: "GRID",
-                        rowCount: 100,
+                        rowCount: h.rowCount,
                         columnCount: h.columnCount,
                       },
                       ...(h.includeEveningTab
@@ -3477,17 +3494,21 @@ for (const command of ["save", "status"] as const) {
 
 it.effect("reports private replacement progress without enqueuing activation", () =>
   Effect.gen(function* () {
-    const h = makeHarness("pending", true, north, replacementDiagnostics);
-    yield* runSheetActivation(Option.some(north), h.client, h.workflow, "candidate").pipe(
-      Effect.provideService(Ix.Interaction, h.interaction),
-      Effect.provideService(InteractionResponse, h.response),
-      Effect.provide(Unstorage.memoryLayer),
-    );
-    expect(h.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
-    expect(JSON.stringify(h.replies[1])).toContain("1 of 2 approved");
-    expect(JSON.stringify(h.replies[1])).toContain("/sheet connect");
+    const { invoke, h } = yield* sheetCommandHarness("review");
+    const reply = yield* invoke("101", [
+      publicationServer,
+      namedOption("action", "activate"),
+      namedOption("revision_id", "candidate"),
+    ]);
+    expect(reply).toContain("1 of 2 approved");
+    expect(reply).toContain("/sheet connect");
     expect(h.queued).toEqual([]);
-  }),
+  }).pipe(
+    Effect.provide(
+      Layer.sync(Harness, () => makeHarness("pending", true, north, replacementDiagnostics)),
+    ),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
 );
 
 for (const action of ["save", "cancel", "revoked", "equivalent", "earlier", "invalid"] as const) {
@@ -8214,4 +8235,117 @@ it.effect(
       ),
       Effect.provide(Unstorage.memoryLayer),
     ),
+);
+
+it.effect("blocks revision save for the same 93 hours and 92 fill rows as a complete check", () =>
+  Effect.gen(function* () {
+    const { invoke, h, requests } = yield* sheetCommandHarness("save");
+    const reply = yield* invoke("8300", [publicationServer]);
+    expect(reply).toContain("Expected 93 hour rows, got 92 fill rows");
+    expect(reply).toContain("/sheet check server:" + north);
+    expect(requests).toMatchObject([{ readPolicy: "fresh", spreadsheetId: "live-sheet" }]);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+// The fill rectangle stays inside the grid when a row is added, but the
+// open-ended hour column then has one extra row.
+const resizingLayer = Layer.sync(Harness, () => {
+  const h = makeHarness("pending", true, north);
+  const snapshot = {
+    ...candidate,
+    spreadsheetId: "next-sheet",
+    schedules: [{ ...schedule, fillRange: { ...localRange, endRow: 99 } }],
+  };
+  return {
+    ...h,
+    client: {
+      ...h.client,
+      getSheetConfiguration: (id: string) =>
+        h.client
+          .getSheetConfiguration(id)
+          .pipe(Effect.map(Option.map((row) => ({ ...row, draft: snapshot })))),
+      getSheetConfigurationRevisions: (id: string) =>
+        h.client
+          .getSheetConfigurationRevisions(id)
+          .pipe(
+            Effect.map((rows) =>
+              rows.map((row) =>
+                row.revisionId === "saved" ? { ...row, configuration: snapshot } : row,
+              ),
+            ),
+          ),
+    },
+  };
+});
+
+it.effect(
+  "rechecks resized open ranges on activation and retries the same revision after repair",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h, requests } = yield* sheetCommandHarness("review");
+      expect(yield* invoke("9901", reviewedRevision)).toContain("approval:9901");
+      expect(yield* invoke("9902", approval)).toContain("Expected 93 hour rows, got 92 fill rows");
+      expect(h.queued).toEqual([]);
+      h.rowCount = 99;
+      expect(yield* invoke("9903", reviewedRevision)).toContain("approval:9903");
+      expect(
+        yield* invoke("9904", [...reviewedRevision, namedOption("approval", "9903")]),
+      ).toContain("activation queued");
+      expect(h.queued).toEqual([
+        {
+          workspaceId: north,
+          revisionId: "saved",
+          expectedDraftVersion: 4,
+          expectedBaselineDigest: null,
+        },
+      ]);
+      expect(requests.map((r) => r.readPolicy)).toEqual(["fresh", "fresh"]);
+    }).pipe(Effect.provide(resizingLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect(
+  "keeps comparison and repair available but blocks history restore on a row mismatch",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("history");
+      const comparison = yield* invoke("100", historyOptions);
+      expect(comparison).toContain("Copy to draft for repair");
+      expect(comparison).not.toContain("action:restore");
+      expect(yield* invoke("101", historyAction("restore", "100"))).not.toContain(
+        "rollback queued",
+      );
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(resizingLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("a mismatched preview remains stageable but cannot be applied immediately", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    const preview = yield* invoke("7001", [
+      resume,
+      fillOption,
+      namedOption("range", "'Day Two'!D9:D"),
+    ]);
+    expect(preview).toContain("Expected 93 hour rows, got 92 fill rows");
+    expect(preview).toContain("save_to_draft:7001");
+    expect(preview).not.toContain("action:apply_now");
+    expect(yield* invoke("7002", [applyNow], "original", "apply_now")).not.toContain("queued");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("blocks Apply all before staging when the reviewed snapshot has mismatched rows", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    const review = yield* invoke("7001", [
+      resume,
+      fillOption,
+      namedOption("range", "'Day Two'!D9:D"),
+    ]);
+    expect(review).toContain("apply_all approval:7001");
+    const result = yield* invoke("7002", [applyAll]);
+    expect(result).toContain("Expected 93 hour rows, got 92 fill rows");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
 );

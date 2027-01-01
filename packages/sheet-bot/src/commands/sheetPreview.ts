@@ -1,5 +1,13 @@
 import { literalDraftText } from "./sheetChanges";
 import {
+  sheetScheduleFields as fields,
+  schedulePaths,
+  scheduleDimensionError as dimensionError,
+  scheduleDependencies,
+  sheetUserFields as userFields,
+  userRanges,
+  userPaths,
+  type SheetUsersConfiguration as Users,
   formatSheetRange,
   formatSheetRangeOption,
   parseSheetRange,
@@ -11,28 +19,6 @@ import {
 } from "sheet-domain";
 import { DateTime, Option, Schema, Equal, Predicate } from "effect";
 
-export const fields = Schema.Literals([
-  "fill",
-  "hours",
-  "break",
-  "monitor",
-  "overfill",
-  "standby",
-  "screenshot",
-  "note",
-  "visible",
-]);
-export const schedulePaths = {
-  fill: "fillRange",
-  hours: "hourRange",
-  break: "breakRange",
-  monitor: "monitorRange",
-  overfill: "overfillRange",
-  standby: "standbyRange",
-  screenshot: "screenshotRange",
-  note: "noteRange",
-  visible: "visibleCell",
-} as const;
 type EditChoices = ReadonlyMap<number, string>;
 export type EditInput = {
   userKey?: string;
@@ -313,17 +299,6 @@ const outsideGrid = (range: GridRange, tab: Tabs[number]) =>
   range.startRow >= tab.rowCount ||
   (range.endRow !== "sheet-end" && range.endRow > tab.rowCount) ||
   range.endColumn > tab.columnCount;
-export const dimensionError = (name: Field, rows: number, columns: number, expected: number) => {
-  if (name === "visible")
-    return rows === 1 && columns === 1
-      ? undefined
-      : `Expected 1 × 1 visible cell, got ${rows} × ${columns}.`;
-  if (name === "hours")
-    return columns === 1 ? undefined : `Expected 1 hours column, got ${columns}.`;
-  if (expected > 0 && rows !== expected)
-    return `Expected ${expected} hour rows, got ${rows} ${name} rows.`;
-  return undefined;
-};
 const rectangleError = (name: Field, range: GridRange, tab: Tabs[number]) => {
   if (emptyRectangle(range)) return name + " must be a non-empty rectangle. Check both endpoints.";
   if (outsideGrid(range, tab))
@@ -344,13 +319,6 @@ const fieldError = (row: SheetScheduleConfiguration, tab: Tabs[number], name: Fi
     range.endColumn - range.startColumn,
     height(row.hourRange, tab),
   );
-};
-export const scheduleDependencies = (field?: Field): readonly Field[] => {
-  if (!field) return fields.literals;
-  // Visibility is a single cell and screenshot captures an independent rectangle.
-  const followsHours = (name: Field) => name !== "visible" && name !== "screenshot";
-  if (field === "hours") return fields.literals.filter(followsHours);
-  return followsHours(field) ? [field, "hours"] : [field];
 };
 const focusedCheck = (
   workspaceId: string,
@@ -491,31 +459,6 @@ const gridTarget = (
   return { field: `schedules[${source.schedules.indexOf(row)}].${path}`, entryId: row.entryId };
 };
 
-export const userFields = Schema.Literals([
-  "ids",
-  "names",
-  "notes",
-  "monitor_ids",
-  "monitor_names",
-  "oshis",
-]);
-export const userPaths = {
-  ids: "users.userIds",
-  names: "users.userSheetNames",
-  notes: "users.userNotes",
-  monitor_ids: "users.monitors.ids",
-  monitor_names: "users.monitors.names",
-  oshis: "users.oshis",
-} as const;
-type Users = WebSheetConfiguration["users"];
-export const userRanges = (u: Users) => ({
-  ids: u.userIds,
-  names: u.userSheetNames,
-  notes: u.userNotes,
-  monitor_ids: u.monitors?.ids,
-  monitor_names: u.monitors?.names,
-  oshis: u.oshis,
-});
 const userDisplay = (tabs: Tabs, range?: Users["userIds"]) => {
   if (!range) return "none";
   const tab = tabs.find((t) => t.sheetId === range.sheetId);

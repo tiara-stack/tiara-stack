@@ -1,10 +1,4 @@
-import {
-  checkFocus,
-  dimensionFindings,
-  resolveCheckScope,
-  type CheckScope,
-  type CheckSelection,
-} from "./sheetCheck";
+import { checkFocus, resolveCheckScope, type CheckScope, type CheckSelection } from "./sheetCheck";
 import { createHash } from "node:crypto";
 import { inlineCode } from "@discordjs/formatters";
 import { combinedDraft, draftChanges, literalDraftText } from "./sheetChanges";
@@ -12,9 +6,7 @@ import { entryPreview, namedActions, sharedCells } from "./sheetEntries";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { Ix } from "dfx";
 import {
-  fields,
   eventPreview,
-  userFields,
   rangePreview,
   addSchedulePreview,
   type Tabs,
@@ -74,6 +66,10 @@ import {
   serializeSheetConfigurationFile,
   sheetConfigurationRanges,
   configurationBindingDiagnostics,
+  sheetScheduleFields as fields,
+  sheetUserFields as userFields,
+  configurationDimensionDiagnostics,
+  configurationPublicationDiagnostics,
   decodeSheetDiagnostics,
   sheetPublicationDiagnostics,
   validateDecodedWebSheetConfiguration,
@@ -1890,7 +1886,10 @@ const collectCheckFindings = (
 ) => {
   const local = scopedFindings(scope, [
     ...diagnostics,
-    ...dimensionFindings(configuration, tabs ?? []),
+    ...configurationDimensionDiagnostics(configuration, tabs ?? []).map((d) => ({
+      ...d,
+      dimensions: true,
+    })),
   ]);
   const bindings = scopedFindings(
     scope,
@@ -2160,11 +2159,20 @@ const pendingSnapshot = Effect.fn("sheet.pendingSnapshot")(function* (
 const configurationChanged = (workspaceId: string) =>
   `Configuration changed. Retry /sheet status server:${workspaceId}.`;
 
+const publicationProblem = (configuration: typeof WebSheetConfiguration.Type, tabs: Tabs) => {
+  const issues = configurationPublicationDiagnostics(configuration, tabs);
+  if (!hasConfigurationErrors(issues)) return;
+  return (
+    issues.find((issue) => issue.code === "InvalidRange")?.message ??
+    "Spreadsheet bindings changed."
+  );
+};
+
 const checkPublication = Effect.fn("sheet.checkPublication")(function* (
   client: StatusClient,
   workflow: CheckWorkflow,
   workspaceId: typeof WorkspaceId.Type,
-  state: OwnedSheetConfigurationState,
+  state: SheetConfigurationState,
   configuration: typeof WebSheetConfiguration.Type,
   phase: "staged" | "saved" | "activation" | "standard" = "standard",
 ) {
@@ -2182,8 +2190,8 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
     workspaceId,
   );
   if (!metadata) return `Spreadsheet unverified. Retry /sheet check server:${workspaceId}.`;
-  if (hasConfigurationErrors(configurationBindingDiagnostics(configuration, metadata.tabs)))
-    return `Spreadsheet bindings changed. Run /sheet check server:${workspaceId}.`;
+  const problem = publicationProblem(configuration, metadata.tabs);
+  if (problem) return `${problem} Run /sheet check server:${workspaceId}.`;
   const read = loadConfigurationState(client, workspaceId, "publication");
   const current = yield* Match.value(phase).pipe(
     Match.when("staged", () => readAfterStaging(client, workflow, workspaceId, read)),
@@ -2479,7 +2487,6 @@ const makeReviewSubCommand = (approvals: Approvals, edit: ReturnType<typeof cont
               runSheetActivation(server, client, workflow, r.revisionId, {
                 approvals,
                 id: r.approval ?? "",
-                workflow,
               }),
             review: ({ revisionId }) =>
               runOwnedServerCommand(
@@ -2547,6 +2554,7 @@ const requireLegacyCandidate = Effect.fn("sheet.requireLegacyCandidate")(functio
     scheduleTimeReferenceMetadataForSource(state.source),
   );
   if (
+    !candidate ||
     !scheduleTimeReference ||
     !Equal.equals(candidate, {
       ...draft,
@@ -2555,9 +2563,10 @@ const requireLegacyCandidate = Effect.fn("sheet.requireLegacyCandidate")(functio
     })
   )
     return yield* legacyHandoff(workspaceId, state);
+  return candidate;
 });
 
-type ActivationConfirmation = { approvals: Approvals; id: string; workflow: CheckWorkflow };
+type ActivationConfirmation = { approvals: Approvals; id: string };
 
 const invalidateFailedRetry = (
   target: Option.Option<string>,
@@ -2574,10 +2583,10 @@ const invalidateFailedRetry = (
     );
   }).pipe(Effect.ignore);
 
-export const runSheetActivation = (
+const runSheetActivation = (
   server: Option.Option<string>,
   zeroClient: StatusClient,
-  workflowClient: SheetConfigurationAuthorizationClient &
+  workflowClient: CheckWorkflow &
     Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationActivate">,
   revision: string,
   confirmation?: ActivationConfirmation,
@@ -2599,7 +2608,15 @@ export const runSheetActivation = (
           return yield* publicationError(
             `Source changed. Retry /sheet status server:${workspaceId}.`,
           );
-        yield* requireLegacyCandidate(zeroClient, workspaceId, state, revisionId);
+        const candidate = yield* requireLegacyCandidate(zeroClient, workspaceId, state, revisionId);
+        yield* verifyPublication(
+          zeroClient,
+          workflowClient,
+          workspaceId,
+          state,
+          candidate,
+          "activation",
+        );
       } else {
         if (!confirmation?.id)
           return yield* publicationError(
@@ -2622,7 +2639,7 @@ export const runSheetActivation = (
         );
         const tabs = yield* verifyPublication(
           zeroClient,
-          confirmation.workflow,
+          workflowClient,
           workspaceId,
           owned,
           candidate,
@@ -2819,7 +2836,7 @@ const historyBindings = (
     );
   if (metadata.previouslyLiveRevisionId !== row.revisionId)
     return "Only previously live revisions can be restored. " + guidance;
-  if (hasConfigurationErrors(configurationBindingDiagnostics(revision, metadata.tabs)))
+  if (hasConfigurationErrors(configurationPublicationDiagnostics(revision, metadata.tabs)))
     return "A tab or range is unavailable. Copy to draft for repair.";
   return undefined;
 };
@@ -3228,7 +3245,7 @@ const optionalCorrectionTabs = (
   read.pipe(
     Effect.timeout(postWriteReadTimeout),
     Effect.map((tabs) =>
-      hasConfigurationErrors(configurationBindingDiagnostics(configuration, tabs))
+      hasConfigurationErrors(configurationPublicationDiagnostics(configuration, tabs))
         ? undefined
         : tabs,
     ),

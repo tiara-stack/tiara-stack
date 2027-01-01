@@ -1,6 +1,7 @@
 import { Schema } from "effect";
 
 export * from "./configuration";
+export * from "./configurationDimensions";
 export * from "./configurationFile";
 export * from "./scheduleTime";
 

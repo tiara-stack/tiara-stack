@@ -1437,11 +1437,15 @@ for (const operation of ["activate", "rollback"] as const) {
 
 for (const endRow of [20, "sheet-end"] as const) {
   it.effect(`inserts a single visibility cell for a user range ending at ${endRow}`, () => {
-    const coordinates = { startRow: 7, startColumn: 3, endRow, endColumn: 6 };
+    const coordinates = { startRow: 7, startColumn: 3, endRow, endColumn: 4 };
     const original = makeOwnedConfiguration();
     const configuration = {
       ...original,
-      users: { ...original.users, userIds: { sheetId: 2, ...coordinates } },
+      users: {
+        ...original.users,
+        userIds: { sheetId: 2, ...coordinates },
+        userSheetNames: { ...original.users.userSheetNames, startRow: 7, endRow },
+      },
     };
     const row = makeSheetRow({ kind: "owned", revisionId: "live" });
     const revision = {
@@ -1983,4 +1987,210 @@ it.effect("records only the denial classification after workspace access is revo
     makePersistence({ row: makeSheetRow(legacySource) }),
     makeSnapshotProvider(),
   ),
+);
+
+const resizeCandidate = () => {
+  const configuration = {
+    ...makeOwnedConfiguration(),
+    schedules: makeOwnedLegacyConfiguration().schedules.map((row) => ({
+      ...row,
+      hourRange: { ...row.hourRange, startRow: 7, endRow: "sheet-end" as const },
+      fillRange: { ...row.fillRange, startRow: 7, endRow: 99 },
+      overfillRange: { ...row.overfillRange, startRow: 7, endRow: "sheet-end" as const },
+      standbyRange: { ...row.standbyRange, startRow: 7, endRow: "sheet-end" as const },
+    })),
+  };
+  const row = { ...makeSheetRow({ kind: "owned", revisionId: "live" }), draft: configuration };
+  const revision = {
+    workspaceId,
+    revisionId: "stored",
+    spreadsheetId,
+    configuration,
+    createdBy: "user",
+    createdAt: 0,
+    updatedAt: 0,
+    deletedAt: null,
+  };
+  let rowCount = 100;
+  const reads: string[] = [];
+  const original = makeSnapshotProvider();
+  const snapshot: SheetSnapshotProviderService["Service"] = {
+    ...original,
+    describe: (id, policy) => {
+      reads.push(policy);
+      return original.describe(id, policy).pipe(
+        Effect.map((value) => ({
+          ...value,
+          tabs: value.tabs.map((tab) =>
+            tab.sheetId === scheduleSheetId ? { ...tab, rowCount } : tab,
+          ),
+        })),
+      );
+    },
+  };
+  return {
+    configuration,
+    row,
+    revision,
+    snapshot,
+    reads,
+    resize: (n: number) => {
+      rowCount = n;
+    },
+  };
+};
+
+for (const action of ["saveRevision", "activate", "rollback"] as const) {
+  it.effect(
+    "rechecks open hour dimensions before " + action + " and allows retry after repair",
+    () => {
+      const fixture = resizeCandidate();
+      const { row, revision, snapshot, configuration } = fixture;
+      return runWith(
+        Effect.gen(function* () {
+          const operations = yield* SheetConfigurationWorkflowOperations;
+          const state = yield* ScheduleTimeReferenceTestState;
+          const input = {
+            workspaceId,
+            expectedDraftVersion: row.draftVersion,
+            revisionId: revision.revisionId,
+          };
+          const attempt = {
+            saveRevision: () =>
+              Effect.asVoid(
+                operations.saveRevision(
+                  { ...input, revisionId: "next", configuration },
+                  attribution,
+                ),
+              ),
+            activate: () =>
+              Effect.asVoid(
+                operations.activate({ ...input, expectedBaselineDigest: null }, attribution),
+              ),
+            rollback: () => Effect.asVoid(operations.rollback(input, attribution)),
+          }[action];
+          const blocked = yield* Effect.exit(attempt());
+          expect(Exit.findErrorOption(blocked)).toMatchObject({
+            _tag: "Some",
+            value: { code: "ConfigurationBindingChanged" },
+          });
+          expect(state.verifiedWrites).toEqual([]);
+          expect(state.currentRow()).toEqual(row);
+          fixture.resize(99);
+          yield* attempt();
+          expect(fixture.reads).toEqual(["fresh", "fresh"]);
+          expect(state.verifiedWrites).toMatchObject([{ operation: action }]);
+        }),
+        makePersistence({ row, revision }),
+        snapshot,
+      ).pipe(withHistory("stored"));
+    },
+  );
+}
+
+it.effect(
+  "keeps an in-bounds row mismatch in a repairable draft and publishes only the corrected version",
+  () => {
+    const { row, revision, snapshot, configuration } = resizeCandidate();
+    return runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const state = yield* ScheduleTimeReferenceTestState;
+        const draft = yield* operations.saveDraft(
+          {
+            workspaceId,
+            configuration,
+            expectedDraftVersion: row.draftVersion,
+            source: { kind: "owned", revisionId: "live" },
+            legacyBinding: null,
+            baseRevisionId: "live",
+            baselineDigest: null,
+            diagnostics: [],
+          },
+          attribution,
+        );
+        expect(draft.diagnostics).toContainEqual(
+          expect.objectContaining({
+            code: "InvalidRange",
+            path: "schedules[0].fillRange",
+            message: "Expected 93 hour rows, got 92 fill rows.",
+          }),
+        );
+        expect(state.verifiedWrites).toEqual([]);
+        expect(state.currentRow().activeRevisionId).toBe("live");
+        const repaired = yield* operations.editDraft(
+          {
+            workspaceId,
+            expectedDraftVersion: draft.draftVersion,
+            edit: {
+              kind: "setRange",
+              path: "schedules.fillRange",
+              entryId: "schedule-1",
+              expectedSheetId: scheduleSheetId,
+              a1: "Schedule!B8:B",
+            },
+          },
+          attribution,
+        );
+        expect(repaired.diagnostics).toEqual([]);
+        const input = {
+          workspaceId,
+          revisionId: "repaired",
+          expectedDraftVersion: repaired.draftVersion,
+        };
+        yield* operations.saveRevision(
+          { ...input, configuration: repaired.configuration },
+          attribution,
+        );
+        yield* operations.activate({ ...input, expectedBaselineDigest: null }, attribution);
+        expect(state.verifiedWrites).toMatchObject([
+          { operation: "saveRevision", revisionId: "repaired" },
+          { operation: "activate", revisionId: "repaired" },
+        ]);
+      }),
+      makePersistence({ row, revision }),
+      snapshot,
+    );
+  },
+);
+
+it.effect(
+  "rejects a grid extension after save and retries activation without another revision",
+  () => {
+    const { row, revision, snapshot, configuration, resize, reads } = resizeCandidate();
+    return runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const state = yield* ScheduleTimeReferenceTestState;
+        const input = {
+          workspaceId,
+          revisionId: "before-growth",
+          expectedDraftVersion: row.draftVersion,
+        };
+        resize(99);
+        yield* operations.saveRevision({ ...input, configuration }, attribution);
+        const activate = operations.activate(
+          { ...input, expectedBaselineDigest: null },
+          attribution,
+        );
+        resize(100);
+        expect(Exit.findErrorOption(yield* Effect.exit(activate))).toMatchObject({
+          value: { code: "ConfigurationBindingChanged" },
+        });
+        expect(state.verifiedWrites).toMatchObject([
+          { operation: "saveRevision", revisionId: input.revisionId },
+        ]);
+        expect(state.currentRow().activeRevisionId).toBe("live");
+        resize(99);
+        yield* activate;
+        expect(reads).toEqual(["fresh", "fresh", "fresh"]);
+        expect(state.verifiedWrites).toMatchObject([
+          { operation: "saveRevision", revisionId: input.revisionId },
+          { operation: "activate", revisionId: input.revisionId },
+        ]);
+      }),
+      makePersistence({ row, revision }),
+      snapshot,
+    );
+  },
 );

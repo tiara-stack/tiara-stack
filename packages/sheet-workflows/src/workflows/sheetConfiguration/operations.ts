@@ -33,6 +33,7 @@ import {
   sheetTitleFromRange,
   sourceForLegacySettings,
   configurationBindingDiagnostics,
+  configurationPublicationDiagnostics,
   scheduleTimeReferenceMetadataFrom,
   scheduleTimeReferenceFromMetadata,
   scheduleTimeReferenceMetadataForSource,
@@ -326,10 +327,9 @@ const readConfigurationBindings = (options: {
 }) =>
   options.snapshotProvider
     .describe(options.configuration.spreadsheetId, "fresh")
-    .pipe(Effect.map(({ tabs }) => configurationBindingDiagnostics(options.configuration, tabs)));
-
-const validateConfigurationBindings = (options: Parameters<typeof readConfigurationBindings>[0]) =>
-  readConfigurationBindings(options).pipe(Effect.mapError(mapSnapshotError));
+    .pipe(
+      Effect.map(({ tabs }) => configurationPublicationDiagnostics(options.configuration, tabs)),
+    );
 
 const publicationBindings = Effect.fn("configuration.publicationBindings")(function* (
   snapshotProvider: SheetSnapshotProvider["Service"],
@@ -360,7 +360,7 @@ const publicationBindings = Effect.fn("configuration.publicationBindings")(funct
       ),
     );
   }
-  return configurationBindingDiagnostics(configuration, tabs);
+  return configurationPublicationDiagnostics(configuration, tabs);
 });
 
 const unverifiedDraftBindings = (error: SheetSnapshotProviderError) =>
@@ -2067,7 +2067,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           return yield* Effect.fail(
             interactiveBusinessRuleRejected(
               "ConfigurationBindingChanged",
-              "One or more configured sheet tabs or ranges are no longer available. Refresh the configuration and repair its bindings.",
+              "One or more configured tabs, ranges or dimensions are invalid. Refresh the configuration and repair its bindings.",
             ),
           );
         }
@@ -2230,7 +2230,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           return yield* Effect.fail(
             interactiveBusinessRuleRejected(
               "ConfigurationBindingChanged",
-              "One or more configured sheet tabs or ranges are no longer available. Repair the activation candidate before activating it.",
+              "One or more configured tabs, ranges or dimensions are invalid. Repair the activation candidate before activating it.",
             ),
           );
         }
@@ -2330,10 +2330,12 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
             );
           }
           if (observed.configuration !== null) {
-            const bindingDiagnostics = yield* validateConfigurationBindings({
-              configuration: observed.configuration,
+            const bindingDiagnostics = yield* publicationBindings(
               snapshotProvider,
-            });
+              observed.configuration,
+              input.expectedDraftVersion,
+              undefined,
+            );
             if (hasBlockingDiagnostics(bindingDiagnostics)) {
               return yield* Effect.fail(
                 interactiveBusinessRuleRejected(
@@ -2386,15 +2388,17 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
             ),
           );
         }
-        const bindingDiagnostics = yield* validateConfigurationBindings({
-          configuration,
+        const bindingDiagnostics = yield* publicationBindings(
           snapshotProvider,
-        });
+          configuration,
+          input.expectedDraftVersion,
+          undefined,
+        );
         if (hasBlockingDiagnostics(bindingDiagnostics)) {
           return yield* Effect.fail(
             interactiveBusinessRuleRejected(
               "ConfigurationBindingChanged",
-              "One or more rollback ranges are no longer available. Repair the revision before rolling back.",
+              "One or more rollback ranges or dimensions are invalid. Repair the revision before rolling back.",
             ),
           );
         }

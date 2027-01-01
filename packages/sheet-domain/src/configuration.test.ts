@@ -1,3 +1,4 @@
+import { configurationPublicationDiagnostics } from "./configurationDimensions";
 import { describe, expect, it } from "@effect/vitest";
 import { Effect, Schema } from "effect";
 import {
@@ -296,5 +297,36 @@ describe("web-native Sheet Configuration values", () => {
         }),
       ]);
     }),
+  );
+});
+
+it("validates user and monitor column dimensions against the current grid on every publication", () => {
+  const ids = range({ endColumn: 2, endRow: "sheet-end" });
+  const names = range({ startColumn: 2, sheetId: 3, endRow: "sheet-end" });
+  const draft = {
+    ...configuration,
+    users: { userIds: ids, userSheetNames: names, monitors: { ids, names } },
+  };
+  const grids = [
+    { title: "IDs", sheetId: 2, rowCount: 100, columnCount: 5 },
+    { title: "Names", sheetId: 3, rowCount: 99, columnCount: 5 },
+  ];
+  expect(configurationPublicationDiagnostics(draft, grids)).toEqual(
+    ["users.userSheetNames", "users.monitors.names"].map((path) => ({
+      path,
+      code: "InvalidRange",
+      severity: "error",
+      message: "Expected 93 × 1, got 92 × 1.",
+    })),
+  );
+  grids[1]!.rowCount = 100;
+  expect(configurationPublicationDiagnostics(draft, grids)).toEqual([]);
+  expect(
+    configurationPublicationDiagnostics(
+      { ...draft, users: { ...draft.users, userIds: range() } },
+      grids,
+    ),
+  ).toContainEqual(
+    expect.objectContaining({ path: "users.userIds", message: "Expected 1 column, got 2." }),
   );
 });
