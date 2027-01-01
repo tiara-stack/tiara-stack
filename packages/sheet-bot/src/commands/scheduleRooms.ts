@@ -203,8 +203,10 @@ const lookupDescription = (params: Params) =>
     Match.orElse(({ startHour, finishHour }) => `fillers for hours ${startHour}–${finishHour}`),
   );
 
+const invocationGuildId = (ix: Discord.APIInteraction) => ix.guild_id ?? ix.guild?.id;
+
 const lookupChannel = (ix: Discord.APIInteraction, workspaceId: string) =>
-  ix.guild_id === workspaceId ? ix.channel?.id : undefined;
+  invocationGuildId(ix) === workspaceId ? ix.channel?.id : undefined;
 
 const currentPickerRoom = (rows: readonly Room[], choice: Choice) => {
   if ("page" in choice) return;
@@ -371,7 +373,7 @@ export const makeRoomHandler = <P extends Params, K extends string, R, A>(
           const request = yield* Effect.gen(function* () {
             const ix = yield* Ix.Interaction;
             const workspaceId = yield* lookupWorkspace(
-              Option.getOrElse(command.optionValueOptional("server"), () => ix.guild_id),
+              Option.getOrElse(command.optionValueOptional("server"), () => invocationGuildId(ix)),
               deps.resolveChoice,
             );
             const params = yield* parse((name) => command.optionValue(name));
@@ -416,7 +418,10 @@ export const makeRoomAutocomplete = (
       const field = ix.data.options?.find((o) => o.name === key);
       return field && "value" in field ? field.value : undefined;
     };
-    const server = yield* lookupWorkspace(option("server") ?? ix.guild_id, reads.resolveChoice);
+    const server = yield* lookupWorkspace(
+      option("server") ?? invocationGuildId(ix),
+      reads.resolveChoice,
+    );
     const numberOption = (key: string) => Option.getOrUndefined(autocompleteNumber(option(key)));
     const params = yield* Schema.decodeUnknownEffect(ScheduleRoomQuery)(
       {

@@ -880,7 +880,7 @@ const lookupAutocomplete = (
   reads: ReturnType<typeof scopedLookups>,
   command: "screenshot" | "fillers",
   ix: ReturnType<typeof interaction>,
-  server?: string,
+  roomFocus?: { server?: string },
 ) =>
   Effect.gen(function* () {
     const input: APIApplicationCommandAutocompleteInteraction = {
@@ -891,10 +891,12 @@ const lookupAutocomplete = (
         name: command,
         type: ApplicationCommandType.ChatInput,
         options:
-          server === undefined
+          roomFocus === undefined
             ? [{ type: Kind.String, name: "server", value: "", focused: true }]
             : [
-                { type: Kind.String, name: "server", value: server },
+                ...(roomFocus.server === undefined
+                  ? []
+                  : [{ type: Kind.String, name: "server", value: roomFocus.server } as const]),
                 ...(command === "screenshot"
                   ? [{ type: Kind.Number, name: "day", value: "2" } as const]
                   : [
@@ -931,7 +933,7 @@ const lookupDirectory = Effect.gen(function* () {
   const remote = { id: "100000000000000002", name: "North" };
   const local = { id: workspaceId, name: "North" };
   const hidden = { id: "100000000000000003", name: "Secret" };
-  const state = { allowed: true, name: remote.name };
+  const state = { allowed: true, name: remote.name, running: false };
   const loaded: string[] = [];
   const reads = scopedLookups(
     {
@@ -954,31 +956,88 @@ const lookupDirectory = Effect.gen(function* () {
       conversations: (id) =>
         Effect.sync(() => {
           loaded.push(id);
-          return scheduleRooms(id, [], ["Room A"]);
+          return scheduleRooms(
+            id,
+            state.running ? [{ ...room, workspaceId: id, conversationId: "300" }] : [],
+            ["Room A"],
+          );
         }),
     },
   );
   return { reads, state, loaded, remote, local, hidden };
 });
 
+const lookupSession = (command: "screenshot" | "fillers") =>
+  Effect.gen(function* () {
+    const directory = yield* lookupDirectory;
+    const { reads } = directory;
+    const events: unknown[] = [];
+    const delivered: unknown[] = [];
+    const deps = {
+      ...reads,
+      deliver: (input: unknown) =>
+        Effect.sync(() => {
+          delivered.push(input);
+        }),
+    };
+    const handler = yield* {
+      screenshot: () => makeScreenshotHandler(deps),
+      fillers: () => makeFillersHandler(deps),
+    }[command]();
+    const ix = interaction("300", "400", command);
+    const submitLookup = (server?: string, chosen?: string) =>
+      handler
+        .submit({
+          optionValue: (key: "start_hour" | "end_hour" | "day") =>
+            ({ start_hour: 4, end_hour: 8, day: 2 })[key],
+          optionValueOptional: (key) => Option.fromNullishOr({ server, room: chosen }[key]),
+        })
+        .pipe(Effect.provideService(Ix.Interaction, ix), Effect.provide(recordReplies(events)));
+    return { ...directory, events, delivered, ix, submitLookup };
+  });
+
 for (const command of ["screenshot", "fillers"] as const) {
+  it.effect(command + " uses the invoking guild for room suggestions and local inference", () =>
+    Effect.gen(function* () {
+      const { reads, remote, local, state, loaded, events, delivered, ix, submitLookup } =
+        yield* lookupSession(command);
+      state.running = true;
+      delete ix.guild_id;
+      ix.guild = { id: local.id, features: [], locale: ix.locale };
+      const rooms = (server?: string) =>
+        lookupAutocomplete(reads, command, ix, server === undefined ? {} : { server });
+      expect(yield* rooms()).toMatchObject([{ name: "Room A" }]);
+      yield* submitLookup();
+      expect(delivered).toMatchObject([{ workspaceId: local.id, conversationName: "Room A" }]);
+      expect(events).toEqual([privateReply]);
+      // The remote room deliberately reuses the local channel ID. It must still prompt.
+      const selected = choiceValue(remote);
+      const remoteRooms = yield* rooms(selected);
+      yield* submitLookup(selected);
+      expect(page(events.at(-1)).options[0]?.label).toBe("Room A");
+      expect(delivered).toHaveLength(1);
+      // The top-level ID wins when both representations are present.
+      ix.guild_id = remote.id;
+      expect(yield* rooms()).toEqual(remoteRooms);
+      yield* submitLookup();
+      expect(delivered).toMatchObject([
+        { workspaceId: local.id },
+        { workspaceId: remote.id, conversationName: "Room A" },
+      ]);
+      delete ix.guild_id;
+      delete ix.guild;
+      expect(yield* rooms()).toEqual([]);
+      yield* submitLookup();
+      expect(events.slice(-2)).toEqual([privateReply, deniedReply]);
+      expect(loaded).toEqual([local.id, local.id, remote.id, remote.id, remote.id, remote.id]);
+      expect(delivered).toHaveLength(2);
+    }),
+  );
+
   it.effect(command + " scopes DM and remote choices and refuses stale or revoked selections", () =>
     Effect.gen(function* () {
-      const { reads, remote, local, hidden, state, loaded } = yield* lookupDirectory;
-      const events: unknown[] = [];
-      const delivered: unknown[] = [];
-      const deps = {
-        ...reads,
-        deliver: (input: unknown) =>
-          Effect.sync(() => {
-            delivered.push(input);
-          }),
-      };
-      const handler = yield* {
-        screenshot: () => makeScreenshotHandler(deps),
-        fillers: () => makeFillersHandler(deps),
-      }[command]();
-      const ix = interaction("300", "400", command);
+      const { reads, remote, local, hidden, state, loaded, events, delivered, ix, submitLookup } =
+        yield* lookupSession(command);
       ix.user = Option.getOrThrow(Option.fromNullishOr(ix.member?.user));
       delete ix.guild_id;
       delete ix.member;
@@ -987,17 +1046,10 @@ for (const command of ["screenshot", "fillers"] as const) {
       expect(servers[0]?.name).not.toEqual(servers[1]?.name);
       expect(JSON.stringify(servers)).not.toContain("Secret");
       const selected = servers[1]!.value;
-      const rooms = yield* lookupAutocomplete(reads, command, ix, selected);
+      const rooms = yield* lookupAutocomplete(reads, command, ix, { server: selected });
       expect(rooms).toMatchObject([{ name: "Room A" }]);
       const chosen = rooms[0]!.value;
-      const submit = (server?: string) =>
-        handler
-          .submit({
-            optionValue: (key: "start_hour" | "end_hour" | "day") =>
-              ({ start_hour: 4, end_hour: 8, day: 2 })[key],
-            optionValueOptional: (key) => Option.fromNullishOr({ server, room: chosen }[key]),
-          })
-          .pipe(Effect.provideService(Ix.Interaction, ix), Effect.provide(recordReplies(events)));
+      const submit = (server?: string) => submitLookup(server, chosen);
       yield* submit();
       expect(events).toEqual([privateReply, deniedReply]);
       yield* submit(selected);
@@ -1014,13 +1066,13 @@ for (const command of ["screenshot", "fillers"] as const) {
       expect(events.at(-1)).toEqual(deniedReply);
       expect(loaded).toEqual([remote.id, remote.id, remote.id, local.id]);
       state.name = "Renamed";
-      expect(yield* lookupAutocomplete(reads, command, ix, selected)).toEqual([]);
+      expect(yield* lookupAutocomplete(reads, command, ix, { server: selected })).toEqual([]);
       yield* submit(selected);
       yield* submit(choiceValue(hidden));
       state.name = remote.name;
       state.allowed = false;
       expect(yield* lookupAutocomplete(reads, command, ix)).toEqual([]);
-      expect(yield* lookupAutocomplete(reads, command, ix, selected)).toEqual([]);
+      expect(yield* lookupAutocomplete(reads, command, ix, { server: selected })).toEqual([]);
       yield* submit(selected);
       yield* submit(remote.id);
       expect(events.slice(-8)).toEqual([
