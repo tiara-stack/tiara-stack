@@ -28,6 +28,7 @@ export const checkFocus = Schema.Literals([
 export type CheckSelection = {
   focus?: string | undefined;
   room?: string | undefined;
+  roomKey?: string | undefined;
   day?: number | undefined;
 };
 export type CheckScope = {
@@ -54,6 +55,19 @@ const userScope = (field: UserField): CheckScope => {
     includes: (path: string) => paths.has(path),
     teams: false,
   };
+};
+
+// A selector identifies a name within a server across draft and live sources.
+// It is not an access grant. Never interpret a literal room option as a key.
+const checkRoomKey = (workspaceId: string, room: string) =>
+  fingerprint(["sheet-check-room", workspaceId, room]);
+const plainRoom = Schema.is(
+  Schema.String.check(Schema.isPattern(/^[A-Za-z0-9]+(?: [A-Za-z0-9]+)*$/u)),
+);
+export const checkRoomArgument = (workspaceId: string, { room, roomKey }: CheckSelection) => {
+  if (roomKey !== undefined) return "room_key:" + roomKey;
+  if (room === undefined) return "";
+  return plainRoom(room) ? "room:" + room : "room_key:" + checkRoomKey(workspaceId, room);
 };
 
 const scheduleScope = (
@@ -87,7 +101,7 @@ const scheduleScope = (
   return { label, includes: (path: string) => paths.has(path), teams: false };
 };
 
-export const resolveCheckScope = (
+const scopeForSelection = (
   config: WebSheetConfiguration,
   selection: CheckSelection,
 ): CheckScope | string | undefined => {
@@ -106,6 +120,21 @@ export const resolveCheckScope = (
     includes: (path: string) =>
       path === focus || path.startsWith(focus + ".") || path.startsWith(focus + "["),
   };
+};
+
+export const resolveCheckScope = (
+  workspaceId: string,
+  config: WebSheetConfiguration,
+  selection: CheckSelection,
+): CheckScope | string | undefined => {
+  const { roomKey, room, focus } = selection;
+  if (roomKey === undefined) return scopeForSelection(config, selection);
+  if (room !== undefined) return "Choose either room or room_key, not both.";
+  if (focus !== "schedules" && !Schema.is(fields)(focus))
+    return "Choose a schedule focus when specifying room_key.";
+  const match = config.schedules.find((row) => checkRoomKey(workspaceId, row.channel) === roomKey);
+  if (!match) return "No schedules match this room key. Check the server and source.";
+  return scopeForSelection(config, { ...selection, room: match.channel });
 };
 
 type CheckedSchedule = WebSheetConfiguration["schedules"][number];

@@ -1,3 +1,4 @@
+import { checkRoomArgument } from "./sheetCheck";
 import { literalDraftText } from "./sheetChanges";
 import { choiceValue } from "./context";
 import {
@@ -167,6 +168,24 @@ const selectableRooms = [
 const longEntry = "界".repeat(96);
 const beyondGrid = { ...localRange, endRow: 101 };
 const retryRoom = "**Room** <@123456789012345678>\n/other";
+const retryRooms = [
+  retryRoom,
+  retryRoom.replace("\n", "\\n"),
+  "**bold** _italic_ `code` ~title~ | [link](https://example.org)",
+  "<@123456789012345678> @everyone",
+  "Room  A\tEast",
+  "A" + "\u2028".repeat(98) + "Z",
+  "a".repeat(64),
+];
+const retryConfiguration = {
+  ...live,
+  schedules: retryRooms.map((channel, index) => ({
+    ...schedule,
+    entryId: "retry-" + index,
+    channel,
+    fillRange: index === 0 ? { ...localRange, startRow: 8 } : localRange,
+  })),
+};
 type Mode =
   | "check-room"
   | "long-preview"
@@ -454,8 +473,8 @@ const makeHarness = (
                     ],
                   })),
                   Match.when("check-room", () => ({
-                    ...live,
-                    schedules: [{ ...schedule, channel: retryRoom }],
+                    ...retryConfiguration,
+                    spreadsheetId: "next-sheet",
                   })),
                   Match.when("literal-draft", () => ({
                     ...dayTwo,
@@ -721,6 +740,7 @@ const makeHarness = (
           revisionId: "r1",
           spreadsheetId: live.spreadsheetId,
           configuration: Match.value(mode).pipe(
+            Match.when("check-room", () => retryConfiguration),
             Match.when("competition", () => dayTwo),
             Match.whenOr("chapter", "chapter-draft", () => chapter),
             Match.when("candidate", () => candidate),
@@ -8544,20 +8564,21 @@ it.effect("isolates Google consent and draft state across layer builds", () =>
 );
 
 // Replay the options from the actual private instruction, including spaces in the final room value.
-const retryOptions = (content: string) => {
-  const parsed =
-    /retry \/sheet check (action:live )?server:(\d+) focus:(\w+) day:(\d+) room:([^\n]+)$/mu.exec(
-      content,
-    );
+const retryOptions = (content: string, instruction = "retry") => {
+  const command = content.split(instruction + " /sheet check ")[1]?.split("\n")[0] ?? "";
+  const parsed = /^(action:live )?server:(\d+) focus:(\w+) day:(\d+) (room_key|room):(.+)$/u.exec(
+    command,
+  );
   if (!parsed) throw new Error("Missing focused retry command");
-  const [, liveAction, server, focus, day, room] = parsed;
-  if (!server || !focus || !day || !room) throw new Error("Incomplete focused retry command");
+  const [, liveAction, server, focus, day, option, room] = parsed;
+  if (!server || !focus || !day || !room || !option)
+    throw new Error("Incomplete focused retry command");
   return [
     ...(liveAction ? [namedOption("action", "live")] : []),
     namedOption("server", server),
     namedOption("focus", focus),
     dayOption(Number(day)),
-    roomOption(room),
+    namedOption(option, room),
   ];
 };
 for (const liveOnly of [false, true]) {
@@ -8598,28 +8619,106 @@ for (const liveOnly of [false, true]) {
       }).pipe(Effect.provide(transferLayer)),
   );
 }
-it.effect("keeps a room value literal in private retry instructions", () =>
+
+const retryLayer = Layer.merge(
+  Layer.sync(Harness, () => makeHarness("check-room", true, north)),
+  Unstorage.memoryLayer,
+);
+for (const [index, room] of retryRooms.entries()) {
+  it.effect("replays private draft and live checks for exact room " + index, () =>
+    Effect.gen(function* () {
+      const { invoke, h, requests } = yield* sheetCommandHarness("check");
+      h.metadataFailure = true;
+      const reply = yield* invoke("8850", [
+        transferServer,
+        namedOption("focus", "fill"),
+        dayOption(2),
+        roomOption(room),
+      ]);
+      const content = replyContent(reply);
+      expect(content).toContain(literalDraftText(room));
+      expect(content).not.toMatch(/\n\/other|\*\*Room\*\*/);
+      expect(reply).toContain('"allowed_mentions":{"parse":[]}');
+      expect(content.length).toBeLessThanOrEqual(2000);
+      const retry = retryOptions(content);
+      const liveOptions = retryOptions(content, "Check live with");
+      if (index === retryRooms.length - 1) expect(retry.at(-1)).toEqual(roomOption(room));
+      else
+        expect(retry.at(-1)).toMatchObject({
+          name: "room_key",
+          value: expect.stringMatching(/^[a-f0-9]{64}$/u),
+        });
+      expect(liveOptions).toEqual([namedOption("action", "live"), ...retry]);
+      h.metadataFailure = false;
+      const draft = replyContent(yield* invoke("8851", retry));
+      expect(draft).toContain("Draft v4");
+      h.metadataDenial = "spreadsheet";
+      const denied = replyContent(yield* invoke("8852", liveOptions));
+      expect(denied).toContain("sharing");
+      const repeatLive = retryOptions(denied);
+      expect(repeatLive).toEqual(liveOptions);
+      h.metadataDenial = "";
+      const active = replyContent(yield* invoke("8853", repeatLive));
+      expect(active).toContain("Live revision r1");
+      for (const result of [draft, active]) {
+        expect(result).toContain(
+          "fill + hours · " + literalDraftText(room) + " · Day 2 · 1 matched",
+        );
+        expect(result).toContain(
+          index === 0 ? "Expected 93 hour rows, got 92 fill rows." : "Focused result: passed",
+        );
+        expect(result.length).toBeLessThanOrEqual(2000);
+      }
+      expect(requests.map((r) => r.spreadsheetId)).toEqual([
+        "next-sheet",
+        "next-sheet",
+        "live-sheet",
+        "live-sheet",
+      ]);
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(retryLayer)),
+  );
+}
+it.effect("never guesses a room from a key, broadens a missing match or bypasses access", () =>
   Effect.gen(function* () {
-    const { invoke, h } = yield* sheetCommandHarness("check");
+    const { invoke, h, requests } = yield* sheetCommandHarness("check");
     h.metadataFailure = true;
-    const reply = yield* invoke("8850", [
-      transferServer,
-      namedOption("focus", "fill"),
-      dayOption(2),
-      roomOption(retryRoom),
-    ]);
-    const content = replyContent(reply);
-    expect(content).toContain(
-      "retry /sheet check server:" +
-        north +
-        " focus:fill day:2 room:" +
-        literalDraftText(retryRoom),
+    const options = retryOptions(
+      replyContent(
+        yield* invoke("8860", [
+          transferServer,
+          namedOption("focus", "fill"),
+          dayOption(2),
+          roomOption(retryRoom),
+        ]),
+      ),
     );
-    expect(content).not.toMatch(/\n\/other|\*\*Room\*\*/);
-    expect(reply).toContain('"allowed_mentions":{"parse":[]}');
-    expect(content.length).toBeLessThanOrEqual(2000);
-  }).pipe(
-    Effect.provide(Layer.sync(Harness, () => makeHarness("check-room", true, north))),
-    Effect.provide(Unstorage.memoryLayer),
-  ),
+    const key = options.at(-1);
+    if (!key || key.name !== "room_key" || typeof key.value !== "string")
+      throw new Error("Missing key");
+    expect(yield* invoke("8861", [...options, roomOption(retryRoom)])).toContain(
+      "either room or room_key",
+    );
+    expect(yield* invoke("8862", [...options.slice(0, -1), roomOption(key.value)])).toContain(
+      "No schedules match",
+    );
+    expect(
+      yield* invoke("8863", [...options.slice(0, -1), namedOption("room_key", "a".repeat(64))]),
+    ).toContain("No schedules match");
+    expect(yield* invoke("8864", [transferServer, key])).toContain("Choose a schedule focus");
+    const otherKey = checkRoomArgument(south, { room: retryRoom }).slice("room_key:".length);
+    expect(otherKey).toMatch(/^[a-f0-9]{64}$/u);
+    expect(
+      yield* invoke("8866", [...options.slice(0, -1), namedOption("room_key", otherKey)]),
+    ).toContain("No schedules match");
+    expect(
+      yield* invoke("8867", [transferServer, namedOption("focus", "fill"), dayOption(3), key]),
+    ).toContain("No schedules match");
+    h.revoke();
+    const revoked = yield* invoke("8865", options);
+    expect(revoked).toContain("allowed");
+    expect(revoked).not.toContain(key.value);
+    expect(requests).toHaveLength(1);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(retryLayer)),
 );

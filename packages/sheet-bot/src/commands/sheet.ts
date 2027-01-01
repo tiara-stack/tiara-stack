@@ -2,6 +2,7 @@ import {
   checkedTabNotice,
   explainVisibility,
   checkFocus,
+  checkRoomArgument,
   resolveCheckScope,
   type CheckScope,
   type CheckSelection,
@@ -1856,7 +1857,7 @@ const checkCommand = (workspaceId: string, live: boolean, selection: CheckSelect
     "server:" + workspaceId,
     selection.focus ? "focus:" + selection.focus : "",
     selection.day === undefined ? "" : "day:" + selection.day,
-    selection.room === undefined ? "" : "room:" + literalDraftText(selection.room),
+    checkRoomArgument(workspaceId, selection),
   ]
     .filter(Boolean)
     .join(" ");
@@ -1993,7 +1994,7 @@ export const runSheetCheck = (
         response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
       if (!configuration)
         return yield* reply(missingLiveConfigurationMessage(revision, workspaceId));
-      const scope = resolveCheckScope(configuration, selection);
+      const scope = resolveCheckScope(workspaceId, configuration, selection);
       if (Predicate.isString(scope)) return yield* reply(scope);
       const diagnostics = localCheckDiagnostics(configuration, state.source, draft);
       const file = configuration.spreadsheetId;
@@ -2054,6 +2055,15 @@ const makeCheckSubCommand = Effect.gen(function* () {
         .addStringOption((o) =>
           o.setName("room").setDescription("Exact room for a schedule focus").setMaxLength(100),
         )
+        .addStringOption((o) =>
+          o
+            .setName("room_key")
+            .setDescription(
+              "Copy the room key from a private check instead of entering a room name",
+            )
+            .setMinLength(64)
+            .setMaxLength(64),
+        )
         .addIntegerOption((o) =>
           o.setName("day").setDescription("Day for a schedule focus").setMinValue(1),
         )
@@ -2067,6 +2077,7 @@ const makeCheckSubCommand = Effect.gen(function* () {
         {
           focus: Option.getOrUndefined(command.optionValueOptional("focus")),
           room: Option.getOrUndefined(command.optionValueOptional("room")),
+          roomKey: Option.getOrUndefined(command.optionValueOptional("room_key")),
           day: Option.getOrUndefined(command.optionValueOptional("day")),
         },
       ),

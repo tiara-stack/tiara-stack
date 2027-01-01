@@ -78,6 +78,8 @@ Choose a group (`schedules`, `users`, `teams`, `runners` or `event`) or a field 
 
 Without `focus`, `/sheet check` checks the complete draft or falls back to live when no draft exists. Add `action:live` to check live explicitly. Repeat `server` when checking another server. Checks never save or publish changes. If Google Sheets denies access, check sharing and retry. If verification is temporarily unavailable, retry later with the same server and focus.
 
+If a private retry or **Check live** instruction shows `room_key`, copy the key into `room_key` and leave `room` empty. The key selects the exact room in that server even when its name contains special characters. You can still enter the original name in `room` instead.
+
 A draft visibility range must be exactly one cell. Checks show its expected and actual size. When a tab keeps its ID, a rename alone does not block publication. The bot can flag a rename by comparing the tab with your last successful metadata check of that tab in the same server and file within 24 hours. A replacement tab has a new ID and needs explicit repair.
 
 ### Publish a reviewed correction
@@ -180,7 +182,7 @@ commands work with the portable `tiarastack.sheet-configuration` JSON format use
 
 | Command          | Caller access | Required parameters | Optional parameters                                                                            |
 | ---------------- | ------------- | ------------------- | ---------------------------------------------------------------------------------------------- |
-| `/sheet check`   | Manage server | None                | `server`, `action`, `focus`, `room`, `day`                                                     |
+| `/sheet check`   | Manage server | None                | `server`, `action`, `focus`, `room`, `room_key`, `day`                                         |
 | `/sheet connect` | Manage server | `spreadsheet`       | `server`, `action`, `approval`                                                                 |
 | `/sheet export`  | Manage server | None                | `server`, `source`, `revision_id`                                                              |
 | `/sheet import`  | Manage server | None                | `server`, `file`, `action`, `approval`                                                         |

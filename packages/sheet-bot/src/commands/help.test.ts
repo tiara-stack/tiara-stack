@@ -135,6 +135,8 @@ it.live("links the opt-in announcement to the migration heading in TiaraDocs", (
       const instructions = guide.split("### Choose a destination")[1];
       expect(instructions).toContain("/kick`");
       expect(instructions).toContain("/sheet history");
+      expect(instructions).toContain("`room_key`");
+      expect(instructions).toContain("leave `room` empty");
       expect(instructions).not.toMatch(
         /server_id|channel_name|\/kick manual|\/sheet (?:rollback|save|discard|activate|apply_)/,
       );

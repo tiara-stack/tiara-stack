@@ -70,6 +70,8 @@ If the preview expires, request a new one. Wait for confirmation, then run `/she
 review the full draft before using `/sheet review action:save server:…`. Without a draft, the check reads live settings.
 If Google Sheets denies access, check sharing and retry. If verification is temporarily unavailable, retry later with the same server and focus.
 
+When retrying or checking live, copy `room_key` from the private reply if shown, and leave `room` empty. Keep the same server, day and focus.
+
 Only a complete check establishes readiness. Use `/sheet check focus:fill room:Room A day:2` to check fill rows against hours, or `/sheet check focus:names` to check names against IDs. Add `action:live` to check the live revision. Omit the focus and its filters to check the whole workspace. [Check options and dependencies](/docs/tiarabot/command-reference#check-one-group-or-field).
 
 For direct publication instead of staging, use the approval command offered in the private preview

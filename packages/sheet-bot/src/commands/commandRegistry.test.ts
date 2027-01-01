@@ -141,7 +141,7 @@ const release = {
   screenshot: "day!:number room~ server~",
   schedule: "day!:number user:user server~",
   "sheet check":
-    "action=live focus=schedules,users,teams,runners,event,fill,hours,break,monitor,overfill,standby,screenshot,note,visible,ids,names,notes,monitor_ids,monitor_names,oshis room day:integer server~",
+    "action=live focus=schedules,users,teams,runners,event,fill,hours,break,monitor,overfill,standby,screenshot,note,visible,ids,names,notes,monitor_ids,monitor_names,oshis room room_key day:integer server~",
   "sheet connect":
     "spreadsheet! action=preview,cancel,resume,stage,replace,approve approval server~",
   "sheet status": "server~",
@@ -177,6 +177,13 @@ const types: Record<number, string> = {
   11: ":attachment",
 };
 const collect = (actual: Record<string, string>, path: string, options: Options): void => {
+  if (path === "sheet check") {
+    expect(options.find((o) => o.name === "room")).toMatchObject({ max_length: 100 });
+    expect(options.find((o) => o.name === "room_key")).toMatchObject({
+      min_length: 64,
+      max_length: 64,
+    });
+  }
   const inputs: string[] = [];
   for (const option of options) {
     if (option.type === 1 || option.type === 2) {
