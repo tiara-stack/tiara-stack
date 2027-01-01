@@ -1,3 +1,4 @@
+import { roomLabels } from "./roomLabels";
 import { handlers } from "dfx/Interactions/handlers";
 import type { APIApplicationCommandAutocompleteInteraction } from "dfx/types";
 import {
@@ -1263,3 +1264,99 @@ it.effect("keeps literal page-control names distinct from navigation", () =>
     expect(delivered).toEqual([expectedLookup("screenshot", local.id, "Previous page")]);
   }).pipe(Effect.provide(lookupStateLayer)),
 );
+
+const nestedRoom = (middle: string) => "x".repeat(110) + middle + "z".repeat(60);
+const nestedRooms = [
+  nestedRoom("A"),
+  nestedRoom("B" + "y".repeat(100) + "East"),
+  nestedRoom("B" + "y".repeat(100) + "West"),
+];
+for (const limit of [56, 100] as const) {
+  it("shows both levels of a nested room collision at " + limit + " units", () => {
+    const names = ["A", "B"].flatMap((branch) =>
+      ["East", "West"].map((direction) => nestedRoom(branch + "🌙".repeat(65) + direction)),
+    );
+    const literal = roomLabels([names[0]!], limit)(names[0]!);
+    const all = [...names, literal];
+    const label = roomLabels(all, limit);
+    const reversed = roomLabels([...all].reverse(), limit);
+    expect(label(literal)).toBe(literal);
+    expectValidLabels(all.map(label));
+    for (const [index, name] of names.entries()) {
+      const detail = label(name);
+      expect(detail).toBe(reversed(name));
+      expect(detail.length).toBeLessThanOrEqual(limit);
+      expect(detail).toContain(index < 2 ? "A" : "B");
+      expect(detail).toContain(index % 2 === 0 ? "East" : "West");
+    }
+  });
+}
+for (const command of ["screenshot", "fillers"] as const) {
+  for (const [index, query] of ["A", "East", "West"].entries()) {
+    it.effect(
+      command + " shows and selects the nested " + query + " room before and after reordering",
+      () =>
+        Effect.gen(function* () {
+          const { reads, state, events, delivered, remote, ix, submitLookup, selectLookup } =
+            yield* lookupSession(command);
+          const server = choiceValue(remote);
+          state.names = nestedRooms;
+          yield* submitLookup(server);
+          const first = events.at(-1);
+          const labels = page(first).options.map((option) => option.label);
+          expectValidLabels(labels);
+          expect(labels[0]).toContain("A");
+          expect(labels[1]).toContain("East");
+          expect(labels[2]).toContain("West");
+          const picked = choose(first, labels[index]!);
+          state.names = [...nestedRooms].reverse();
+          const suggestions = yield* lookupAutocomplete(reads, command, ix, {
+            server,
+            query: query === "A" ? "xAz" : query,
+          });
+          expect(suggestions).toHaveLength(1);
+          expect(suggestions[0]?.name).toBe(labels[index]);
+          const expected = expectedLookup(command, remote.id, nestedRooms[index]!);
+          yield* selectLookup(picked);
+          expect(delivered).toEqual([expected]);
+          yield* submitLookup(server, suggestions[0]!.value);
+          expect(delivered).toEqual([expected, expected]);
+        }).pipe(Effect.provide(lookupStateLayer)),
+    );
+  }
+}
+
+it("retains a distinguishing middle branch between two other splits", () => {
+  const names = ["A", "B"].flatMap((first) =>
+    ["Red", "Blue"].flatMap((middle) =>
+      ["East", "West"].map((last) =>
+        nestedRoom(first + "x".repeat(110) + middle + "y".repeat(100) + last),
+      ),
+    ),
+  );
+  for (const limit of [56, 100] as const) {
+    const label = roomLabels(names, limit);
+    expectValidLabels(names.map(label));
+    for (const name of names) {
+      const text = label(name);
+      expect(text.length).toBeLessThanOrEqual(limit);
+      for (const detail of ["A", "B", "Red", "Blue", "East", "West"]) {
+        if (name.includes(detail)) expect(text).toContain(detail);
+      }
+    }
+  }
+});
+
+it("bounds deep collision groups and keeps the final Unicode difference", () => {
+  const chain = Array.from({ length: 128 }, (_, index) => nestedRoom("🌙".repeat(index) + "a"));
+  const stem = "🌙".repeat(128);
+  const names = [...chain, nestedRoom(stem + "🌍East"), nestedRoom(stem + "🌎West")];
+  for (const limit of [56, 100] as const) {
+    const labels = roomLabels(names, limit);
+    const visible = names.map(labels);
+    expectValidLabels(visible);
+    expect(visible.every((label) => label.length <= limit)).toBe(true);
+    expect(visible.at(-2)).toContain("🌍East");
+    expect(visible.at(-1)).toContain("🌎West");
+  }
+});
