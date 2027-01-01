@@ -1,9 +1,11 @@
 import { expect, it } from "@effect/vitest";
 import { InteractionResponse } from "dfx-discord-utils/utils";
 import { MessageFlags } from "discord-api-types/v10";
-import { Effect, Layer } from "effect";
+import { Context, Effect, Layer } from "effect";
 import { helpHandler } from "./help";
 import { makeUpdateAnnouncements } from "../events/updateAnnouncements";
+
+class HelpReplies extends Context.Service<HelpReplies, unknown[]>()("test/help/HelpReplies") {}
 
 it.effect("leads returning users from the opt-in update to private help and the same guide", () =>
   Effect.gen(function* () {
@@ -14,7 +16,7 @@ it.effect("leads returning users from the opt-in update to private help and the 
     const guide = "https://host/sheetweb/docs/tiarabot/command-reference#command-migration";
     for (const example of ["/help", "/context", "/schedule", "/sheet review", guide])
       expect(note).toContain(example);
-    const replies: unknown[] = [];
+    const replies = yield* HelpReplies;
     yield* helpHandler(base).pipe(
       Effect.provide(
         Layer.mock(InteractionResponse, {
@@ -51,5 +53,5 @@ it.effect("leads returning users from the opt-in update to private help and the 
     expect(replies[1]).toContain("Roll back");
     expect(replies[1]).not.toContain("/sheet history");
     expect(String(replies[1]).length).toBeLessThanOrEqual(2000);
-  }),
+  }).pipe(Effect.provide(Layer.sync(HelpReplies, () => []))),
 );

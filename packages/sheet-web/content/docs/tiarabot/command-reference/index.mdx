@@ -55,6 +55,16 @@ Use `/requests` or `/requests number:123` to recover your own interrupted work.
 
 Use `/sheet status` to compare live and pending work. Connect a file or edit a proposal,
 then run `/sheet check` on the draft (otherwise live). Only a complete check establishes readiness.
+
+When a private edit preview offers an approval command, use its number in the same channel within five minutes.
+If the preview expires, request a new one.
+
+- `/sheet apply_now approval:…` saves and activates one eligible, isolated correction.
+- `/sheet apply_all approval:…` publishes **all reviewed pending changes**, including your proposal.
+  Review the full draft first. Choose **Save to draft** instead to stage only your correction.
+
+Both commands are available today. Consolidating actions under `/sheet review` is planned.
+
 Use `/sheet save` to create a revision without changing live settings. Pass its ID to
 `/sheet review` as `revision_id`. Inspect the private preview before using `/sheet activate`
 with the revision ID and approval number. Use `/sheet discard` to review a draft before discarding it.
@@ -124,19 +134,21 @@ change the schedule.
 All `/sheet` commands require Manage server or Administrator access. The `export` and `import`
 commands work with the portable `tiarastack.sheet-configuration` JSON format used by SheetWeb.
 
-| Command           | Caller access | Required parameters | Optional parameters                                                           |
-| ----------------- | ------------- | ------------------- | ----------------------------------------------------------------------------- |
-| `/sheet check`    | Manage server | None                | `server`, `action`                                                            |
-| `/sheet connect`  | Manage server | `spreadsheet`       | `server`, `action`                                                            |
-| `/sheet export`   | Manage server | None                | `server_id`, `source`, `revision_id`                                          |
-| `/sheet import`   | Manage server | None                | `server_id`, `file`, `action`, `approval`                                     |
-| `/sheet status`   | Manage server | None                | `server`                                                                      |
-| `/sheet edit`     | Manage server | None                | `server`, guided or direct group inputs such as `room`, `day`, `tab`, `range` |
-| `/sheet save`     | Manage server | None                | `server_id`                                                                   |
-| `/sheet review`   | Manage server | `revision_id`       | `server_id`                                                                   |
-| `/sheet activate` | Manage server | `revision_id`       | `server_id`, `approval`                                                       |
-| `/sheet discard`  | Manage server | None                | `server_id`, `confirm`, `cancel`                                              |
-| `/sheet rollback` | Manage server | `revision_id`       | `server_id`                                                                   |
+| Command            | Caller access | Required parameters | Optional parameters                                                           |
+| ------------------ | ------------- | ------------------- | ----------------------------------------------------------------------------- |
+| `/sheet check`     | Manage server | None                | `server`, `action`                                                            |
+| `/sheet connect`   | Manage server | `spreadsheet`       | `server`, `action`                                                            |
+| `/sheet export`    | Manage server | None                | `server_id`, `source`, `revision_id`                                          |
+| `/sheet import`    | Manage server | None                | `server_id`, `file`, `action`, `approval`                                     |
+| `/sheet status`    | Manage server | None                | `server`                                                                      |
+| `/sheet edit`      | Manage server | None                | `server`, guided or direct group inputs such as `room`, `day`, `tab`, `range` |
+| `/sheet apply_now` | Manage server | `approval`          | None                                                                          |
+| `/sheet apply_all` | Manage server | `approval`          | None                                                                          |
+| `/sheet save`      | Manage server | None                | `server_id`                                                                   |
+| `/sheet review`    | Manage server | `revision_id`       | `server_id`                                                                   |
+| `/sheet activate`  | Manage server | `revision_id`       | `server_id`, `approval`                                                       |
+| `/sheet discard`   | Manage server | None                | `server_id`, `confirm`, `cancel`                                              |
+| `/sheet rollback`  | Manage server | `revision_id`       | `server_id`                                                                   |
 
 Use `/sheet export` for Live, `source:draft` for the shared draft, or `source:previous` with
 `revision_id` for a specific non-live revision. Check the workspace and source in the private receipt.

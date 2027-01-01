@@ -55,6 +55,16 @@ Use `/requests` or `/requests number:123` to recover your own interrupted work.
 
 Use `/sheet status` to compare live and pending work. Connect a file or edit a proposal,
 then run `/sheet check` on the draft (otherwise live). Only a complete check establishes readiness.
+
+When a private edit preview offers an approval command, use its number in the same channel within five minutes.
+If the preview expires, request a new one.
+
+- `/sheet apply_now approval:…` saves and activates one eligible, isolated correction.
+- `/sheet apply_all approval:…` publishes **all reviewed pending changes**, including your proposal.
+  Review the full draft first. Choose **Save to draft** instead to stage only your correction.
+
+Both commands are available today. Consolidating actions under `/sheet review` is planned.
+
 Use `/sheet save` to create a revision without changing live settings. Pass its ID to
 `/sheet review` as `revision_id`. Inspect the private preview before using `/sheet activate`
 with the revision ID and approval number. Use `/sheet discard` to review a draft before discarding it.
