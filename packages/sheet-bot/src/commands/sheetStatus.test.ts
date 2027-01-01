@@ -6799,7 +6799,14 @@ it.effect("does not borrow live timing to restore a retained revision without an
 
 it.effect("routes direct retained revision rollback through history review", () =>
   Effect.gen(function* () {
-    const { invoke, h } = yield* sheetCommandHarness("rollback");
+    const { invoke, h, data } = yield* sheetCommandHarness("rollback");
+    const rollback = data.options.find((o) => o.name === "rollback");
+    const revision = rollback?.options.find((o) => o.name === "revision_id");
+    for (const description of [rollback?.description, revision?.description]) {
+      expect(description).toContain("legacy");
+      expect(description).toContain("/sheet history");
+      expect(description?.length).toBeLessThanOrEqual(100);
+    }
     expect(yield* invoke("100", historyOptions)).toContain("/sheet history revision_id:saved");
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(historyLayer)),

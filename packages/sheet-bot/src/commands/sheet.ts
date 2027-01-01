@@ -2704,11 +2704,11 @@ const makeRollbackSubCommand = Effect.gen(function* () {
     (builder) =>
       builder
         .setName("rollback")
-        .setDescription("Roll back to a revision or the retained legacy source")
+        .setDescription("Restore legacy settings. Review revisions in /sheet history.")
         .addStringOption((option) =>
           option
             .setName("revision_id")
-            .setDescription("Revision ID, or legacy to restore the retained legacy source")
+            .setDescription('Enter "legacy" here. Use /sheet history for revision IDs.')
             .setRequired(true),
         )
         .addStringOption(serverIdOption("The server to configure")),
