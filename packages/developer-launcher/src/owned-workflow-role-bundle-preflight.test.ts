@@ -1,3 +1,4 @@
+import type { Connection } from "effect/unstable/sql/SqlConnection";
 import { provisionBundleSource } from "./owned-workflow-role-bundle";
 import { prepareAbsentProvisioningCredentials as provision } from "./owned-workflow-postgres-recovery";
 import { makePreviewSessionController } from "./preview-sessions";
@@ -6,7 +7,8 @@ import { createHash } from "node:crypto";
 import { expect, it } from "@effect/vitest";
 import { Cause, Effect, Schema, Redacted } from "effect";
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { SqlClient } from "effect/unstable/sql";
+import { SqlClient, SqlError, Statement } from "effect/unstable/sql";
+import { Reactivity } from "effect/unstable/reactivity";
 import { OwnedPreviewRuntimeBindingsSchema } from "sheet-workflow-contracts";
 import {
   workflowExecutionEvidenceBinding,
@@ -801,5 +803,131 @@ it.effect("rechecks eligibility after a delayed response and preserves interrupt
       );
       expect(yield* Effect.isFailure(source(delayed).credentialsFor(request))).toBe(true);
     }
+  }).pipe(Effect.provide(db), Effect.provide(NodeServices.layer)),
+);
+
+// Keep the real connection and transaction wrapper. Lose only the selected
+// finalizer acknowledgement after SQLite has completed the statement.
+const finalizationFixture = (at: number, action: string, independent?: Error) =>
+  Effect.gen(function* () {
+    const { input, reserve } = yield* fixture;
+    yield* reserve();
+    const dbClient = yield* SqlClient.SqlClient;
+    const events: string[] = [];
+    let observation = 0;
+    const failure = new SqlError.SqlError({
+      reason: new SqlError.UnknownError({ cause: new Error("private-preflight-driver") }),
+    });
+    const sql = yield* SqlClient.make({
+      compiler: Statement.makeCompilerSqlite(),
+      spanAttributes: [],
+      acquirer: Effect.die("outside transaction"),
+      transactionAcquirer: dbClient.reserve.pipe(
+        Effect.map(
+          (conn: Connection): Connection => ({
+            ...conn,
+            executeUnprepared: (query, params, transform) =>
+              conn.executeUnprepared(query, params, transform).pipe(
+                Effect.tap(() =>
+                  Effect.suspend(() => {
+                    events.push(query);
+                    if (query === "BEGIN") observation++;
+                    if (observation !== at || query !== action) return Effect.void;
+                    if (independent)
+                      return Effect.failCause(
+                        Cause.combine(Cause.die(failure), Cause.die(independent)),
+                      );
+                    return Effect.fail(failure);
+                  }),
+                ),
+              ),
+          }),
+        ),
+        Effect.tap(() =>
+          Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              events.push("returned");
+            }),
+          ),
+        ),
+      ),
+    }).pipe(Effect.provide(Reactivity.layer));
+    const observed = interceptRows(sql, "FROM preview_allocation_ledger", () =>
+      observation === at && action === "ROLLBACK" ? { state: "invalid" } : {},
+    );
+    return {
+      events,
+      inspect: prepare(input).pipe(Effect.provideService(SqlClient.SqlClient, observed)),
+      input,
+    };
+  });
+for (const action of ["COMMIT", "ROLLBACK"])
+  for (const at of [1, 2])
+    it.effect("sanitizes role preflight " + action + " at observation " + at, () =>
+      Effect.gen(function* () {
+        const f = yield* finalizationFixture(at, action);
+        const exit = yield* Effect.exit(f.inspect);
+        expect(f.events).toEqual([
+          ...Array(at - 1)
+            .fill(["BEGIN", "COMMIT", "returned"])
+            .flat(),
+          "BEGIN",
+          action,
+          "returned",
+        ]);
+        if (exit._tag === "Success") return yield* Effect.die("unproved preparation");
+        expect(Cause.pretty(exit.cause)).not.toContain("private-preflight-driver");
+        expect(JSON.stringify(exit.cause)).not.toMatch(
+          /private-preflight-driver|preview_allocation_ledger/,
+        );
+        expect(exit.cause.reasons).toMatchObject([
+          {
+            _tag: "Fail",
+            error: { _tag: "RoleBundlePreflightError", reason: "role-bundle-preflight-unproved" },
+          },
+        ]);
+        expect(yield* prepare(f.input)).toBeDefined();
+      }).pipe(Effect.provide(db), Effect.provide(NodeServices.layer)),
+    );
+
+it.effect("withholds the bundle on a failed post-read commit", () =>
+  Effect.gen(function* () {
+    const f = yield* finalizationFixture(4, "COMMIT");
+    const { identity } = yield* prepare(f.input);
+    let reads = 0;
+    const source = provisionBundleSource(
+      trusted.issuerId,
+      f.inspect,
+      reply().pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            reads++;
+          }),
+        ),
+      ),
+      () => 12000,
+    );
+    const result = yield* Effect.exit(source.credentialsFor({ stage: "provision", identity }));
+    expect(reads).toBe(1);
+    expect(f.events).toEqual(Array(4).fill(["BEGIN", "COMMIT", "returned"]).flat());
+    if (result._tag === "Success") return yield* Effect.die("credentials returned");
+    expect(result.cause.reasons).toMatchObject([
+      { _tag: "Fail", error: { _tag: "RoleBundleUnproved" } },
+    ]);
+    expect(Cause.pretty(result.cause)).not.toContain("private-preflight-driver");
+  }).pipe(Effect.provide(db), Effect.provide(NodeServices.layer)),
+);
+
+it.effect("preserves independent preflight defects when finalization fails", () =>
+  Effect.gen(function* () {
+    const independent = new Error("unrelated fixture defect");
+    const f = yield* finalizationFixture(1, "COMMIT", independent);
+    const exit = yield* Effect.exit(f.inspect);
+    if (exit._tag === "Success") return yield* Effect.die("unexpected preparation");
+    expect(exit.cause.reasons.some((r) => Cause.isDieReason(r) && r.defect === independent)).toBe(
+      true,
+    );
+    expect(exit.cause.reasons.filter(Cause.isFailReason)).toHaveLength(1);
+    expect(JSON.stringify(exit.cause)).not.toContain("private-preflight-driver");
   }).pipe(Effect.provide(db), Effect.provide(NodeServices.layer)),
 );
