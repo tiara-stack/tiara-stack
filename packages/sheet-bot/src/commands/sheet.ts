@@ -2707,6 +2707,53 @@ const historyRevisionArgument = (revisionId: string) =>
     ? revisionId
     : "<enter the exact revision_id from history>";
 
+// Keep one listing row per revision. A distinct option keeps literal backslashes
+// and JSON-looking IDs unambiguous without guessing how to decode revision_id.
+const needsHistoryJson = (id: string) =>
+  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(id) || id.startsWith("revision_json:");
+const historyJson = (id: string) =>
+  JSON.stringify(id).replace(/[`\u0085\u2028\u2029\p{Cf}]/gu, (character) =>
+    character
+      .split("")
+      .map((unit) => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0"))
+      .join(""),
+  );
+const historySelector = (id: string) => {
+  if (!needsHistoryJson(id)) return "revision_id:" + historyRevisionArgument(id);
+  const encoded = historyJson(id);
+  return (
+    "revision_json:" + (encoded.length <= 320 ? encoded : "<copy the quoted value from history>")
+  );
+};
+const historyListing = (ids: readonly string[]) => {
+  const rows = ids.map((id) => {
+    if (needsHistoryJson(id)) {
+      const plain = "revision_json:" + historyJson(id);
+      return { plain, inline: inlineCode(plain) };
+    }
+    const inline = id.includes("\\") && !id.includes("`") ? inlineCode(id) : literalDraftText(id);
+    return { plain: id, inline };
+  });
+  return {
+    inline: rows.map((row) => row.inline).join("\n") || "No retained revisions.",
+    plain: rows.map((row) => row.plain).join("\n"),
+  };
+};
+
+const historySelection = Effect.fn("sheet.historySelection")(function* (
+  raw: string | undefined,
+  encoded: string | undefined,
+) {
+  if (encoded === undefined) return raw;
+  if (raw !== undefined)
+    return yield* publicationError("Choose only one of revision_id and revision_json.");
+  return yield* decodeCommandValue(
+    Schema.fromJsonString(Schema.NonEmptyString),
+    encoded,
+    "revision_json",
+  );
+});
+
 const makeRollbackSubCommand = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
@@ -2739,7 +2786,7 @@ const makeRollbackSubCommand = Effect.gen(function* () {
                 content:
                   "Review the rollback first with " +
                   inlineCode(
-                    `/sheet history revision_id:${historyRevisionArgument(revisionText)} server_id:${workspaceId}`,
+                    `/sheet history ${historySelector(revisionText)} server_id:${workspaceId}`,
                   ),
                 allowed_mentions: { parse: [] },
               },
@@ -2918,7 +2965,7 @@ const historyInstructions = (
       state.draftVersion,
     "Within five minutes use " +
       inlineCode(
-        `/sheet history server_id:${workspaceId} revision_id:${historyRevisionArgument(revisionId)} approval:${id}`,
+        `/sheet history server_id:${workspaceId} ${historySelector(revisionId)} approval:${id}`,
       ),
     copyAction === "replace"
       ? "Copy to draft replaces the entire shared draft (action:replace)."
@@ -2955,13 +3002,7 @@ const makeHistorySubCommand = Effect.gen(function* () {
     const rows = revisions.filter((r) => r.workspaceId === workspaceId && r.deletedAt === null);
     const retained = rows.filter((r) => r.revisionId !== state.source.revisionId);
     if (!revisionId && action === "compare") {
-      const ids = retained.map((row) => row.revisionId);
-      return {
-        listing: {
-          inline: ids.map(literalDraftText).join("\n") || "No retained revisions.",
-          plain: ids.join("\n"),
-        },
-      };
+      return { listing: historyListing(retained.map((row) => row.revisionId)) };
     }
     const row = retained.find((r) => r.revisionId === revisionId);
     if (!row)
@@ -3024,7 +3065,14 @@ const makeHistorySubCommand = Effect.gen(function* () {
         .setName("history")
         .setDescription("Privately compare, copy or restore a retained revision")
         .addStringOption((o) =>
-          o.setName("revision_id").setDescription("Omit to list retained revisions"),
+          o
+            .setName("revision_id")
+            .setDescription("Exact revision ID. Omit both ID options to list revisions"),
+        )
+        .addStringOption((o) =>
+          o
+            .setName("revision_json")
+            .setDescription("Quoted value from a revision_json row, including the quotes"),
         )
         .addStringOption((o) =>
           o
@@ -3060,7 +3108,10 @@ const makeHistorySubCommand = Effect.gen(function* () {
             workspaceId,
           );
           const state = yield* loadReviewedState(client, workspaceId, access);
-          const revisionId = Option.getOrUndefined(command.optionValueOptional("revision_id"));
+          const revisionId = yield* historySelection(
+            Option.getOrUndefined(command.optionValueOptional("revision_id")),
+            Option.getOrUndefined(command.optionValueOptional("revision_json")),
+          );
           const send = (content: string, report: string, attachment = report) => {
             const payload = { content, allowed_mentions: { parse: [] } };
             const full = content + "\n" + report;

@@ -2913,6 +2913,7 @@ it.effect("registers the shared approval alongside moves and removals within Dis
     ]);
     expect(data.options.find((o) => o.name === "history")?.options).toEqual([
       expect.objectContaining({ name: "revision_id" }),
+      expect.objectContaining({ name: "revision_json" }),
       expect.objectContaining({
         name: "action",
         choices: ["compare", "copy", "replace", "restore"].map((value) =>
@@ -6605,6 +6606,51 @@ it.effect("preserves exact history IDs for lookup from an overflow attachment", 
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(revisionLayer(...ids)), Effect.provide(Unstorage.memoryLayer));
 });
+
+for (const overflow of [false, true]) {
+  it.effect(
+    "keeps multiline history IDs distinct from literal escapes " +
+      (overflow ? "in attachments" : "inline"),
+    () => {
+      const multiline = "release\ncandidate";
+      const literal = "release\\ncandidate";
+      const encoded = JSON.stringify(multiline);
+      const ids = [
+        multiline,
+        literal,
+        "release_1",
+        ...(overflow ? Array.from({ length: 200 }, (_, i) => "revision_" + i) : []),
+      ];
+      return Effect.gen(function* () {
+        const { invoke, files, h } = yield* sheetCommandHarness("history");
+        const listing = yield* invoke("100", [transferServer]);
+        expect(listing).toContain('"allowed_mentions":{"parse":[]}');
+        expect(files).toHaveLength(overflow ? 1 : 0);
+        const rows = overflow
+          ? (yield* Effect.promise(() => files[0]!.text())).split("\n")
+          : replyContent(listing).split("\n").slice(1);
+        expect(rows).toHaveLength(ids.length);
+        const argument = "revision_json:" + encoded;
+        expect(rows[0]).toBe(overflow ? argument : "`" + argument + "`");
+        if (overflow) expect(rows.slice(1)).toEqual(ids.slice(1));
+        const selected = namedOption("revision_json", encoded);
+        expect(
+          yield* invoke("101", [transferServer, selected, namedOption("revision_id", literal)]),
+        ).toContain("Choose only one");
+        const review = replyContent(yield* invoke("102", [transferServer, selected]));
+        expect(review).toContain(argument + " approval:102");
+        expect(review).not.toContain(multiline);
+        const confirm = transferAction("replace", "102");
+        expect(yield* invoke("103", [...confirm, namedOption("revision_id", literal)])).toContain(
+          "expired",
+        );
+        expect(h.queued).toEqual([]);
+        expect(yield* invoke("104", [...confirm, selected])).toContain("queued");
+        expect(h.queued).toMatchObject([{ historyCopy: { revisionId: multiline } }]);
+      }).pipe(Effect.provide(revisionLayer(...ids)), Effect.provide(Unstorage.memoryLayer));
+    },
+  );
+}
 
 it.effect("compares a retained revision separately and requires reviewed draft replacement", () =>
   Effect.gen(function* () {
