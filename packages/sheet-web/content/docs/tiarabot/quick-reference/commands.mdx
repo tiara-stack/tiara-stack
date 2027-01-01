@@ -53,11 +53,15 @@ Use `/requests` or `/requests number:123` to recover your own interrupted work.
 
 ### Review sheet changes privately
 
-Use `/sheet status` to compare live and pending work. Connect a file or edit a proposal,
-then run `/sheet check` on the draft (otherwise live). Only a complete check establishes readiness.
+Use `/sheet status` to compare live and pending work. Connect a file with `/sheet connect` if needed.
+A private `/sheet edit` preview changes nothing. To stage your correction in the shared draft,
+run `/sheet edit save_to_draft:…` with the latest private preview number in the same channel within five minutes.
+If the preview expires, request a new one. Wait for confirmation, then run `/sheet check` and
+review the full draft before using `/sheet save`. Without a draft, the check reads live settings.
+Only a complete check establishes readiness.
 
-When a private edit preview offers an approval command, use its number in the same channel within five minutes.
-If the preview expires, request a new one.
+For direct publication instead of staging, use the approval command offered in the private preview
+in the same channel within five minutes.
 
 - `/sheet apply_now approval:…` saves and activates one eligible, isolated correction.
 - `/sheet apply_all approval:…` publishes **all reviewed pending changes**, including your proposal.

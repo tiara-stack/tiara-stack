@@ -48,7 +48,11 @@ it.effect("leads returning users from the opt-in update to private help and the 
     ])
       expect(replies[1]).toContain(example);
     expect(replies[1]).toContain("/slot list day:2 visibility:public");
-    expect(replies[1]).toContain("/sheet review revision_id:");
+    expect(replies[1]).toMatch(
+      /\/sheet edit .*?\/sheet edit save_to_draft:… .*?latest private preview number in the same channel within five minutes.*?\/sheet check.*?\/sheet save.*?\/sheet review revision_id:…/,
+    );
+    expect(replies[1]).toContain("/sheet apply_now publishes one correction");
+    expect(replies[1]).toContain("/sheet apply_all publishes all reviewed changes");
     expect(replies[1]).toContain("server_id");
     expect(replies[1]).toContain("Roll back");
     expect(replies[1]).not.toContain("/sheet history");
