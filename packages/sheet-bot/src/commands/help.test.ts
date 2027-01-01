@@ -36,6 +36,8 @@ it.effect("leads returning users from the opt-in update to private help and the 
       "/context",
       "/schedule list",
       "/checkin send",
+      "/order",
+      "/kick manual",
       "/sheet review",
       "/requests",
       "/dm monitor",

@@ -19,7 +19,8 @@ Keep `day`, `hour`, `user` and `start_hour` where applicable. For `/slot list`, 
 | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | `/schedule list`, `/fillers list`, `/team list`                                  | `/schedule`, `/fillers`, `/team`. Rename `finish_hour` to `end_hour`                                           |
 | `/screenshot`, `/status`                                                         | Keep both. Status reports bot readiness                                                                        |
-| `/room_order manual`, `/kick manual`                                             | `/order` with `healers` replacing `heal`, `/kick`                                                              |
+| `/room_order manual`                                                             | `/order` with `healers` replacing `heal`                                                                       |
+| `/kick manual`                                                                   | **Planned** — `/kick`. Keep using `/kick manual` until cutover.                                                |
 | `/checkin manual`, `/checkin saved`, `/checkin test_auto`                        | `/checkin send`, `/checkin edit`, `/checkin test`. Edit the saved message for one hour                         |
 | `/slot button`, `/slot list`, `/slot remove`                                     | `/slot post`, `/slot list`, `/slot remove`                                                                     |
 | `/channel list_config`, `/channel set`, `/channel unset`                         | `/room status`, `/room set`, `/room unset`. Select `room`, `channel` and `checkin_channel` separately          |
@@ -47,7 +48,7 @@ Try `/schedule day:2` for your own server-wide schedule or `/screenshot day:2` i
 Schedule, fillers and screenshot results are private. Only `/slot list` accepts `visibility`.
 It defaults to private. Monitors can share slots with `/slot list day:2 visibility:public` in the same server. Slot posts stay in the invoking channel and tests stay in this server.
 Review the destination before sending a remote check-in. Only the selected room’s check-in
-channel receives the post. Review affected members before confirming a kick. Kick results and action receipts stay private.
+channel receives the post. Use `/kick manual` to review affected members before confirming lockdown role removal. Kick results and action receipts stay private.
 Use `/requests` or `/requests number:123` to recover your own interrupted work.
 
 ### Review sheet changes privately
@@ -160,7 +161,7 @@ preview.
 | `/checkin edit` | Monitor or Manage Server. | `hour`              | `room`, `server`                     |
 | `/checkin test` | Manage Server.            | None                | `hour`                               |
 | `/order`        | Monitor.                  | None                | `room`, `hour`, `healers`, `server`  |
-| `/kick`         | Monitor.                  | None                | `hour`, `room`, `server`             |
+| `/kick manual`  | Monitor.                  | None                | `hour`, `room`, `server`, `retry`    |
 
 When `room` is omitted, the manual check-in, room-order, and kick commands use the current Discord channel to resolve the running room. The optional `template` on `/checkin send` is an advanced Handlebars message template. The optional `healers` value tells room order how many healer positions are needed.
 
@@ -169,7 +170,7 @@ When `room` is omitted, the manual check-in, room-order, and kick commands use t
 See [Configure hourly check-in messages](/docs/tiarabot/monitors/check-in-messages) for the
 cross-client workflow and message selection rules.
 
-For automatic-check-in servers, TiaraBot cleans each configured running channel’s lockdown role at minute 15. `/kick` is the fallback for ad-hoc cleanup and is useful only when the running channel has a configured lockdown role. TiaraBot rejects the command from minute 40 through minute 59 so fillers scheduled through minute 00 of the next hour are not removed early.
+For automatic-check-in servers, TiaraBot cleans each configured running channel’s lockdown role at minute 15. `/kick manual` is the fallback for ad-hoc cleanup and is useful only when the running channel has a configured lockdown role. TiaraBot rejects the command from minute 40 through minute 59 so fillers scheduled through minute 00 of the next hour are not removed early.
 
 ## Personal DM preferences
 

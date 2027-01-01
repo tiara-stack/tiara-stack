@@ -19,7 +19,8 @@ Keep `day`, `hour`, `user` and `start_hour` where applicable. For `/slot list`, 
 | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | `/schedule list`, `/fillers list`, `/team list`                                  | `/schedule`, `/fillers`, `/team`. Rename `finish_hour` to `end_hour`                                           |
 | `/screenshot`, `/status`                                                         | Keep both. Status reports bot readiness                                                                        |
-| `/room_order manual`, `/kick manual`                                             | `/order` with `healers` replacing `heal`, `/kick`                                                              |
+| `/room_order manual`                                                             | `/order` with `healers` replacing `heal`                                                                       |
+| `/kick manual`                                                                   | **Planned** — `/kick`. Keep using `/kick manual` until cutover.                                                |
 | `/checkin manual`, `/checkin saved`, `/checkin test_auto`                        | `/checkin send`, `/checkin edit`, `/checkin test`. Edit the saved message for one hour                         |
 | `/slot button`, `/slot list`, `/slot remove`                                     | `/slot post`, `/slot list`, `/slot remove`                                                                     |
 | `/channel list_config`, `/channel set`, `/channel unset`                         | `/room status`, `/room set`, `/room unset`. Select `room`, `channel` and `checkin_channel` separately          |
@@ -47,7 +48,7 @@ Try `/schedule day:2` for your own server-wide schedule or `/screenshot day:2` i
 Schedule, fillers and screenshot results are private. Only `/slot list` accepts `visibility`.
 It defaults to private. Monitors can share slots with `/slot list day:2 visibility:public` in the same server. Slot posts stay in the invoking channel and tests stay in this server.
 Review the destination before sending a remote check-in. Only the selected room’s check-in
-channel receives the post. Review affected members before confirming a kick. Kick results and action receipts stay private.
+channel receives the post. Use `/kick manual` to review affected members before confirming lockdown role removal. Kick results and action receipts stay private.
 Use `/requests` or `/requests number:123` to recover your own interrupted work.
 
 ### Review sheet changes privately
@@ -87,7 +88,7 @@ sheet status. Opening the dashboard leaves your proposal unsaved.
 | `/slot post`                           | Mana/moni                         | Persistent button for refreshed open-slot results.                                                                                                                                | Write a schedule-sign-up post.                                            |
 | `/slot remove`                         | Mana/moni                         | Deletes the persistent button and stops it from reposting in the current channel.                                                                                                 | Keep the sticky button active.                                            |
 | `/order`                               | Mana/moni                         | Sheet-backed interactive room-order draft.                                                                                                                                        | Let fillers claim positions.                                              |
-| `/kick`                                | Monitor                           | Ad-hoc fallback that removes the lockdown role from members not scheduled for the hour; on automatic-check-in servers, automatic cleanup runs separately at :15.                  | Edit the schedule or replace a filler.                                    |
+| `/kick manual`                         | Monitor                           | Ad-hoc fallback that removes the lockdown role from members not scheduled for the hour; on automatic-check-in servers, automatic cleanup runs separately at :15.                  | Edit the schedule or replace a filler.                                    |
 | `/team`                                | Shared                            | Read-only saved team tags/ISV/talent/effect lookup.                                                                                                                               | Submit or edit a team.                                                    |
 | `/sheet`                               | Manage Server or Administrator    | Manage the web-native Sheet Configuration draft, revisions, activation, rollback, and JSON export/import.                                                                         | Edit the legacy Settings tab directly.                                    |
 | Team-submission channel                | Shared, gated                     | With both a channel mapping and server feature flag, parses team-shaped messages, shows the planned write, and asks the submitter to Confirm or Reject. Confirm writes the teams. | React, reply, persist, or write when the flag is disabled.                |
