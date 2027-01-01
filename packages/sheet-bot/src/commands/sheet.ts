@@ -1455,11 +1455,13 @@ const describeForCheck = SheetWorkflowHttpRequestContext.asInteractionUser(
     workspaceId: typeof WorkspaceId.Type,
     file: string,
     mode: "check" | "publication",
+    historyRevisionId?: string,
   ) =>
     Effect.gen(function* () {
       const spreadsheetId = yield* decodeCommandValue(SpreadsheetId, file, "spreadsheet ID");
       const reference = yield* reader.enqueueSheetsDescribe({
         workspaceId,
+        ...(historyRevisionId ? { historyRevisionId } : {}),
         spreadsheetId,
         readPolicy: "fresh",
       });
@@ -1485,10 +1487,10 @@ const freshPublicationMetadata = (
   workspaceId: typeof WorkspaceId.Type,
   file: string,
   mode: "check" | "publication" = "publication",
-  timeout = Duration.seconds(20),
+  options: { timeout?: Duration.Duration; historyRevisionId?: string } = {},
 ) =>
-  describeForCheck(workflow, workspaceId, file, mode).pipe(
-    Effect.timeout(timeout),
+  describeForCheck(workflow, workspaceId, file, mode, options.historyRevisionId).pipe(
+    Effect.timeout(options.timeout ?? Duration.seconds(20)),
     Effect.catch((error) =>
       Effect.succeed(
         Predicate.isTagged("WorkflowInvocationUnauthorized")(error) ||
@@ -2290,7 +2292,7 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
     workspaceId,
     configuration.spreadsheetId,
     "publication",
-    phase === "standard" ? undefined : postWriteReadTimeout,
+    phase === "standard" ? {} : { timeout: postWriteReadTimeout },
   );
   if (metadata === "revoked") return yield* publicationError("Access lost.");
   yield* requireSheetConfigurationManageAccess(
@@ -2834,11 +2836,13 @@ const historyReport = (
 
 const historyBindings = (
   revision: typeof WebSheetConfiguration.Type,
-  spreadsheetId: string,
+  row: { spreadsheetId: string; revisionId: string },
   metadata: Exclude<Effect.Success<ReturnType<typeof freshPublicationMetadata>>, "revoked">,
 ) => {
-  if (!metadata || spreadsheetId !== revision.spreadsheetId)
+  if (!metadata || row.spreadsheetId !== revision.spreadsheetId)
     return "Spreadsheet unverified. Compare or copy to draft for repair.";
+  if (metadata.previouslyLiveRevisionId !== row.revisionId)
+    return "Only previously live revisions can be restored. Copy to draft or use /sheet review for a saved candidate.";
   if (hasConfigurationErrors(configurationBindingDiagnostics(revision, metadata.tabs)))
     return "A tab or range is unavailable. Copy to draft for repair.";
   return undefined;
@@ -2946,11 +2950,17 @@ const makeHistorySubCommand = Effect.gen(function* () {
     const live = active
       ? yield* decodeStored(WebSheetConfiguration, active.configuration, "active configuration")
       : null;
-    const metadata = yield* freshPublicationMetadata(workflow, workspaceId, revision.spreadsheetId);
+    const metadata = yield* freshPublicationMetadata(
+      workflow,
+      workspaceId,
+      revision.spreadsheetId,
+      "publication",
+      { historyRevisionId: row.revisionId },
+    );
     if (metadata === "revoked") return yield* publicationError("Access lost.");
     const current = yield* loadReviewedState(client, workspaceId, access);
     if (!Equal.equals(current, state)) return yield* publicationError(staleHistory);
-    const bindings = historyBindings(revision, row.spreadsheetId, metadata);
+    const bindings = historyBindings(revision, row, metadata);
     const draft = previewSource(live, state.configuration).draft;
     const copyAction =
       draft || state.baselineDigest !== null || state.diagnostics.length > 0

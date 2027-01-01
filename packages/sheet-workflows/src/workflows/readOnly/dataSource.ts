@@ -400,7 +400,22 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
               Effect.map((result) => (recoveredPreview ? { ...result, recoveredPreview } : result)),
             ),
         ),
-        Effect.map((result) => ({ ...result, workspaceId: input.workspaceId })),
+        Effect.flatMap((result) =>
+          Effect.gen(function* () {
+            // Keep history evidence out of the provider cache and scoped to this request.
+            const { workspaceId, historyRevisionId } = input;
+            const verified =
+              historyRevisionId !== undefined &&
+              input.readPolicy === "fresh" &&
+              !result.recoveredPreview &&
+              (yield* consent.wasLive(workspaceId, historyRevisionId));
+            return {
+              ...result,
+              workspaceId,
+              previouslyLiveRevisionId: verified ? historyRevisionId : undefined,
+            };
+          }),
+        ),
         Effect.mapError(mapSnapshotFailure),
       );
 

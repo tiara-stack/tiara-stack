@@ -502,6 +502,64 @@ describe("read-only Sheet Workflow Definition slice", () => {
     }),
   );
 
+  const candidateLayer = (calls: string[], policies: string[]) =>
+    readOnlyWorkflowDataSourceLayer.pipe(
+      Layer.provide(SheetSnapshotProvider.testLayer(makeSnapshotProvider(calls, policies))),
+      Layer.provide(
+        SheetBotCacheClient.testLayer({
+          get: () => makeAuthorizationBotClient(() => Effect.die("unused")),
+        }),
+      ),
+      Layer.provide(
+        Layer.succeed(
+          SheetDataProvider,
+          makeDataProvider(undefined, () =>
+            Effect.succeed(Option.some(Schema.decodeUnknownSync(SpreadsheetId)("candidate-sheet"))),
+          ),
+        ),
+      ),
+      Layer.provide(TrustedSheetPersistence.testLayer(makeTrustedSheetPersistenceMock())),
+      Layer.provide(allowAuthorizationLayer),
+      Layer.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ SHEET_BOT_GATEWAY_OAUTH_CLIENT_ID: "sheet-bot-client" }),
+        ),
+      ),
+    );
+
+  it.effect("only attests successful prior activation or rollback in the requested workspace", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE sheet_db_audit_sheet_configuration(workspace_id text, operation text, outcome text, deleted_at integer, metadata text)`;
+      yield* sql`INSERT INTO sheet_db_audit_sheet_configuration VALUES
+        ('other','activate','succeeded',NULL,'{"revisionId":"saved"}'),
+        ('workspace-1','activate','failed',NULL,'{"revisionId":"saved"}'),
+        ('workspace-1','rollback','succeeded',1,'{"revisionId":"saved"}'),
+        ('workspace-1','save','succeeded',NULL,'{"revisionId":"saved"}'),
+        ('workspace-1','activate','succeeded',NULL,'{"revisionId":"active"}'),
+        ('workspace-1','rollback','succeeded',NULL,'{"revisionId":"older"}')`;
+      const source = yield* ReadOnlyWorkflowDataSource;
+      const describe = (historyRevisionId: string) =>
+        source.describeSheets(
+          Schema.decodeUnknownSync(SheetsDescribeInput)({
+            workspaceId: "workspace-1",
+            spreadsheetId: "candidate-sheet",
+            historyRevisionId,
+            readPolicy: "fresh",
+          }),
+          principal,
+        );
+      expect((yield* describe("saved")).previouslyLiveRevisionId).toBeUndefined();
+      for (const id of ["active", "older"])
+        expect((yield* describe(id)).previouslyLiveRevisionId).toBe(id);
+      yield* sql`UPDATE sheet_db_audit_sheet_configuration SET deleted_at=2`;
+      expect((yield* describe("older")).previouslyLiveRevisionId).toBeUndefined();
+    }).pipe(
+      Effect.provide(candidateLayer([], [])),
+      Effect.provide(SqliteClient.layer({ filename: ":memory:" })),
+    ),
+  );
+
   it.effect(
     "uses the authoritative candidate spreadsheet for an unsaved pre-activation preview",
     () => {
@@ -530,32 +588,7 @@ describe("read-only Sheet Workflow Definition slice", () => {
         expect(snapshot.spreadsheetId).toBe("candidate-sheet");
         expect(calls).toEqual(["describe:candidate-sheet", "snapshot:candidate-sheet"]);
         expect(policies).toEqual(["describe:fresh", "snapshot:fresh"]);
-      }).pipe(
-        Effect.provide(readOnlyWorkflowDataSourceLayer),
-        Effect.provide(SheetSnapshotProvider.testLayer(makeSnapshotProvider(calls, policies))),
-        Effect.provide(
-          SheetBotCacheClient.testLayer({
-            get: () => makeAuthorizationBotClient(() => Effect.die("unused")),
-          }),
-        ),
-        Effect.provide(
-          Layer.succeed(
-            SheetDataProvider,
-            makeDataProvider(undefined, () =>
-              Effect.succeed(
-                Option.some(Schema.decodeUnknownSync(SpreadsheetId)("candidate-sheet")),
-              ),
-            ),
-          ),
-        ),
-        Effect.provide(TrustedSheetPersistence.testLayer(makeTrustedSheetPersistenceMock())),
-        Effect.provide(allowAuthorizationLayer),
-        Effect.provide(
-          ConfigProvider.layer(
-            ConfigProvider.fromUnknown({ SHEET_BOT_GATEWAY_OAUTH_CLIENT_ID: "sheet-bot-client" }),
-          ),
-        ),
-      );
+      }).pipe(Effect.provide(candidateLayer(calls, policies)));
     },
   );
 

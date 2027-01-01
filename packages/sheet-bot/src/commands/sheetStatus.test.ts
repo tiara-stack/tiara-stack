@@ -801,6 +801,7 @@ const makeHarness = (
     failAtSubmission: 0,
     blockAtSubmission: 0,
     metadataDenial: "",
+    previouslyLiveRevisionId: "saved" as string | undefined,
     renameAtSubmission: 0,
     metadata: { submissions: 0, observations: 0 },
     queued,
@@ -1620,6 +1621,10 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
 ) {
   const requests: SheetsDescribeInput[] = [];
   const h = yield* Harness;
+  const historyEvidence = () =>
+    requests.at(-1)?.historyRevisionId
+      ? { previouslyLiveRevisionId: h.previouslyLiveRevisionId }
+      : {};
   const ref = {
     invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174001"),
     contractIdentity: SheetsDescribe.identity,
@@ -1785,6 +1790,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                       subcommand === "edit" || h.unverified
                         ? "live-sheet"
                         : requests.at(-1)?.spreadsheetId,
+                    ...historyEvidence(),
                     metadataFetchedAtEpochMs: 1,
                     tabs: [
                       {
@@ -6576,6 +6582,40 @@ it.effect("restores a retained revision once after a private rollback and reset 
       spreadsheetId: "next-sheet",
       readPolicy: "fresh",
     });
+  }).pipe(Effect.provide(historyLayer)),
+);
+
+it.effect(
+  "allows comparison and copying but never grants restore for an unpublished retained revision",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h, requests } = yield* sheetCommandHarness("history");
+      h.previouslyLiveRevisionId = undefined;
+      const review = yield* invoke("100", historyOptions);
+      expect(review).toContain("Live → revision");
+      expect(review).toContain("previously live");
+      expect(review).toContain("action:copy");
+      expect(review).not.toContain("action:restore");
+      expect(requests[0]).toMatchObject({ workspaceId: north, historyRevisionId: "saved" });
+      expect(yield* invoke("101", historyAction("restore", "100"))).toContain("Restore disabled");
+      h.previouslyLiveRevisionId = "saved";
+      expect(yield* invoke("102", historyAction("restore", "100"))).toContain("expired");
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("103", historyAction("copy", "100"))).toContain("queued");
+      expect(h.queued).toEqual([
+        expect.objectContaining({ configuration: { ...candidate, spreadsheetId: "next-sheet" } }),
+      ]);
+    }).pipe(Effect.provide(historyLayer)),
+);
+
+it.effect("rechecks prior activation for the exact retained revision before dispatch", () =>
+  Effect.gen(function* () {
+    const { invoke, h, requests } = yield* sheetCommandHarness("history");
+    expect(yield* invoke("100", historyOptions)).toContain("action:restore");
+    h.previouslyLiveRevisionId = "other";
+    expect(yield* invoke("101", historyAction("restore", "100"))).toContain("Restore disabled");
+    expect(requests.map((r) => r.historyRevisionId)).toEqual(["saved", "saved"]);
+    expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(historyLayer)),
 );
 
