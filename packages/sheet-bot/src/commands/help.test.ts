@@ -134,6 +134,12 @@ it.live("links the opt-in announcement to the migration heading in TiaraDocs", (
       expect(guide).not.toContain("**Planned**");
       const instructions = guide.split("### Choose a destination")[1];
       expect(instructions).toContain("/kick`");
+      expect(instructions).toContain("`/team`, `/slot`, `/server`");
+      expect(instructions).toContain("select a server suggestion by name or use its ID");
+      expect(instructions).toContain(
+        "Owner-only `/feature` commands always require an explicit server ID",
+      );
+      expect(instructions).not.toContain("For `/slot list`, enter the target server’s Discord ID");
       expect(instructions).toContain("/sheet history");
       expect(instructions).toContain("`room_key`");
       expect(instructions).toContain("leave `room` empty");

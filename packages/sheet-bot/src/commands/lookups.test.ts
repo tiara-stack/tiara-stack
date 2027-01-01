@@ -1,8 +1,14 @@
 import { GuildsCache } from "dfx-discord-utils/discord/cache";
 import { expect, it } from "@effect/vitest";
 import { DiscordREST, Ix } from "dfx";
+import { handlers } from "dfx/Interactions/handlers";
+import { makeServerCommand } from "./server";
+import { makeServerResolver, serverAutocomplete } from "./serverTargets";
 import { CommandHelper } from "dfx/Interactions/commandHelper";
-import type { APIChatInputApplicationCommandInteraction } from "dfx/types";
+import type {
+  APIApplicationCommandAutocompleteInteraction,
+  APIChatInputApplicationCommandInteraction,
+} from "dfx/types";
 import {
   InteractionResponse,
   InteractionToken,
@@ -38,6 +44,9 @@ import { ResponseReference } from "sheet-bot-api";
 import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
 import {
   AuthorizationLoadWorkspaceCapabilities,
+  WorkspacesDeliverConfig,
+  WorkspacesUpdateConfigAndDeliver,
+  WorkspacesSetMonitorRoleAndDeliver,
   SlotsDeliverList,
   TeamsDeliverList,
   SchedulesDeliverUserSchedule,
@@ -67,26 +76,28 @@ class Unauthorized extends Data.TaggedError("WorkflowInvocationUnauthorized")<{
 class LookupFixture extends Context.Service<
   LookupFixture,
   {
-    requestedGuild: string;
+    targets: Map<unknown, string>;
     calls: unknown[];
     replies: unknown[];
     done: Deferred.Deferred<void>;
   }
 >()("test/lookup/fixture") {}
 const fixtureLayer = Layer.sync(LookupFixture, () => ({
-  requestedGuild: guildId,
+  targets: new Map<unknown, string>(),
   calls: [],
   replies: [],
   done: Deferred.makeUnsafe<void>(),
 }));
 
 type Options = NonNullable<APIChatInputApplicationCommandInteraction["data"]["options"]>;
-type Access = "revoked" | "member" | "monitor" | "stalled" | "denied";
+type Access = "manage" | "owner" | "revoked" | "member" | "monitor" | "stalled" | "denied";
 const capabilities = {
   revoked: [],
   member: ["member"],
-  monitor: ["monitor"],
-  denied: ["member"],
+  monitor: ["member", "monitor"],
+  owner: ["app_owner"],
+  manage: ["member", "manage"],
+  denied: ["member", "monitor"],
 } satisfies Record<Exclude<Access, "stalled">, string[]>;
 const unusedWorkflow = {
   enqueue: () => Effect.die("Unexpected workflow enqueue"),
@@ -100,7 +111,7 @@ it.effect("registers direct user lookups and an optional private or public slot 
     const team = yield* makeTeamCommand;
     const slot = yield* makeSlotCommand;
     const userOption = { name: "user", type: Type.User, required: false };
-    const serverOption = { name: "server", type: Type.String, required: false };
+    const serverOption = { name: "server", type: Type.String, required: false, autocomplete: true };
     const dayOption = { name: "day", type: Type.Number, required: true };
     expect(schedule.data.options).toMatchObject([dayOption, userOption, serverOption]);
     expect(team.data.options).toMatchObject([userOption, serverOption]);
@@ -150,11 +161,55 @@ it.effect("registers direct user lookups and an optional private or public slot 
   ),
 );
 
+const hiddenGuild = "123456789012345699";
+const guildEntry = (id: string, name: string) => ({
+  id,
+  name,
+  icon: null,
+  banner: null,
+  owner: false,
+  permissions: "0",
+  features: [],
+});
+type AutocompleteOptions = NonNullable<
+  APIApplicationCommandAutocompleteInteraction["data"]["options"]
+>;
+type LookupCommand = "schedule" | "team" | "server" | "slot";
+const dispatchSearch = Effect.fnUntraced(function* (
+  name: LookupCommand,
+  interaction: APIChatInputApplicationCommandInteraction,
+  options: AutocompleteOptions,
+) {
+  const ix: APIApplicationCommandAutocompleteInteraction = {
+    ...interaction,
+    type: InteractionType.ApplicationCommandAutocomplete,
+    data: { id: interaction.data.id, name, type: ApplicationCommandType.ChatInput, options },
+  };
+  const { replies } = yield* LookupFixture;
+  const definitions = Ix.builder.add(yield* serverAutocomplete(name));
+  const dispatch = handlers(definitions.definitions, (_, response) =>
+    Effect.sync(() => {
+      replies.push(response);
+    }),
+  );
+  yield* dispatch[InteractionType.ApplicationCommandAutocomplete](ix).pipe(
+    Effect.provideService(Ix.Interaction, ix),
+  );
+});
+const serverCommand = Effect.gen(function* () {
+  return yield* makeServerCommand({
+    resolve: yield* makeServerResolver,
+    workflowClient: yield* SheetWorkflowHttpClient,
+    capabilityStore: yield* BotCapabilityStore,
+  });
+});
+
 const run = (
-  name: "schedule" | "team" | "slot" | "open",
+  name: LookupCommand | "open",
   options: Options,
   access: Access = "member",
   dm = false,
+  search?: AutocompleteOptions,
 ) =>
   Effect.gen(function* () {
     const interaction: APIChatInputApplicationCommandInteraction = {
@@ -229,29 +284,32 @@ const run = (
         enqueueSchedulesDeliverUserSchedule: (input) =>
           capture(SchedulesDeliverUserSchedule, input),
         enqueueTeamsDeliverList: (input) => capture(TeamsDeliverList, input),
+        enqueueWorkspacesDeliverConfig: (input) => capture(WorkspacesDeliverConfig, input),
+        enqueueWorkspacesUpdateConfigAndDeliver: (input) =>
+          capture(WorkspacesUpdateConfigAndDeliver, input),
+        enqueueWorkspacesSetMonitorRoleAndDeliver: (input) =>
+          capture(WorkspacesSetMonitorRoleAndDeliver, input),
         enqueueSlotsOpen: (input) => capture(SlotsOpen, input),
         enqueueSlotsDeliverList: (input) => capture(SlotsDeliverList, input),
         enqueueSlotsPublishButton: (input) => capture(SlotsPublishButton, input),
         enqueueSlotsRemoveButton: (input) => capture(SlotsRemoveButton, input),
         authorizationLoadWorkspaceCapabilities: {
           enqueue: ({ workspaceId }) => {
-            fixture.requestedGuild = workspaceId;
-            if (name === "slot" && options[0]?.name === "post") {
-              return Effect.die("Slot posts must not load workspace capabilities");
-            }
-            return Effect.succeed(reference);
+            const ref = { ...reference };
+            fixture.targets.set(ref, workspaceId);
+            return Effect.succeed(ref);
           },
           get: () => Stream.never,
           list: () => Stream.never,
         },
       }),
       Layer.mock(SheetZeroClient, {
-        observeAuthorizationLoadWorkspaceCapabilities: () => {
+        observeAuthorizationLoadWorkspaceCapabilities: (_, observed) => {
           if (access === "stalled") return Stream.never;
           const now = new Date(0);
           const value = Schema.decodeUnknownSync(AuthorizationLoadWorkspaceCapabilities.success)({
-            workspaceId: fixture.requestedGuild,
-            capabilities: capabilities[access],
+            workspaceId: fixture.targets.get(observed),
+            capabilities: fixture.targets.get(observed) === hiddenGuild ? [] : capabilities[access],
           });
           return Stream.succeed(
             Option.some({
@@ -327,7 +385,9 @@ const run = (
         expect(initial).toMatchObject({ type: 5, data: { flags: MessageFlags.Ephemeral } });
         return yield* Deferred.await(done);
       }
+      if (search) return yield* dispatchSearch(name, interaction, search);
       const command = yield* {
+        server: serverCommand,
         schedule: makeScheduleCommand,
         team: makeTeamCommand,
         slot: makeSlotCommand,
@@ -341,15 +401,9 @@ const run = (
         Layer.mock(DiscordREST, {
           listMyGuilds: () =>
             Effect.succeed([
-              {
-                id: otherGuildId,
-                name: "North",
-                icon: null,
-                banner: null,
-                owner: false,
-                permissions: "0",
-                features: [],
-              },
+              guildEntry(otherGuildId, "North"),
+              guildEntry(guildId, "South"),
+              guildEntry(hiddenGuild, "Hidden"),
             ]),
           httpClient: HttpClient.make(unexpected),
           withFormData: () => unexpected,
@@ -374,9 +428,9 @@ const run = (
 const day = { name: "day", type: Type.Number, value: 2 } as const;
 const server = { name: "server", type: Type.String, value: otherGuildId } as const;
 const user = { name: "user", type: Type.User, value: targetUserId } as const;
-const list = (...options: (typeof server | typeof share)[]): Options => [
-  { type: Type.Subcommand, name: "list", options: [day, ...options] },
-];
+const list = (
+  ...options: ({ name: "server"; type: Type.String; value: string } | typeof share)[]
+): Options => [{ type: Type.Subcommand, name: "list", options: [day, ...options] }];
 const share = { type: Type.String, name: "visibility", value: "public" } as const;
 const userLookups = {
   schedule: { args: [day], fields: { day: 2 }, subject: "schedule" },
@@ -403,7 +457,7 @@ it.effect("looks up self and an explicit user privately across the selected serv
           },
         ],
       });
-      expect(yield* run(name, [...args, user, server])).toEqual({
+      expect(yield* run(name, [...args, user, server], "monitor")).toEqual({
         replies: [privateReply],
         calls: [
           otherGuildId,
@@ -440,7 +494,7 @@ it.effect("keeps slots private by default and shares only for a local monitor", 
       yield* run("slot", list(server, share), "monitor"),
     ]) {
       expect(result).toEqual({
-        replies: [privateReply, { content: expect.stringContaining("Only monitors") }],
+        replies: [privateReply, { content: denied }],
         calls: [],
       });
     }
@@ -448,7 +502,7 @@ it.effect("keeps slots private by default and shares only for a local monitor", 
 );
 it.effect("removes the button in the invocation channel privately", () =>
   Effect.gen(function* () {
-    expect(yield* run("slot", [{ type: Type.Subcommand, name: "remove" }])).toEqual({
+    expect(yield* run("slot", [{ type: Type.Subcommand, name: "remove" }], "monitor")).toEqual({
       replies: [privateReply],
       calls: [guildId, { workspaceId: guildId, conversationId: channelId, responseReference }],
     });
@@ -493,10 +547,7 @@ it.effect("explains malformed slot post server IDs privately without starting a 
   Effect.gen(function* () {
     for (const dm of [false, true]) {
       expect(yield* run("slot", post({ ...server, value: "invalid" }), "monitor", dm)).toEqual({
-        replies: [
-          privateReply,
-          { content: "Choose a valid server or run this command in a server." },
-        ],
+        replies: [privateReply, { content: denied }],
         calls: [],
       });
     }
@@ -540,7 +591,7 @@ it.effect("acknowledges missing server selections privately in DMs without enque
   Effect.gen(function* () {
     for (const options of [list(), list(share)]) {
       expect(yield* run("slot", options, "member", true)).toEqual({
-        replies: [privateReply, { content: expect.stringContaining("server") }],
+        replies: [privateReply, { content: denied }],
         calls: [],
       });
     }
@@ -562,6 +613,7 @@ it.effect("reports rejected other-user lookups privately in the selected server"
 it.effect("revalidates a named schedule server and never falls back to the invocation guild", () =>
   Effect.gen(function* () {
     const choice = { ...server, value: choiceValue({ id: otherGuildId, name: "North" }) };
+    expect(yield* run("schedule", [day, server], "revoked", true)).toEqual(privateDenial);
     const selected = yield* run("schedule", [day, choice], "member", true);
     expect(selected.replies).toEqual([privateReply]);
     expect(selected.calls).toMatchObject([
@@ -577,5 +629,205 @@ it.effect("revalidates a named schedule server and never falls back to the invoc
     ]) {
       expect(result).toEqual({ replies: [privateReply, { content: denied }], calls: [] });
     }
+  }),
+);
+
+const northChoice = { ...server, value: choiceValue({ id: otherGuildId, name: "North" }) };
+const staleChoice = { ...server, value: choiceValue({ id: otherGuildId, name: "Old North" }) };
+const privateDenial = {
+  replies: [
+    privateReply,
+    { content: "I couldn’t access that selection. Check your selection or permissions." },
+  ],
+  calls: [],
+};
+for (const name of ["team", "schedule"] as const) {
+  it.effect(
+    name +
+      " revalidates the selected user and server in a DM and rejects stale or unauthorized choices",
+    () =>
+      Effect.gen(function* () {
+        const { args } = userLookups[name];
+        const own = yield* run(name, [...args, northChoice], "member", true);
+        expect(own.calls).toMatchObject([
+          otherGuildId,
+          { workspaceId: otherGuildId, targetUserId: invokingUserId },
+        ]);
+        for (const access of ["monitor", "owner"] as const) {
+          const other = yield* run(name, [...args, user, northChoice], access, true);
+          expect(other.calls).toMatchObject([
+            otherGuildId,
+            { workspaceId: otherGuildId, targetUserId },
+          ]);
+        }
+        expect(yield* run(name, [...args, user, northChoice], "member")).toEqual(privateDenial);
+        expect(yield* run(name, [...args, staleChoice])).toEqual(privateDenial);
+        expect(yield* run(name, [...args, northChoice], "revoked")).toEqual(privateDenial);
+        expect(yield* run(name, args, "member", true)).toEqual(privateDenial);
+      }),
+  );
+}
+it.effect(
+  "resolves private slot choices but never shares remotely or falls back after denial",
+  () =>
+    Effect.gen(function* () {
+      const found = yield* run("slot", list(northChoice), "member", true);
+      expect(found.replies).toEqual([privateReply]);
+      expect(found.calls).toMatchObject([
+        otherGuildId,
+        { workspaceId: otherGuildId, messageType: "ephemeral" },
+      ]);
+      for (const options of [
+        list(staleChoice),
+        list(staleChoice, share),
+        list({ ...server, value: "bad" }),
+        list({ ...server, value: "bad" }, share),
+        list(northChoice, share),
+      ]) {
+        expect(yield* run("slot", options, "monitor")).toEqual(privateDenial);
+      }
+      expect(yield* run("slot", list(northChoice), "revoked")).toEqual(privateDenial);
+      expect(yield* run("slot", list(server), "revoked")).toEqual(privateDenial);
+    }),
+);
+
+const southChoice = { ...server, value: choiceValue({ id: guildId, name: "South" }) };
+const focused = { name: "server", type: Type.String, value: "", focused: true } as const;
+const searchServers = Effect.fnUntraced(function* (
+  name: LookupCommand,
+  options: AutocompleteOptions,
+  access: Access,
+  dm = false,
+) {
+  const { calls, replies } = yield* run(name, [], access, dm, options);
+  expect(calls).toEqual([]);
+  expect(replies).toHaveLength(1);
+  const { data } = Schema.decodeUnknownSync(
+    Schema.Struct({
+      data: Schema.Struct({
+        choices: Schema.Array(Schema.Struct({ name: Schema.String, value: Schema.String })),
+      }),
+    }),
+  )(replies[0]);
+  expect(JSON.stringify(data.choices)).not.toContain("Hidden");
+  return data.choices.map((choice) => choice.value);
+});
+const both = [northChoice.value, southChoice.value];
+for (const name of ["team", "schedule"] as const) {
+  it.effect(name + " scopes suggestions by caller, subject and current capability", () =>
+    Effect.gen(function* () {
+      expect(yield* searchServers(name, [focused], "member", true)).toEqual(both);
+      expect(yield* searchServers(name, [user, focused], "member")).toEqual([]);
+      expect(yield* searchServers(name, [user, focused], "monitor")).toEqual(both);
+      expect(yield* searchServers(name, [user, focused], "owner", true)).toEqual(both);
+      expect(yield* searchServers(name, [focused], "revoked")).toEqual([]);
+    }),
+  );
+}
+it.effect("limits slot discovery and selection to compatible private and public destinations", () =>
+  Effect.gen(function* () {
+    const privateSearch = [
+      { type: Type.Subcommand, name: "list", options: [focused] },
+    ] satisfies AutocompleteOptions;
+    expect(yield* searchServers("slot", privateSearch, "member", true)).toEqual(both);
+    expect(yield* searchServers("slot", privateSearch, "revoked")).toEqual([]);
+    for (const name of ["list", "post", "remove"]) {
+      const options = [
+        { type: Type.Subcommand, name, options: name === "list" ? [share, focused] : [focused] },
+      ] satisfies AutocompleteOptions;
+      expect(yield* searchServers("slot", options, "member")).toEqual([]);
+      expect(yield* searchServers("slot", options, "monitor")).toEqual([southChoice.value]);
+      expect(yield* searchServers("slot", options, "monitor", true)).toEqual([]);
+    }
+    const shared = yield* run("slot", list(southChoice, share), "monitor");
+    expect(shared.replies).toEqual([{}]);
+    expect(shared.calls).toMatchObject([
+      guildId,
+      { workspaceId: guildId, messageType: "persistent" },
+    ]);
+  }),
+);
+for (const action of ["post", "remove"] as const) {
+  it.effect("revalidates " + action + " server choices before issuing a response reference", () =>
+    Effect.gen(function* () {
+      const request = (selected: typeof northChoice): Options => [
+        {
+          type: Type.Subcommand,
+          name: action,
+          options: action === "post" ? [day, selected] : [selected],
+        },
+      ];
+      const valid = yield* run("slot", request(southChoice), "monitor");
+      expect(valid.calls).toMatchObject([
+        guildId,
+        { workspaceId: guildId, conversationId: channelId },
+      ]);
+      for (const result of [
+        yield* run("slot", request(northChoice), "monitor"),
+        yield* run("slot", request(southChoice), "monitor", true),
+        yield* run("slot", request(staleChoice), "monitor"),
+        yield* run("slot", request(southChoice), "member"),
+      ]) {
+        expect(result.calls).toEqual([]);
+        expect(result.replies[0]).toEqual(privateReply);
+        expect(JSON.stringify(result.replies)).not.toMatch(/North|South|Hidden/);
+      }
+    }),
+  );
+}
+it.effect("filters server settings by management access and native Discord selection scope", () =>
+  Effect.gen(function* () {
+    for (const name of ["status", "monitor-channel", "announcement-channel", "checkin"]) {
+      const search = [
+        { type: Type.Subcommand, name, options: [focused] },
+      ] satisfies AutocompleteOptions;
+      expect(yield* searchServers("server", search, "manage", true)).toEqual(both);
+      expect(yield* searchServers("server", search, "monitor")).toEqual([]);
+    }
+    const monitor = [
+      {
+        type: Type.SubcommandGroup,
+        name: "monitor",
+        options: [{ type: Type.Subcommand, name: "add", options: [focused] }],
+      },
+    ] satisfies AutocompleteOptions;
+    expect(yield* searchServers("server", monitor, "manage")).toEqual([southChoice.value]);
+    expect(yield* searchServers("server", monitor, "manage", true)).toEqual([]);
+    const channel = [
+      {
+        type: Type.Subcommand,
+        name: "monitor-channel",
+        options: [{ type: Type.Channel, name: "channel", value: channelId }, focused],
+      },
+    ] satisfies AutocompleteOptions;
+    expect(yield* searchServers("server", channel, "manage")).toEqual([southChoice.value]);
+  }),
+);
+it.effect("revalidates manager status and check-in settings after remote selection", () =>
+  Effect.gen(function* () {
+    const status = (option: typeof northChoice): Options => [
+      { type: Type.Subcommand, name: "status", options: [option] },
+    ];
+    const result = yield* run("server", status(northChoice), "manage", true);
+    expect(result.replies).toEqual([privateReply]);
+    expect(result.calls).toMatchObject([otherGuildId, { workspaceId: otherGuildId }]);
+    const change: Options = [
+      {
+        type: Type.Subcommand,
+        name: "checkin",
+        options: [{ type: Type.Boolean, name: "auto_checkin", value: false }, northChoice],
+      },
+    ];
+    expect((yield* run("server", change, "manage")).calls).toMatchObject([
+      otherGuildId,
+      { workspaceId: otherGuildId, patch: { autoCheckin: false } },
+    ]);
+    expect(yield* run("server", change, "revoked")).toEqual(privateDenial);
+    expect(yield* run("server", status(staleChoice), "manage")).toEqual(privateDenial);
+    expect(yield* run("server", status(northChoice), "monitor")).toEqual(privateDenial);
+    expect(yield* run("server", status({ ...server }), "member")).toEqual(privateDenial);
+    expect(
+      yield* run("server", [{ type: Type.Subcommand, name: "status" }], "manage", true),
+    ).toEqual(privateDenial);
   }),
 );

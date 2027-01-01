@@ -7,12 +7,13 @@ import {
   SheetWorkflowHttpClient,
   type TeamsDeliverListInput,
 } from "../services";
+import { serverOption } from "../utils/commandHelpers";
+import { beginUserLookup, makeServerResolver, serverAutocomplete } from "./serverTargets";
+import { targetingLayer } from "./context";
 import {
-  beginServerCommand,
-  serverOption,
-  resolveTargetUserIdentity,
-} from "../utils/commandHelpers";
-import { registerGlobalCommandLayer } from "../utils/registerGlobalCommandLayer";
+  registerGlobalCommandLayer,
+  registerGlobalAutocompleteLayer,
+} from "../utils/registerGlobalCommandLayer";
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 
 const teamRejectedMessage = "I couldn't load the team list. Please try again.";
@@ -23,6 +24,7 @@ const teamPendingMessage =
 export const makeTeamCommand = Effect.gen(function* () {
   const workflowClient = yield* SheetWorkflowHttpClient;
   const capabilityStore = yield* BotCapabilityStore;
+  const resolve = yield* makeServerResolver;
 
   return yield* CommandHelper.makeCommand(
     (builder) =>
@@ -43,8 +45,9 @@ export const makeTeamCommand = Effect.gen(function* () {
         )
         .addStringOption(serverOption),
     Effect.fn("team.list")(function* (command) {
-      const { response, workspaceId } = yield* beginServerCommand(command);
-      const targetUser = yield* resolveTargetUserIdentity(command.optionUserValueOptional("user"));
+      const selected = yield* beginUserLookup(command, resolve);
+      if (!selected) return;
+      const { response, workspaceId, targetUser } = selected;
 
       yield* enqueueSheetWorkflow({
         response,
@@ -67,10 +70,13 @@ export const makeTeamCommand = Effect.gen(function* () {
   );
 });
 
-export const teamCommandLayer = registerGlobalCommandLayer(makeTeamCommand).pipe(
+export const teamCommandLayer = Layer.merge(
+  registerGlobalCommandLayer(makeTeamCommand),
+  registerGlobalAutocompleteLayer(serverAutocomplete("team")),
+).pipe(
   Layer.provide(
     Layer.mergeAll(
-      SheetWorkflowHttpClient.layer,
+      targetingLayer,
       BotCapabilityStore.layer.pipe(Layer.provide(prefixedUnstorageLayer)),
     ),
   ),

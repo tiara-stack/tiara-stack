@@ -27,15 +27,22 @@ import {
   type WorkspacesUpdateConfigAndDeliverInput,
 } from "../services";
 import {
-  beginServerCommand,
   serverOption,
   deferEphemeralReply,
   requireResolvedId,
   resolveWorkspaceId,
 } from "../utils/commandHelpers";
+import {
+  beginServerCommand,
+  makeServerResolver,
+  serverAutocomplete,
+  type ServerResolver,
+} from "./serverTargets";
+import { targetingLayer, invocationGuildId } from "./context";
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 
 type ServerServices = {
+  readonly resolve: ServerResolver;
   readonly capabilityStore: Pick<BotCapabilityStoreShape, "issueResponseReference">;
   readonly workflowClient: Pick<
     SheetWorkflowHttpClientShape,
@@ -112,7 +119,7 @@ const isLocalSelection = (workspaceId: WorkspaceId, selection: unknown, rawId: u
   Effect.gen(function* () {
     const interaction = yield* Ix.Interaction;
     return (
-      interaction.guild?.id === workspaceId &&
+      invocationGuildId(interaction) === workspaceId &&
       Predicate.hasProperty(selection, "id") &&
       selection.id === rawId &&
       (!Predicate.hasProperty(selection, "guild_id") || selection.guild_id === workspaceId)
@@ -133,7 +140,9 @@ const monitorRole = <const Name extends keyof typeof monitorActions>(
         )
         .addStringOption(serverOption),
     Effect.fn(`server.monitor.${name}`)(function* (command) {
-      const { response, workspaceId } = yield* beginServerCommand(command);
+      const target = yield* beginServerCommand(command, services.resolve);
+      if (!target) return;
+      const { response, workspaceId } = target;
       const role = Option.getOrUndefined(command.optionRoleValueOptional("role"));
       if (
         !(yield* isLocalSelection(
@@ -175,23 +184,24 @@ const channelCommand = <const Name extends Destination>(services: ServerServices
         )
         .addStringOption(serverOption),
     Effect.fn(`server.${name}-channel`)(function* (command) {
-      const { response, workspaceId } = yield* beginServerCommand(command);
+      const target = yield* beginServerCommand(command, services.resolve);
+      if (!target) return;
       const selected = command.optionValueOptional("channel");
-      if (Option.isNone(selected)) return yield* inspect(services, workspaceId, name);
+      if (Option.isNone(selected)) return yield* inspect(services, target.workspaceId, name);
       const channel = Option.getOrUndefined(command.optionChannelValueOptional("channel"));
       if (
         !channel ||
         (channel.type !== ChannelType.GuildText &&
           channel.type !== ChannelType.GuildAnnouncement) ||
-        !(yield* isLocalSelection(workspaceId, channel, selected.value))
+        !(yield* isLocalSelection(target.workspaceId, channel, selected.value))
       ) {
-        return yield* response.editReply({
+        return yield* target.response.editReply({
           payload: { content: "Choose a text or announcement channel from the target server." },
         });
       }
       yield* update(
         services,
-        workspaceId,
+        target.workspaceId,
         channelPatch[name](yield* requireResolvedId(channel, "channel")),
       );
     }),
@@ -206,7 +216,9 @@ export const makeServerCommand = (services: ServerServices) =>
           .setDescription("Show the server configuration")
           .addStringOption(serverOption),
       Effect.fn("server.status")(function* (command) {
-        const { workspaceId } = yield* beginServerCommand(command);
+        const target = yield* beginServerCommand(command, services.resolve);
+        if (!target) return;
+        const { workspaceId } = target;
         yield* inspect(services, workspaceId);
       }),
     );
@@ -234,7 +246,9 @@ export const makeServerCommand = (services: ServerServices) =>
           )
           .addStringOption(serverOption),
       Effect.fn("server.checkin")(function* (command) {
-        const { workspaceId } = yield* beginServerCommand(command);
+        const target = yield* beginServerCommand(command, services.resolve);
+        if (!target) return;
+        const { workspaceId } = target;
         yield* update(services, workspaceId, {
           autoCheckin: command.optionValue("auto_checkin"),
         });
@@ -292,6 +306,7 @@ const clearServerChannel = (services: ServerServices) =>
 
 const serverServices = Effect.gen(function* () {
   return {
+    resolve: yield* makeServerResolver,
     workflowClient: yield* SheetWorkflowHttpClient,
     capabilityStore: yield* BotCapabilityStore,
   };
@@ -331,14 +346,17 @@ export const serverCommandLayer = Layer.effectDiscard(
     const registry = yield* InteractionsRegistry;
     const command = yield* makeGlobalServerCommand;
     const clear = yield* makeClearServerChannelComponent(yield* serverServices);
-    yield* registry.register(Ix.builder.add(command).add(clear).catchAllCause(Effect.log));
+    const autocomplete = yield* serverAutocomplete("server");
+    yield* registry.register(
+      Ix.builder.add(command).add(clear).add(autocomplete).catchAllCause(Effect.log),
+    );
   }),
 ).pipe(
   Layer.provide(
     Layer.mergeAll(
       discordGatewayLayer,
       discordApplicationLayer,
-      SheetWorkflowHttpClient.layer,
+      targetingLayer,
       BotCapabilityStore.layer.pipe(Layer.provide(prefixedUnstorageLayer)),
     ),
   ),

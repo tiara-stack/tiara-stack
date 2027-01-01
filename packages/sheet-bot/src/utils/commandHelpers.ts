@@ -62,7 +62,10 @@ export const requireNumber = (value: unknown, label: string): Effect.Effect<numb
     : Effect.fail(new SheetBotUtilsCommandHelpersError({ message: `${label} must be a number` }));
 
 export const serverOption = (option: StringOptionBuilder) =>
-  option.setName("server").setDescription("Target server ID (defaults to this server)");
+  option
+    .setName("server")
+    .setDescription("Search servers by name or enter an ID")
+    .setAutocomplete(true);
 
 export const requiredDayOption = (description: string) => (option: NumberOptionBuilder) =>
   option.setName("day").setDescription(description).setRequired(true);
@@ -118,15 +121,6 @@ export const deferEphemeralReply = Effect.gen(function* () {
   yield* response.deferReply({ flags: MessageFlags.Ephemeral });
   return response;
 });
-
-export const beginServerCommand = (command: {
-  optionValueOptional(name: "server"): Option.Option<string>;
-}) =>
-  Effect.gen(function* () {
-    const response = yield* deferEphemeralReply;
-    const workspaceId = yield* resolveWorkspaceId(command.optionValueOptional("server"));
-    return { response, workspaceId };
-  });
 
 const getInteractionChannelId = Effect.gen(function* () {
   const interactionChannel = yield* Interaction.channel();

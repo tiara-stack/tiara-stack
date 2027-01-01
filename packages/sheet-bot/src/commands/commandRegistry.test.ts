@@ -153,17 +153,17 @@ const release = {
   "sheet edit":
     "server~ group=schedules,event,users,teams,runners name copy_from rename users team_name isv tags tags_json oshi resume:boolean page:integer choice:integer local_start time_zone current_zone room day:integer tab hours field=fill,hours,break,monitor,overfill,standby,screenshot,note,visible,ids,names,notes,monitor_ids,monitor_names,oshis,before,after,remove,add range save_to_draft cancel:boolean",
   requests: "number",
-  "server status": "server",
-  "server monitor add": "role!:role server",
-  "server monitor remove": "role!:role server",
-  "server checkin": "auto_checkin!:boolean server",
-  "server monitor-channel": "channel:channel server",
-  "server announcement-channel": "channel:channel server",
-  "slot list": "day!:number server visibility=public,private",
-  "slot post": "day!:number server",
-  "slot remove": "server",
+  "server status": "server~",
+  "server monitor add": "role!:role server~",
+  "server monitor remove": "role!:role server~",
+  "server checkin": "auto_checkin!:boolean server~",
+  "server monitor-channel": "channel:channel server~",
+  "server announcement-channel": "channel:channel server~",
+  "slot list": "day!:number server~ visibility=public,private",
+  "slot post": "day!:number server~",
+  "slot remove": "server~",
   status: "",
-  team: "user:user server",
+  team: "user:user server~",
 };
 type Options = NonNullable<Discord.ApplicationCommandCreateRequest["options"]>;
 const types: Record<number, string> = {

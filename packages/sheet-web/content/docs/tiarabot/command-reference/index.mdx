@@ -39,8 +39,9 @@ Run `/context` privately to check the server, running channel and check-in desti
 Corrections apply once. The current server is selected even in an unmapped channel.
 In DMs or when targeting another server, check how the command accepts `server`.
 For `/context` and `/room`, type a server name and select a suggestion from autocomplete.
-Pasting a Discord server ID alone won’t select it. For `/slot list`, enter the target server’s Discord ID.
-For `/schedule`, `/screenshot`, `/fillers` and `/sheet`, select a server suggestion by name or use its ID. Follow the server ID included in private save and recovery instructions.
+Pasting a Discord server ID alone won’t select it.
+For `/schedule`, `/team`, `/slot`, `/server`, `/screenshot`, `/fillers` and `/sheet`, select a server suggestion by name or use its ID. Follow the server ID included in private save and recovery instructions.
+Suggestions depend on the selected user and action. Use the target server itself for public slot lists, slot buttons, and Discord role or channel selections. In DMs you can inspect server settings, change automatic check-in or request private lookups with an explicit server.
 Owner-only `/feature` commands always require an explicit server ID.
 An explicit server wins. After switching servers, select the room again. A room suggestion from another server won’t work.
 Only a unique running-channel match supplies a room. In a check-in channel or an unmapped
@@ -149,16 +150,16 @@ Anyone can use `/help` without parameters. Use `/context` with optional `server`
 
 ## Schedule, slots, teams, and status
 
-| Command        | Caller access                                         | Required parameters      | Optional parameters    |
-| -------------- | ----------------------------------------------------- | ------------------------ | ---------------------- |
-| `/schedule`    | Self. Monitor when `user` is another person.          | `day`                    | `user`, `server`       |
-| `/fillers`     | Monitor.                                              | `start_hour`, `end_hour` | `server`, `room`       |
-| `/slot list`   | Any Discord user for `private`. Monitor for `public`. | `day`                    | `server`, `visibility` |
-| `/slot post`   | Monitor.                                              | `day`                    | `server`               |
-| `/slot remove` | Monitor.                                              | None                     | `server`               |
-| `/team`        | Self. Monitor when `user` is another person.          | None                     | `user`, `server`       |
-| `/screenshot`  | Monitor.                                              | `day`                    | `server`, `room`       |
-| `/status`      | Any Discord user.                                     | None                     | None                   |
+| Command        | Caller access                                        | Required parameters      | Optional parameters    |
+| -------------- | ---------------------------------------------------- | ------------------------ | ---------------------- |
+| `/schedule`    | Self. Monitor or application owner for another user. | `day`                    | `user`, `server`       |
+| `/fillers`     | Monitor.                                             | `start_hour`, `end_hour` | `server`, `room`       |
+| `/slot list`   | Server member for `private`. Monitor for `public`.   | `day`                    | `server`, `visibility` |
+| `/slot post`   | Monitor.                                             | `day`                    | `server`               |
+| `/slot remove` | Monitor.                                             | None                     | `server`               |
+| `/team`        | Self. Monitor or application owner for another user. | None                     | `user`, `server`       |
+| `/screenshot`  | Monitor.                                             | `day`                    | `server`, `room`       |
+| `/status`      | Any Discord user.                                    | None                     | None                   |
 
 Choose a suggested room for screenshots and fillers, including scheduled rooms without a running channel.
 
@@ -322,7 +323,7 @@ Team submission has one availability gate: the server feature flag must be enabl
 
 ## Parameter defaults and targeting another server
 
-- Omit an optional `server` to use the current Discord server. In DMs or for another server, select an autocomplete suggestion for `/context` and `/room`. Enter a Discord server ID for ID-based commands such as `/slot`. The owner must always supply the server ID for `/feature`.
+- Omit an optional `server` to use the current Discord server. In DMs or for another server, select an autocomplete suggestion for `/context` and `/room`. For `/slot list` with private visibility, `/team` and `/server status`, select a server by name or enter its ID. The owner must always supply the server ID for `/feature`.
 - Permissions are always checked against the targeted server. Supplying `server` does not bypass its monitor-role or Manage Server requirement.
 - `day` is the schedule-sheet day number.
 - `hour` is the schedule hour TiaraBot should use. If it is omitted, TiaraBot resolves the applicable hour from the interaction time.
