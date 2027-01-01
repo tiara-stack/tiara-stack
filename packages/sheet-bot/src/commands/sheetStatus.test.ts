@@ -7113,6 +7113,66 @@ it.effect(
     }).pipe(Effect.provide(transferLayer)),
 );
 
+it.effect("reviews diagnostics alone privately before discard and requires refreshed history", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("history");
+    const discard = yield* sheetCommandHarness("discard");
+    const blocked = yield* invoke("100", historyOptions);
+    expect(blocked).toContain("Restore disabled");
+    expect(blocked).toContain("2 diagnostics pending");
+    expect(blocked).not.toMatch(/private-path|private-message|action:restore/);
+    const review = yield* discard.invoke("101", [transferServer]);
+    expect(review).toContain("Discard will remove 2 diagnostics.");
+    expect(review).not.toMatch(/baseline|private-path|private-message|Conflict/);
+    expect(review).toContain("confirm:101 server_id:" + north);
+    expect(discard.files).toEqual([]);
+    expect(h.queued).toEqual([]);
+    expect(yield* discard.invoke("102", discardConfirmation("101"))).toContain("discard queued");
+    expect(h.queued).toEqual([
+      { workspaceId: north, expectedDraftVersion: 4, expectedBaselineDigest: null },
+    ]);
+    h.finishDiscard();
+    expect(yield* discard.invoke("103", [transferServer])).toContain(
+      "no Sheet Configuration draft",
+    );
+    expect(replyContent(yield* invoke("104", historyAction("restore", "100")))).toBe(
+      expiredHistory,
+    );
+    expect(h.queued).toHaveLength(1);
+    const refreshed = yield* invoke("105", historyOptions);
+    expect(refreshed).toContain("Draft v5");
+    expect(refreshed).toContain("action:restore");
+    expect(refreshed).not.toContain("diagnostics pending");
+    expect(yield* invoke("106", historyAction("restore", "105"))).toContain("rollback queued");
+    expect(h.queued.at(-1)).toEqual({
+      workspaceId: north,
+      expectedDraftVersion: 5,
+      revisionId: "saved",
+    });
+  }).pipe(
+    Effect.provide(
+      Layer.sync(Harness, () => {
+        const diagnostics = ["private-path-1", "private-path-2"].map((path) => ({
+          code: "Conflict",
+          severity: "error",
+          path,
+          message: "private-message",
+        }));
+        const h = makeHarness("live-only", true, north, diagnostics);
+        h.revisionSaved("saved");
+        return {
+          ...h,
+          finishDiscard: () => {
+            diagnostics.length = 0;
+            h.finishDiscard();
+          },
+        };
+      }),
+    ),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
 it.effect("keeps the selected server in history comparison instructions remotely and in DMs", () =>
   Effect.gen(function* () {
     const { invoke, h } = yield* sheetCommandHarness("history");

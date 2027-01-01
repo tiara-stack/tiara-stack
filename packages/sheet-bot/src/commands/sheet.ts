@@ -2881,9 +2881,10 @@ const discardChanges = Effect.fn("sheet.discardChanges")(function* (
   state: OwnedSheetConfigurationState,
 ) {
   if (state.configuration === null) {
-    if (state.baselineDigest === null) return undefined;
     const count = state.diagnostics.length;
-    return `No configuration fields are pending. Discard will remove the saved baseline and ${count} diagnostic${count === 1 ? "" : "s"}.`;
+    if (state.baselineDigest === null && count === 0) return undefined;
+    const baseline = state.baselineDigest === null ? "" : "the saved baseline and ";
+    return `No configuration fields are pending. Discard will remove ${baseline}${count} diagnostic${count === 1 ? "" : "s"}.`;
   }
   const { live } = yield* loadLiveStatus(client, workspaceId, state);
   return draftChanges(live, state.configuration) || "No pending field changes.";
