@@ -38,14 +38,13 @@ type WorkflowPayload<TWorkflow extends WorkflowDefinition> = Schema.Schema.Type<
   TWorkflow["payloadSchema"]
 >;
 
-// A member invocation key identifies the sweep slot, not its selected sheet.
+// An autonomous invocation key identifies the sweep slot, not its selected sheet.
 // Only the store can compare the owner, encoded run and original start command.
 const replayRun = (
   store: typeof WorkflowStore.Service,
   input: EnqueueWorkflow,
   error: SqlError.SqlError,
 ) => {
-  if (input.workflowName !== membersKickWorkflow.name) return store.getRun(input.runId);
   return store.getRunForEnqueueReplay(input).pipe(
     Effect.mapError(() => error),
     Effect.filterOrFail(

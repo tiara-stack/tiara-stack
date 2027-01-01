@@ -1,9 +1,22 @@
+import { makeTrustedSheetPersistenceMock } from "./testHelpers";
+import { makeSheetDataProvider, SheetDataProvider } from "./sheetDataProvider";
+import { SheetBotDeliveryClient } from "./sheetBotDeliveryClient";
+import { checkinsOpenWorkflowOperationsLayer } from "@/workflows/checkins/openOperations";
+import { CheckinsOpenWorkflowOperations } from "@/workflows/checkins/openService";
+import {
+  CheckinsOpenExecution,
+  CheckinsOpenResolvedExecution,
+} from "@/workflows/checkins/openSchema";
+import { makeCheckinsOpenDeliveryKey } from "@/workflows/checkins/keys";
+import { makeRecordingWorkflowAuthorization } from "@/workflows/shared/testHelpers";
+
 import { makeMemberKickAutonomousInvocationId } from "@/workflows/members/keys";
 import { describe, expect, it } from "@effect/vitest";
 import { Cause, ConfigProvider, DateTime, Effect, Equal, Exit, Option, Schema } from "effect";
 import { SqlError } from "effect/unstable/sql";
 import { ServicePrincipal } from "sheet-auth/identity";
 import {
+  sourceForLegacySettings,
   scheduleHourAt,
   scheduleTimeReferenceMetadataFrom,
   ScheduleTimeReferenceMetadata,
@@ -41,6 +54,7 @@ const configLayer = ConfigProvider.layer(
 
 const workspaceId = Schema.decodeUnknownSync(WorkspaceId)("workspace-1");
 
+const legacyTarget = { spreadsheetId: "sheet-1", source: sourceForLegacySettings() };
 const workspace = (workspaceId: string, sheetId: string | null = "sheet-1") => ({
   workspaceId,
   sheetId,
@@ -289,8 +303,18 @@ describe("AutonomousTriggerService", () => {
             (left.conversationName ?? "").localeCompare(right.conversationName ?? ""),
           ),
       ).toEqual([
-        { workspaceId: "workspace-1", conversationName: "main", hour: 59 },
-        { workspaceId: "workspace-1", conversationName: "side", hour: 59 },
+        {
+          admittedTarget: legacyTarget,
+          workspaceId: "workspace-1",
+          conversationName: "main",
+          hour: 59,
+        },
+        {
+          admittedTarget: legacyTarget,
+          workspaceId: "workspace-1",
+          conversationName: "side",
+          hour: 59,
+        },
       ]);
     }),
   );
@@ -321,6 +345,7 @@ describe("AutonomousTriggerService", () => {
 
       expect(calls).toHaveLength(1);
       expect(calls[0]?.input).toEqual({
+        admittedTarget: legacyTarget,
         workspaceId: "workspace-1",
         conversationName: "main",
         hour: 82,
@@ -367,6 +392,9 @@ describe("AutonomousTriggerService", () => {
       yield* run({ kind: "chapter-start", instantEpochMs: chapterStart, hour: 49 }, chapterStart);
       yield* run({ kind: "event-start", instantEpochMs: eventStart, hour: 1 }, eventStart);
 
+      expect(checkinCalls.map((c) => c.input.admittedTarget)).toEqual(
+        cleanupCalls.map((c) => c.input.admittedTarget),
+      );
       expect(checkinCalls.map(({ input }) => input.hour)).toEqual([82, 82]);
       expect(cleanupCalls[0]?.input.admittedTarget).toMatchObject({
         spreadsheetId: "sheet-1",
@@ -600,10 +628,30 @@ describe("AutonomousTriggerService", () => {
             (left.conversationName ?? "").localeCompare(right.conversationName ?? ""),
           ),
       ).toEqual([
-        { workspaceId: "workspace-1", conversationName: "main", hour: 3 },
-        { workspaceId: "workspace-1", conversationName: "main", hour: 3 },
-        { workspaceId: "workspace-1", conversationName: "side", hour: 3 },
-        { workspaceId: "workspace-1", conversationName: "side", hour: 3 },
+        {
+          admittedTarget: legacyTarget,
+          workspaceId: "workspace-1",
+          conversationName: "main",
+          hour: 3,
+        },
+        {
+          admittedTarget: legacyTarget,
+          workspaceId: "workspace-1",
+          conversationName: "main",
+          hour: 3,
+        },
+        {
+          admittedTarget: legacyTarget,
+          workspaceId: "workspace-1",
+          conversationName: "side",
+          hour: 3,
+        },
+        {
+          admittedTarget: legacyTarget,
+          workspaceId: "workspace-1",
+          conversationName: "side",
+          hour: 3,
+        },
       ]);
     }),
   );
@@ -893,7 +941,10 @@ describe("AutonomousTriggerService", () => {
         authorize: () => Effect.void,
       } as unknown /* oxlint-disable typescript/no-unsafe-type-assertion -- inherited master site */ as typeof ReadOnlyWorkflowAuthorization.Service /* oxlint-enable typescript/no-unsafe-type-assertion -- inherited master site */;
       const enqueuer = yield* AutonomousWorkflowEnqueuer.make.pipe(
-        Effect.provideService(WorkflowStore, store),
+        Effect.provideService(WorkflowStore, {
+          ...store,
+          getRunForEnqueueReplay: ({ runId }) => store.getRun(runId),
+        }),
         Effect.provideService(ReadOnlyWorkflowAuthorization, authorization),
       );
 
@@ -1181,3 +1232,274 @@ it.effect("does not upgrade unbound member jobs or accept unreadable replay evid
     expect(f.state.loose).toBe(0);
   }),
 );
+
+it.effect("keeps one automatic check-in binding per sweep slot", () =>
+  Effect.gen(function* () {
+    const f = yield* replayFixture;
+    const sweep = (sheet: string) =>
+      runService<AutonomousSweepResult>(
+        (service) => service.sweepAutoCheckin(Date.UTC(2026, 3, 1, 13)),
+        {
+          workspaces: [workspace("workspace-1", sheet)],
+          conversations: [conversation("managed", "main", "role")],
+          enqueuer: f.enqueuer,
+          firstEventHour: 1,
+        },
+      );
+    expect((yield* sweep("sheet-1")).acceptedInvocationCount).toBe(1);
+    const results = yield* Effect.all([sweep("sheet-1"), sweep("sheet-2")], { concurrency: 2 });
+    expect(results.map((r) => r.acceptedInvocationCount)).toEqual([1, 0]);
+    expect(f.state.commands).toBe(1);
+    expect(f.state.loose).toBe(0);
+    expect(new Set(f.attempts.map((a) => a.runId)).size).toBe(1);
+    expect(f.attempts[0]?.payload).toMatchObject({
+      input: { admittedTarget: { spreadsheetId: "sheet-1", source: { kind: "legacy" } } },
+    });
+  }),
+);
+
+it.effect("rejects a changed owned revision and cannot upgrade an unbound check-in", () =>
+  Effect.gen(function* () {
+    const f = yield* replayFixture;
+    const request = memberRequest();
+    const send = (revisionId?: string) =>
+      f.enqueuer.enqueueCheckinsOpen({
+        invocationId: makeCheckinsOpenAutonomousInvocationId({
+          workspaceId,
+          eventStartEpochMs: 0,
+          scheduledHourBucketEpochMs: scheduledHourMillis,
+          hour: 2,
+          conversationName: "main",
+        }),
+        principal: Schema.decodeUnknownSync(ServicePrincipal)({
+          ...request.principal,
+          serviceId: "auto-checkin",
+          oauthClientId: "sheet-auto-checkin",
+        }),
+        input: Schema.decodeUnknownSync(CheckinsOpen.input)({
+          workspaceId,
+          conversationName: "main",
+          hour: 2,
+          ...(revisionId
+            ? {
+                admittedTarget: { spreadsheetId: "sheet-1", source: { kind: "owned", revisionId } },
+              }
+            : {}),
+        }),
+      });
+    f.state.mode = "lost";
+    yield* send("rev-1");
+    yield* send("rev-1");
+    expect(yield* Effect.isFailure(send("rev-2"))).toBe(true);
+    expect(yield* Effect.isFailure(send())).toBe(true);
+    expect(f.state.commands).toBe(1);
+    expect(f.state.loose).toBe(0);
+  }),
+);
+
+const eventStart = Date.UTC(2026, 3, 1, 12);
+const roundTripFixture = (owned: boolean) => {
+  const base = makeTrustedSheetPersistenceMock();
+  const row = { ...workspace(workspaceId), announcementConversationId: null };
+  const timing = {
+    scheduleTimeReference: { kind: "event-start", instantEpochMs: eventStart, hour: 1 },
+    scheduleTimeReferenceBaselineDigest: "baseline-a",
+  };
+  let version = 1;
+  const source = () =>
+    owned
+      ? { kind: "owned", revisionId: "revision-" + version, ...timing }
+      : {
+          kind: "legacy",
+          binding: {
+            status: "bound",
+            expectedTitle: "Schedule",
+            layoutVersion: "v2",
+            sheetId: version,
+            spreadsheetId: "sheet-1",
+            ...timing,
+          },
+        };
+  const column = (startColumn: number) => ({
+    sheetId: 0,
+    startRow: 0,
+    endRow: "sheet-end",
+    startColumn,
+    endColumn: startColumn + 1,
+  });
+  const persistence: TrustedSheetPersistence["Service"] = {
+    ...base,
+    workspaces: {
+      ...base.workspaces,
+      getAutoCheckinWorkspaces: () => Effect.succeed([row]),
+      getWorkspaceConfigByWorkspaceId: () => Effect.succeed(Option.some(row)),
+      getWorkspaceConversations: () => Effect.succeed([conversation("running", "main")]),
+    },
+    checkinMessages: {
+      ...base.checkinMessages,
+      getMessageSet: () =>
+        Effect.succeed(
+          Option.some({
+            ...row,
+            eventStartEpochMs: eventStart,
+            messageSetGeneration: 1,
+            updatedBy: "fixture",
+          }),
+        ),
+    },
+    sheetConfiguration: {
+      ...base.sheetConfiguration,
+      getSheetConfiguration: () =>
+        Effect.succeed(
+          Option.some({
+            ...row,
+            source: source(),
+            activeRevisionId: owned ? "revision-" + version : null,
+            legacyBinding: null,
+            draftVersion: 1,
+            baseRevisionId: null,
+            baselineDigest: null,
+            draft: null,
+            diagnostics: [],
+            updatedBy: null,
+          }),
+        ),
+      getSheetConfigurationRevisionById: ({ revisionId }) =>
+        Effect.succeed(
+          Option.some({
+            ...row,
+            revisionId,
+            spreadsheetId: "sheet-1",
+            createdBy: "fixture",
+            configuration: {
+              schemaVersion: 1,
+              spreadsheetId: "sheet-1",
+              users: { userIds: column(0), userSheetNames: column(1) },
+              teams: [],
+              event: { startTimeEpochMs: eventStart },
+              schedules: [],
+              runners: [],
+            },
+          }),
+        ),
+    },
+  };
+  const reads: string[] = [];
+  const unused = () => Effect.die("unexpected provider call");
+  const data = makeSheetDataProvider(
+    persistence,
+    {
+      loadCheckin: (sheet) =>
+        Effect.sync(() => {
+          reads.push(sheet);
+          const fills = Array.from({ length: 5 }, (_, i) => ({
+            accountId: String(i + 1),
+            name: "player-" + i,
+          }));
+          return {
+            eventStartEpochMs: eventStart,
+            schedules: [{ hour: 3, fills, monitor: null, overfillCount: 0 }],
+          };
+        }),
+      loadLegacyScheduleTimeReference: unused,
+      loadRoomOrder: unused,
+    },
+    { load: unused, loadAll: unused },
+    "discord-main",
+  );
+  const operations = Effect.service(CheckinsOpenWorkflowOperations).pipe(
+    Effect.provide(checkinsOpenWorkflowOperationsLayer),
+    Effect.provide(TrustedSheetPersistence.testLayer(persistence)),
+    Effect.provide(SheetDataProvider.testLayer(data)),
+    Effect.provide(
+      SheetBotDeliveryClient.testLayer({
+        get: () => {
+          throw new Error("unexpected delivery");
+        },
+      }),
+    ),
+    Effect.provide(ReadOnlyWorkflowAuthorization.testLayer(makeRecordingWorkflowAuthorization([]))),
+    Effect.provide(configLayer),
+  );
+  return {
+    persistence,
+    source,
+    reads,
+    operations,
+    select: (n: number) => {
+      version = n;
+    },
+  };
+};
+const jsonCopy = (value: unknown): unknown => JSON.parse(JSON.stringify(value));
+for (const owned of [true, false])
+  it.effect(
+    "round trips scheduled check-in through both actions: " + (owned ? "owned" : "legacy"),
+    () =>
+      Effect.gen(function* () {
+        const f = roundTripFixture(owned);
+        const store = yield* replayFixture;
+        const sweep = AutonomousTriggerService.make.pipe(
+          Effect.flatMap((s) => s.sweepAutoCheckin(eventStart + scheduledHourMillis)),
+          Effect.provideService(TrustedSheetPersistence, f.persistence),
+          Effect.provideService(AutonomousTriggerProvider, makeProvider(eventStart, 1)),
+          Effect.provideService(AutonomousWorkflowEnqueuer, store.enqueuer),
+          Effect.provide(configLayer),
+        );
+        expect((yield* sweep).acceptedInvocationCount).toBe(1);
+        const start = store.attempts[0];
+        if (!start) return yield* Effect.die("missing command");
+        const replay = Schema.decodeUnknownSync(CheckinsOpenWorkflow.payloadSchema)(
+          jsonCopy(start.payload),
+        );
+        const execution = Schema.decodeUnknownSync(CheckinsOpenExecution)(jsonCopy(replay));
+        expect(execution.input.admittedTarget).toEqual({
+          spreadsheetId: "sheet-1",
+          source: f.source(),
+        });
+        expect(execution.invocationId).toBe(start.runId);
+        expect(yield* CheckinsOpenWorkflow.executionId(execution)).toBe(start.executionId);
+        expect((yield* sweep).acceptedInvocationCount).toBe(1);
+        expect(store.lookups[0]?.payload).toEqual(jsonCopy(start.payload));
+        const operations = yield* f.operations;
+        f.select(2);
+        expect((yield* sweep).acceptedInvocationCount).toBe(0);
+        expect(store.state.commands).toBe(1);
+        expect(yield* Effect.isFailure(operations.resolve(execution))).toBe(true);
+        expect(f.reads).toEqual([]);
+        f.select(1);
+        const context = yield* operations.resolve(execution);
+        const next = Schema.decodeUnknownSync(CheckinsOpenResolvedExecution)(
+          jsonCopy({ ...execution, context }),
+        );
+        expect(next.input.admittedTarget).toEqual(execution.input.admittedTarget);
+        expect(next.context.generated.fillCount).toBe(5);
+        f.select(2);
+        const key = makeCheckinsOpenDeliveryKey(
+          execution.invocationId,
+          "deliver-tentative-room-order",
+        );
+        const failure = yield* Effect.flip(
+          operations.deliverTentativeRoomOrder(next, key, key, key),
+        );
+        expect(failure).toMatchObject({ code: "ProviderRejected" });
+        expect(f.reads).toEqual(["sheet-1"]);
+        const historical = Schema.decodeUnknownSync(CheckinsOpenExecution)(
+          jsonCopy({ ...execution, input: { workspaceId, conversationName: "main", hour: 3 } }),
+        );
+        expect(historical.input.admittedTarget).toBeUndefined();
+        const interactive = Schema.decodeUnknownSync(CheckinsOpenExecution)(
+          jsonCopy({
+            invocationId: execution.invocationId,
+            principal: {
+              kind: "user",
+              userId: "user-1",
+              discordAccount: { accountId: "discord-user-1" },
+            },
+            input: { workspaceId, conversationId: "running", responseReference: "manual" },
+          }),
+        );
+        expect(interactive.input.admittedTarget).toBeUndefined();
+        expect(interactive.input.responseReference).toBe("manual");
+      }),
+  );

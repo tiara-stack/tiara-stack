@@ -302,6 +302,7 @@ export const checkinsOpenWorkflowOperationsLayer = Layer.effect(
 
         const generated = yield* dataProvider
           .generateCheckin({
+            admittedTarget: input.admittedTarget,
             workspaceId: input.workspaceId,
             ...(Predicate.isUndefined(input.conversationId)
               ? {}
@@ -1107,8 +1108,19 @@ export const checkinsOpenWorkflowOperationsLayer = Layer.effect(
               ),
             );
           }
+          if (
+            execution.input.admittedTarget &&
+            execution.input.workspaceId !== execution.context.workspaceId
+          )
+            return yield* Effect.fail(
+              interactiveInvalidRequest(
+                "SheetConfigurationChanged",
+                "Scheduled check-in workspace changed",
+              ),
+            );
           const generated = yield* dataProvider
             .generateRoomOrder({
+              admittedTarget: execution.input.admittedTarget,
               workspaceId: execution.context.workspaceId,
               conversationId: execution.context.generated.runningConversationId,
               hour: execution.context.generated.hour,

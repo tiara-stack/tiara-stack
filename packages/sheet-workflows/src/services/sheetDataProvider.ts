@@ -5,6 +5,7 @@ import {
   DateTime,
   Duration,
   Effect,
+  Equal,
   Layer,
   Option,
   Predicate,
@@ -26,6 +27,7 @@ import {
 import { scheduleTimeReferenceMetadataFromLegacy } from "sheet-domain/compatibility";
 import {
   CheckinReview,
+  type CheckinsOpenInput,
   SpreadsheetId,
   type SchedulesLoadWorkspaceSuccess,
   type WorkspaceId,
@@ -212,6 +214,7 @@ type CheckinSavedMessageResolver = (observation: {
 }) => Effect.Effect<string | null | undefined, unknown>;
 
 type CheckinGenerationInput = {
+  readonly admittedTarget?: CheckinsOpenInput["admittedTarget"];
   readonly workspaceId: WorkspaceId;
   readonly conversationId?: string | undefined;
   readonly conversationName?: string | undefined;
@@ -221,6 +224,7 @@ type CheckinGenerationInput = {
 };
 
 type RoomOrderGenerationInput = {
+  readonly admittedTarget?: CheckinsOpenInput["admittedTarget"];
   readonly workspaceId: WorkspaceId;
   readonly conversationId?: string | undefined;
   readonly conversationName?: string | undefined;
@@ -347,6 +351,7 @@ export const selectCheckinTemplate = (options: {
 const loadActiveWorkspace = (
   persistence: TrustedSheetPersistence["Service"],
   workspaceId: WorkspaceId,
+  target?: CheckinsOpenInput["admittedTarget"],
 ) =>
   Effect.gen(function* () {
     const workspace = yield* persistence.workspaces
@@ -362,6 +367,7 @@ const loadActiveWorkspace = (
       persistence,
       workspaceId,
       Option.some(workspaceConfig),
+      target !== undefined,
     ).pipe(
       Effect.timeout("30 seconds"),
       Effect.mapError((cause) => providerError("resolve-spreadsheet")(cause)),
@@ -371,19 +377,34 @@ const loadActiveWorkspace = (
         providerError("resolve-spreadsheet")(new Error("Workspace sheet is not configured")),
       );
     }
+    if (
+      target !== undefined &&
+      !Equal.equals(target, {
+        spreadsheetId: active.value.spreadsheetId,
+        source: active.value.source,
+      })
+    )
+      return yield* Effect.fail(
+        providerError("resolve-spreadsheet")(new Error("Scheduled sheet configuration changed")),
+      );
     return { workspaceConfig, active: active.value };
   });
 
 const resolveConversation = (
   persistence: TrustedSheetPersistence["Service"],
   input: {
+    readonly admittedTarget?: CheckinsOpenInput["admittedTarget"];
     readonly workspaceId: WorkspaceId;
     readonly conversationId?: string;
     readonly conversationName?: string;
   },
 ) =>
   Effect.gen(function* () {
-    const { workspaceConfig, active } = yield* loadActiveWorkspace(persistence, input.workspaceId);
+    const { workspaceConfig, active } = yield* loadActiveWorkspace(
+      persistence,
+      input.workspaceId,
+      input.admittedTarget,
+    );
 
     const conversations = yield* persistence.workspaces
       .getWorkspaceConversations({ workspaceId: input.workspaceId, running: true })

@@ -335,7 +335,16 @@ export class AutonomousTriggerService extends Context.Service<
             const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(
               workspace.workspaceId,
             );
-            const active = yield* requireActiveConfiguration(persistence, workspaceId, workspace);
+            const active = yield* requireActiveConfiguration(
+              persistence,
+              workspaceId,
+              workspace,
+              true,
+            );
+            const admittedTarget = structuredClone({
+              spreadsheetId: active.spreadsheetId,
+              source: active.source,
+            });
             const conversations = yield* persistence.workspaces.getWorkspaceConversations({
               workspaceId,
               running: true,
@@ -368,6 +377,7 @@ export class AutonomousTriggerService extends Context.Service<
                       invocationId,
                       input: {
                         workspaceId,
+                        admittedTarget,
                         conversationName,
                         hour,
                       } satisfies typeof CheckinsOpen.input.Type,
