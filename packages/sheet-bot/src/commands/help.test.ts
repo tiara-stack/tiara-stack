@@ -58,6 +58,7 @@ it.effect("leads returning users from the opt-in update to private help and the 
     );
     expect(replies[1]).toContain("/sheet review action:apply_now publishes one correction");
     expect(replies[1]).toContain("/sheet review action:apply_all publishes all reviewed changes");
+    expect(replies[1]).toContain("/sheet check focus:fill");
     expect(replies[1]).toContain("server");
     expect(replies[1]).toContain("/sheet history to compare, copy or restore");
     expect(replies[1]).not.toMatch(/server_id|\/sheet rollback|\/kick manual/);

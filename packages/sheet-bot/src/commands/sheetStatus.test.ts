@@ -8005,3 +8005,213 @@ it.effect("checks current management rights before cancelling a known ticket", (
     expect(handoff.cancelled()).toBe(false);
   }).pipe(Effect.provide(transferLayer), Effect.provide(connectLayer)),
 );
+
+const focusedFill = [
+  namedOption("server", "north-choice"),
+  namedOption("focus", "fill"),
+  roomOption("Room A"),
+  dayOption(2),
+];
+
+it.effect(
+  "shows a private focused pass beside a failing complete draft and checks live independently",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, requests, h } = yield* sheetCommandHarness("check");
+      const focused = yield* invoke("8201", focusedFill);
+      for (const part of [
+        north,
+        "File next-sheet",
+        "Draft v4",
+        "Focused check",
+        "fill + hours",
+        "Room A",
+        "Day 2",
+        "UTC",
+        "Configuration: passed",
+        "Provider: verified",
+        "Focused result: passed",
+        "Workspace readiness: not assessed",
+      ])
+        expect(focused).toContain(part);
+      expect(focused).not.toMatch(/users\.userIds|Readiness: ready|shared cells/);
+      const complete = yield* invoke("8202", [transferServer]);
+      expect(complete).toContain("Full configuration check");
+      expect(complete).toContain("users.userIds");
+      expect(complete).toContain("Readiness: blocked");
+      const names = yield* invoke("8203", [transferServer, namedOption("focus", "names")]);
+      expect(names).toContain("users.userIds");
+      expect(names).toContain("Focused result: blocked");
+      const active = yield* invoke("8204", [...focusedFill, namedOption("action", "live")]);
+      expect(active).toContain("File live-sheet · Live revision r1");
+      expect(active).toContain("Focused result: passed");
+      expect(requests.map((r) => r.spreadsheetId)).toEqual([
+        "next-sheet",
+        "next-sheet",
+        "next-sheet",
+        "live-sheet",
+      ]);
+      for (const request of requests)
+        expect(request).toMatchObject({ workspaceId: north, readPolicy: "fresh" });
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("invalid", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+);
+
+it.effect(
+  "checks dependent fill dimensions from hours and preserves local findings during an outage",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h, requests } = yield* sheetCommandHarness("check");
+      const hours = [transferServer, namedOption("focus", "hours")];
+      const mismatch = yield* invoke("8210", hours);
+      expect(mismatch).toContain("Expected 93 hour rows, got 92 fill rows");
+      expect(mismatch).toContain("Provider: verified");
+      expect(mismatch).toContain("Focused result: blocked");
+      const complete = yield* invoke("8211", [transferServer]);
+      expect(complete).toContain("Readiness: blocked");
+      h.metadataFailure = true;
+      const unavailable = yield* invoke("8212", [transferServer, namedOption("focus", "names")]);
+      expect(unavailable).toContain("Configuration: passed");
+      expect(unavailable).toContain("Provider: unverified");
+      expect(unavailable).toContain("Focused result: blocked");
+      expect(unavailable).not.toMatch(/private provider failure|Readiness: ready/);
+      expect(requests).toHaveLength(3);
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect(
+  "fails closed for unknown or incompatible focus and never falls back to a complete check",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h, requests } = yield* sheetCommandHarness("check");
+      for (const [i, options] of [
+        [namedOption("focus", "unknown")],
+        [roomOption("Room A")],
+        [namedOption("focus", "event"), dayOption(2)],
+        [namedOption("focus", "fill"), roomOption("Missing")],
+      ].entries()) {
+        const reply = yield* invoke(String(8220 + i), [transferServer, ...options]);
+        expect(reply).toContain("focus");
+        expect(reply).not.toMatch(/ready|passed|Full configuration check/);
+      }
+      expect(requests).toEqual([]);
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect(
+  "checks saved tab identities within focus and keeps local errors on provider denial",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h, requests } = yield* sheetCommandHarness("check");
+      h.tabName = "Renamed";
+      expect(yield* invoke("8230", focusedFill)).toContain("Focused result: passed");
+      h.tabId = 77;
+      const missing = yield* invoke("8231", focusedFill);
+      expect(missing).toContain("hourRange (SheetMissing)");
+      expect(missing).toContain("fillRange (SheetMissing)");
+      expect(missing).not.toMatch(/users\.|visibleCell|Focused result: passed/);
+      h.metadataDenial = "spreadsheet";
+      const denied = yield* invoke("8232", [transferServer, namedOption("focus", "names")]);
+      for (const detail of [
+        "users.userIds",
+        "Provider: unverified",
+        "sharing",
+        "Focused result: blocked",
+      ])
+        expect(denied).toContain(detail);
+      expect(denied).not.toContain("private details");
+      expect(requests).toHaveLength(3);
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("invalid", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+);
+
+for (const change of ["checkpoint", "revocation"] as const) {
+  it.effect("rechecks focused results after " + change + " during metadata retrieval", () =>
+    Effect.gen(function* () {
+      const { invoke, h, started, release } = yield* sheetCommandHarness("check");
+      h.blockNextSubmission = true;
+      const checking = yield* invoke("8240", focusedFill).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      if (change === "checkpoint") h.advanceDraft();
+      else h.revoke();
+      yield* Deferred.succeed(release, undefined);
+      const result = yield* Fiber.join(checking);
+      if (change === "checkpoint") {
+        expect(result).toContain("Results are stale");
+        expect(result).toContain("Focused result: blocked");
+      } else {
+        expect(result).toContain("aren't allowed");
+        expect(result).not.toMatch(/Room A|next-sheet|Draft v|Focused result|Workspace/);
+      }
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(transferLayer)),
+  );
+}
+
+it.effect(
+  "checks group scopes and independent optional fields without leaking unrelated findings",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("check");
+      for (const [i, focus] of [
+        "event",
+        "users",
+        "teams",
+        "runners",
+        "screenshot",
+        "visible",
+      ].entries()) {
+        const reply = yield* invoke(String(8250 + i), [
+          transferServer,
+          namedOption("focus", focus),
+        ]);
+        expect(reply).toContain("Focused result: passed");
+        expect(reply).not.toMatch(/Readiness: ready|fillRange/);
+      }
+      const schedules = yield* invoke("8260", [transferServer, namedOption("focus", "schedules")]);
+      expect(schedules).toContain("fillRange");
+      expect(schedules).toContain("Focused result: blocked");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect(
+  "withholds a focused reply if management access disappears during the last checkpoint read",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("check");
+      const reply = yield* invoke("8270", focusedFill);
+      expect(reply).toContain("aren't allowed");
+      expect(reply).not.toMatch(/Room A|next-sheet|Draft v|Focused result|Workspace/);
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        Layer.sync(Harness, () => {
+          const h = makeHarness("pending", true, north);
+          return {
+            ...h,
+            client: {
+              ...h.client,
+              getSheetConfiguration: (id: string) =>
+                h.client.getSheetConfiguration(id).pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      if (h.metadata.observations) h.revoke();
+                    }),
+                  ),
+                ),
+            },
+          };
+        }),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+);

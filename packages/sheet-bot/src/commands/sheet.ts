@@ -1,3 +1,10 @@
+import {
+  checkFocus,
+  dimensionFindings,
+  resolveCheckScope,
+  type CheckScope,
+  type CheckSelection,
+} from "./sheetCheck";
 import { createHash } from "node:crypto";
 import { inlineCode } from "@discordjs/formatters";
 import { combinedDraft, draftChanges, literalDraftText } from "./sheetChanges";
@@ -1712,7 +1719,14 @@ const freshPublicationMetadata = (
 const checkFindings = (diagnostics: ReadonlyArray<typeof SheetConfigurationDiagnostic.Type>) =>
   diagnostics
     .slice(0, 4)
-    .map(({ path, code }) => path + " (" + code + ")")
+    .map(
+      (finding) =>
+        finding.path +
+        " (" +
+        finding.code +
+        ")" +
+        (Predicate.hasProperty(finding, "dimensions") ? " " + finding.message : ""),
+    )
     .join(", ") + (diagnostics.length > 4 ? " and " + (diagnostics.length - 4) + " more" : "");
 
 const localCheckDiagnostics = (
@@ -1787,7 +1801,30 @@ const checkReadiness = (
   return "Readiness: ready at check time";
 };
 
+const focusedResult = (workspaceId: string, passed: boolean, liveOnly: boolean) =>
+  [
+    "Focused result: " + (passed ? "passed" : "blocked"),
+    "Workspace readiness: not assessed. Run " +
+      checkCommand(workspaceId, liveOnly) +
+      " without a focus.",
+  ].join("\n");
+
+const checkProviderSummary = (
+  verified: boolean,
+  bindings: SheetConfigurationState["diagnostics"],
+  retry: string,
+) => {
+  if (!verified)
+    return `unverified · check Google Sheets sharing and retry ${retry}. Open-ended row counts are unverified.`;
+  return (
+    "verified fresh read access · " +
+    (bindings.length ? checkFindings(bindings) : "tab IDs and grid bounds passed")
+  );
+};
+const checkCommand = (workspaceId: string, live: boolean) =>
+  "/sheet check " + (live ? "action:live " : "") + "server:" + workspaceId;
 const formatCheckReport = ({
+  scope,
   workspaceId,
   file,
   state,
@@ -1802,6 +1839,7 @@ const formatCheckReport = ({
   readonly workspaceId: string;
   readonly file: string;
   readonly state: OwnedSheetConfigurationState;
+  readonly scope: CheckScope | undefined;
   readonly local: SheetConfigurationState["diagnostics"];
   readonly bindings: SheetConfigurationState["diagnostics"];
   readonly verified: boolean;
@@ -1810,34 +1848,64 @@ const formatCheckReport = ({
   readonly stale: boolean;
   readonly draft: boolean;
 }) => {
+  const retry = checkCommand(workspaceId, !draft);
   const label = draft
     ? "Draft v" + state.draftVersion
     : "Live revision " + statusId(state.source.revisionId ?? "");
-  const provider = verified
-    ? "verified fresh read access · " +
-      (bindings.length ? checkFindings(bindings) : "tab IDs and grid bounds passed")
-    : `unverified · check Google Sheets sharing and retry /sheet check server:${workspaceId}.`;
   return [
     "Workspace " + workspaceId + " · File " + statusId(file) + " · " + label,
-    "Full configuration check · " + new Date(time).toISOString() + " UTC",
+    (scope ? "Focused check · " + scope.label : "Full configuration check") +
+      " · " +
+      new Date(time).toISOString() +
+      " UTC",
     "Configuration: " + (local.length ? checkFindings(local) : "passed"),
-    "Provider: " + provider,
-    checkReadiness(workspaceId, freshChecksPassed, draft, state.diagnostics),
-    stale ? `Inputs changed. Results are stale. Run /sheet check server:${workspaceId} again.` : "",
+    "Provider: " + checkProviderSummary(verified, bindings, retry),
+    scope
+      ? focusedResult(workspaceId, freshChecksPassed, !draft)
+      : checkReadiness(workspaceId, freshChecksPassed, draft, state.diagnostics),
+    stale ? `Inputs changed. Results are stale. Run ${retry} again.` : "",
     "Does not verify assignment contents, write access or future availability.",
     draft ? `Check live with /sheet check action:live server:${workspaceId}.` : "",
+    scope ? "Keep the same focus and filters when retrying or switching sources." : "",
   ]
     .filter(Boolean)
     .join("\n");
 };
 
-const checkWarnings = (stale: boolean, configuration: typeof WebSheetConfiguration.Type) =>
-  stale ? "" : sharedCells(configuration.teams).text;
+const checkWarnings = (
+  stale: boolean,
+  configuration: typeof WebSheetConfiguration.Type,
+  scope: CheckScope | undefined,
+) => (stale || (scope && !scope.teams) ? "" : sharedCells(configuration.teams).text);
+const scopedFindings = (
+  scope: CheckScope | undefined,
+  findings: SheetConfigurationState["diagnostics"],
+) => (scope ? findings.filter((d) => scope.includes(d.path)) : findings);
+const collectCheckFindings = (
+  configuration: typeof WebSheetConfiguration.Type,
+  diagnostics: SheetConfigurationState["diagnostics"],
+  tabs: Tabs | undefined,
+  scope: CheckScope | undefined,
+  stale: boolean,
+) => {
+  const local = scopedFindings(scope, [
+    ...diagnostics,
+    ...dimensionFindings(configuration, tabs ?? []),
+  ]);
+  const bindings = scopedFindings(
+    scope,
+    tabs ? configurationBindingDiagnostics(configuration, tabs) : [],
+  );
+  const freshChecksPassed =
+    !stale && tabs !== undefined && !hasConfigurationErrors([...local, ...bindings]);
+  return { local, bindings, freshChecksPassed, verified: tabs !== undefined };
+};
 export const runSheetCheck = (
   server: Option.Option<string>,
   liveOnly: boolean,
   client: StatusClient,
   workflow: CheckWorkflow,
+  selection: CheckSelection = {},
 ) =>
   runDeferredCommand(server, (target, response) =>
     Effect.gen(function* () {
@@ -1852,42 +1920,45 @@ export const runSheetCheck = (
       const configuration = draft
         ? state.configuration
         : yield* loadActiveConfiguration(client, workspaceId, revision);
-      const reply = (content: string) =>
-        response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
-      if (!configuration)
-        return yield* reply(missingLiveConfigurationMessage(revision, workspaceId));
-      const local = localCheckDiagnostics(configuration, state.source, draft);
-      const file = configuration.spreadsheetId;
-      const metadata = yield* freshPublicationMetadata(workflow, workspaceId, file, "check");
-      if (metadata === "revoked")
-        return yield* reply("Access lost. You aren't allowed to check this configuration.");
-      yield* requireSheetConfigurationManageAccess(
+      const access = requireSheetConfigurationManageAccess(
         workflow,
         client.observeAuthorizationLoadWorkspaceCapabilities,
         workspaceId,
       );
+      yield* access;
+      const reply = (content: string) =>
+        response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
+      if (!configuration)
+        return yield* reply(missingLiveConfigurationMessage(revision, workspaceId));
+      const scope = resolveCheckScope(configuration, selection);
+      if (Predicate.isString(scope)) return yield* reply(scope);
+      const diagnostics = localCheckDiagnostics(configuration, state.source, draft);
+      const file = configuration.spreadsheetId;
+      const metadata = yield* freshPublicationMetadata(workflow, workspaceId, file, "check");
+      if (metadata === "revoked")
+        return yield* reply("Access lost. You aren't allowed to check this configuration.");
+      yield* access;
       const current = yield* loadConfigurationState(client, workspaceId, "publication");
+      yield* access;
       const stale = checkInputsChanged(state, current, liveOnly);
-      const bindings = metadata
-        ? configurationBindingDiagnostics(configuration, metadata.tabs)
-        : [];
-      const freshChecksPassed =
-        !stale && metadata !== undefined && !hasConfigurationErrors([...local, ...bindings]);
       const time = yield* Clock.currentTimeMillis;
       const report = formatCheckReport({
+        scope,
         workspaceId,
         file,
         state,
-        local,
-        bindings,
-        verified: metadata !== undefined,
-        freshChecksPassed,
+        ...collectCheckFindings(configuration, diagnostics, metadata?.tabs, scope, stale),
         time,
         stale,
         draft,
       });
-      const warning = checkWarnings(stale, configuration);
-      return yield* reply([report, warning].filter(Boolean).join("\n"));
+      const warning = checkWarnings(stale, configuration, scope);
+      const content = [report, warning].filter(Boolean).join("\n");
+      return yield* reply(
+        content.length <= 2000
+          ? content
+          : report + "\nReview shared team mappings in /sheet status server:" + workspaceId + ".",
+      );
     }),
   );
 
@@ -1905,6 +1976,18 @@ const makeCheckSubCommand = Effect.gen(function* () {
             .setDescription("Choose the source to check")
             .addChoices({ name: "Check live", value: "live" }),
         )
+        .addStringOption((o) =>
+          o
+            .setName("focus")
+            .setDescription("Group or field with dependencies. Omit for workspace readiness.")
+            .addChoices(...checkFocus.literals.map((value) => ({ name: value, value }))),
+        )
+        .addStringOption((o) =>
+          o.setName("room").setDescription("Exact room for a schedule focus").setMaxLength(100),
+        )
+        .addIntegerOption((o) =>
+          o.setName("day").setDescription("Day for a schedule focus").setMinValue(1),
+        )
         .addStringOption(serverOption),
     (command) =>
       runSheetCheck(
@@ -1912,6 +1995,11 @@ const makeCheckSubCommand = Effect.gen(function* () {
         Option.contains(command.optionValueOptional("action"), "live"),
         client,
         workflow,
+        {
+          focus: Option.getOrUndefined(command.optionValueOptional("focus")),
+          room: Option.getOrUndefined(command.optionValueOptional("room")),
+          day: Option.getOrUndefined(command.optionValueOptional("day")),
+        },
       ),
   );
 });

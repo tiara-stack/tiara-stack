@@ -22,7 +22,7 @@ export const fields = Schema.Literals([
   "note",
   "visible",
 ]);
-const paths = {
+export const schedulePaths = {
   fill: "fillRange",
   hours: "hourRange",
   break: "breakRange",
@@ -75,7 +75,7 @@ const tabTitle = (tabs: Tabs, row: SheetScheduleConfiguration) =>
 const display = (
   tabs: Tabs,
   row: SheetScheduleConfiguration | undefined,
-  path: (typeof paths)[keyof typeof paths],
+  path: (typeof schedulePaths)[keyof typeof schedulePaths],
 ) => {
   if (!row) return "none";
   const title = tabTitle(tabs, row);
@@ -313,7 +313,7 @@ const outsideGrid = (range: GridRange, tab: Tabs[number]) =>
   range.startRow >= tab.rowCount ||
   (range.endRow !== "sheet-end" && range.endRow > tab.rowCount) ||
   range.endColumn > tab.columnCount;
-const dimensionError = (name: Field, rows: number, columns: number, expected: number) => {
+export const dimensionError = (name: Field, rows: number, columns: number, expected: number) => {
   if (name === "visible")
     return rows === 1 && columns === 1
       ? undefined
@@ -333,7 +333,7 @@ const rectangleError = (name: Field, range: GridRange, tab: Tabs[number]) => {
   return undefined;
 };
 const fieldError = (row: SheetScheduleConfiguration, tab: Tabs[number], name: Field) => {
-  const range = row[paths[name]];
+  const range = row[schedulePaths[name]];
   if (!range) return requiredField(name) ? name + " is required. Enter its A1 range." : undefined;
   if (range === "auto") return undefined;
   const error = rectangleError(name, range, tab);
@@ -345,7 +345,7 @@ const fieldError = (row: SheetScheduleConfiguration, tab: Tabs[number], name: Fi
     height(row.hourRange, tab),
   );
 };
-const dependencies = (field?: Field): readonly Field[] => {
+export const scheduleDependencies = (field?: Field): readonly Field[] => {
   if (!field) return fields.literals;
   // Visibility is a single cell and screenshot captures an independent rectangle.
   const followsHours = (name: Field) => name !== "visible" && name !== "screenshot";
@@ -358,7 +358,7 @@ const focusedCheck = (
   tab: Tabs[number],
   field?: Field,
 ) => {
-  const findings = dependencies(field).flatMap((name) => {
+  const findings = scheduleDependencies(field).flatMap((name) => {
     const message = fieldError(row, tab, name);
     return message ? [{ name, message }] : [];
   });
@@ -406,7 +406,7 @@ const renderSchedule = (
       summaries,
     };
   }
-  const path = paths[input.field];
+  const path = schedulePaths[input.field];
   const current = live?.schedules.find((r) => r.entryId === row.entryId);
   const proposal = proposedRange(input, title, row.sheetId);
   const needsRange = typeof proposal === "string";
@@ -485,7 +485,7 @@ const gridTarget = (
   field?: Field,
 ) => {
   if (!field) return undefined;
-  const path = paths[field];
+  const path = schedulePaths[field];
   // SheetWeb only exposes persisted rectangles, never auto or absent fields.
   if (!row[path] || row[path] === "auto") return undefined;
   return { field: `schedules[${source.schedules.indexOf(row)}].${path}`, entryId: row.entryId };
@@ -499,7 +499,7 @@ export const userFields = Schema.Literals([
   "monitor_names",
   "oshis",
 ]);
-const userPaths = {
+export const userPaths = {
   ids: "users.userIds",
   names: "users.userSheetNames",
   notes: "users.userNotes",
@@ -508,7 +508,7 @@ const userPaths = {
   oshis: "users.oshis",
 } as const;
 type Users = WebSheetConfiguration["users"];
-const userRanges = (u: Users) => ({
+export const userRanges = (u: Users) => ({
   ids: u.userIds,
   names: u.userSheetNames,
   notes: u.userNotes,

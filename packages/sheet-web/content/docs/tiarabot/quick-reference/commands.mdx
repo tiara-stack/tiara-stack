@@ -68,7 +68,7 @@ A private `/sheet edit` preview changes nothing. To stage your correction in the
 run `/sheet edit save_to_draft:…` with the latest private preview number in the same channel within five minutes.
 If the preview expires, request a new one. Wait for confirmation, then run `/sheet check` and
 review the full draft before using `/sheet review action:save server:…`. Without a draft, the check reads live settings.
-Only a complete check establishes readiness.
+Only a complete check establishes readiness. Use `/sheet check focus:fill room:Room A day:2` to check fill rows against hours, or `/sheet check focus:names` to check names against IDs. Add `action:live` to check the live revision. Omit the focus and its filters to check the whole workspace. [Check options and dependencies](/docs/tiarabot/command-reference#check-one-group-or-field).
 
 For direct publication instead of staging, use the approval command offered in the private preview
 in the same channel within five minutes.
