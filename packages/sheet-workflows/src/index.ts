@@ -1,3 +1,4 @@
+import { clusterSelectionLayer } from "./cluster/storage";
 import { NodeFileSystem, NodeHttpClient, NodeRuntime } from "@effect/platform-node";
 import { Effect, Layer, Logger } from "effect";
 import { admitSheetDbMigrationHistory } from "sheet-zero-server/state-plane-admission";
@@ -65,7 +66,7 @@ const appLayersByRole = {
 const appLayer = Layer.unwrap(
   Effect.gen(function* () {
     const policy = yield* sheetWorkflowsRuntimePolicy;
-    return appLayersByRole[policy.role];
+    return appLayersByRole[policy.role].pipe(Layer.provide(clusterSelectionLayer(policy)));
   }),
 );
 
