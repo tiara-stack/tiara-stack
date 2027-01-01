@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { inlineCode } from "@discordjs/formatters";
 import { combinedDraft, draftChanges, literalDraftText } from "./sheetChanges";
 import { entryPreview, namedActions, sharedCells } from "./sheetEntries";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
@@ -2733,12 +2734,16 @@ const makeRollbackSubCommand = Effect.gen(function* () {
             "revision_id",
           );
           if (revisionText.toLowerCase() !== "legacy")
-            return yield* publicationError(
-              "Review the rollback first with /sheet history revision_id:" +
-                historyRevisionArgument(revisionText) +
-                " server_id:" +
-                workspaceId,
-            );
+            return yield* response.editReply({
+              payload: {
+                content:
+                  "Review the rollback first with " +
+                  inlineCode(
+                    `/sheet history revision_id:${historyRevisionArgument(revisionText)} server_id:${workspaceId}`,
+                  ),
+                allowed_mentions: { parse: [] },
+              },
+            });
           return yield* enqueueAndReport(
             response,
             workspaceId,
@@ -2857,7 +2862,10 @@ const historyBindings = (
   row: { spreadsheetId: string; revisionId: string },
   metadata: Exclude<Effect.Success<ReturnType<typeof freshPublicationMetadata>>, "revoked">,
 ) => {
-  const guidance = `Copy to draft for repair. If this saved revision matches the current draft, use /sheet review revision_id:${historyRevisionArgument(row.revisionId)} server_id:${workspaceId}`;
+  const command = inlineCode(
+    `/sheet review revision_id:${historyRevisionArgument(row.revisionId)} server_id:${workspaceId}`,
+  );
+  const guidance = `Copy to draft for repair. If this saved revision matches the current draft, use ${command}`;
   if (!metadata || row.spreadsheetId !== revision.spreadsheetId)
     return (
       "Could not verify the spreadsheet or confirm this revision was previously live. " + guidance
@@ -2905,15 +2913,13 @@ const historyInstructions = (
     "Workspace " +
       workspaceId +
       " · Live " +
-      statusId(state.source.revisionId ?? "none") +
+      inlineCode(statusId(state.source.revisionId ?? "none")) +
       " · Draft v" +
       state.draftVersion,
-    "Within five minutes use /sheet history server_id:" +
-      workspaceId +
-      " revision_id:" +
-      historyRevisionArgument(revisionId) +
-      " approval:" +
-      id,
+    "Within five minutes use " +
+      inlineCode(
+        `/sheet history server_id:${workspaceId} revision_id:${historyRevisionArgument(revisionId)} approval:${id}`,
+      ),
     copyAction === "replace"
       ? "Copy to draft replaces the entire shared draft (action:replace)."
       : "Copy to draft (action:copy).",
@@ -3068,10 +3074,8 @@ const makeHistorySubCommand = Effect.gen(function* () {
           const selection = yield* selectHistory(workspaceId, state, revisionId, action);
           if (selection.listing !== undefined)
             return yield* send(
-              "Workspace " +
-                workspaceId +
-                " · Compare with /sheet history revision_id:<ID> server_id:" +
-                workspaceId,
+              `Workspace ${workspaceId} · Compare with ` +
+                inlineCode(`/sheet history revision_id:<ID> server_id:${workspaceId}`),
               selection.listing.inline,
               selection.listing.plain,
             );
@@ -3107,7 +3111,13 @@ const makeHistorySubCommand = Effect.gen(function* () {
           }
 
           if (action === "restore") {
-            if (blocker) return yield* publicationError("Restore disabled. " + blocker);
+            if (blocker)
+              return yield* response.editReply({
+                payload: {
+                  content: "Restore disabled. " + blocker,
+                  allowed_mentions: { parse: [] },
+                },
+              });
             yield* approvals.consume(
               key,
               (review) => review.restore && matchesReview(review),

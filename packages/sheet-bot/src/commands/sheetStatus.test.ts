@@ -6581,7 +6581,7 @@ it.effect("escapes inline history IDs and disables mentions", () =>
 );
 
 it.effect("preserves exact history IDs for lookup from an overflow attachment", () => {
-  const ids = Array.from({ length: 200 }, (_, i) => "release_" + (i + 1));
+  const ids = ["__release__", ...Array.from({ length: 200 }, (_, i) => "release_" + (i + 1))];
   return Effect.gen(function* () {
     const { invoke, files, h } = yield* sheetCommandHarness("history");
     const reply = yield* invoke("100", [transferServer]);
@@ -6592,12 +6592,16 @@ it.effect("preserves exact history IDs for lookup from an overflow attachment", 
     expect(file.name).toBe("history.txt");
     const lines = (yield* Effect.promise(() => file.text())).split("\n");
     expect(lines).toEqual(ids);
-    const comparison = yield* invoke("101", [
-      transferServer,
-      namedOption("revision_id", lines[0]!),
-    ]);
-    expect(comparison).toContain("revision_id:release_1 approval:101");
-    expect(comparison).toContain("Live → revision");
+    for (const revisionId of lines.slice(0, 2)) {
+      const comparison = yield* invoke("101", [
+        transferServer,
+        namedOption("revision_id", revisionId),
+      ]);
+      expect(replyContent(comparison)).toContain(
+        "`/sheet history server_id:" + north + " revision_id:" + revisionId + " approval:101`",
+      );
+      expect(comparison).toContain("Live → revision");
+    }
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(revisionLayer(...ids)), Effect.provide(Unstorage.memoryLayer));
 });
@@ -6755,6 +6759,46 @@ for (const evidence of ["missing", "unconfirmed"]) {
     ),
   );
 }
+
+it.effect(
+  "renders Markdown revision IDs literally in history, candidate review and rollback guidance",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("history");
+      const rollback = yield* sheetCommandHarness("rollback");
+      h.metadataDenial = "missing";
+      const options = [transferServer, namedOption("revision_id", "__release__")];
+      const review = yield* invoke("100", options);
+      const redirect = yield* rollback.invoke("101", options);
+      expect(replyContent(review)).toContain(
+        "`/sheet history server_id:" + north + " revision_id:__release__ approval:100`",
+      );
+      expect(replyContent(review)).toContain(
+        "`/sheet review revision_id:__release__ server_id:" + north + "`",
+      );
+      expect(replyContent(redirect)).toContain(
+        "`/sheet history revision_id:__release__ server_id:" + north + "`",
+      );
+      for (const reply of [review, redirect]) {
+        expect(reply).toContain('"allowed_mentions":{"parse":[]}');
+        expect(replyContent(reply).length).toBeLessThanOrEqual(2000);
+      }
+      const unsafe = yield* rollback.invoke("102", [
+        transferServer,
+        namedOption("revision_id", "bad` @everyone"),
+      ]);
+      expect(unsafe).toContain("enter the exact revision_id");
+      expect(unsafe).not.toContain("@everyone");
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        Layer.sync(Harness, () =>
+          makeHarness("active", true, north, [], longEntry, ["__release__"]),
+        ),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+);
 
 it.effect("keeps history recovery guidance bounded without inventing a truncated revision ID", () =>
   Effect.gen(function* () {
