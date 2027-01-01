@@ -6778,6 +6778,103 @@ it.effect(
     }).pipe(Effect.provide(transferLayer)),
 );
 
+it.effect("keeps the selected server in history comparison instructions remotely and in DMs", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("history");
+    const command = "/sheet history revision_id:<ID> server_id:" + north;
+    expect(h.interaction.guild?.id).toBe(south);
+    expect(yield* invoke("100", [transferServer])).toContain(command);
+    delete h.interaction.guild;
+    h.interaction.channel.type = ChannelType.DM;
+    expect(yield* invoke("101", [transferServer])).toContain(command);
+    expect(h.reads).not.toContain(south);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(historyLayer)),
+);
+
+it.effect("keeps stored history available to managers when only Sheets denies access", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("history");
+    h.metadataDenial = "spreadsheet";
+    const review = yield* invoke("100", historyOptions);
+    expect(review).toContain("Live → revision");
+    expect(review).toContain("action:copy");
+    expect(review).toContain("Restore disabled");
+    expect(review).not.toMatch(/action:restore|private details/);
+    expect(yield* invoke("101", historyAction("restore", "100"))).toContain("Restore disabled");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("102", historyAction("copy", "100"))).toContain("queued");
+    expect(h.queued).toEqual([
+      expect.objectContaining({
+        workspaceId: north,
+        historyCopy: expect.objectContaining({ revisionId: "saved", action: "copy" }),
+      }),
+    ]);
+  }).pipe(Effect.provide(historyLayer)),
+);
+
+it.effect(
+  "stops history comparison and copy when the metadata workflow reports workspace revocation",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h, files } = yield* sheetCommandHarness("history");
+      expect(yield* invoke("100", historyOptions)).toContain("action:copy");
+      h.metadataDenial = "workspace";
+      for (const reply of [
+        yield* invoke("101", historyAction("copy", "100")),
+        yield* invoke("102", historyOptions),
+      ]) {
+        expect(reply).toContain("Access lost");
+        expect(reply).not.toMatch(/next-sheet|live-sheet|r1|approval:|draft|saved|private details/);
+      }
+      expect(files).toEqual([]);
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(historyLayer)),
+);
+
+it.effect("rechecks workspace access after Sheets denies a history copy", () =>
+  Effect.gen(function* () {
+    const { invoke, h, started, release } = yield* sheetCommandHarness("history");
+    expect(yield* invoke("100", historyOptions)).toContain("action:copy");
+    h.metadataDenial = "spreadsheet";
+    h.blockNextSubmission = true;
+    const copy = yield* invoke("101", historyAction("copy", "100")).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    h.revoke();
+    yield* Deferred.succeed(release, undefined);
+    const reply = yield* Fiber.join(copy);
+    expect(reply).toContain("aren't allowed");
+    expect(reply).not.toMatch(/next-sheet|live-sheet|r1|approval:|draft|saved|private details/);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(historyLayer)),
+);
+
+it.effect("withholds history when workspace verification times out after a Sheets denial", () =>
+  Effect.gen(function* () {
+    const h = makeHarness("active", true, north);
+    h.metadataDenial = "spreadsheet";
+    const { invoke, files } = yield* sheetCommandHarness("history").pipe(
+      Effect.provideService(Harness, {
+        ...h,
+        client: {
+          ...h.client,
+          observeAuthorizationLoadWorkspaceCapabilities: (...args) =>
+            h.metadata.observations
+              ? Stream.never
+              : h.client.observeAuthorizationLoadWorkspaceCapabilities(...args),
+        },
+      }),
+    );
+    const comparing = yield* invoke("100", historyOptions).pipe(Effect.forkChild);
+    yield* TestClock.adjust("61 seconds");
+    const reply = yield* Fiber.join(comparing);
+    expect(reply).toContain("permission check timed out");
+    expect(reply).not.toMatch(/next-sheet|live-sheet|r1|approval:|draft|saved|private details/);
+    expect(files).toEqual([]);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
 it.effect("hides retained revision details when access ends during spreadsheet verification", () =>
   Effect.gen(function* () {
     const { invoke, h, started, release } = yield* sheetCommandHarness("history");

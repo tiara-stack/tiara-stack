@@ -2958,7 +2958,9 @@ const makeHistorySubCommand = Effect.gen(function* () {
       workflow,
       workspaceId,
       revision.spreadsheetId,
-      "publication",
+      // Stored comparisons can survive a Sheets denial. Reauthorize the manager
+      // below before disclosing values or copying, and require metadata for restore.
+      "check",
       { historyRevisionId: row.revisionId },
     );
     if (metadata === "revoked") return yield* publicationError("Access lost.");
@@ -3037,7 +3039,10 @@ const makeHistorySubCommand = Effect.gen(function* () {
           const selection = yield* selectHistory(workspaceId, state, revisionId, action);
           if (selection.listing !== undefined)
             return yield* send(
-              "Workspace " + workspaceId + " · Compare with /sheet history revision_id:<ID>",
+              "Workspace " +
+                workspaceId +
+                " · Compare with /sheet history revision_id:<ID> server_id:" +
+                workspaceId,
               selection.listing,
             );
           const { row, active } = selection;
@@ -4598,7 +4603,7 @@ const metadataAccessDenied = (result: unknown, mode: "check" | "publication" = "
           error: { _tag: "ExternalOperationRejected", code: "AccessDenied" },
         },
       },
-      // A standalone check can still report local diagnostics when Sheets denies access.
+      // Checks and history can still use stored configuration when Sheets denies access.
       () => mode === "publication",
     ),
     Match.orElse(() => false),
