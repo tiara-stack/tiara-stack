@@ -24,6 +24,7 @@ const scope = Schema.Struct({
   workspaceId: WorkspaceId,
   spreadsheetId: SpreadsheetId,
   recoveredPreview: Schema.optional(RecoveredPreviewScope),
+  previouslyLiveRevisionId: Schema.optional(Schema.NonEmptyString),
 });
 type ObservedRun = { readonly result: { readonly _tag: string; readonly value?: unknown } };
 // Never mutate persisted runs or replay the lifetime from a previous disclosure.
@@ -72,6 +73,19 @@ export const guardSnapshotObservations = (handler: Handler) =>
   Effect.gen(function* () {
     const db = yield* Effect.serviceOption(SqlClient.SqlClient);
     const consent = yield* consentStore;
+    const bindingAllowed = (
+      contract: AnyWorkflowContract,
+      sql: SqlClient.SqlClient,
+      value: typeof scope.Type,
+    ) =>
+      Effect.gen(function* () {
+        if (value.previouslyLiveRevisionId !== undefined)
+          return (
+            contract.identity === SheetsDescribe.identity &&
+            (yield* consent.historicalBinding(value, value.previouslyLiveRevisionId))
+          );
+        return (yield* consent.trusted(value)) || (yield* currentBinding(sql, value));
+      }).pipe(Effect.catchCause(() => Effect.succeed(false)));
     const allowed = (
       contract: AnyWorkflowContract,
       context: SheetWorkflowZeroContext,
@@ -84,8 +98,8 @@ export const guardSnapshotObservations = (handler: Handler) =>
         const authorization = yield* ReadOnlyWorkflowAuthorization;
         yield* authorization.authorize(contract, context.principal, value);
         const grant = value.recoveredPreview;
-        if (!grant)
-          return (yield* consent.trusted(value)) || (yield* currentBinding(db.value, value));
+        if (!grant) return yield* bindingAllowed(contract, db.value, value);
+        if (value.previouslyLiveRevisionId !== undefined) return false;
         const grants = yield* currentPreviews(db.value, context.principal, [value.workspaceId]);
         const current = previewFor(
           grants,
@@ -115,13 +129,7 @@ export const guardSnapshotObservations = (handler: Handler) =>
         const trusted = new Set<T>();
         for (const [run, value] of scopes) {
           if (value.recoveredPreview || !initial.includes(value.workspaceId)) continue;
-          if (
-            (yield* consent.trusted(value)) ||
-            (yield* currentBinding(db.value, value).pipe(
-              Effect.catchCause(() => Effect.succeed(false)),
-            ))
-          )
-            trusted.add(run);
+          if (yield* bindingAllowed(contract, db.value, value)) trusted.add(run);
         }
         // Finish all asynchronous checks before selecting any rows for this response.
         const managed = yield* Effect.filter(initial, manages);
@@ -132,6 +140,7 @@ export const guardSnapshotObservations = (handler: Handler) =>
           if (!managed.includes(value.workspaceId)) return [];
           const grant = value.recoveredPreview;
           if (!grant) return trusted.has(run) ? [run] : [];
+          if (value.previouslyLiveRevisionId !== undefined) return [];
           const current = previewFor(
             grants,
             {

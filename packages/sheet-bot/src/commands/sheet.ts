@@ -2840,7 +2840,7 @@ const historyBindings = (
   metadata: Exclude<Effect.Success<ReturnType<typeof freshPublicationMetadata>>, "revoked">,
 ) => {
   if (!metadata || row.spreadsheetId !== revision.spreadsheetId)
-    return "Spreadsheet unverified. Compare or copy to draft for repair.";
+    return "Could not verify the spreadsheet or confirm this revision was previously live. Compare or copy to draft for repair.";
   if (metadata.previouslyLiveRevisionId !== row.revisionId)
     return "Only previously live revisions can be restored. Copy to draft or use /sheet review for a saved candidate.";
   if (hasConfigurationErrors(configurationBindingDiagnostics(revision, metadata.tabs)))

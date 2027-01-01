@@ -99,6 +99,24 @@ export const consentStore = Effect.gen(function* () {
       Effect.orElseSucceed(() => false),
     );
   };
+  // Metadata only. A successful transition proves the revision was live, while the
+  // retained row binds it to the exact file. Neither grants ordinary snapshot access.
+  const historicalBinding = ({ workspaceId, spreadsheetId }: Candidate, revisionId: string) => {
+    if (!sql) return Effect.succeed(false);
+    return sql`SELECT 1 FROM sheet_db_config_workspace_sheet s
+      JOIN sheet_db_config_workspace_sheet_revision r ON r.workspace_id=s.workspace_id
+      JOIN sheet_db_audit_sheet_configuration a ON a.workspace_id=r.workspace_id
+        AND a.metadata->>'revisionId'=r.revision_id
+      WHERE s.workspace_id=${workspaceId} AND s.deleted_at IS NULL
+        AND s.source->>'kind'='owned' AND s.source->>'revisionId'=s.active_revision_id
+        AND r.revision_id=${revisionId} AND r.deleted_at IS NULL
+        AND r.spreadsheet_id=${spreadsheetId} AND r.configuration->>'spreadsheetId'=r.spreadsheet_id
+        AND a.operation IN ('activate','rollback') AND a.outcome='succeeded' AND a.deleted_at IS NULL
+      LIMIT 1`.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.orElseSucceed(() => false),
+    );
+  };
   const replacement = ({ workspaceId, spreadsheetId }: Candidate) => {
     if (!sql) return Effect.succeed(undefined);
     return sql<{ fingerprint: string; approved: number; total: number; draft_version: number }>`
@@ -166,5 +184,5 @@ export const consentStore = Effect.gen(function* () {
       });
     });
   };
-  return { trusted, initial, replacement, prepare, preview, wasLive };
+  return { trusted, initial, replacement, prepare, preview, wasLive, historicalBinding };
 });

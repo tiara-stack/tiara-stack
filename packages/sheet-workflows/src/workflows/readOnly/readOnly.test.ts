@@ -527,37 +527,77 @@ describe("read-only Sheet Workflow Definition slice", () => {
       ),
     );
 
-  it.effect("only attests successful prior activation or rollback in the requested workspace", () =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* sql`CREATE TABLE sheet_db_audit_sheet_configuration(workspace_id text, operation text, outcome text, deleted_at integer, metadata text)`;
-      yield* sql`INSERT INTO sheet_db_audit_sheet_configuration VALUES
+  it.effect(
+    "checks a previously live spreadsheet before reading its metadata after replacement",
+    () => {
+      const calls: string[] = [];
+      return Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text, deleted_at integer, draft text, active_revision_id text, source text)`;
+        yield* sql`INSERT INTO sheet_db_config_workspace_sheet VALUES ('workspace-1',NULL,NULL,'current','{"kind":"owned","revisionId":"current"}')`;
+        yield* sql`CREATE TABLE sheet_db_config_workspace_sheet_revision(workspace_id text,revision_id text,spreadsheet_id text,configuration text,deleted_at integer)`;
+        yield* sql`INSERT INTO sheet_db_config_workspace_sheet_revision VALUES
+        ('workspace-1','current','candidate-sheet','{"spreadsheetId":"candidate-sheet"}',NULL),
+        ('workspace-1','saved','old-sheet','{"spreadsheetId":"old-sheet"}',NULL),
+        ('workspace-1','active','old-sheet','{"spreadsheetId":"old-sheet"}',NULL),
+        ('workspace-1','older','old-sheet','{"spreadsheetId":"old-sheet"}',NULL)`;
+        yield* sql`CREATE TABLE sheet_db_audit_sheet_configuration(workspace_id text, operation text, outcome text, deleted_at integer, metadata text)`;
+        yield* sql`INSERT INTO sheet_db_audit_sheet_configuration VALUES
         ('other','activate','succeeded',NULL,'{"revisionId":"saved"}'),
         ('workspace-1','activate','failed',NULL,'{"revisionId":"saved"}'),
         ('workspace-1','rollback','succeeded',1,'{"revisionId":"saved"}'),
         ('workspace-1','save','succeeded',NULL,'{"revisionId":"saved"}'),
         ('workspace-1','activate','succeeded',NULL,'{"revisionId":"active"}'),
         ('workspace-1','rollback','succeeded',NULL,'{"revisionId":"older"}')`;
-      const source = yield* ReadOnlyWorkflowDataSource;
-      const describe = (historyRevisionId: string) =>
-        source.describeSheets(
-          Schema.decodeUnknownSync(SheetsDescribeInput)({
-            workspaceId: "workspace-1",
-            spreadsheetId: "candidate-sheet",
-            historyRevisionId,
-            readPolicy: "fresh",
-          }),
-          principal,
-        );
-      expect((yield* describe("saved")).previouslyLiveRevisionId).toBeUndefined();
-      for (const id of ["active", "older"])
-        expect((yield* describe(id)).previouslyLiveRevisionId).toBe(id);
-      yield* sql`UPDATE sheet_db_audit_sheet_configuration SET deleted_at=2`;
-      expect((yield* describe("older")).previouslyLiveRevisionId).toBeUndefined();
-    }).pipe(
-      Effect.provide(candidateLayer([], [])),
-      Effect.provide(SqliteClient.layer({ filename: ":memory:" })),
-    ),
+        const source = yield* ReadOnlyWorkflowDataSource;
+        const describe = (
+          historyRevisionId?: string,
+          spreadsheetId = "old-sheet",
+          workspaceId = "workspace-1",
+        ) =>
+          source.describeSheets(
+            Schema.decodeUnknownSync(SheetsDescribeInput)({
+              workspaceId,
+              spreadsheetId,
+              historyRevisionId,
+              readPolicy: "fresh",
+            }),
+            principal,
+          );
+        for (const blocked of [
+          describe(),
+          describe("saved"),
+          describe("older", "unrelated"),
+          describe("older", "old-sheet", "other"),
+        ])
+          expect(yield* Effect.isFailure(blocked)).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            source.readSheetSnapshot(
+              Schema.decodeUnknownSync(SheetsReadSnapshotInput)({
+                workspaceId: "workspace-1",
+                spreadsheetId: "old-sheet",
+                sheetId: 0,
+                readPolicy: "fresh",
+                window: { startRow: 0, startColumn: 0, rowCount: 1, columnCount: 1 },
+              }),
+              principal,
+            ),
+          ),
+        ).toBe(true);
+        expect(calls).toEqual([]);
+        for (const id of ["active", "older"])
+          expect((yield* describe(id)).previouslyLiveRevisionId).toBe(id);
+        yield* sql`UPDATE sheet_db_config_workspace_sheet_revision SET configuration='{"spreadsheetId":"other"}' WHERE revision_id='active'`;
+        expect(yield* Effect.isFailure(describe("active"))).toBe(true);
+        yield* sql`UPDATE sheet_db_audit_sheet_configuration SET deleted_at=2`;
+        expect(yield* Effect.isFailure(describe("older"))).toBe(true);
+        expect(calls).toEqual(["describe:old-sheet", "describe:old-sheet"]);
+      }).pipe(
+        Effect.provide(candidateLayer(calls, [])),
+        Effect.provide(SqliteClient.layer({ filename: ":memory:" })),
+      );
+    },
   );
 
   it.effect(

@@ -299,3 +299,43 @@ it.effect("drops retained previews when consent expires during a refill", () =>
     expect(runs).toEqual([]);
   }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );
+
+it.effect("rechecks historical spreadsheet identity and activation on get and list", () =>
+  Effect.gen(function* () {
+    const sql = yield* fixture;
+    yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft=NULL`;
+    yield* sql`INSERT INTO sheet_db_config_workspace_sheet_revision VALUES ('w','previous','old','{"spreadsheetId":"old"}',NULL)`;
+    yield* sql`CREATE TABLE sheet_db_audit_sheet_configuration(workspace_id text, operation text, outcome text, deleted_at integer, metadata text)`;
+    yield* sql`INSERT INTO sheet_db_audit_sheet_configuration VALUES ('w','activate','succeeded',NULL,'{"revisionId":"previous"}')`;
+    const row = {
+      ...previewRow(1, "w", "unused"),
+      runId: invocationId,
+      result: {
+        tabs: [tab],
+        workspaceId: "w",
+        spreadsheetId: "old",
+        previouslyLiveRevisionId: "previous",
+        metadataFetchedAtEpochMs: 1,
+      },
+    };
+    const handler = yield* makeReadOnlyWorkflowTransportHandler({
+      enqueue: () => Effect.die("unexpected enqueue"),
+      get: () => Effect.succeed(row),
+      list: () => Effect.succeed([row]),
+    });
+    const get = handler.get(SheetsDescribe, context, invocationId);
+    const list = handler.list(SheetsDescribe, context, { limit: 10 });
+    expect(yield* get).toBeDefined();
+    expect(yield* list).toHaveLength(1);
+    yield* sql`UPDATE sheet_db_config_workspace_sheet_revision SET spreadsheet_id='other' WHERE revision_id='previous'`;
+    expect(yield* Effect.isFailure(get)).toBe(true);
+    expect(yield* list).toHaveLength(0);
+    yield* sql`UPDATE sheet_db_config_workspace_sheet_revision SET spreadsheet_id='old' WHERE revision_id='previous'`;
+    yield* sql`UPDATE sheet_db_audit_sheet_configuration SET workspace_id='other'`;
+    expect(yield* Effect.isFailure(get)).toBe(true);
+    expect(yield* list).toHaveLength(0);
+  }).pipe(
+    Effect.provide(SqliteClient.layer({ filename: ":memory:" })),
+    Effect.provide(Layer.mock(ReadOnlyWorkflowAuthorization)({ authorize: () => Effect.void })),
+  ),
+);
