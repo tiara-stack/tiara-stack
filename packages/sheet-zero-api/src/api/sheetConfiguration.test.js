@@ -313,6 +313,7 @@ for (const { baselineDigest, baseRevisionId } of [
   it(`discard clears a matching ${baselineDigest === null ? "null" : "non-null"} baseline and retains live state and history with value-free audit`, async () => {
     const { tx, current, revision, writes, audits, reads } = fixture(20);
     Object.assign(current, { activeRevisionId: "live", baselineDigest, baseRevisionId });
+    const expectedSource = structuredClone(current.source);
     const original = structuredClone(revision);
     reads.splice(1, 1);
     await endpoints.discardSheetConfigurationDraft.mutator({
@@ -322,7 +323,7 @@ for (const { baselineDigest, baseRevisionId } of [
     });
     expect(writes).toMatchObject([
       {
-        source: current.source,
+        source: expectedSource,
         activeRevisionId: "live",
         draftVersion: 5,
         draft: null,
