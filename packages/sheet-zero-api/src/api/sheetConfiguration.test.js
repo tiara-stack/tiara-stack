@@ -1,3 +1,4 @@
+import { configurationPublicationDiagnostics } from "sheet-domain";
 import { Schema } from "effect";
 import { expect, it } from "@effect/vitest";
 import { makeSheetConfigurationGroup } from "./sheetConfiguration";
@@ -350,5 +351,135 @@ for (const changed of [{ draftVersion: 5 }, { baselineDigest: "other" }]) {
     ).rejects.toThrow();
     expect(writes).toEqual([]);
     expect(audits).toEqual([]);
+  });
+}
+
+const grid = (rowCount) => ({
+  spreadsheetId: "private-file",
+  tabs: [{ sheetId: 2, rowCount, columnCount: 10 }],
+});
+const gridDraft = async () => {
+  const f = fixture(99);
+  const { configuration, current, reads, tx, writes } = f;
+  const hourRange = { startRow: 7, endRow: "sheet-end", startColumn: 1, endColumn: 2 };
+  const users = { sheetId: 2, ...hourRange };
+  configuration.users = { userIds: users, userSheetNames: users };
+  configuration.schedules = [
+    {
+      ...configuration.schedules[0],
+      hourRange,
+      fillRange: { ...hourRange, endRow: 99 },
+      overfillRange: hourRange,
+      standbyRange: hourRange,
+      visibleCell: { ...hourRange, endRow: 8 },
+    },
+  ];
+  current.activeRevisionId = "live";
+  current.draftVersion = 3;
+  reads.splice(1);
+  const diagnostics = configurationPublicationDiagnostics(configuration, [
+    { ...grid(100).tabs[0], title: "Schedule" },
+  ]);
+  const endpoint = endpoints.upsertSheetConfigurationDraft;
+  await endpoint.mutator({
+    tx,
+    ctx: workflow,
+    args: Schema.decodeUnknownSync(endpoint.request)({
+      ...args,
+      expectedDraftVersion: 3,
+      source: current.source,
+      baseRevisionId: "live",
+      legacyBinding: null,
+      baselineDigest: null,
+      draft: configuration,
+      diagnostics,
+    }),
+  });
+  const draft = writes[0];
+  tx.mutate.configWorkspaceSheetRevision = {
+    upsert: async (value) => {
+      writes.push(value);
+    },
+  };
+  const publish = (operation, proof = {}, context = workflow) => {
+    const save = operation === "saveRevision";
+    const target = save
+      ? endpoints.saveSheetConfigurationRevision
+      : endpoints.activateSheetConfigurationRevision;
+    reads.splice(
+      0,
+      reads.length,
+      draft,
+      save ? undefined : (writes[1] ?? { configuration, revisionId: args.revisionId }),
+    );
+    return target.mutator({
+      tx,
+      ctx: context,
+      args: Schema.decodeUnknownSync(target.request)({
+        ...args,
+        configuration,
+        createdBy: "manager",
+        createdAtEpochMs: 1,
+        verifiedDraftVersion: 4,
+        verifiedGrid: grid(99),
+        ...proof,
+      }),
+    });
+  };
+  return { ...f, draft, publish };
+};
+
+it("publishes the stored 93/92 draft after a grid resize with no second draft save", async () => {
+  const { draft, writes, audits, publish } = await gridDraft();
+  expect(draft).toMatchObject({
+    draftVersion: 4,
+    diagnostics: [
+      { code: "GridDimensionMismatch", message: "Expected 93 hour rows, got 92 fill rows." },
+    ],
+  });
+  await expect(publish("saveRevision", { verifiedGrid: grid(100) })).rejects.toThrow(/diagnostics/);
+  await publish("saveRevision");
+  await publish("activate");
+  expect(writes).toHaveLength(3);
+  expect(writes[2]).toMatchObject({ activeRevisionId: args.revisionId, diagnostics: [] });
+  expect(audits.map((a) => a.operation)).toEqual(["saveDraft", "saveRevision", "activate"]);
+});
+
+for (const action of ["saveRevision", "activate"]) {
+  it(action + " requires trusted matching metadata for the identical checkpoint", async () => {
+    const { draft, publish, writes, audits } = await gridDraft();
+    await expect(publish(action, {}, ctx)).rejects.toThrow();
+    for (const proof of [
+      { verifiedDraftVersion: 3 },
+      { verifiedDraftVersion: undefined },
+      { verifiedGrid: undefined },
+      { verifiedGrid: grid(100) },
+      { verifiedGrid: { ...grid(99), tabs: [] } },
+      { verifiedGrid: { ...grid(99), spreadsheetId: "other" } },
+      { verifiedGrid: { ...grid(99), tabs: [...grid(99).tabs, ...grid(99).tabs] } },
+    ]) {
+      await expect(publish(action, proof)).rejects.toThrow(/diagnostics/);
+    }
+    draft.draftVersion = 5;
+    await expect(publish(action)).rejects.toThrow();
+    draft.draftVersion = 4;
+    draft.draft = { ...draft.draft, spreadsheetId: "other" };
+    await expect(publish(action)).rejects.toThrow();
+    expect(writes).toHaveLength(1);
+    expect(audits).toHaveLength(1);
+  });
+  it(action + " never clears semantic range errors or malformed findings", async () => {
+    const { draft, publish, writes, audits } = await gridDraft();
+    const [finding] = draft.diagnostics;
+    for (const invalid of [
+      { ...finding, code: "InvalidRange" },
+      { ...finding, path: "event" },
+      { ...finding, message: "" },
+    ]) {
+      draft.diagnostics = [finding, invalid];
+      await expect(publish(action)).rejects.toThrow(/diagnostics/);
+    }
+    expect(writes).toHaveLength(1);
+    expect(audits).toHaveLength(1);
   });
 }

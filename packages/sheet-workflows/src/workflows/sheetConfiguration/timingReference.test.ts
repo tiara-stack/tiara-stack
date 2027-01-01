@@ -2111,7 +2111,7 @@ it.effect(
         );
         expect(draft.diagnostics).toContainEqual(
           expect.objectContaining({
-            code: "InvalidRange",
+            code: "GridDimensionMismatch",
             path: "schedules[0].fillRange",
             message: "Expected 93 hour rows, got 92 fill rows.",
           }),
@@ -2188,6 +2188,64 @@ it.effect(
           { operation: "saveRevision", revisionId: input.revisionId },
           { operation: "activate", revisionId: input.revisionId },
         ]);
+      }),
+      makePersistence({ row, revision }),
+      snapshot,
+    );
+  },
+);
+
+it.effect(
+  "rechecks a persisted 93/92 mismatch after external repair without saving another draft",
+  () => {
+    const { row, revision, snapshot, configuration, resize, reads } = resizeCandidate();
+    return runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const state = yield* ScheduleTimeReferenceTestState;
+        const draft = yield* operations.saveDraft(
+          {
+            workspaceId,
+            configuration,
+            expectedDraftVersion: row.draftVersion,
+            source: { kind: "owned", revisionId: "live" },
+            legacyBinding: null,
+            baseRevisionId: "live",
+            baselineDigest: null,
+            diagnostics: [],
+          },
+          attribution,
+        );
+        expect(draft.diagnostics).toMatchObject([
+          { code: "GridDimensionMismatch", message: "Expected 93 hour rows, got 92 fill rows." },
+        ]);
+        const input = {
+          workspaceId,
+          revisionId: "resized",
+          expectedDraftVersion: draft.draftVersion,
+        };
+        const save = () => operations.saveRevision({ ...input, configuration }, attribution);
+        expect(Exit.findErrorOption(yield* Effect.exit(save()))).toMatchObject({
+          value: { code: "ConfigurationBindingChanged" },
+        });
+        expect(state.verifiedWrites).toEqual([]);
+        resize(99);
+        yield* save();
+        yield* operations.activate({ ...input, expectedBaselineDigest: null }, attribution);
+        expect(state.draftWriteVersions).toEqual([row.draftVersion]);
+        expect(reads).toEqual(["fresh", "fresh", "fresh", "fresh"]);
+        expect(state.verifiedWrites).toMatchObject(
+          ["saveRevision", "activate"].map((operation) => ({
+            operation,
+            verifiedDraftVersion: draft.draftVersion,
+            verifiedGrid: {
+              spreadsheetId,
+              tabs: expect.arrayContaining([
+                { sheetId: scheduleSheetId, rowCount: 99, columnCount: 10 },
+              ]),
+            },
+          })),
+        );
       }),
       makePersistence({ row, revision }),
       snapshot,

@@ -34,6 +34,7 @@ import {
   sourceForLegacySettings,
   configurationBindingDiagnostics,
   configurationPublicationDiagnostics,
+  sheetConfigurationRanges,
   scheduleTimeReferenceMetadataFrom,
   scheduleTimeReferenceFromMetadata,
   scheduleTimeReferenceMetadataForSource,
@@ -344,9 +345,16 @@ const publicationBindings = Effect.fn("configuration.publicationBindings")(funct
       }
     | undefined,
 ) {
-  const { tabs } = yield* snapshotProvider
+  const { tabs, spreadsheetId } = yield* snapshotProvider
     .describe(configuration.spreadsheetId, "fresh")
     .pipe(Effect.mapError(mapSnapshotError));
+  if (spreadsheetId !== configuration.spreadsheetId)
+    return yield* Effect.fail(
+      interactiveBusinessRuleRejected(
+        "ConfigurationBindingChanged",
+        "Could not verify the selected spreadsheet.",
+      ),
+    );
   if (
     review &&
     (review.approved !== review.total ||
@@ -360,7 +368,18 @@ const publicationBindings = Effect.fn("configuration.publicationBindings")(funct
       ),
     );
   }
-  return configurationPublicationDiagnostics(configuration, tabs);
+  const referenced = new Set(
+    sheetConfigurationRanges(configuration).map(([, range]) => range.sheetId),
+  );
+  return {
+    diagnostics: configurationPublicationDiagnostics(configuration, tabs),
+    verifiedGrid: {
+      spreadsheetId,
+      tabs: tabs
+        .filter((tab) => referenced.has(tab.sheetId))
+        .map(({ sheetId, rowCount, columnCount }) => ({ sheetId, rowCount, columnCount })),
+    },
+  };
 });
 
 const unverifiedDraftBindings = (error: SheetSnapshotProviderError) =>
@@ -2057,7 +2076,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           input.configuration.spreadsheetId,
           source,
         );
-        const bindingDiagnostics = yield* publicationBindings(
+        const { diagnostics: bindingDiagnostics, verifiedGrid } = yield* publicationBindings(
           snapshotProvider,
           input.configuration,
           input.expectedDraftVersion,
@@ -2133,6 +2152,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           .saveSheetConfigurationRevision({
             workspaceId: input.workspaceId,
             verifiedDraftVersion: input.expectedDraftVersion,
+            verifiedGrid,
             expectedDraftVersion: input.expectedDraftVersion,
             revisionId: input.revisionId,
             createdAtEpochMs,
@@ -2214,7 +2234,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           Effect.mapError((error) => operationError("sheetConfiguration.decodeRevision", error)),
         );
         yield* requireValidStoredRevision(candidateConfiguration);
-        const bindingDiagnostics = yield* publicationBindings(
+        const { diagnostics: bindingDiagnostics, verifiedGrid } = yield* publicationBindings(
           snapshotProvider,
           candidateConfiguration,
           input.expectedDraftVersion,
@@ -2251,6 +2271,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
             workspaceId: input.workspaceId,
             revisionId: input.revisionId,
             verifiedDraftVersion: input.expectedDraftVersion,
+            verifiedGrid,
             expectedDraftVersion: input.expectedDraftVersion,
             expectedBaselineDigest: input.expectedBaselineDigest,
             ...attributionFields(attribution),
@@ -2330,7 +2351,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
             );
           }
           if (observed.configuration !== null) {
-            const bindingDiagnostics = yield* publicationBindings(
+            const { diagnostics: bindingDiagnostics } = yield* publicationBindings(
               snapshotProvider,
               observed.configuration,
               input.expectedDraftVersion,
@@ -2388,7 +2409,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
             ),
           );
         }
-        const bindingDiagnostics = yield* publicationBindings(
+        const { diagnostics: bindingDiagnostics } = yield* publicationBindings(
           snapshotProvider,
           configuration,
           input.expectedDraftVersion,

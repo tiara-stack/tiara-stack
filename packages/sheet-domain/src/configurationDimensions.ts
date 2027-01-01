@@ -77,12 +77,28 @@ export const userRanges = (u: Users) => ({
   monitor_names: u.monitors?.names,
   oshis: u.oshis,
 });
-const invalid = (path: string, message: string): SheetConfigurationDiagnostic => ({
+const invalid = (
+  path: string,
+  message: string,
+  gridDependent = false,
+): SheetConfigurationDiagnostic => ({
   severity: "error",
-  code: "InvalidRange",
+  code: gridDependent ? "GridDimensionMismatch" : "InvalidRange",
   path,
   message,
 });
+
+// Two open ranges on the same tab grow together, so resizing cannot
+// change their relative heights. Width never depends on the grid.
+const gridDependentRows = (
+  left: SheetRangeCoordinates,
+  right: SheetRangeCoordinates,
+  sameTab: boolean,
+) => {
+  const a = left.endRow === "sheet-end";
+  const b = right.endRow === "sheet-end";
+  return a !== b || (a && b && !sameTab);
+};
 
 // Closed ranges can be compared during an outage. Open ends require fresh grid bounds.
 const rows = (range: SheetRangeCoordinates, rowCount: number | undefined) => {
@@ -105,7 +121,13 @@ const userDimensions = (config: WebSheetConfiguration, heights: ReadonlyMap<numb
     const expected = rows(anchor, heights.get(anchor.sheetId));
     const actual = rows(range, heights.get(range.sheetId));
     if (expected === undefined || actual === undefined || actual === expected) return [];
-    return [invalid(userPaths[field], `Expected ${expected} × 1, got ${actual} × 1.`)];
+    return [
+      invalid(
+        userPaths[field],
+        `Expected ${expected} × 1, got ${actual} × 1.`,
+        gridDependentRows(range, anchor, range.sheetId === anchor.sheetId),
+      ),
+    ];
   });
 };
 
@@ -129,7 +151,14 @@ export const configurationDimensionDiagnostics = (
         range.endColumn - range.startColumn,
         expected ?? 0,
       );
-      if (error) diagnostics.push(invalid(`schedules[${index}].${schedulePaths[field]}`, error));
+      if (error)
+        diagnostics.push(
+          invalid(
+            `schedules[${index}].${schedulePaths[field]}`,
+            error,
+            gridDependentRows(range, row.hourRange, true),
+          ),
+        );
     }
   });
   return diagnostics;

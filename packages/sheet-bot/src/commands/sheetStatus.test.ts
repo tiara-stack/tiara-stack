@@ -8250,34 +8250,49 @@ it.effect("blocks revision save for the same 93 hours and 92 fill rows as a comp
 
 // The fill rectangle stays inside the grid when a row is added, but the
 // open-ended hour column then has one extra row.
-const resizingLayer = Layer.sync(Harness, () => {
-  const h = makeHarness("pending", true, north);
-  const snapshot = {
-    ...candidate,
-    spreadsheetId: "next-sheet",
-    schedules: [{ ...schedule, fillRange: { ...localRange, endRow: 99 } }],
-  };
-  return {
-    ...h,
-    client: {
-      ...h.client,
-      getSheetConfiguration: (id: string) =>
-        h.client
-          .getSheetConfiguration(id)
-          .pipe(Effect.map(Option.map((row) => ({ ...row, draft: snapshot })))),
-      getSheetConfigurationRevisions: (id: string) =>
-        h.client
-          .getSheetConfigurationRevisions(id)
-          .pipe(
-            Effect.map((rows) =>
-              rows.map((row) =>
-                row.revisionId === "saved" ? { ...row, configuration: snapshot } : row,
+const resizingLayer = (persisted = false) =>
+  Layer.sync(Harness, () => {
+    const h = makeHarness(
+      "pending",
+      true,
+      north,
+      persisted
+        ? [
+            {
+              code: "GridDimensionMismatch",
+              path: "schedules[0].fillRange",
+              severity: "error",
+              message: "Expected 93 hour rows, got 92 fill rows.",
+            },
+          ]
+        : [],
+    );
+    const snapshot = {
+      ...candidate,
+      spreadsheetId: "next-sheet",
+      schedules: [{ ...schedule, fillRange: { ...localRange, endRow: 99 } }],
+    };
+    return {
+      ...h,
+      client: {
+        ...h.client,
+        getSheetConfiguration: (id: string) =>
+          h.client
+            .getSheetConfiguration(id)
+            .pipe(Effect.map(Option.map((row) => ({ ...row, draft: snapshot })))),
+        getSheetConfigurationRevisions: (id: string) =>
+          h.client
+            .getSheetConfigurationRevisions(id)
+            .pipe(
+              Effect.map((rows) =>
+                rows.map((row) =>
+                  row.revisionId === "saved" ? { ...row, configuration: snapshot } : row,
+                ),
               ),
             ),
-          ),
-    },
-  };
-});
+      },
+    };
+  });
 
 it.effect(
   "rechecks resized open ranges on activation and retries the same revision after repair",
@@ -8301,7 +8316,7 @@ it.effect(
         },
       ]);
       expect(requests.map((r) => r.readPolicy)).toEqual(["fresh", "fresh"]);
-    }).pipe(Effect.provide(resizingLayer), Effect.provide(Unstorage.memoryLayer)),
+    }).pipe(Effect.provide(resizingLayer()), Effect.provide(Unstorage.memoryLayer)),
 );
 
 it.effect(
@@ -8316,7 +8331,7 @@ it.effect(
         "rollback queued",
       );
       expect(h.queued).toEqual([]);
-    }).pipe(Effect.provide(resizingLayer), Effect.provide(Unstorage.memoryLayer)),
+    }).pipe(Effect.provide(resizingLayer()), Effect.provide(Unstorage.memoryLayer)),
 );
 
 it.effect("a mismatched preview remains stageable but cannot be applied immediately", () =>
@@ -8348,4 +8363,25 @@ it.effect("blocks Apply all before staging when the reviewed snapshot has mismat
     expect(result).toContain("Expected 93 hour rows, got 92 fill rows");
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("saves the identical checkpoint after external grid repair without re-staging", () =>
+  Effect.gen(function* () {
+    const save = yield* sheetCommandHarness("save");
+    const check = yield* sheetCommandHarness("check");
+    expect(yield* save.invoke("8600", [publicationServer])).toContain(
+      "Expected 93 hour rows, got 92 fill rows",
+    );
+    save.h.rowCount = 99;
+    save.h.metadataFailure = true;
+    expect(yield* save.invoke("8601", [publicationServer])).toContain("unverified");
+    expect(save.h.queued).toEqual([]);
+    save.h.metadataFailure = false;
+    expect(yield* check.invoke("8602", [publicationServer])).toContain("Readiness: ready");
+    expect(yield* save.invoke("8603", [publicationServer])).toContain("revision save queued");
+    expect(save.h.queued).toMatchObject([
+      { workspaceId: north, expectedDraftVersion: 4, revisionId: expect.any(String) },
+    ]);
+    expect(save.requests.map((r) => r.readPolicy)).toEqual(["fresh", "fresh", "fresh"]);
+  }).pipe(Effect.provide(resizingLayer(true)), Effect.provide(Unstorage.memoryLayer)),
 );

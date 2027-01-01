@@ -72,6 +72,7 @@ import {
   configurationPublicationDiagnostics,
   decodeSheetDiagnostics,
   sheetPublicationDiagnostics,
+  isGridDimensionMismatch,
   validateDecodedWebSheetConfiguration,
   validateStoredSheetConfigurationRevision,
   SheetConfigurationDiagnostic,
@@ -830,8 +831,17 @@ const replacementBlocker = (
   );
 };
 
-const draftErrorHint = (workspaceId: string, state: SheetConfigurationState) =>
-  replacementBlocker(workspaceId, state.diagnostics) ?? "Resolve draft errors before activation.";
+const draftErrorHint = (workspaceId: string, state: SheetConfigurationState) => {
+  if (
+    state.source.kind === "owned" &&
+    state.diagnostics.some(isGridDimensionMismatch) &&
+    !publicationBlocker(workspaceId, state.diagnostics)
+  )
+    return `After repairing the grid, run /sheet check server:${workspaceId} before /sheet review action:save server:${workspaceId}.`;
+  return (
+    replacementBlocker(workspaceId, state.diagnostics) ?? "Resolve draft errors before activation."
+  );
+};
 
 const draftWarnings = (legacy: boolean, draft: typeof WebSheetConfiguration.Type) =>
   legacy ? [] : [sharedCells(draft.teams).text].filter(Boolean);
@@ -1769,7 +1779,7 @@ const publicationBlocker = (
 ) => {
   const review = replacementBlocker(workspaceId, diagnostics);
   if (review) return review;
-  if (sheetPublicationDiagnostics(diagnostics, true) !== undefined) return undefined;
+  if (sheetPublicationDiagnostics(diagnostics, true, true) !== undefined) return undefined;
   if (
     diagnostics.some(
       ({ severity, code }) =>
@@ -2163,8 +2173,8 @@ const publicationProblem = (configuration: typeof WebSheetConfiguration.Type, ta
   const issues = configurationPublicationDiagnostics(configuration, tabs);
   if (!hasConfigurationErrors(issues)) return;
   return (
-    issues.find((issue) => issue.code === "InvalidRange")?.message ??
-    "Spreadsheet bindings changed."
+    issues.find((issue) => issue.code === "InvalidRange" || isGridDimensionMismatch(issue))
+      ?.message ?? "Spreadsheet bindings changed."
   );
 };
 
@@ -2544,7 +2554,11 @@ const requireLegacyCandidate = Effect.fn("sheet.requireLegacyCandidate")(functio
   state: SheetConfigurationState,
   revisionId: string,
 ) {
-  if (!state.baselineDigest || !state.configuration || hasConfigurationErrors(state.diagnostics)) {
+  if (
+    !state.baselineDigest ||
+    !state.configuration ||
+    hasConfigurationErrors(state.diagnostics.filter((d) => !isGridDimensionMismatch(d)))
+  ) {
     return yield* legacyHandoff(workspaceId, state);
   }
   const candidate = yield* loadActiveConfiguration(zeroClient, workspaceId, revisionId);

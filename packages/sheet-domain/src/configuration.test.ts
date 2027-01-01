@@ -314,7 +314,7 @@ it("validates user and monitor column dimensions against the current grid on eve
   expect(configurationPublicationDiagnostics(draft, grids)).toEqual(
     ["users.userSheetNames", "users.monitors.names"].map((path) => ({
       path,
-      code: "InvalidRange",
+      code: "GridDimensionMismatch",
       severity: "error",
       message: "Expected 93 × 1, got 92 × 1.",
     })),
@@ -329,4 +329,23 @@ it("validates user and monitor column dimensions against the current grid on eve
   ).toContainEqual(
     expect.objectContaining({ path: "users.userIds", message: "Expected 1 column, got 2." }),
   );
+});
+
+it("does not treat fixed heights, same-tab open offsets or width errors as grid repairs", () => {
+  const grids = [{ title: "IDs", sheetId: 2, rowCount: 100, columnCount: 5 }];
+  for (const [userIds, userSheetNames] of [
+    [range({ endColumn: 2 }), range({ endColumn: 2, endRow: 11 })],
+    [
+      range({ endColumn: 2, endRow: "sheet-end" }),
+      range({ endColumn: 2, startRow: 8, endRow: "sheet-end" }),
+    ],
+    [range({ endColumn: 2, endRow: "sheet-end" }), range()],
+  ] as const) {
+    expect(
+      configurationPublicationDiagnostics(
+        { ...configuration, users: { userIds, userSheetNames } },
+        grids,
+      ),
+    ).toMatchObject([{ code: "InvalidRange", path: "users.userSheetNames" }]);
+  }
 });
