@@ -69,7 +69,7 @@ const deploymentSpec = (value: unknown) => {
     }
   return spec;
 };
-const serviceSpec = (value: unknown) => {
+export const serviceSpec = (value: unknown) => {
   const spec = structuredClone(record(value));
   defaults(spec, {
     sessionAffinity: "None",
@@ -156,9 +156,12 @@ const readResource = (read: Read, path: string) =>
       failed(Cause.isTimeoutError(error) ? "read-timeout" : "read-failed")(error),
     ),
   );
-const verifyNamespace = (read: Read, target: Binding, base: string) =>
+export const verifyNamespace = (
+  read: Read,
+  target: Pick<Binding, "namespaceUid" | "authorityId">,
+) =>
   Effect.gen(function* () {
-    const ns = record(yield* readResource(read, "/api/v1" + base));
+    const ns = record(yield* readResource(read, "/api/v1/namespaces/" + namespace));
     const meta = record(ns.metadata);
     if (
       ns.kind !== "Namespace" ||
@@ -186,7 +189,7 @@ export const observeRunnerDeployment = (read: Read, expected: Binding, now: () =
     );
     if (!validPlan(target)) return yield* invalid("plan");
     const base = "/namespaces/" + namespace;
-    yield* verifyNamespace(read, target, base);
+    yield* verifyNamespace(read, target);
     const service = record(
       yield* readResource(read, "/api/v1" + base + "/services/" + target.name),
     );
