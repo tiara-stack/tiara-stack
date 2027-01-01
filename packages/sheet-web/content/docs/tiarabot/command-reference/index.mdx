@@ -80,7 +80,8 @@ with the revision ID and approval number. Use `/sheet discard` to review a draft
 Run `/sheet history` privately to list retained revisions. Supply `revision_id` to compare
 one with live and see pending draft changes separately. For rows marked `revision_json:`,
 use `revision_json` instead of `revision_id` and copy the quoted value including the quotes.
-This keeps line breaks inside the ID. Use the same server, channel and
+This preserves line breaks, surrounding spaces and special characters in the ID.
+Use the same server, channel and
 revision with the approval number from your comparison within five minutes.
 
 - **Copy to draft** (`action:copy`) leaves live and saved revisions unchanged. If work is

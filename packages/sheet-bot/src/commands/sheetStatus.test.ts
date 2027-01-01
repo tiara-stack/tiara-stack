@@ -6607,6 +6607,101 @@ it.effect("preserves exact history IDs for lookup from an overflow attachment", 
   }).pipe(Effect.provide(revisionLayer(...ids)), Effect.provide(Unstorage.memoryLayer));
 });
 
+const exceptionalHistoryIds = [
+  "path\\`tick",
+  "path\\\\`tick",
+  "`first\\last",
+  "ends\\",
+  " padded",
+  "padded ",
+  "\u00a0padded",
+  'revision_json:"saved"',
+  "revision_id:saved",
+  "line\r\nbreak",
+  "line\u2028break",
+  "tab\tstop",
+  "hidden\u202evalue",
+  "control\u0085value",
+  "emoji\u{e0061}value",
+  "markdown\\**`@everyone`**",
+];
+
+for (const overflow of [false, true]) {
+  it.effect(
+    "round-trips ambiguous history selectors " + (overflow ? "in attachments" : "inline"),
+    () => {
+      const ordinary = [
+        "padded",
+        "saved",
+        "release_1",
+        "__release__",
+        "literal\\n",
+        "tick`only",
+        "雪",
+      ];
+      const ids = [
+        ...exceptionalHistoryIds,
+        ...ordinary,
+        ...(overflow ? Array.from({ length: 200 }, (_, i) => "revision_" + i) : []),
+      ];
+      return Effect.gen(function* () {
+        const { invoke, files, h, requests } = yield* sheetCommandHarness("history");
+        const listing = yield* invoke("100", [transferServer]);
+        expect(listing).toContain('"allowed_mentions":{"parse":[]}');
+        expect(files).toHaveLength(overflow ? 1 : 0);
+        const rows = overflow
+          ? (yield* Effect.promise(() => files[0]!.text())).split("\n")
+          : replyContent(listing).split("\n").slice(1);
+        expect(rows).toHaveLength(ids.length);
+        if (overflow)
+          expect(rows.slice(exceptionalHistoryIds.length)).toEqual(
+            ids.slice(exceptionalHistoryIds.length),
+          );
+        for (const [index, id] of exceptionalHistoryIds.entries()) {
+          const row = rows[index]!;
+          const selector = overflow ? row : row.slice(1, -1);
+          expect(selector).toMatch(/^revision_json:"[^`]+"$/u);
+          if (!overflow) expect(row).toBe("`" + selector + "`");
+          const encoded = selector.slice("revision_json:".length);
+          expect(Schema.decodeUnknownSync(Schema.fromJsonString(Schema.String))(encoded)).toBe(id);
+          const approval = String(200 + index);
+          const reply = yield* invoke(approval, [
+            transferServer,
+            namedOption("revision_json", encoded),
+          ]);
+          expect(replyContent(reply)).toContain(selector + " approval:" + approval);
+          expect(replyContent(reply).length).toBeLessThanOrEqual(2000);
+          expect(requests.at(-1)?.historyRevisionId).toBe(id);
+        }
+        expect(h.queued).toEqual([]);
+      }).pipe(Effect.provide(revisionLayer(...ids)), Effect.provide(Unstorage.memoryLayer));
+    },
+  );
+}
+
+it.effect(
+  "binds mixed-character history approvals to the original ID, not its doubled spelling",
+  () => {
+    const original = "path\\`tick";
+    const collision = "path\\\\`tick";
+    return Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("history");
+      const selected = namedOption("revision_json", JSON.stringify(original));
+      expect(yield* invoke("100", [transferServer, selected])).toContain("approval:100");
+      const action = transferAction("replace", "100");
+      expect(yield* invoke("101", [...action, namedOption("revision_id", collision)])).toContain(
+        "expired",
+      );
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("102", [...action, selected])).toContain("queued");
+      expect(h.queued).toMatchObject([{ historyCopy: { revisionId: original } }]);
+    }).pipe(
+      Effect.provide(revisionLayer(original, collision)),
+      Effect.provide(Unstorage.memoryLayer),
+    );
+  },
+);
+
 for (const overflow of [false, true]) {
   it.effect(
     "keeps multiline history IDs distinct from literal escapes " +

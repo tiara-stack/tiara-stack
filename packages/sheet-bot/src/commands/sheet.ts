@@ -2710,9 +2710,13 @@ const historyRevisionArgument = (revisionId: string) =>
 // Keep one listing row per revision. A distinct option keeps literal backslashes
 // and JSON-looking IDs unambiguous without guessing how to decode revision_id.
 const needsHistoryJson = (id: string) =>
-  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(id) || id.startsWith("revision_json:");
+  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(id) ||
+  id.trim() !== id ||
+  /^revision_(?:json|id):/u.test(id) ||
+  id.endsWith("\\") ||
+  (id.includes("\\") && id.includes("`"));
 const historyJson = (id: string) =>
-  JSON.stringify(id).replace(/[`\u0085\u2028\u2029\p{Cf}]/gu, (character) =>
+  JSON.stringify(id).replace(/[`@\p{Cc}\p{Cf}\p{Z}]/gu, (character) =>
     character
       .split("")
       .map((unit) => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0"))
@@ -2731,7 +2735,7 @@ const historyListing = (ids: readonly string[]) => {
       const plain = "revision_json:" + historyJson(id);
       return { plain, inline: inlineCode(plain) };
     }
-    const inline = id.includes("\\") && !id.includes("`") ? inlineCode(id) : literalDraftText(id);
+    const inline = id.includes("\\") ? inlineCode(id) : literalDraftText(id);
     return { plain: id, inline };
   });
   return {
