@@ -100,6 +100,7 @@ export const makeBrowserReservationRoutes = (
   authority: Parameters<typeof browserTargetRoutes>[0],
   account: string,
   now: () => number,
+  guild?: Parameters<typeof browserTargetRoutes>[2],
 ) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -142,28 +143,32 @@ export const makeBrowserReservationRoutes = (
           }
         }),
       );
-    return browserTargetRoutes(authority, {
-      admit: (p) =>
-        transaction(
-          p,
-          Effect.gen(function* () {
-            yield* sessions.authorizeWorkload(p.sessionId, p.generation, p.role, p.oauthClientId);
-            const target = yield* registry.findVerifiedTarget({
-              kind: "spreadsheet",
-              resourceId: p.resourceId,
-            });
-            const allowed =
-              yield* sql`SELECT 1 FROM preview_session_allowed_work WHERE session_id=${p.sessionId} AND kind='target' AND value=${target}`;
-            if (allowed.length !== 1) return yield* denied;
-            yield* reserve(sql, p, target);
-            const counted =
-              yield* sql`UPDATE preview_sessions SET unsettled=unsettled+1 WHERE id=${p.sessionId} AND generation=${p.generation} AND phase='active' AND ended_at IS NULL AND lease_deadline>${now()} RETURNING id`;
-            if (counted.length !== 1) return yield* denied;
-            return { target };
-          }),
-        ),
-      settle: (p) => transition(p, "settled").pipe(Effect.as({ settled: true as const })),
-      quarantine: (p) =>
-        transition(p, "quarantined").pipe(Effect.as({ quarantined: true as const })),
-    });
+    return browserTargetRoutes(
+      authority,
+      {
+        admit: (p) =>
+          transaction(
+            p,
+            Effect.gen(function* () {
+              yield* sessions.authorizeWorkload(p.sessionId, p.generation, p.role, p.oauthClientId);
+              const target = yield* registry.findVerifiedTarget({
+                kind: "spreadsheet",
+                resourceId: p.resourceId,
+              });
+              const allowed =
+                yield* sql`SELECT 1 FROM preview_session_allowed_work WHERE session_id=${p.sessionId} AND kind='target' AND value=${target}`;
+              if (allowed.length !== 1) return yield* denied;
+              yield* reserve(sql, p, target);
+              const counted =
+                yield* sql`UPDATE preview_sessions SET unsettled=unsettled+1 WHERE id=${p.sessionId} AND generation=${p.generation} AND phase='active' AND ended_at IS NULL AND lease_deadline>${now()} RETURNING id`;
+              if (counted.length !== 1) return yield* denied;
+              return { target };
+            }),
+          ),
+        settle: (p) => transition(p, "settled").pipe(Effect.as({ settled: true as const })),
+        quarantine: (p) =>
+          transition(p, "quarantined").pipe(Effect.as({ quarantined: true as const })),
+      },
+      guild,
+    );
   }).pipe(Effect.mapError(() => new ReservationDenied()));
