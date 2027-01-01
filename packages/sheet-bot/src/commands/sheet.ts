@@ -77,6 +77,7 @@ import {
   sourceForLegacySettings,
 } from "sheet-domain";
 import {
+  type SheetConnectCancellation,
   type SheetConnectContinuation,
   type SheetConnectPreview,
   SheetConfigurationEditDraftInput,
@@ -1303,10 +1304,49 @@ const connectActions = Schema.Literals([
   "approve",
 ]);
 type ConnectTurn = { ticket: string; nonce?: string };
-const makeConnectTurns = Cache.make<string, ConnectTurn>({
-  capacity: 2048,
-  timeToLive: "5 minutes",
-  lookup: () => Effect.die("Unknown connection prompt"),
+const makeConnectTurns = Effect.gen(function* () {
+  const active = yield* Cache.make<string, ConnectTurn>({
+    capacity: 2048,
+    timeToLive: "5 minutes",
+    lookup: () => Effect.die("Unknown connection prompt"),
+  });
+  // Keep only the deadline after expiry so a recent, known number can get a
+  // precise reply without retaining the consent ticket beyond the prompt TTL.
+  const deadlines = yield* Cache.make<string, number>({
+    capacity: 4096,
+    timeToLive: "10 minutes",
+    lookup: () => Effect.die("Unknown connection deadline"),
+  });
+  const locked = (yield* Semaphore.make(1)).withPermits(1);
+  const get = (key: string) => Cache.getOption(active, key).pipe(Effect.map(Option.getOrUndefined));
+  return {
+    get,
+    expired: (key: string) =>
+      Effect.gen(function* () {
+        const deadline = yield* Cache.getOption(deadlines, key);
+        return Option.isSome(deadline) && deadline.value <= (yield* Clock.currentTimeMillis);
+      }),
+    remember: (key: string, turn: ConnectTurn, parent: string | undefined) =>
+      locked(
+        Effect.gen(function* () {
+          // A delayed resume must not recreate an alias after cancellation.
+          if (parent && (yield* get(parent))?.ticket !== turn.ticket)
+            return yield* publicationError("Connection review changed or expired.");
+          yield* Cache.set(active, key, turn);
+          yield* Cache.set(deadlines, key, (yield* Clock.currentTimeMillis) + 300_000);
+        }),
+      ),
+    close: (ticket: string) =>
+      locked(
+        Effect.gen(function* () {
+          for (const [key, turn] of yield* Cache.entries(active)) {
+            if (turn.ticket !== ticket) continue;
+            yield* Cache.invalidate(active, key);
+            yield* Cache.invalidate(deadlines, key);
+          }
+        }),
+      ),
+  };
 });
 type ConnectSession = {
   turns: Effect.Success<typeof makeConnectTurns>;
@@ -1363,14 +1403,14 @@ const loadMetadata = SheetWorkflowHttpRequestContext.asInteractionUser(
     reader: MetadataReader,
     workspaceId: typeof WorkspaceId.Type,
     spreadsheetId: typeof SpreadsheetId.Type,
-    version: number,
+    version: number | undefined,
     continuation?: typeof SheetConnectContinuation.Type,
   ) =>
     Effect.gen(function* () {
       const reference = yield* reader.enqueue({
         workspaceId,
         spreadsheetId,
-        version,
+        ...(version === undefined ? {} : { version }),
         ...(continuation ? { continuation } : {}),
       });
       const run = yield* terminalRunFromSubscription(() =>
@@ -1436,9 +1476,7 @@ const connectionTurn = Effect.fn("sheet.connectionTurn")(function* (
   action: Exclude<typeof connectActions.Type, "cancel">,
 ) {
   if (action === "preview") return;
-  const turn = session?.approval
-    ? Option.getOrUndefined(yield* Cache.getOption(session.turns, prefix + session.approval))
-    : undefined;
+  const turn = session?.approval ? yield* session.turns.get(prefix + session.approval) : undefined;
   if (!turn || (action !== "resume" && !turn.nonce))
     return yield* publicationError(
       "This connection review changed or expired. Start a fresh /sheet connect.",
@@ -1465,10 +1503,14 @@ const connectionReply = Effect.fn("sheet.connectionReply")(function* ({
   preview: typeof SheetConnectPreview.Type | undefined;
 }) {
   if (session)
-    yield* Cache.set(session.turns, prefix + number, {
-      ticket,
-      ...(preview ? { nonce: preview.nonce } : {}),
-    });
+    yield* session.turns.remember(
+      prefix + number,
+      {
+        ticket,
+        ...(preview ? { nonce: preview.nonce } : {}),
+      },
+      selected === "preview" ? undefined : prefix + session.approval,
+    );
   if (preview) return connectReview(workspaceId, id, preview, number);
   const url = new URL("/dashboard/?connect=google", yield* config.sheetWebBaseUrl);
   url.hash = ticket;
@@ -1492,18 +1534,64 @@ const connectionReply = Effect.fn("sheet.connectionReply")(function* ({
     `). To replace a file, compare IDs and review each range individually. Staging leaves live unchanged. Sign in with this Discord account and grant one-time Google read access within five minutes. Nothing is staged until you confirm. Return here and use ${resume}.`
   );
 });
+const cancelReplies: Record<typeof SheetConnectCancellation.Type, string> = {
+  cancelled:
+    "Cancelled this connection. Its Google link and approval numbers are no longer usable.",
+  stopped: "Stopped the remaining review. Previously staged work was not rolled back.",
+  committed: "This connection already completed. Cancellation did not undo it.",
+  expired: "This connection expired. Cancellation was not confirmed.",
+  unknown: "Unknown connection number. Check the server, spreadsheet and private reply.",
+};
+const requestConnectionCancellation = Effect.fn("sheet.requestConnectionCancellation")(function* (
+  reader: MetadataReader,
+  workspaceId: typeof WorkspaceId.Type,
+  id: typeof SpreadsheetId.Type,
+  ticket: string,
+) {
+  const result = yield* loadMetadata(reader, workspaceId, id, undefined, {
+    ticket,
+    action: "cancel",
+  }).pipe(Effect.timeout("20 seconds"), Effect.option, Effect.map(Option.getOrUndefined));
+  return result?.workspaceId === workspaceId &&
+    result.spreadsheetId === id &&
+    result.ticket === ticket
+    ? result.cancellation
+    : undefined;
+});
 const cancelConnectPrompt = Effect.fn("sheet.cancelConnectPrompt")(function* (
   session: ConnectSession | undefined,
   server: Option.Option<string>,
   input: string,
+  client: StatusClient,
+  workflow: SheetConfigurationAuthorizationClient &
+    Pick<SheetWorkflowHttpClientShape, "sheetsVerifyMetadata">,
 ) {
-  if (!session?.approval) return;
+  if (!session?.approval)
+    return "Enter the approval number from your private connection reply to cancel.";
   const workspaceId = yield* resolveWorkspace(server);
   const id = yield* connectId(input);
-  yield* Cache.invalidate(
-    session.turns,
-    (yield* promptKey) + ":" + workspaceId + ":" + id + ":" + session.approval,
+  const key = (yield* promptKey) + ":" + workspaceId + ":" + id + ":" + session.approval;
+  const turn = yield* session.turns.get(key);
+  if (!turn)
+    return (yield* session.turns.expired(key)) ? cancelReplies.expired : cancelReplies.unknown;
+  const access = requireSheetConfigurationManageAccess(
+    workflow,
+    client.observeAuthorizationLoadWorkspaceCapabilities,
+    workspaceId,
   );
+  yield* access;
+  const outcome = yield* requestConnectionCancellation(
+    workflow.sheetsVerifyMetadata,
+    workspaceId,
+    id,
+    turn.ticket,
+  );
+  if (outcome) yield* session.turns.close(turn.ticket);
+  yield* access;
+  const status = `Check /sheet status server:${workspaceId}.`;
+  if (!outcome)
+    return `Could not confirm cancellation. The Google link may still work. Do not authorize it. ${status}`;
+  return cancelReplies[outcome] + " " + status;
 });
 
 export const runSheetConnect = (
@@ -1521,8 +1609,7 @@ export const runSheetConnect = (
         response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
       const selected = yield* decodeCommandValue(connectActions, action, "action");
       if (selected === "cancel") {
-        yield* cancelConnectPrompt(session, target, input);
-        return yield* reply("Cancelled. Nothing was saved.");
+        return yield* reply(yield* cancelConnectPrompt(session, target, input, client, workflow));
       }
       const { workspaceId, state } = yield* loadOwnedCommandState(client, workflow, target);
       const id = yield* connectId(input);

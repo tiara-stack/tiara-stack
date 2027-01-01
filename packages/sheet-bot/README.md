@@ -16,6 +16,8 @@ verification time. Cancel before staging to leave configuration unchanged.
 Return to Discord and follow the private `action:resume` instruction to inspect the file. Choose `action:stage` in chat and authorize Google again to save incomplete setup. SheetWeb also supports **Verify and stage draft**. Reauthorizing a matching pending draft preserves its ranges. Resume
 with `/sheet status`. After a timeout check status before retrying.
 
+Use `/sheet connect action:cancel` with the same server, spreadsheet and approval number in the original conversation. Cancellation and staging compete for the same server-side ticket. A confirmed cancellation blocks outstanding links and callbacks. If staging finished first, inspect the draft with `/sheet status`. Cancellation never rolls back completed work. If the bot cannot confirm the result, do not authorize the link.
+
 ### Operator setup
 
 1. Apply all pending sheet database migrations in order through 0029 before

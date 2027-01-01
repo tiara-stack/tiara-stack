@@ -7527,7 +7527,8 @@ const connectInput = (file: string, action = "preview", approval?: string) => [
 
 // The provider boundary returns only metadata after consent. Exercise the real
 // ticket transaction and mapping checks separately in sheetConsent.test.ts.
-const googleHandoff = (file: string, replacing = false) => {
+const googleHandoff = (file: string, replacing = false, cancellation = "cancelled") => {
+  let cancelled = false;
   const ticket = "123e4567-e89b-42d3-a456-426614174002";
   const reference = {
     invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174001"),
@@ -7539,42 +7540,54 @@ const googleHandoff = (file: string, replacing = false) => {
   let staged = false;
   let approved = 0;
   let nonce = crypto.randomUUID();
+  const verifiedPreview = (now: Date) => {
+    const review = {
+      liveId: "live-sheet",
+      pendingId: staged ? file : null,
+      approved,
+      total: 2,
+      staged,
+      path: approved === 0 ? "users.userIds" : "users.userSheetNames",
+      liveRange: "tab 0!B8:B",
+      proposed: "'Day Two'!B8:B (tab 0)",
+      repair: false,
+      fingerprint: "digest",
+    };
+    return {
+      nonce,
+      title: "Tournament",
+      tabNames: ["Day Two"],
+      verifiedAt: now.toISOString(),
+      ...(replacing ? { review } : {}),
+    };
+  };
   const metadata: SheetWorkflowHttpClientShape["sheetsVerifyMetadata"] = {
     enqueue: (input) => {
       expect(input.workspaceId).toBe(north);
       expect(input.spreadsheetId).toBe(file);
       const turn = input.continuation;
       if (turn) expect(turn.ticket).toBe(ticket);
-      if (turn && turn.action !== "resume") expect(turn.nonce).toBe(nonce);
+      if (turn && !["resume", "cancel"].includes(turn.action)) expect(turn.nonce).toBe(nonce);
+      if (turn?.action === "cancel") cancelled = true;
       requested = turn?.action ?? "preview";
       return Effect.succeed(reference);
     },
     get: () => {
+      if (requested === "cancel" && cancellation === "transport")
+        return Stream.fail(
+          new WorkflowTransportUnavailable({
+            operation: "Observe",
+            message: "private provider failure",
+            retryable: true,
+          }),
+        );
       const now = new Date();
-      const review = {
-        liveId: "live-sheet",
-        pendingId: staged ? file : null,
-        approved,
-        total: 2,
-        staged,
-        path: approved === 0 ? "users.userIds" : "users.userSheetNames",
-        liveRange: "tab 0!B8:B",
-        proposed: "'Day Two'!B8:B (tab 0)",
-        repair: false,
-        fingerprint: "digest",
-      };
-      const preview = {
-        nonce,
-        title: "Tournament",
-        tabNames: ["Day Two"],
-        verifiedAt: now.toISOString(),
-        ...(replacing ? { review } : {}),
-      };
       const value = Schema.decodeUnknownSync(SheetsVerifyMetadata.success)({
         workspaceId: north,
         spreadsheetId: file,
         ticket,
-        ...(requested === "resume" && verified ? { preview } : {}),
+        ...(requested === "resume" && verified ? { preview: verifiedPreview(now) } : {}),
+        ...(requested === "cancel" && cancellation !== "uncertain" ? { cancellation } : {}),
       });
       return Stream.make(
         Option.some({
@@ -7596,6 +7609,7 @@ const googleHandoff = (file: string, replacing = false) => {
       if (action === "replace" || action === "stage") staged = true;
       if (action === "approve") approved++;
     },
+    cancelled: () => cancelled,
     staged: () => staged,
     approved: () => approved,
   };
@@ -7920,6 +7934,74 @@ it.effect(
       expect(yield* invoke("241", resume, "caller")).toContain("expired");
       yield* TestClock.adjust("5 minutes");
       expect(yield* invoke("242", resume)).toContain("expired");
+      expect(yield* invoke("243", connectInput("replacement", "cancel", "240"))).toContain(
+        "expired",
+      );
+      expect(handoff.cancelled()).toBe(false);
       expect(h.queued).toEqual([]);
     }).pipe(Effect.provide(transferLayer), Effect.provide(connectLayer)),
+);
+
+it.effect(
+  "cancels a pending Google link across all private handles and hides other callers' numbers",
+  () =>
+    Effect.gen(function* () {
+      const handoff = googleHandoff("replacement", true);
+      const { invoke, h } = yield* sheetCommandHarness("connect", {
+        sheetsVerifyMetadata: handoff.metadata,
+      });
+      const options = (action: string, approval?: string) =>
+        connectInput("replacement", action, approval);
+      expect(yield* invoke("300", options("preview"))).toContain("approval:300");
+      handoff.authorize("preview");
+      expect(yield* invoke("301", options("resume", "300"))).toContain("approval:301");
+      expect(yield* invoke("302", options("replace", "301"))).toContain("Authorize Google");
+      expect(yield* invoke("303", options("cancel"))).toContain("approval number");
+      const unknown = yield* invoke("304", options("cancel", "999"));
+      expect(unknown).toContain("Unknown");
+      expect(yield* invoke("305", options("cancel", "302"), "caller")).toEqual(unknown);
+      expect(yield* invoke("306", options("cancel", "302"), "channel")).toEqual(unknown);
+      expect(yield* invoke("307", options("cancel", "302"))).toContain("Cancelled");
+      expect(handoff.cancelled()).toBe(true);
+      for (const id of ["300", "301", "302"])
+        expect(yield* invoke("4" + id, options("resume", id))).toContain("expired");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(transferLayer), Effect.provide(connectLayer)),
+);
+
+for (const [outcome, message] of [
+  ["stopped", "Previously staged work"],
+  ["committed", "already completed"],
+  ["expired", "expired"],
+  ["unknown", "Unknown connection number"],
+  ["uncertain", "Could not confirm cancellation"],
+  ["transport", "Could not confirm cancellation"],
+] as const) {
+  it.effect("reports a " + outcome + " consent cancellation without suggesting rollback", () =>
+    Effect.gen(function* () {
+      const handoff = googleHandoff("replacement", true, outcome);
+      const { invoke, h } = yield* sheetCommandHarness("connect", {
+        sheetsVerifyMetadata: handoff.metadata,
+      });
+      expect(yield* invoke("400", connectInput("replacement"))).toContain("approval:400");
+      const reply = yield* invoke("401", connectInput("replacement", "cancel", "400"));
+      expect(reply).toContain(message);
+      expect(reply).not.toMatch(
+        /Cancelled|Nothing was saved|Tournament|approval:|private provider failure/,
+      );
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(transferLayer), Effect.provide(connectLayer)),
+  );
+}
+it.effect("checks current management rights before cancelling a known ticket", () =>
+  Effect.gen(function* () {
+    const handoff = googleHandoff("replacement", true);
+    const { invoke, h } = yield* sheetCommandHarness("connect", {
+      sheetsVerifyMetadata: handoff.metadata,
+    });
+    yield* invoke("500", connectInput("replacement"));
+    h.revoke();
+    expect(yield* invoke("501", connectInput("replacement", "cancel", "500"))).toContain("allowed");
+    expect(handoff.cancelled()).toBe(false);
+  }).pipe(Effect.provide(transferLayer), Effect.provide(connectLayer)),
 );

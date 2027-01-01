@@ -6,10 +6,10 @@ import { stageSheetConsent } from "../services/stageSheetConsent";
 import { createHash } from "node:crypto";
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
-import { Effect, Exit, Schema } from "effect";
+import { Deferred, Effect, Exit, Fiber, Schema } from "effect";
 import { SqlClient } from "effect/unstable/sql";
 import { EffectivePrincipal } from "sheet-auth/identity";
-import { SheetsVerifyMetadataInput } from "sheet-workflow-contracts";
+import { SheetsVerifyMetadataInput, SheetsVerifyMetadata } from "sheet-workflow-contracts";
 import { consentStore } from "../services/sheetConsent";
 import {
   cancelConsent,
@@ -310,6 +310,7 @@ const routeFixture = Effect.gen(function* () {
   yield* sql`UPDATE sheet_connect_consent SET ticket=${ticket},probe_id=NULL,verified=false`;
   const calls: string[] = [];
   let firstTab = 7;
+  let duringProbe = Effect.void;
   let denied: Denial | undefined;
   let revoked = false;
   const auth = Layer.mock(ReadOnlyWorkflowAuthorization)({
@@ -341,6 +342,7 @@ const routeFixture = Effect.gen(function* () {
     (_, input, probe) =>
       Effect.gen(function* () {
         calls.push("runner:" + input.spreadsheetId);
+        yield* duringProbe;
         if (denied === "runner") return yield* Effect.fail("private error");
         if (denied === "revoked") revoked = true;
         expect(probe).toBeTruthy();
@@ -379,6 +381,9 @@ const routeFixture = Effect.gen(function* () {
     send,
     sql,
     calls,
+    onProbe: (effect: Effect.Effect<void>) => {
+      duringProbe = effect;
+    },
     changeTab: (id: number) => {
       firstTab = id;
     },
@@ -899,3 +904,135 @@ for (const revoked of [false, true])
         }),
       ).pipe(Effect.provide(routeLayers)),
   );
+
+const cancelFromChat = (
+  ticket: string,
+  principal: typeof EffectivePrincipal.Type,
+  workspaceId = "workspace",
+  spreadsheetId = "sheet-a",
+) =>
+  Effect.gen(function* () {
+    const store = yield* consentStore;
+    const result = yield* store.prepare(
+      Schema.decodeUnknownSync(SheetsVerifyMetadataInput)({
+        workspaceId,
+        spreadsheetId,
+        continuation: { action: "cancel", ticket },
+      }),
+      principal,
+      crypto.randomUUID(),
+      () => Effect.die("Cancellation must not probe Google"),
+    );
+    return Schema.decodeUnknownSync(SheetsVerifyMetadata.success)(result).cancellation;
+  });
+
+it.effect("rejects cancellation outside the ticket scope and stops a claimed callback", () =>
+  Effect.gen(function* () {
+    const { sql, stage } = yield* stagingFixture(false);
+    const ticket = crypto.randomUUID();
+    yield* sql`UPDATE sheet_connect_consent SET ticket=${ticket}`;
+    const other = Schema.decodeUnknownSync(EffectivePrincipal)({
+      kind: "user",
+      userId: "other",
+      discordAccount: { accountId: "other" },
+    });
+    expect(yield* cancelFromChat(ticket, other)).toBe("unknown");
+    expect(yield* cancelFromChat(ticket, stage.principal, "other")).toBe("unknown");
+    expect(yield* cancelFromChat(ticket, stage.principal, "workspace", "another-file")).toBe(
+      "unknown",
+    );
+    expect(yield* cancelFromChat(ticket, stage.principal)).toBe("cancelled");
+    yield* expectStageDenied(sql, { ...stage, ticket });
+    expect(yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`).toEqual([]);
+    expect(yield* sql`SELECT * FROM sheet_db_audit_sheet_configuration`).toEqual([]);
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect(
+  "cancelling an outstanding replacement callback stops the write and every later use of its link",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { sql, ticket, principal, submit, send, onProbe } =
+          yield* replacementFixture("active");
+        const review = readReview(yield* submit("preview"));
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        onProbe(Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(release))));
+        const callback = yield* submit("replace", review).pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        expect(yield* cancelFromChat(ticket, principal)).toBe("cancelled");
+        yield* Deferred.succeed(release, undefined);
+        expect(yield* Fiber.join(callback)).toEqual({ status: 403, body: "" });
+        expect((yield* send("begin")).status).toBe(403);
+        expect(
+          yield* sql`SELECT draft_version,active_revision_id FROM sheet_db_config_workspace_sheet`,
+        ).toEqual([{ draft_version: 3, active_revision_id: "r1" }]);
+        expect(yield* sql`SELECT * FROM sheet_db_audit_sheet_configuration`).toEqual([]);
+      }),
+    ).pipe(Effect.provide(routeLayers)),
+);
+
+it.effect("reports an already committed stage and keeps the original receipt", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { sql, ticket, principal, submit } = yield* routeFixture;
+      expect((yield* submit("preview")).status).toBe(200);
+      expect((yield* submit("stage")).status).toBe(200);
+      expect(yield* cancelFromChat(ticket, principal)).toBe("committed");
+      expect(yield* sql`SELECT draft_version FROM sheet_db_config_workspace_sheet`).toEqual([
+        { draft_version: 1 },
+      ]);
+      expect(yield* sql`SELECT operation FROM sheet_db_audit_sheet_configuration`).toEqual([
+        { operation: "connect" },
+      ]);
+    }),
+  ).pipe(Effect.provide(routeLayers)),
+);
+
+it.effect("allows exactly one winner when stage and Discord cancellation race", () =>
+  Effect.gen(function* () {
+    const { sql, stage } = yield* stagingFixture(false);
+    const ticket = crypto.randomUUID();
+    yield* sql`UPDATE sheet_connect_consent SET ticket=${ticket}`;
+    const [committed, outcome] = yield* Effect.all(
+      [
+        Effect.isSuccess(stageSheetConsent(sql, { ...stage, ticket })),
+        cancelFromChat(ticket, stage.principal),
+      ],
+      { concurrency: 2 },
+    );
+    expect(outcome).toBe(committed ? "committed" : "cancelled");
+    expect(yield* sql`SELECT * FROM sheet_db_config_workspace_sheet`).toHaveLength(
+      committed ? 1 : 0,
+    );
+    expect(yield* sql`SELECT * FROM sheet_db_audit_sheet_configuration`).toHaveLength(
+      committed ? 1 : 0,
+    );
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("distinguishes expired, foreign and partially staged consent without undoing edits", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { sql, ticket, principal, submit, send } = yield* replacementFixture("active");
+      const preview = readReview(yield* submit("preview"));
+      const foreign = Schema.decodeUnknownSync(EffectivePrincipal)({
+        ...principal,
+        userId: "other",
+      });
+      expect(yield* cancelFromChat(ticket, foreign)).toBe("unknown");
+      const staged = readReview(yield* submit("replace", preview));
+      expect(readReview(yield* submit("approve", staged)).approved).toBe(1);
+      expect(yield* cancelFromChat(ticket, principal)).toBe("stopped");
+      expect((yield* send("begin")).status).toBe(403);
+      expect(yield* sql`SELECT approved,total FROM sheet_replacement_review`).toEqual([
+        { approved: 1, total: 2 },
+      ]);
+      const expired = crypto.randomUUID();
+      yield* sql`INSERT INTO sheet_connect_consent(ticket,discord_id,workspace_id,spreadsheet_id,expires_at) VALUES (${expired},'123456789012345678','workspace','sheet-a',datetime('now','-1 minute'))`;
+      expect(yield* cancelFromChat(expired, principal)).toBe("expired");
+      expect(yield* cancelFromChat(expired, principal, "other")).toBe("unknown");
+    }),
+  ).pipe(Effect.provide(routeLayers)),
+);

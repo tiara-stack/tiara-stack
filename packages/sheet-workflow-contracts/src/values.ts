@@ -123,7 +123,7 @@ export type SheetSnapshotMerge = Schema.Schema.Type<typeof SheetSnapshotMerge>;
 const connectNonce = Schema.String.check(Schema.isUUID());
 export const SheetConnectContinuation = Schema.Struct({
   ticket: connectNonce,
-  action: Schema.Literals(["resume", "stage", "replace", "approve"]),
+  action: Schema.Literals(["resume", "stage", "replace", "approve", "cancel"]),
   nonce: Schema.optional(connectNonce),
 });
 export const SheetConnectPreview = Schema.Struct({
@@ -154,7 +154,15 @@ export const SheetsVerifyMetadataInput = Schema.Struct({
   spreadsheetId: SpreadsheetId.check(Schema.isPattern(/^[a-zA-Z0-9_-]{1,160}$/)),
 });
 export type SheetsVerifyMetadataInput = typeof SheetsVerifyMetadataInput.Type;
+export const SheetConnectCancellation = Schema.Literals([
+  "cancelled",
+  "stopped",
+  "committed",
+  "expired",
+  "unknown",
+]);
 export const SheetsVerifyMetadataSuccess = Schema.Struct({
+  cancellation: Schema.optional(SheetConnectCancellation),
   preview: Schema.optional(SheetConnectPreview),
   ...WorkspaceFields,
   spreadsheetId: SpreadsheetId,
