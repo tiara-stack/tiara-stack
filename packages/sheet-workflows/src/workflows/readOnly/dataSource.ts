@@ -392,17 +392,39 @@ export const readOnlyWorkflowDataSourceLayer = Layer.effect(
     };
 
     const describeSheets: ReadOnlyWorkflowDataSourceShape["describeSheets"] = (input, principal) =>
-      resolveSnapshotSpreadsheetId(input.workspaceId, input.spreadsheetId, principal).pipe(
-        Effect.flatMap(({ spreadsheetId, recoveredPreview }) =>
-          snapshotProvider
-            .describe(spreadsheetId, recoveredPreview ? "fresh" : input.readPolicy)
-            .pipe(
-              Effect.map((result) => (recoveredPreview ? { ...result, recoveredPreview } : result)),
-            ),
-        ),
-        Effect.map((result) => ({ ...result, workspaceId: input.workspaceId })),
-        Effect.mapError(mapSnapshotFailure),
-      );
+      Effect.gen(function* () {
+        const { workspaceId, spreadsheetId, historyRevisionId } = input;
+        if (historyRevisionId !== undefined) {
+          if (
+            principal.kind !== "user" ||
+            !spreadsheetId ||
+            input.readPolicy !== "fresh" ||
+            !(yield* consent.historicalBinding({ workspaceId, spreadsheetId }, historyRevisionId))
+          )
+            return yield* Effect.fail<SheetSnapshotDeclaredFailure>({
+              _tag: "ConfigurationMissing",
+              configuration: "spreadsheet",
+            });
+          const result = yield* snapshotProvider.describe(spreadsheetId, "fresh");
+          if (result.spreadsheetId !== spreadsheetId)
+            return yield* Effect.fail<SheetSnapshotDeclaredFailure>({
+              _tag: "ConfigurationMissing",
+              configuration: "spreadsheet",
+            });
+          return { ...result, workspaceId, previouslyLiveRevisionId: historyRevisionId };
+        }
+        const binding = yield* resolveSnapshotSpreadsheetId(workspaceId, spreadsheetId, principal);
+        const result = yield* snapshotProvider.describe(
+          binding.spreadsheetId,
+          binding.recoveredPreview ? "fresh" : input.readPolicy,
+        );
+        return {
+          ...result,
+          workspaceId,
+          recoveredPreview: binding.recoveredPreview,
+          previouslyLiveRevisionId: undefined,
+        };
+      }).pipe(Effect.mapError(mapSnapshotFailure));
 
     const readSheetSnapshot: ReadOnlyWorkflowDataSourceShape["readSheetSnapshot"] = (
       input,

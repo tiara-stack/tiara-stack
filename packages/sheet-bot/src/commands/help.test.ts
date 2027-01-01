@@ -60,7 +60,8 @@ it.effect("leads returning users from the opt-in update to private help and the 
     expect(replies[1]).toContain("/sheet apply_all publishes all reviewed changes");
     expect(replies[1]).toContain("server_id");
     expect(replies[1]).toContain("Roll back");
-    expect(replies[1]).not.toContain("/sheet history");
+    expect(replies[1]).toContain("/sheet history to compare, copy or restore");
+    expect(replies[1]).toContain("/sheet rollback revision_id:legacy");
     expect(String(replies[1]).length).toBeLessThanOrEqual(2000);
   }).pipe(Effect.provide(Layer.sync(HelpReplies, () => []))),
 );

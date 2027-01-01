@@ -7,6 +7,7 @@ import {
   Data,
   DateTime,
   Effect,
+  Equal,
   Layer,
   Match,
   Option,
@@ -56,6 +57,7 @@ import {
   type SheetConfigurationImportLegacySuccess,
   type SheetConfigurationRollbackInput,
   type SheetConfigurationRollbackSuccess,
+  SheetConfigurationSaveDraft,
   type SheetConfigurationSaveDraftInput,
   type SheetConfigurationSaveDraftSuccess,
   type SheetConfigurationSaveRevisionInput,
@@ -76,6 +78,7 @@ import {
   SheetSnapshotProviderError,
 } from "../readOnly/sheetSnapshotProvider";
 import {
+  interactiveAuthorizationRevoked,
   interactiveBusinessRuleRejected,
   interactiveConfigurationMissing,
   interactiveExternalOperationRejected,
@@ -429,6 +432,119 @@ const sourceForWorkspace = (
           );
     }),
   );
+
+const historyConflict = () =>
+  Effect.fail(
+    interactiveInvalidRequest(
+      "ConfigurationConflict",
+      "The history comparison changed. Review /sheet history again.",
+    ),
+  );
+
+const retainedConfiguration = Effect.fn("configuration.retainedConfiguration")(function* (
+  store: SheetConfigurationPersistence,
+  workspaceId: WorkspaceId,
+  revisionId: string,
+) {
+  const row = yield* store
+    .getSheetConfigurationRevisionById({ workspaceId, revisionId })
+    .pipe(Effect.mapError(mapPersistenceError("sheetConfiguration.loadRevisions")));
+  if (
+    Option.isNone(row) ||
+    row.value.workspaceId !== workspaceId ||
+    row.value.revisionId !== revisionId ||
+    row.value.deletedAt !== null
+  )
+    return yield* historyConflict();
+  const configuration = yield* Schema.decodeUnknownEffect(WebSheetConfiguration)(
+    row.value.configuration,
+  ).pipe(Effect.mapError((error) => operationError("sheetConfiguration.decodeRevision", error)));
+  if (configuration.spreadsheetId !== row.value.spreadsheetId) return yield* historyConflict();
+  return configuration;
+});
+
+const reviewedDraft = Effect.fn("configuration.reviewedDraft")(function* (
+  store: SheetConfigurationPersistence,
+  input: SheetConfigurationSaveDraftInput,
+) {
+  const current = yield* store
+    .getSheetConfiguration({ workspaceId: input.workspaceId })
+    .pipe(Effect.mapError(mapPersistenceError("sheetConfiguration.load")));
+  if (Option.isNone(current)) return yield* historyConflict();
+  const row = current.value;
+  const source = decodeSource(row.source);
+  if (
+    source?.kind !== "owned" ||
+    source.revisionId !== row.activeRevisionId ||
+    row.deletedAt !== null
+  )
+    return yield* historyConflict();
+  const checkpoint = [
+    row.workspaceId,
+    source,
+    row.draftVersion,
+    row.baselineDigest,
+    row.baseRevisionId ?? row.activeRevisionId,
+    null,
+  ];
+  const reviewed = [
+    input.workspaceId,
+    input.source,
+    input.expectedDraftVersion,
+    input.baselineDigest,
+    input.baseRevisionId,
+    input.legacyBinding,
+  ];
+  if (!Equal.equals(checkpoint, reviewed)) return yield* historyConflict();
+  const draft = yield* Schema.decodeUnknownEffect(Schema.NullOr(WebSheetConfiguration))(
+    row.draft,
+  ).pipe(Effect.mapError((error) => operationError("sheetConfiguration.decodeDraft", error)));
+  const diagnostics = yield* Schema.decodeUnknownEffect(Schema.Array(SheetConfigurationDiagnostic))(
+    row.diagnostics,
+  ).pipe(Effect.mapError((error) => operationError("sheetConfiguration.decodeDiagnostics", error)));
+  return { source, draft, diagnostics };
+});
+
+const historyCopyAction = (
+  draft: Configuration | null,
+  live: Configuration | null,
+  baseline: string | null,
+  diagnosticCount: number,
+) =>
+  (draft !== null && !Equal.equals(draft, live)) || baseline !== null || diagnosticCount > 0
+    ? "replace"
+    : "copy";
+
+const verifyHistoryCopy = Effect.fn("configuration.verifyHistoryCopy")(function* (
+  store: SheetConfigurationPersistence,
+  input: SheetConfigurationSaveDraftInput,
+  attribution: Attribution,
+  copy: NonNullable<SheetConfigurationSaveDraftInput["historyCopy"]>,
+) {
+  if (attribution.principal.kind !== "user")
+    return yield* Effect.fail(
+      interactiveAuthorizationRevoked(SheetConfigurationSaveDraft.authorizationPolicy.policy),
+    );
+  const { source, draft, diagnostics } = yield* reviewedDraft(store, input);
+  const digest = createHash("sha256")
+    .update(JSON.stringify([draft, diagnostics]))
+    .digest("hex");
+  if (copy.draftDigest !== digest || source.revisionId === copy.revisionId)
+    return yield* historyConflict();
+  const live =
+    source.revisionId === null
+      ? null
+      : yield* retainedConfiguration(store, input.workspaceId, source.revisionId);
+  if (copy.action !== historyCopyAction(draft, live, input.baselineDigest, diagnostics.length))
+    return yield* historyConflict();
+  const retained = yield* retainedConfiguration(store, input.workspaceId, copy.revisionId);
+  if (!Equal.equals(input.configuration, retained)) return yield* historyConflict();
+  return {
+    source,
+    configuration: retained,
+    differentFile: live?.spreadsheetId !== retained.spreadsheetId,
+  };
+});
 
 const sourceForDraft = (
   persistence: TrustedSheetPersistence["Service"],
@@ -1741,12 +1857,23 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
       // fallow-ignore-next-line complexity
       Effect.gen(function* () {
         const configurationPersistence = yield* optionalPersistence(persistence);
-        const source = yield* sourceForDraft(persistence, input.workspaceId);
-        const configuration =
-          input.configuration === null ? null : normalizeConfiguration(input.configuration);
-        const review = configuration
-          ? yield* requireBinding(input.workspaceId, configuration.spreadsheetId, source)
+        const history = input.historyCopy
+          ? yield* verifyHistoryCopy(
+              configurationPersistence,
+              input,
+              attribution,
+              input.historyCopy,
+            )
           : undefined;
+        const source = history?.source ?? (yield* sourceForDraft(persistence, input.workspaceId));
+        const configuration =
+          history?.configuration ??
+          (input.configuration === null ? null : normalizeConfiguration(input.configuration));
+        // A retained copy can reuse stored values, never a file access grant.
+        const review =
+          configuration && !history?.differentFile
+            ? yield* requireBinding(input.workspaceId, configuration.spreadsheetId, source)
+            : undefined;
         const semanticDiagnostics =
           configuration === null
             ? input.diagnostics
@@ -1754,12 +1881,20 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
                 Effect.mapError((error) => operationError("sheetConfiguration.validate", error)),
               );
         const bindingDiagnostics =
-          configuration === null
+          configuration === null || history?.differentFile
             ? []
             : yield* readConfigurationBindings({ configuration, snapshotProvider }).pipe(
                 Effect.catch(unverifiedDraftBindings),
               );
         const validation = [...semanticDiagnostics, ...bindingDiagnostics];
+        if (history?.differentFile)
+          validation.unshift({
+            code: "Conflict",
+            severity: "error",
+            path: "historyCopy",
+            message:
+              "Use /sheet connect to verify the copied file and review each range before editing or publication.",
+          });
         if (review)
           validation.push({
             code: "Conflict",

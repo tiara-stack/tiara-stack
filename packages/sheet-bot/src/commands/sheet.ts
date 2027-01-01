@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { inlineCode } from "@discordjs/formatters";
 import { combinedDraft, draftChanges, literalDraftText } from "./sheetChanges";
 import { entryPreview, namedActions, sharedCells } from "./sheetEntries";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
@@ -435,6 +436,7 @@ export const readConfigurationAttachment = Effect.fn("sheet.readConfigurationAtt
 );
 
 const saveConfigurationImport = (options: {
+  readonly historyCopy?: NonNullable<typeof SheetConfigurationSaveDraftInput.Type.historyCopy>;
   readonly response: Pick<CommandInteractionResponseContext, "editReply">;
   readonly workflowClient: Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationSaveDraft">;
   readonly workspaceId: typeof WorkspaceId.Type;
@@ -449,6 +451,7 @@ const saveConfigurationImport = (options: {
       {
         workspaceId: options.workspaceId,
         expectedDraftVersion: options.state.draftVersion,
+        ...(options.historyCopy ? { historyCopy: options.historyCopy } : {}),
         source: options.state.source,
         legacyBinding: null,
         baseRevisionId: options.state.baseRevisionId ?? options.state.activeRevisionId,
@@ -461,7 +464,7 @@ const saveConfigurationImport = (options: {
     return yield* enqueueAndReport(
       options.response,
       options.workspaceId,
-      "Sheet Configuration import",
+      options.historyCopy ? "Sheet Configuration history copy" : "Sheet Configuration import",
       "sheetConfiguration.saveDraft",
       (dispatch) => options.workflowClient.enqueueSheetConfigurationSaveDraft(input, dispatch),
       `Saving ${summary} as the draft. The active source remains unchanged until activation.`,
@@ -832,7 +835,10 @@ const statusWithoutDiff = ({ state, live, editor }: StatusContext) => {
 
 const replacementBlocker = (diagnostics: SheetConfigurationState["diagnostics"]) => {
   const conflict = diagnostics.find(
-    (d) => d.code === "Conflict" && d.path === "spreadsheetId" && d.severity === "error",
+    (d) =>
+      d.code === "Conflict" &&
+      (d.path === "spreadsheetId" || d.path === "historyCopy") &&
+      d.severity === "error",
   );
   if (!conflict) return undefined;
   const progress = /^Replacement review: (\d+ of \d+) approved\./u.exec(conflict.message)?.[1];
@@ -1454,11 +1460,13 @@ const describeForCheck = SheetWorkflowHttpRequestContext.asInteractionUser(
     workspaceId: typeof WorkspaceId.Type,
     file: string,
     mode: "check" | "publication",
+    historyRevisionId?: string,
   ) =>
     Effect.gen(function* () {
       const spreadsheetId = yield* decodeCommandValue(SpreadsheetId, file, "spreadsheet ID");
       const reference = yield* reader.enqueueSheetsDescribe({
         workspaceId,
+        ...(historyRevisionId ? { historyRevisionId } : {}),
         spreadsheetId,
         readPolicy: "fresh",
       });
@@ -1484,10 +1492,10 @@ const freshPublicationMetadata = (
   workspaceId: typeof WorkspaceId.Type,
   file: string,
   mode: "check" | "publication" = "publication",
-  timeout = Duration.seconds(20),
+  options: { timeout?: Duration.Duration; historyRevisionId?: string } = {},
 ) =>
-  describeForCheck(workflow, workspaceId, file, mode).pipe(
-    Effect.timeout(timeout),
+  describeForCheck(workflow, workspaceId, file, mode, options.historyRevisionId).pipe(
+    Effect.timeout(options.timeout ?? Duration.seconds(20)),
     Effect.catch((error) =>
       Effect.succeed(
         Predicate.isTagged("WorkflowInvocationUnauthorized")(error) ||
@@ -2289,7 +2297,7 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
     workspaceId,
     configuration.spreadsheetId,
     "publication",
-    phase === "standard" ? undefined : postWriteReadTimeout,
+    phase === "standard" ? {} : { timeout: postWriteReadTimeout },
   );
   if (metadata === "revoked") return yield* publicationError("Access lost.");
   yield* requireSheetConfigurationManageAccess(
@@ -2693,6 +2701,63 @@ const makeActivateSubCommand = (approvals: Approvals) =>
     );
   });
 
+// Never present a sanitized or truncated ID as a usable command argument.
+const historyRevisionArgument = (revisionId: string) =>
+  /^[a-zA-Z0-9._-]{1,320}$/u.test(revisionId)
+    ? revisionId
+    : "<enter the exact revision_id from history>";
+
+// Keep one listing row per revision. A distinct option keeps literal backslashes
+// and JSON-looking IDs unambiguous without guessing how to decode revision_id.
+const needsHistoryJson = (id: string) =>
+  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(id) ||
+  id.trim() !== id ||
+  /^revision_(?:json|id):/u.test(id) ||
+  id.endsWith("\\") ||
+  (id.includes("\\") && id.includes("`"));
+const historyJson = (id: string) =>
+  JSON.stringify(id).replace(/[`@\p{Cc}\p{Cf}\p{Z}]/gu, (character) =>
+    character
+      .split("")
+      .map((unit) => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0"))
+      .join(""),
+  );
+const historySelector = (id: string) => {
+  if (!needsHistoryJson(id)) return "revision_id:" + historyRevisionArgument(id);
+  const encoded = historyJson(id);
+  return (
+    "revision_json:" + (encoded.length <= 320 ? encoded : "<copy the quoted value from history>")
+  );
+};
+const historyListing = (ids: readonly string[]) => {
+  const rows = ids.map((id) => {
+    if (needsHistoryJson(id)) {
+      const plain = "revision_json:" + historyJson(id);
+      return { plain, inline: inlineCode(plain) };
+    }
+    const inline = id.includes("\\") ? inlineCode(id) : literalDraftText(id);
+    return { plain: id, inline };
+  });
+  return {
+    inline: rows.map((row) => row.inline).join("\n") || "No retained revisions.",
+    plain: rows.map((row) => row.plain).join("\n"),
+  };
+};
+
+const historySelection = Effect.fn("sheet.historySelection")(function* (
+  raw: string | undefined,
+  encoded: string | undefined,
+) {
+  if (encoded === undefined) return raw;
+  if (raw !== undefined)
+    return yield* publicationError("Choose only one of revision_id and revision_json.");
+  return yield* decodeCommandValue(
+    Schema.fromJsonString(Schema.NonEmptyString),
+    encoded,
+    "revision_json",
+  );
+});
+
 const makeRollbackSubCommand = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
@@ -2701,11 +2766,11 @@ const makeRollbackSubCommand = Effect.gen(function* () {
     (builder) =>
       builder
         .setName("rollback")
-        .setDescription("Roll back to a revision or the retained legacy source")
+        .setDescription("Restore legacy settings. Review revisions in /sheet history.")
         .addStringOption((option) =>
           option
             .setName("revision_id")
-            .setDescription("Revision ID, or legacy to restore the retained legacy source")
+            .setDescription('Enter "legacy" here. Use /sheet history for revision IDs.')
             .setRequired(true),
         )
         .addStringOption(serverIdOption("The server to configure")),
@@ -2719,7 +2784,17 @@ const makeRollbackSubCommand = Effect.gen(function* () {
             command.optionValue("revision_id"),
             "revision_id",
           );
-          const revisionId = revisionText.toLowerCase() === "legacy" ? null : revisionText;
+          if (revisionText.toLowerCase() !== "legacy")
+            return yield* response.editReply({
+              payload: {
+                content:
+                  "Review the rollback first with " +
+                  inlineCode(
+                    `/sheet history ${historySelector(revisionText)} server_id:${workspaceId}`,
+                  ),
+                allowed_mentions: { parse: [] },
+              },
+            });
           return yield* enqueueAndReport(
             response,
             workspaceId,
@@ -2730,7 +2805,7 @@ const makeRollbackSubCommand = Effect.gen(function* () {
                 {
                   workspaceId,
                   expectedDraftVersion: state.draftVersion,
-                  revisionId,
+                  revisionId: null,
                 },
                 options,
               ),
@@ -2746,39 +2821,48 @@ type DiscardApproval = {
   live: string | null;
   baseline: string | null;
 };
-const makeDiscardApprovals = Effect.gen(function* () {
-  const cache = yield* Cache.make<string, DiscardApproval | symbol>({
-    capacity: 2048,
-    timeToLive: "5 minutes",
-    lookup: () => Effect.die("Unknown approval"),
+const makeReviewedCheckpoints = <A extends object>() =>
+  Effect.gen(function* () {
+    const cache = yield* Cache.make<string, A | symbol>({
+      capacity: 2048,
+      timeToLive: "5 minutes",
+      lookup: () => Effect.die("Unknown approval"),
+    });
+    const locked = (yield* Semaphore.make(1)).withPermits(1);
+    const owns = (key: string, owner: symbol) =>
+      Cache.getOption(cache, key).pipe(
+        Effect.map((current) => Option.isSome(current) && current.value === owner),
+      );
+    return {
+      cancel: (key: string) => locked(Cache.invalidate(cache, key)),
+      reserve: (key: string, owner: symbol) => locked(Cache.set(cache, key, owner)),
+      isReserved: (key: string, owner: symbol) => locked(owns(key, owner)),
+      publish: (key: string, owner: symbol, value: A) =>
+        locked(
+          Effect.gen(function* () {
+            if (!(yield* owns(key, owner))) return false;
+            yield* Cache.set(cache, key, value);
+            return true;
+          }),
+        ),
+      consume: (key: string, matches: (current: A) => boolean, expired: string) =>
+        locked(
+          Effect.gen(function* () {
+            const current = yield* Cache.getOption(cache, key);
+            if (
+              Option.isNone(current) ||
+              typeof current.value === "symbol" ||
+              !matches(current.value)
+            )
+              return yield* publicationError(expired);
+            yield* Cache.invalidate(cache, key);
+          }),
+        ),
+    };
   });
-  const locked = (yield* Semaphore.make(1)).withPermits(1);
-  return {
-    cancel: (key: string) => locked(Cache.invalidate(cache, key)),
-    reserve: (key: string, owner: symbol) => locked(Cache.set(cache, key, owner)),
-    publish: (key: string, owner: symbol, value: DiscardApproval) =>
-      locked(
-        Effect.gen(function* () {
-          const current = yield* Cache.getOption(cache, key);
-          if (Option.isNone(current) || current.value !== owner) return false;
-          yield* Cache.set(cache, key, value);
-          return true;
-        }),
-      ),
-    consume: (key: string, value: DiscardApproval) =>
-      locked(
-        Effect.gen(function* () {
-          const current = yield* Cache.getOption(cache, key);
-          if (Option.isNone(current) || !Equal.equals(current.value, value))
-            return yield* publicationError("Review changed or expired. Run /sheet discard again.");
-          yield* Cache.invalidate(cache, key);
-        }),
-      ),
-  };
-});
 
 // Reauthorize before exposing either the state or a state-specific read error.
-const loadDiscardState = Effect.fn("sheet.loadDiscardState")(function* (
+const loadReviewedState = Effect.fn("sheet.loadReviewedState")(function* (
   client: StatusClient,
   workspaceId: typeof WorkspaceId.Type,
   checkAccess: ReturnType<typeof requireSheetConfigurationManageAccess>,
@@ -2797,19 +2881,344 @@ const discardChanges = Effect.fn("sheet.discardChanges")(function* (
   state: OwnedSheetConfigurationState,
 ) {
   if (state.configuration === null) {
-    if (state.baselineDigest === null) return undefined;
     const count = state.diagnostics.length;
-    return `No configuration fields are pending. Discard will remove the saved baseline and ${count} diagnostic${count === 1 ? "" : "s"}.`;
+    if (state.baselineDigest === null && count === 0) return undefined;
+    const baseline = state.baselineDigest === null ? "" : "the saved baseline and ";
+    return `No configuration fields are pending. Discard will remove ${baseline}${count} diagnostic${count === 1 ? "" : "s"}.`;
   }
   const { live } = yield* loadLiveStatus(client, workspaceId, state);
   return draftChanges(live, state.configuration) || "No pending field changes.";
+});
+
+const historyActions = Schema.Literals(["compare", "copy", "replace", "restore"]);
+const staleHistory = (workspaceId: string) =>
+  `Review changed or expired. Run /sheet history server_id:${workspaceId} again.`;
+
+const historyReport = (
+  state: OwnedSheetConfigurationState,
+  live: SheetConfigurationState["configuration"],
+  draft: SheetConfigurationState["configuration"],
+  revision: typeof WebSheetConfiguration.Type,
+) => {
+  const lines = [
+    "Live → revision:",
+    draftChanges(live, revision) || "No differences.",
+    "Live → pending draft:",
+    draft ? draftChanges(live, draft) : "No pending field changes.",
+  ];
+  if (state.baselineDigest !== null) lines.push("Saved baseline pending.");
+  const count = state.diagnostics.length;
+  if (count) lines.push(`${count} diagnostic${count === 1 ? "" : "s"} pending.`);
+  return lines.join("\n");
+};
+
+const historyBindings = (
+  workspaceId: string,
+  revision: typeof WebSheetConfiguration.Type,
+  row: { spreadsheetId: string; revisionId: string },
+  metadata: Exclude<Effect.Success<ReturnType<typeof freshPublicationMetadata>>, "revoked">,
+) => {
+  const command = inlineCode(
+    `/sheet review revision_id:${historyRevisionArgument(row.revisionId)} server_id:${workspaceId}`,
+  );
+  const guidance = `Copy to draft for repair. If this saved revision matches the current draft, use ${command}`;
+  if (!metadata || row.spreadsheetId !== revision.spreadsheetId)
+    return (
+      "Could not verify the spreadsheet or confirm this revision was previously live. " + guidance
+    );
+  if (metadata.previouslyLiveRevisionId !== row.revisionId)
+    return "Only previously live revisions can be restored. " + guidance;
+  if (hasConfigurationErrors(configurationBindingDiagnostics(revision, metadata.tabs)))
+    return "A tab or range is unavailable. Copy to draft for repair.";
+  return undefined;
+};
+
+const historyRestoreBlocker = (
+  workspaceId: string,
+  live: SheetConfigurationState["configuration"],
+  draft: SheetConfigurationState["configuration"],
+  revision: typeof WebSheetConfiguration.Type,
+  state: OwnedSheetConfigurationState,
+  bindings: string | undefined,
+) => {
+  if (!live || state.activeRevisionId !== state.source.revisionId)
+    return "No verified live revision.";
+  if (
+    (draft && !Equal.equals(draft, revision)) ||
+    state.baselineDigest !== null ||
+    state.diagnostics.length
+  )
+    return `Resolve pending work first. Review /sheet discard server_id:${workspaceId} separately if needed, then refresh /sheet history server_id:${workspaceId}.`;
+  if (
+    hasConfigurationErrors(validateStoredSheetConfigurationRevision(revision)) ||
+    !scheduleTimeReferenceMetadataForEventFromSource(revision.event)
+  )
+    return "Check the revision and its schedule timing. Copy to draft for repair.";
+  return bindings;
+};
+
+const historyInstructions = (
+  workspaceId: string,
+  state: OwnedSheetConfigurationState,
+  revisionId: string,
+  id: string,
+  copyAction: "replace" | "copy",
+  blocker: string | undefined,
+) =>
+  [
+    "Workspace " +
+      workspaceId +
+      " · Live " +
+      inlineCode(statusId(state.source.revisionId ?? "none")) +
+      " · Draft v" +
+      state.draftVersion,
+    "Within five minutes use " +
+      inlineCode(
+        `/sheet history server_id:${workspaceId} ${historySelector(revisionId)} approval:${id}`,
+      ),
+    copyAction === "replace"
+      ? "Copy to draft replaces the entire shared draft (action:replace)."
+      : "Copy to draft (action:copy).",
+    ...(copyAction === "replace" && state.configuration
+      ? [
+          `Back up with /sheet export source:draft server_id:${workspaceId}. Export leaves pending work in place.`,
+        ]
+      : []),
+    `Copy preserves live and history. For a different file, use /sheet connect server:${workspaceId} spreadsheet:<ID> before editing or publishing.`,
+    blocker
+      ? "Restore disabled. " + blocker
+      : "Restore live (action:restore) rolls back live settings and resets the shared draft. Only previously live revisions qualify.",
+  ].join("\n");
+
+const makeHistorySubCommand = Effect.gen(function* () {
+  const client = yield* SheetZeroClient;
+  const workflow = yield* SheetWorkflowHttpClient;
+  type Revision = Effect.Success<ReturnType<typeof client.getSheetConfigurationRevisions>>[number];
+  const selectHistory = Effect.fn("sheet.selectHistory")(function* (
+    workspaceId: typeof WorkspaceId.Type,
+    state: OwnedSheetConfigurationState,
+    revisionId: string | undefined,
+    action: typeof historyActions.Type,
+  ) {
+    const revisions = yield* Effect.fromResult(
+      yield* readWithAccessCheck(
+        client,
+        workflow,
+        workspaceId,
+        client.getSheetConfigurationRevisions(workspaceId),
+      ),
+    );
+    const rows = revisions.filter((r) => r.workspaceId === workspaceId && r.deletedAt === null);
+    const retained = rows.filter((r) => r.revisionId !== state.source.revisionId);
+    if (!revisionId && action === "compare") {
+      return { listing: historyListing(retained.map((row) => row.revisionId)) };
+    }
+    const row = retained.find((r) => r.revisionId === revisionId);
+    if (!row)
+      return yield* publicationError(
+        `Choose a retained revision from /sheet history server_id:${workspaceId}.`,
+      );
+    const active = rows.find((r) => r.revisionId === state.source.revisionId);
+    return { row, active };
+  });
+  const compareHistory = Effect.fn("sheet.compareHistory")(function* (
+    workspaceId: typeof WorkspaceId.Type,
+    state: OwnedSheetConfigurationState,
+    row: Revision,
+    active: Revision | undefined,
+    access: ReturnType<typeof requireSheetConfigurationManageAccess>,
+  ) {
+    const revision = yield* decodeStored(
+      WebSheetConfiguration,
+      row.configuration,
+      "retained revision",
+    );
+
+    if (!active && state.source.revisionId !== null)
+      return yield* publicationError(missingLiveConfigurationMessage(state.source.revisionId));
+    const live = active
+      ? yield* decodeStored(WebSheetConfiguration, active.configuration, "active configuration")
+      : null;
+    const metadata = yield* freshPublicationMetadata(
+      workflow,
+      workspaceId,
+      revision.spreadsheetId,
+      // Stored comparisons can survive a Sheets denial. Reauthorize the manager
+      // below before disclosing values or copying, and require metadata for restore.
+      "check",
+      { historyRevisionId: row.revisionId },
+    );
+    if (metadata === "revoked") return yield* publicationError("Access lost.");
+    const current = yield* loadReviewedState(client, workspaceId, access);
+    if (!Equal.equals(current, state)) return yield* publicationError(staleHistory(workspaceId));
+    const bindings = historyBindings(workspaceId, revision, row, metadata);
+    const draft = previewSource(live, state.configuration).draft;
+    const copyAction =
+      draft || state.baselineDigest !== null || state.diagnostics.length > 0
+        ? ("replace" as const)
+        : ("copy" as const);
+    const checkpoint = createHash("sha256")
+      .update(JSON.stringify([state, live, row.revisionId, revision]))
+      .digest("hex");
+    const blocker = historyRestoreBlocker(workspaceId, live, draft, revision, state, bindings);
+    return { live, revision, draft, copyAction, checkpoint, blocker };
+  });
+  const approvals = yield* makeReviewedCheckpoints<{
+    id: string;
+    checkpoint: string;
+    restore: boolean;
+  }>();
+  return yield* CommandHelper.makeSubCommand(
+    (builder) =>
+      builder
+        .setName("history")
+        .setDescription("Privately compare, copy or restore a retained revision")
+        .addStringOption((o) =>
+          o
+            .setName("revision_id")
+            .setDescription("Exact revision ID. Omit both ID options to list revisions"),
+        )
+        .addStringOption((o) =>
+          o
+            .setName("revision_json")
+            .setDescription("Quoted value from a revision_json row, including the quotes"),
+        )
+        .addStringOption((o) =>
+          o
+            .setName("action")
+            .setDescription("Choose an action from your comparison")
+            .addChoices(
+              { name: "Compare", value: "compare" },
+              { name: "Copy to draft", value: "copy" },
+              { name: "Replace draft", value: "replace" },
+              { name: "Restore live", value: "restore" },
+            ),
+        )
+        .addStringOption((o) =>
+          o.setName("approval").setDescription("Number from your private comparison"),
+        )
+        .addStringOption(serverIdOption("The server to inspect")),
+    (command) =>
+      runDeferredCommand(
+        command.optionValueOptional("server_id"),
+        Effect.fn("sheet.history")(function* (target, response) {
+          const workspaceId = yield* resolveWorkspace(target);
+          const key = (yield* promptKey) + workspaceId;
+          const action = yield* decodeCommandValue(
+            historyActions,
+            command.optionValueOrElse("action", () => "compare"),
+            "action",
+          );
+          const owner = Symbol();
+          if (action === "compare") yield* approvals.reserve(key, owner);
+          const access = requireSheetConfigurationManageAccess(
+            workflow,
+            client.observeAuthorizationLoadWorkspaceCapabilities,
+            workspaceId,
+          );
+          const state = yield* loadReviewedState(client, workspaceId, access);
+          const revisionId = yield* historySelection(
+            Option.getOrUndefined(command.optionValueOptional("revision_id")),
+            Option.getOrUndefined(command.optionValueOptional("revision_json")),
+          );
+          const send = (content: string, report: string, attachment = report) => {
+            const payload = { content, allowed_mentions: { parse: [] } };
+            const full = content + "\n" + report;
+            return full.length <= 2000
+              ? response.editReply({ payload: { ...payload, content: full } })
+              : response.editReplyWithFiles(
+                  [new File([attachment], "history.txt", { type: "text/plain" })],
+                  { payload: { ...payload, content: content + "\nReview the attached report." } },
+                );
+          };
+          const selection = yield* selectHistory(workspaceId, state, revisionId, action);
+          if (selection.listing !== undefined)
+            return yield* send(
+              `Workspace ${workspaceId} · Compare with ` +
+                inlineCode(`/sheet history revision_id:<ID> server_id:${workspaceId}`),
+              selection.listing.inline,
+              selection.listing.plain,
+            );
+          const { row, active } = selection;
+          const { live, revision, draft, copyAction, checkpoint, blocker } = yield* compareHistory(
+            workspaceId,
+            state,
+            row,
+            active,
+            access,
+          );
+          const approval = command.optionValueOrElse("approval", () => "");
+          const matchesReview = (review: { id: string; checkpoint: string }) =>
+            review.id === approval && review.checkpoint === checkpoint;
+          if (action === "copy" || action === "replace") {
+            if (action !== copyAction) return yield* publicationError(staleHistory(workspaceId));
+            yield* approvals.consume(key, matchesReview, staleHistory(workspaceId));
+            return yield* saveConfigurationImport({
+              response,
+              workflowClient: workflow,
+              workspaceId,
+              state,
+              configuration: revision,
+              diagnostics: validateDecodedWebSheetConfiguration(revision),
+              historyCopy: {
+                revisionId: row.revisionId,
+                action,
+                draftDigest: createHash("sha256")
+                  .update(JSON.stringify([state.configuration, state.diagnostics]))
+                  .digest("hex"),
+              },
+            });
+          }
+
+          if (action === "restore") {
+            if (blocker)
+              return yield* response.editReply({
+                payload: {
+                  content: "Restore disabled. " + blocker,
+                  allowed_mentions: { parse: [] },
+                },
+              });
+            yield* approvals.consume(
+              key,
+              (review) => review.restore && matchesReview(review),
+              staleHistory(workspaceId),
+            );
+            return yield* enqueueAndReport(
+              response,
+              workspaceId,
+              "Sheet Configuration rollback",
+              "sheetConfiguration.rollback",
+              (options) =>
+                workflow.enqueueSheetConfigurationRollback(
+                  {
+                    workspaceId,
+                    expectedDraftVersion: state.draftVersion,
+                    revisionId: row.revisionId,
+                  },
+                  options,
+                ),
+              `Check /sheet status server:${workspaceId} after completion. Refresh /sheet history server_id:${workspaceId} before further changes.`,
+            );
+          }
+          const id = (yield* Ix.Interaction).id;
+          // Keep the reservation non-actionable until Discord accepts the entire review.
+          const delivered = yield* send(
+            historyInstructions(workspaceId, state, row.revisionId, id, copyAction, blocker),
+            historyReport(state, live, draft, revision),
+          );
+          if (!(yield* approvals.publish(key, owner, { id, checkpoint, restore: !blocker })))
+            return yield* publicationError(staleHistory(workspaceId));
+          return delivered;
+        }),
+      ),
+  );
 });
 
 const makeDiscardSubCommand = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
 
-  const approvals = yield* makeDiscardApprovals;
+  const approvals = yield* makeReviewedCheckpoints<DiscardApproval>();
   return yield* CommandHelper.makeSubCommand(
     (builder) =>
       builder
@@ -2842,7 +3251,7 @@ const makeDiscardSubCommand = Effect.gen(function* () {
             zeroClient.observeAuthorizationLoadWorkspaceCapabilities,
             workspaceId,
           );
-          const state = yield* loadDiscardState(zeroClient, workspaceId, recheckAccess);
+          const state = yield* loadReviewedState(zeroClient, workspaceId, recheckAccess);
           const reply = (content: string) =>
             response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
           if (cancel) {
@@ -2871,13 +3280,22 @@ const makeDiscardSubCommand = Effect.gen(function* () {
               return yield* reply(
                 "The full diff is too long for Discord. Review and discard in SheetWeb. Nothing was discarded.",
               );
+            const stale = "Review cancelled, replaced or expired. Nothing was discarded.";
+            if (!(yield* approvals.isReserved(key, owner))) return yield* reply(stale);
+            // Keep the reservation non-actionable while Discord delivers the review.
+            // Cancellation or a newer review can still take ownership during this wait.
+            const delivered = yield* reply(content);
             if (!(yield* approvals.publish(key, owner, { id, ...checkpoint })))
-              return yield* reply("Review cancelled, replaced or expired. Nothing was discarded.");
-            return yield* reply(content);
+              return yield* reply(stale);
+            return delivered;
           }
           const id = yield* requireString(confirmation, "confirm");
           yield* recheckAccess;
-          yield* approvals.consume(key, { id, ...checkpoint });
+          yield* approvals.consume(
+            key,
+            (current) => Equal.equals(current, { id, ...checkpoint }),
+            `Review changed or expired. Run /sheet discard server_id:${workspaceId} again.`,
+          );
           return yield* enqueueAndReport(
             response,
             workspaceId,
@@ -4296,7 +4714,7 @@ const metadataAccessDenied = (result: unknown, mode: "check" | "publication" = "
           error: { _tag: "ExternalOperationRejected", code: "AccessDenied" },
         },
       },
-      // A standalone check can still report local diagnostics when Sheets denies access.
+      // Checks and history can still use stored configuration when Sheets denies access.
       () => mode === "publication",
     ),
     Match.orElse(() => false),
@@ -4536,6 +4954,7 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
     const reviewSubCommand = yield* makeReviewSubCommand(approvals);
     const activateSubCommand = yield* makeActivateSubCommand(approvals);
     const rollbackSubCommand = yield* makeRollbackSubCommand;
+    const historySubCommand = yield* makeHistorySubCommand;
     const discardSubCommand = yield* makeDiscardSubCommand;
 
     return yield* CommandHelper.makeCommand(
@@ -4566,6 +4985,7 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
           .addSubcommand(() => reviewSubCommand.data)
           .addSubcommand(() => activateSubCommand.data)
           .addSubcommand(() => rollbackSubCommand.data)
+          .addSubcommand(() => historySubCommand.data)
           .addSubcommand(() => discardSubCommand.data)
           .addSubcommand(() => applyAll.data)
           .addSubcommand(() => applyNow.data)
@@ -4590,6 +5010,7 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
             review: reviewSubCommand.handler,
             activate: activateSubCommand.handler,
             rollback: rollbackSubCommand.handler,
+            history: historySubCommand.handler,
             discard: discardSubCommand.handler,
           })
           .pipe(Effect.provideService(Unstorage, storage)),

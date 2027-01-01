@@ -223,6 +223,7 @@ const makeHarness = (
   const removed = new Set<string>();
   const namedRunner = { entryId: "original", name: "Mika", hours: [{ start: 8, end: 10 }] };
   let currentVersion = 4;
+  let discarded = false;
   const staging = { mismatch: false, restoresLive: false, versions: Array<number>(), reads: 0 };
   const readDraftVersion = () => {
     if (currentVersion !== simulation.version || !simulation.saved) return currentVersion;
@@ -640,7 +641,7 @@ const makeHarness = (
                     users: { ...live.users, userIds: { ...range, endColumn: 1 } },
                   })),
                   Match.when("active", () => live),
-                  Match.orElse(() => ({ ...live, spreadsheetId: "next-sheet" })),
+                  Match.orElse(() => (discarded ? null : { ...live, spreadsheetId: "next-sheet" })),
                 ),
             }),
       );
@@ -672,12 +673,18 @@ const makeHarness = (
               },
             ]
           : []),
-        ...(mode === "pending"
+        ...(mode === "pending" ||
+        mode === "active" ||
+        mode === "historical-only" ||
+        mode === "overflow-teams"
           ? savedRevisionIds.map((revisionId) => ({
               ...row,
               revisionId,
               spreadsheetId: "next-sheet",
-              configuration: { ...candidate, spreadsheetId: "next-sheet" },
+              configuration: {
+                ...(mode === "historical-only" ? live : candidate),
+                spreadsheetId: "next-sheet",
+              },
               createdBy: "user",
             }))
           : []),
@@ -766,6 +773,10 @@ const makeHarness = (
     revisionSaved: (id: string) => {
       published = id;
     },
+    finishDiscard: () => {
+      discarded = true;
+      currentVersion++;
+    },
     advanceDraft: () => {
       currentVersion++;
     },
@@ -793,6 +804,7 @@ const makeHarness = (
     failAtSubmission: 0,
     blockAtSubmission: 0,
     metadataDenial: "",
+    previouslyLiveRevisionId: "saved" as string | undefined,
     renameAtSubmission: 0,
     metadata: { submissions: 0, observations: 0 },
     queued,
@@ -1523,16 +1535,18 @@ it.effect("narrows ambiguous schedules by tab and hours and opens a single live 
   }),
 );
 
-const deniedMetadata = <Reference>(reference: Reference, spreadsheet: boolean) => {
+const deniedMetadata = <Reference>(reference: Reference, reason: string) => {
   const error = Schema.decodeUnknownSync(SheetsDescribe.declaredFailure)(
-    spreadsheet
-      ? {
-          _tag: "ExternalOperationRejected",
-          operation: "describe",
-          code: "AccessDenied",
-          message: "private details",
-        }
-      : { _tag: "AuthorizationRevoked", policy: "workspace.manage" },
+    Match.value(reason).pipe(
+      Match.when("missing", () => ({ _tag: "ConfigurationMissing", configuration: "spreadsheet" })),
+      Match.when("spreadsheet", () => ({
+        _tag: "ExternalOperationRejected",
+        operation: "describe",
+        code: "AccessDenied",
+        message: "private details",
+      })),
+      Match.orElse(() => ({ _tag: "AuthorizationRevoked", policy: "workspace.manage" })),
+    ),
   );
   const now = new Date();
   return Stream.make(
@@ -1589,7 +1603,17 @@ const simulatePublicationRead =
   };
 
 const sheetCommandHarness = Effect.fnUntraced(function* (
-  subcommand: "discard" | "import" | "export" | "edit" | "check" | "save" | "status" | "review",
+  subcommand:
+    | "history"
+    | "rollback"
+    | "discard"
+    | "import"
+    | "export"
+    | "edit"
+    | "check"
+    | "save"
+    | "status"
+    | "review",
   writes: Partial<
     Pick<
       SheetWorkflowHttpClientShape,
@@ -1602,6 +1626,10 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
 ) {
   const requests: SheetsDescribeInput[] = [];
   const h = yield* Harness;
+  const historyEvidence = () =>
+    requests.at(-1)?.historyRevisionId
+      ? { previouslyLiveRevisionId: h.previouslyLiveRevisionId }
+      : {};
   const ref = {
     invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174001"),
     contractIdentity: SheetsDescribe.identity,
@@ -1676,6 +1704,14 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                 });
               return success({ draftVersion: 6, activeRevisionId: revisionId });
             }),
+          enqueueSheetConfigurationRollback: (input, options) => {
+            h.queued.push(input);
+            return Effect.succeed({
+              ...ref,
+              invocationId: options?.invocationId ?? ref.invocationId,
+              contractIdentity: "sheetConfiguration.rollback" as const,
+            });
+          },
           enqueueSheetConfigurationDiscardDraft: (input) => {
             h.queued.push(input);
             return Effect.succeed({
@@ -1737,8 +1773,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
           observeSheetsDescribe: (reference) => {
             expect(reference).toEqual(ref);
             h.metadata.observations++;
-            if (h.metadataDenial)
-              return deniedMetadata(reference, h.metadataDenial === "spreadsheet");
+            if (h.metadataDenial) return deniedMetadata(reference, h.metadataDenial);
             if (subcommand === "edit" && h.metadata.observations === 1)
               return Stream.make(
                 Option.some({
@@ -1759,6 +1794,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                       subcommand === "edit" || h.unverified
                         ? "live-sheet"
                         : requests.at(-1)?.spreadsheetId,
+                    ...historyEvidence(),
                     metadataFetchedAtEpochMs: 1,
                     tabs: [
                       {
@@ -1815,8 +1851,12 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
   ];
   const resume = { type: Kind.Boolean as const, name: "resume", value: true };
   const files: File[] = [];
+  const delivery: { next: Effect.Effect<void, unknown>; attempts: string[] } = {
+    next: Effect.void,
+    attempts: [],
+  };
   const commandName = (options: ReadonlyArray<{ name: string }>, approvalCommand: string) => {
-    if (subcommand === "import") return subcommand;
+    if (subcommand === "import" || subcommand === "history") return subcommand;
     if (options.some((o) => o.name === "approval"))
       return options.some((o) => o.name === "revision_id") ? "activate" : approvalCommand;
     return approvalCommand === "review" ? "review" : subcommand;
@@ -1862,21 +1902,44 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
         },
       };
       const destination = yield* Harness;
+      const deliver = (
+        reply: Parameters<CommandInteractionResponseContext["editReply"]>[0],
+        sent: ReadonlyArray<File> = [],
+      ) => {
+        const next = delivery.next;
+        delivery.next = Effect.void;
+        delivery.attempts.push(sent[0]?.name ?? "inline");
+        return next.pipe(
+          Effect.andThen(() => {
+            files.push(...sent);
+            return destination.response.editReply(reply);
+          }),
+        );
+      };
       yield* command.handler(new CommandHelper(interaction)).pipe(
         Effect.provideService(Ix.Interaction, interaction),
         Effect.provideService(InteractionResponse, {
           ...destination.response,
-          editReplyWithFiles: (sent, reply) => {
-            files.push(...sent);
-            return destination.response.editReply(reply);
-          },
+          editReply: deliver,
+          editReplyWithFiles: (sent, reply) => deliver(reply, sent),
         }),
       );
       yield* destination.response.awaitInitialResponse;
       expect(destination.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
-      return JSON.stringify(destination.replies[1]);
+      return JSON.stringify(destination.replies.at(-1));
     }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))));
-  return { files, invoke, resume, start, h, started, release, requests, data: command.data };
+  return {
+    delivery,
+    files,
+    invoke,
+    resume,
+    start,
+    h,
+    started,
+    release,
+    requests,
+    data: command.data,
+  };
 });
 
 const editCommandHarness = Effect.gen(function* () {
@@ -2432,7 +2495,7 @@ const checkSheet = (mode: Mode, provider = "ok", liveOnly = false) =>
           if (provider === "revoked") h.revoke();
           changed = provider === "changed";
           if (provider === "denied" || provider === "access-lost")
-            return deniedMetadata(reference, provider === "denied");
+            return deniedMetadata(reference, provider === "denied" ? "spreadsheet" : "workspace");
           if (provider === "outage")
             return Stream.fail(
               new WorkflowTransportUnavailable({
@@ -2847,6 +2910,18 @@ it.effect("registers the shared approval alongside moves and removals within Dis
     );
     expect(data.options.find((o) => o.name === "status")?.options).toEqual([
       expect.objectContaining({ name: "server" }),
+    ]);
+    expect(data.options.find((o) => o.name === "history")?.options).toEqual([
+      expect.objectContaining({ name: "revision_id" }),
+      expect.objectContaining({ name: "revision_json" }),
+      expect.objectContaining({
+        name: "action",
+        choices: ["compare", "copy", "replace", "restore"].map((value) =>
+          expect.objectContaining({ value }),
+        ),
+      }),
+      expect.objectContaining({ name: "approval" }),
+      expect.objectContaining({ name: "server_id" }),
     ]);
     for (const name of ["export", "import", "review", "rollback"]) {
       const options = data.options.find((o) => o.name === name)?.options;
@@ -6066,6 +6141,62 @@ for (const scenario of [
   );
 }
 
+const discardConfirmation = (id: string) => [publicationServer, namedOption("confirm", id)];
+const expiredDiscard = `Review changed or expired. Run /sheet discard server_id:${north} again.`;
+
+it.effect("rejects confirmation after failed discard delivery", () =>
+  Effect.gen(function* () {
+    const { invoke, h, delivery } = yield* sheetCommandHarness("discard");
+    delivery.next = Effect.fail(new Error("Discord rejected the private reply"));
+    const failed = yield* invoke("9901", [publicationServer]);
+    expect(failed).toContain("couldn't complete");
+    expect(failed).not.toContain("confirm:");
+    expect(replyContent(yield* invoke("9902", discardConfirmation("9901")))).toBe(expiredDiscard);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const outcome of ["delivered", "cancelled", "superseded"] as const) {
+  it.effect("keeps delayed discard delivery reserved until " + outcome, () =>
+    Effect.gen(function* () {
+      const { invoke, h, delivery, started, release } = yield* sheetCommandHarness("discard");
+      delivery.next = Deferred.succeed(started, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+      );
+      const first = yield* invoke("9901", [publicationServer]).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      expect(replyContent(yield* invoke("9902", discardConfirmation("9901")))).toBe(expiredDiscard);
+      if (outcome === "cancelled")
+        expect(
+          yield* invoke("9903", [
+            publicationServer,
+            { type: Kind.Boolean, name: "cancel", value: true },
+          ]),
+        ).toContain("Cancelled");
+      if (outcome === "superseded")
+        expect(yield* invoke("9903", [publicationServer])).toContain("confirm:9903");
+      yield* Deferred.succeed(release, undefined);
+      const final = yield* Fiber.join(first);
+      if (outcome === "delivered") expect(final).toContain("confirm:9901");
+      else {
+        expect(final).toContain("Review cancelled, replaced or expired");
+        expect(final).not.toContain("confirm:");
+        expect(replyContent(yield* invoke("9904", discardConfirmation("9901")))).toBe(
+          expiredDiscard,
+        );
+      }
+      expect(h.queued).toEqual([]);
+      if (outcome === "cancelled") return;
+      const confirm = discardConfirmation(outcome === "delivered" ? "9901" : "9903");
+      expect(yield* invoke("9905", confirm)).toContain("discard queued");
+      expect(replyContent(yield* invoke("9906", confirm))).toBe(expiredDiscard);
+      expect(h.queued).toEqual([
+        { workspaceId: north, expectedDraftVersion: 4, expectedBaselineDigest: null },
+      ]);
+    }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
 const delayedDiscard = Effect.fnUntraced(function* (readNumber: number, mode: Mode = "pending") {
   const started = yield* Deferred.make<void>();
   const release = yield* Deferred.make<void>();
@@ -6465,7 +6596,7 @@ it.effect("warns about an incomplete draft and stops private export after revoca
 
 it.effect("keeps legacy transfers private and read-only without downloading the attachment", () =>
   Effect.gen(function* () {
-    for (const name of ["export", "import"] as const) {
+    for (const name of ["export", "import", "history"] as const) {
       const { invoke, h, files } = yield* sheetCommandHarness(name);
       const reply = yield* invoke(
         "100",
@@ -6484,4 +6615,763 @@ it.effect("keeps legacy transfers private and read-only without downloading the 
       ),
     ),
   ),
+);
+
+const historyOptions = [transferServer, { ...transferServer, name: "revision_id", value: "saved" }];
+const historyAction = (action: string, approval: string) => [
+  ...historyOptions,
+  ...transferAction(action, approval).slice(1),
+];
+
+it.effect("escapes inline history IDs and disables mentions", () =>
+  Effect.gen(function* () {
+    const { invoke, files, h } = yield* sheetCommandHarness("history");
+    const reply = yield* invoke("100", [transferServer]);
+    expect(replyContent(reply)).toContain("release\\_1\n\\*\\*@everyone\\*\\*");
+    expect(reply).toContain('"allowed_mentions":{"parse":[]}');
+    expect(files).toHaveLength(0);
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(revisionLayer("release_1", "**@everyone**")),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect("preserves exact history IDs for lookup from an overflow attachment", () => {
+  const ids = ["__release__", ...Array.from({ length: 200 }, (_, i) => "release_" + (i + 1))];
+  return Effect.gen(function* () {
+    const { invoke, files, h } = yield* sheetCommandHarness("history");
+    const reply = yield* invoke("100", [transferServer]);
+    expect(reply).toContain('"allowed_mentions":{"parse":[]}');
+    expect(replyContent(reply)).toContain("Review the attached report");
+    expect(files).toHaveLength(1);
+    const file = files[0]!;
+    expect(file.name).toBe("history.txt");
+    const lines = (yield* Effect.promise(() => file.text())).split("\n");
+    expect(lines).toEqual(ids);
+    for (const revisionId of lines.slice(0, 2)) {
+      const comparison = yield* invoke("101", [
+        transferServer,
+        namedOption("revision_id", revisionId),
+      ]);
+      expect(replyContent(comparison)).toContain(
+        "`/sheet history server_id:" + north + " revision_id:" + revisionId + " approval:101`",
+      );
+      expect(comparison).toContain("Live → revision");
+    }
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(revisionLayer(...ids)), Effect.provide(Unstorage.memoryLayer));
+});
+
+const exceptionalHistoryIds = [
+  "path\\`tick",
+  "path\\\\`tick",
+  "`first\\last",
+  "ends\\",
+  " padded",
+  "padded ",
+  "\u00a0padded",
+  'revision_json:"saved"',
+  "revision_id:saved",
+  "line\r\nbreak",
+  "line\u2028break",
+  "tab\tstop",
+  "hidden\u202evalue",
+  "control\u0085value",
+  "emoji\u{e0061}value",
+  "markdown\\**`@everyone`**",
+];
+
+for (const overflow of [false, true]) {
+  it.effect(
+    "round-trips ambiguous history selectors " + (overflow ? "in attachments" : "inline"),
+    () => {
+      const ordinary = [
+        "padded",
+        "saved",
+        "release_1",
+        "__release__",
+        "literal\\n",
+        "tick`only",
+        "雪",
+      ];
+      const ids = [
+        ...exceptionalHistoryIds,
+        ...ordinary,
+        ...(overflow ? Array.from({ length: 200 }, (_, i) => "revision_" + i) : []),
+      ];
+      return Effect.gen(function* () {
+        const { invoke, files, h, requests } = yield* sheetCommandHarness("history");
+        const listing = yield* invoke("100", [transferServer]);
+        expect(listing).toContain('"allowed_mentions":{"parse":[]}');
+        expect(files).toHaveLength(overflow ? 1 : 0);
+        const rows = overflow
+          ? (yield* Effect.promise(() => files[0]!.text())).split("\n")
+          : replyContent(listing).split("\n").slice(1);
+        expect(rows).toHaveLength(ids.length);
+        if (overflow)
+          expect(rows.slice(exceptionalHistoryIds.length)).toEqual(
+            ids.slice(exceptionalHistoryIds.length),
+          );
+        for (const [index, id] of exceptionalHistoryIds.entries()) {
+          const row = rows[index]!;
+          const selector = overflow ? row : row.slice(1, -1);
+          expect(selector).toMatch(/^revision_json:"[^`]+"$/u);
+          if (!overflow) expect(row).toBe("`" + selector + "`");
+          const encoded = selector.slice("revision_json:".length);
+          expect(Schema.decodeUnknownSync(Schema.fromJsonString(Schema.String))(encoded)).toBe(id);
+          const approval = String(200 + index);
+          const reply = yield* invoke(approval, [
+            transferServer,
+            namedOption("revision_json", encoded),
+          ]);
+          expect(replyContent(reply)).toContain(selector + " approval:" + approval);
+          expect(replyContent(reply).length).toBeLessThanOrEqual(2000);
+          expect(requests.at(-1)?.historyRevisionId).toBe(id);
+        }
+        expect(h.queued).toEqual([]);
+      }).pipe(Effect.provide(revisionLayer(...ids)), Effect.provide(Unstorage.memoryLayer));
+    },
+  );
+}
+
+it.effect(
+  "binds mixed-character history approvals to the original ID, not its doubled spelling",
+  () => {
+    const original = "path\\`tick";
+    const collision = "path\\\\`tick";
+    return Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("history");
+      const selected = namedOption("revision_json", JSON.stringify(original));
+      expect(yield* invoke("100", [transferServer, selected])).toContain("approval:100");
+      const action = transferAction("replace", "100");
+      expect(yield* invoke("101", [...action, namedOption("revision_id", collision)])).toContain(
+        "expired",
+      );
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("102", [...action, selected])).toContain("queued");
+      expect(h.queued).toMatchObject([{ historyCopy: { revisionId: original } }]);
+    }).pipe(
+      Effect.provide(revisionLayer(original, collision)),
+      Effect.provide(Unstorage.memoryLayer),
+    );
+  },
+);
+
+for (const overflow of [false, true]) {
+  it.effect(
+    "keeps multiline history IDs distinct from literal escapes " +
+      (overflow ? "in attachments" : "inline"),
+    () => {
+      const multiline = "release\ncandidate";
+      const literal = "release\\ncandidate";
+      const encoded = JSON.stringify(multiline);
+      const ids = [
+        multiline,
+        literal,
+        "release_1",
+        ...(overflow ? Array.from({ length: 200 }, (_, i) => "revision_" + i) : []),
+      ];
+      return Effect.gen(function* () {
+        const { invoke, files, h } = yield* sheetCommandHarness("history");
+        const listing = yield* invoke("100", [transferServer]);
+        expect(listing).toContain('"allowed_mentions":{"parse":[]}');
+        expect(files).toHaveLength(overflow ? 1 : 0);
+        const rows = overflow
+          ? (yield* Effect.promise(() => files[0]!.text())).split("\n")
+          : replyContent(listing).split("\n").slice(1);
+        expect(rows).toHaveLength(ids.length);
+        const argument = "revision_json:" + encoded;
+        expect(rows[0]).toBe(overflow ? argument : "`" + argument + "`");
+        if (overflow) expect(rows.slice(1)).toEqual(ids.slice(1));
+        const selected = namedOption("revision_json", encoded);
+        expect(
+          yield* invoke("101", [transferServer, selected, namedOption("revision_id", literal)]),
+        ).toContain("Choose only one");
+        const review = replyContent(yield* invoke("102", [transferServer, selected]));
+        expect(review).toContain(argument + " approval:102");
+        expect(review).not.toContain(multiline);
+        const confirm = transferAction("replace", "102");
+        expect(yield* invoke("103", [...confirm, namedOption("revision_id", literal)])).toContain(
+          "expired",
+        );
+        expect(h.queued).toEqual([]);
+        expect(yield* invoke("104", [...confirm, selected])).toContain("queued");
+        expect(h.queued).toMatchObject([{ historyCopy: { revisionId: multiline } }]);
+      }).pipe(Effect.provide(revisionLayer(...ids)), Effect.provide(Unstorage.memoryLayer));
+    },
+  );
+}
+
+it.effect("compares a retained revision separately and requires reviewed draft replacement", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("history");
+    expect(yield* invoke("99", [transferServer])).toContain("saved");
+    const review = yield* invoke("100", historyOptions);
+    expect(review).toContain("Live → revision");
+    expect(review).toContain("Live → pending draft");
+    expect(review).toContain("action:replace");
+    expect(review).toContain("/sheet discard");
+    expect(review).not.toContain("action:restore");
+    expect(yield* invoke("101", historyAction("copy", "100"))).toContain("Review");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("102", historyAction("replace", "100"))).toContain("queued");
+    expect(h.queued).toEqual([
+      expect.objectContaining({
+        historyCopy: {
+          revisionId: "saved",
+          action: "replace",
+          draftDigest: expect.stringMatching(/^[a-f0-9]{64}$/u),
+        },
+        expectedDraftVersion: 4,
+        configuration: { ...candidate, spreadsheetId: "next-sheet" },
+      }),
+    ]);
+  }).pipe(Effect.provide(transferLayer)),
+);
+
+const historyLayer = Layer.merge(
+  Layer.sync(Harness, () => makeHarness("active", true, north)),
+  Unstorage.memoryLayer,
+);
+
+for (const attachment of [false, true]) {
+  it.effect(
+    "failed history delivery cannot authorize writes · " + (attachment ? "attachment" : "inline"),
+    () =>
+      Effect.gen(function* () {
+        const { invoke, h, delivery, files } = yield* sheetCommandHarness("history");
+        delivery.next = Effect.fail(new Error("Discord rejected response"));
+        const failed = yield* invoke("100", historyOptions);
+        expect(delivery.attempts[0]).toBe(attachment ? "history.txt" : "inline");
+        expect(failed).toContain("couldn't complete");
+        expect(failed).not.toContain("approval:");
+        expect(files).toHaveLength(0);
+        const action = attachment ? "replace" : "copy";
+        expect(yield* invoke("101", historyAction(action, "100"))).toContain("expired");
+        if (!attachment)
+          expect(yield* invoke("102", historyAction("restore", "100"))).toContain("expired");
+        expect(h.queued).toEqual([]);
+        expect(yield* invoke("103", historyOptions)).toContain("approval:103");
+        expect(files).toHaveLength(attachment ? 1 : 0);
+        expect(yield* invoke("104", historyAction(action, "103"))).toContain("queued");
+        expect(h.queued).toHaveLength(1);
+      }).pipe(
+        Effect.provide(
+          Layer.sync(Harness, () =>
+            makeHarness(attachment ? "overflow-teams" : "active", true, north, []),
+          ),
+        ),
+        Effect.provide(Unstorage.memoryLayer),
+      ),
+  );
+}
+
+it.effect("a delayed history comparison cannot authorize early or supersede a newer delivery", () =>
+  Effect.gen(function* () {
+    const { invoke, h, delivery, started, release } = yield* sheetCommandHarness("history");
+    delivery.next = Deferred.succeed(started, undefined).pipe(
+      Effect.andThen(Deferred.await(release)),
+    );
+    const first = yield* invoke("100", historyOptions).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    expect(yield* invoke("101", historyAction("restore", "100"))).toContain("expired");
+    expect(yield* invoke("102", historyOptions)).toContain("approval:102");
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(first);
+    expect(yield* invoke("103", historyAction("restore", "100"))).toContain("expired");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("104", historyAction("restore", "102"))).toContain("rollback queued");
+    expect(h.queued).toHaveLength(1);
+  }).pipe(Effect.provide(historyLayer)),
+);
+
+it.effect("restores a retained revision once after a private rollback and reset review", () =>
+  Effect.gen(function* () {
+    const { invoke, h, requests } = yield* sheetCommandHarness("history");
+    const review = yield* invoke("100", historyOptions);
+    expect(review).toContain("rolls back live settings and resets the shared draft");
+    expect(review).toContain("action:restore");
+    const confirm = historyAction("restore", "100");
+    for (const scope of ["caller", "channel"] as const)
+      expect(yield* invoke("101", confirm, scope)).toContain("expired");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("102", confirm)).toContain("rollback queued");
+    expect(yield* invoke("103", confirm)).toContain("expired");
+    expect(h.queued).toEqual([
+      { workspaceId: north, revisionId: "saved", expectedDraftVersion: 4 },
+    ]);
+    expect(requests.at(-1)).toMatchObject({
+      workspaceId: north,
+      spreadsheetId: "next-sheet",
+      readPolicy: "fresh",
+    });
+  }).pipe(Effect.provide(historyLayer)),
+);
+
+it.effect(
+  "allows comparison and copying but never grants restore for an unpublished retained revision",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h, requests } = yield* sheetCommandHarness("history");
+      h.previouslyLiveRevisionId = undefined;
+      const review = yield* invoke("100", historyOptions);
+      expect(review).toContain("Live → revision");
+      expect(review).toContain("previously live");
+      expect(review).toContain("action:copy");
+      expect(review).not.toContain("action:restore");
+      expect(requests[0]).toMatchObject({ workspaceId: north, historyRevisionId: "saved" });
+      expect(yield* invoke("101", historyAction("restore", "100"))).toContain("Restore disabled");
+      h.previouslyLiveRevisionId = "saved";
+      expect(yield* invoke("102", historyAction("restore", "100"))).toContain("expired");
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("103", historyAction("copy", "100"))).toContain("queued");
+      expect(h.queued).toEqual([
+        expect.objectContaining({ configuration: { ...candidate, spreadsheetId: "next-sheet" } }),
+      ]);
+    }).pipe(Effect.provide(historyLayer)),
+);
+
+for (const evidence of ["missing", "unconfirmed"]) {
+  it.effect("offers a targeted saved candidate review when prior activation is " + evidence, () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("history");
+      const revisionId = "release.1";
+      if (evidence === "missing") h.metadataDenial = "missing";
+      else h.previouslyLiveRevisionId = undefined;
+      const reply = yield* invoke("100", [transferServer, namedOption("revision_id", revisionId)]);
+      expect(reply).toContain("If this saved revision matches the current draft");
+      expect(reply).toContain("revision_id:" + revisionId + " approval:100");
+      expect(reply).toContain("/sheet review revision_id:" + revisionId + " server_id:" + north);
+      expect(reply).toContain("Restore disabled");
+      expect(reply).not.toContain("action:restore");
+      if (evidence === "missing") expect(reply).toContain("Could not verify");
+      expect(replyContent(reply).length).toBeLessThanOrEqual(2000);
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        Layer.sync(Harness, () => makeHarness("active", true, north, [], longEntry, ["release.1"])),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+it.effect(
+  "renders Markdown revision IDs literally in history, candidate review and rollback guidance",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("history");
+      const rollback = yield* sheetCommandHarness("rollback");
+      h.metadataDenial = "missing";
+      const options = [transferServer, namedOption("revision_id", "__release__")];
+      const review = yield* invoke("100", options);
+      const redirect = yield* rollback.invoke("101", options);
+      expect(replyContent(review)).toContain(
+        "`/sheet history server_id:" + north + " revision_id:__release__ approval:100`",
+      );
+      expect(replyContent(review)).toContain(
+        "`/sheet review revision_id:__release__ server_id:" + north + "`",
+      );
+      expect(replyContent(redirect)).toContain(
+        "`/sheet history revision_id:__release__ server_id:" + north + "`",
+      );
+      for (const reply of [review, redirect]) {
+        expect(reply).toContain('"allowed_mentions":{"parse":[]}');
+        expect(replyContent(reply).length).toBeLessThanOrEqual(2000);
+      }
+      const unsafe = yield* rollback.invoke("102", [
+        transferServer,
+        namedOption("revision_id", "bad` @everyone"),
+      ]);
+      expect(unsafe).toContain("enter the exact revision_id");
+      expect(unsafe).not.toContain("@everyone");
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        Layer.sync(Harness, () =>
+          makeHarness("active", true, north, [], longEntry, ["__release__"]),
+        ),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+);
+
+it.effect("keeps history recovery guidance bounded without inventing a truncated revision ID", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("history");
+    h.metadataDenial = "missing";
+    const content = replyContent(
+      yield* invoke("100", [transferServer, namedOption("revision_id", "x".repeat(2000))]),
+    );
+    expect(content.length).toBeLessThanOrEqual(2000);
+    expect(content).toContain("enter the exact revision_id");
+    expect(content).not.toContain("revision_id:xxx");
+    expect(content).not.toContain("action:restore");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(
+      Layer.sync(Harness, () =>
+        makeHarness("active", true, north, [], longEntry, ["x".repeat(2000)]),
+      ),
+    ),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect("rechecks prior activation for the exact retained revision before dispatch", () =>
+  Effect.gen(function* () {
+    const { invoke, h, requests } = yield* sheetCommandHarness("history");
+    expect(yield* invoke("100", historyOptions)).toContain("action:restore");
+    h.previouslyLiveRevisionId = "other";
+    expect(yield* invoke("101", historyAction("restore", "100"))).toContain("Restore disabled");
+    expect(requests.map((r) => r.historyRevisionId)).toEqual(["saved", "saved"]);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(historyLayer)),
+);
+
+it.effect("keeps a retained revision available for repair after a tab is deleted", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("history");
+    h.tabId = 9;
+    const review = yield* invoke("100", historyOptions);
+    expect(review).toContain("Live → revision");
+    expect(review).toContain("Restore disabled");
+    expect(review).toContain("action:copy");
+    expect(review).not.toContain("action:restore");
+    expect(yield* invoke("101", historyAction("restore", "100"))).toContain("disabled");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("102", historyAction("copy", "100"))).toContain("queued");
+    expect(h.queued).toEqual([
+      expect.objectContaining({
+        historyCopy: {
+          revisionId: "saved",
+          action: "copy",
+          draftDigest: expect.stringMatching(/^[a-f0-9]{64}$/u),
+        },
+        expectedDraftVersion: 4,
+        configuration: { ...candidate, spreadsheetId: "next-sheet" },
+      }),
+    ]);
+  }).pipe(Effect.provide(historyLayer)),
+);
+
+const expiredHistory = `Review changed or expired. Run /sheet history server_id:${north} again.`;
+for (const [change, expected] of [
+  ["expiry", expiredHistory],
+  ["draft", expiredHistory],
+  ["grid", "Restore disabled. A tab or range is unavailable. Copy to draft for repair."],
+  [
+    "file",
+    `Restore disabled. Could not verify the spreadsheet or confirm this revision was previously live. Copy to draft for repair. If this saved revision matches the current draft, use \`/sheet review revision_id:saved server_id:${north}\``,
+  ],
+  ["access", "You aren't allowed to manage Sheet Configuration in that server."],
+] as const) {
+  it.effect("rejects retained revision approval after " + change, () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("history");
+      expect(yield* invoke("100", historyOptions)).toContain("action:restore");
+      if (change === "expiry") yield* TestClock.adjust("6 minutes");
+      if (change === "draft") h.advanceDraft();
+      if (change === "grid") h.columnCount = 1;
+      if (change === "file") h.unverified = true;
+      if (change === "access") h.revoke();
+      const reply = yield* invoke("101", historyAction("restore", "100"));
+      expect(replyContent(reply)).toBe(expected);
+      expect(reply).not.toMatch(/next-sheet|live-sheet|r1|queued/);
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(historyLayer)),
+  );
+}
+
+it.effect(
+  "keeps retained revision restore blocked through export and refreshes after a separate discard",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("history");
+      const backup = yield* sheetCommandHarness("export");
+      const discard = yield* sheetCommandHarness("discard");
+      expect(yield* invoke("100", historyOptions)).toContain("Restore disabled");
+      yield* backup.invoke("101", [transferServer, namedOption("source", "draft")]);
+      expect(backup.files).toHaveLength(1);
+      expect(yield* invoke("102", historyAction("restore", "100"))).toContain(
+        "Resolve pending work",
+      );
+      expect(yield* discard.invoke("103", [transferServer])).toContain("confirm:103");
+      expect(h.queued).toEqual([]);
+      expect(
+        yield* discard.invoke("104", [transferServer, namedOption("confirm", "103")]),
+      ).toContain("discard queued");
+      h.finishDiscard();
+      expect(yield* invoke("105", historyAction("restore", "100"))).toContain("expired");
+      expect(yield* invoke("106", historyOptions)).toContain("action:restore");
+      expect(yield* invoke("107", historyAction("restore", "106"))).toContain("rollback queued");
+      expect(h.queued).toEqual([
+        expect.objectContaining({ expectedDraftVersion: 4 }),
+        { workspaceId: north, revisionId: "saved", expectedDraftVersion: 5 },
+      ]);
+    }).pipe(Effect.provide(transferLayer)),
+);
+
+it.effect("reviews diagnostics alone privately before discard and requires refreshed history", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("history");
+    const discard = yield* sheetCommandHarness("discard");
+    const blocked = yield* invoke("100", historyOptions);
+    expect(blocked).toContain("Restore disabled");
+    expect(blocked).toContain("2 diagnostics pending");
+    expect(blocked).not.toMatch(/private-path|private-message|action:restore/);
+    const review = yield* discard.invoke("101", [transferServer]);
+    expect(review).toContain("Discard will remove 2 diagnostics.");
+    expect(review).not.toMatch(/baseline|private-path|private-message|Conflict/);
+    expect(review).toContain("confirm:101 server_id:" + north);
+    expect(discard.files).toEqual([]);
+    expect(h.queued).toEqual([]);
+    expect(yield* discard.invoke("102", discardConfirmation("101"))).toContain("discard queued");
+    expect(h.queued).toEqual([
+      { workspaceId: north, expectedDraftVersion: 4, expectedBaselineDigest: null },
+    ]);
+    h.finishDiscard();
+    expect(yield* discard.invoke("103", [transferServer])).toContain(
+      "no Sheet Configuration draft",
+    );
+    expect(replyContent(yield* invoke("104", historyAction("restore", "100")))).toBe(
+      expiredHistory,
+    );
+    expect(h.queued).toHaveLength(1);
+    const refreshed = yield* invoke("105", historyOptions);
+    expect(refreshed).toContain("Draft v5");
+    expect(refreshed).toContain("action:restore");
+    expect(refreshed).not.toContain("diagnostics pending");
+    expect(yield* invoke("106", historyAction("restore", "105"))).toContain("rollback queued");
+    expect(h.queued.at(-1)).toEqual({
+      workspaceId: north,
+      expectedDraftVersion: 5,
+      revisionId: "saved",
+    });
+  }).pipe(
+    Effect.provide(
+      Layer.sync(Harness, () => {
+        const diagnostics = ["private-path-1", "private-path-2"].map((path) => ({
+          code: "Conflict",
+          severity: "error",
+          path,
+          message: "private-message",
+        }));
+        const h = makeHarness("live-only", true, north, diagnostics);
+        h.revisionSaved("saved");
+        return {
+          ...h,
+          finishDiscard: () => {
+            diagnostics.length = 0;
+            h.finishDiscard();
+          },
+        };
+      }),
+    ),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect("keeps the selected server in history comparison instructions remotely and in DMs", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("history");
+    const command = "/sheet history revision_id:<ID> server_id:" + north;
+    expect(h.interaction.guild?.id).toBe(south);
+    expect(yield* invoke("100", [transferServer])).toContain(command);
+    delete h.interaction.guild;
+    h.interaction.channel.type = ChannelType.DM;
+    expect(yield* invoke("101", [transferServer])).toContain(command);
+    expect(h.reads).not.toContain(south);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(historyLayer)),
+);
+
+for (const destination of ["remote", "DM"]) {
+  it.effect("targets history recovery commands at the selected server in " + destination, () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("history");
+      if (destination === "DM") {
+        delete h.interaction.guild;
+        h.interaction.channel.type = ChannelType.DM;
+      }
+      const review = yield* invoke("100", historyOptions);
+      expect(review).toContain("/sheet export source:draft server_id:" + north);
+      expect(review).toContain("/sheet discard server_id:" + north);
+      expect(review).toContain("/sheet connect server:" + north + " spreadsheet:<ID>");
+      const blocked = yield* invoke("101", historyAction("restore", "100"));
+      expect(blocked).toContain("/sheet discard server_id:" + north);
+      expect(blocked).toContain("/sheet history server_id:" + north);
+      expect(yield* invoke("102", historyAction("replace", "wrong"))).toContain(
+        "/sheet history server_id:" + north,
+      );
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(transferLayer)),
+  );
+}
+
+for (const pending of ["baseline", "diagnostics"]) {
+  it.effect("reports pending " + pending + " when draft fields match live", () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("history");
+      if (pending === "baseline") h.changeBaseline("private-baseline");
+      const review = yield* invoke("100", historyOptions);
+      expect(review).toContain("No pending field changes");
+      expect(review).toContain(pending === "baseline" ? "Saved baseline" : "1 diagnostic");
+      expect(review).toContain("action:replace");
+      expect(review).toContain("Restore disabled");
+      expect(review).not.toMatch(
+        /No pending changes|private-baseline|private-message|private-path|action:restore/,
+      );
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        Layer.sync(Harness, () =>
+          makeHarness(
+            "active",
+            true,
+            north,
+            pending === "baseline"
+              ? []
+              : [
+                  {
+                    code: "Conflict",
+                    severity: "error",
+                    path: "private-path",
+                    message: "private-message",
+                  },
+                ],
+          ),
+        ),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+it.effect("keeps stored history available to managers when only Sheets denies access", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("history");
+    h.metadataDenial = "spreadsheet";
+    const review = yield* invoke("100", historyOptions);
+    expect(review).toContain("Live → revision");
+    expect(review).toContain("action:copy");
+    expect(review).toContain("Restore disabled");
+    expect(review).not.toMatch(/action:restore|private details/);
+    expect(yield* invoke("101", historyAction("restore", "100"))).toContain("Restore disabled");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("102", historyAction("copy", "100"))).toContain("queued");
+    expect(h.queued).toEqual([
+      expect.objectContaining({
+        workspaceId: north,
+        historyCopy: expect.objectContaining({ revisionId: "saved", action: "copy" }),
+      }),
+    ]);
+  }).pipe(Effect.provide(historyLayer)),
+);
+
+it.effect(
+  "stops history comparison and copy when the metadata workflow reports workspace revocation",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h, files } = yield* sheetCommandHarness("history");
+      expect(yield* invoke("100", historyOptions)).toContain("action:copy");
+      h.metadataDenial = "workspace";
+      for (const reply of [
+        yield* invoke("101", historyAction("copy", "100")),
+        yield* invoke("102", historyOptions),
+      ]) {
+        expect(reply).toContain("Access lost");
+        expect(reply).not.toMatch(/next-sheet|live-sheet|r1|approval:|draft|saved|private details/);
+      }
+      expect(files).toEqual([]);
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(historyLayer)),
+);
+
+it.effect("rechecks workspace access after Sheets denies a history copy", () =>
+  Effect.gen(function* () {
+    const { invoke, h, started, release } = yield* sheetCommandHarness("history");
+    expect(yield* invoke("100", historyOptions)).toContain("action:copy");
+    h.metadataDenial = "spreadsheet";
+    h.blockNextSubmission = true;
+    const copy = yield* invoke("101", historyAction("copy", "100")).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    h.revoke();
+    yield* Deferred.succeed(release, undefined);
+    const reply = yield* Fiber.join(copy);
+    expect(reply).toContain("aren't allowed");
+    expect(reply).not.toMatch(/next-sheet|live-sheet|r1|approval:|draft|saved|private details/);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(historyLayer)),
+);
+
+it.effect("withholds history when workspace verification times out after a Sheets denial", () =>
+  Effect.gen(function* () {
+    const h = makeHarness("active", true, north);
+    h.metadataDenial = "spreadsheet";
+    const { invoke, files } = yield* sheetCommandHarness("history").pipe(
+      Effect.provideService(Harness, {
+        ...h,
+        client: {
+          ...h.client,
+          observeAuthorizationLoadWorkspaceCapabilities: (...args) =>
+            h.metadata.observations
+              ? Stream.never
+              : h.client.observeAuthorizationLoadWorkspaceCapabilities(...args),
+        },
+      }),
+    );
+    const comparing = yield* invoke("100", historyOptions).pipe(Effect.forkChild);
+    yield* TestClock.adjust("61 seconds");
+    const reply = yield* Fiber.join(comparing);
+    expect(reply).toContain("permission check timed out");
+    expect(reply).not.toMatch(/next-sheet|live-sheet|r1|approval:|draft|saved|private details/);
+    expect(files).toEqual([]);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("hides retained revision details when access ends during spreadsheet verification", () =>
+  Effect.gen(function* () {
+    const { invoke, h, started, release } = yield* sheetCommandHarness("history");
+    h.blockNextSubmission = true;
+    const comparing = yield* invoke("100", historyOptions).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    h.revoke();
+    yield* Deferred.succeed(release, undefined);
+    const denial = yield* Fiber.join(comparing);
+    expect(denial).toContain("aren't allowed");
+    expect(denial).not.toMatch(/next-sheet|live-sheet|r1|approval:|draft|saved/);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(historyLayer)),
+);
+
+it.effect("does not borrow live timing to restore a retained revision without an anchor", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("history");
+    const review = yield* invoke("100", historyOptions);
+    expect(review).toContain("schedule timing");
+    expect(review).toContain("action:copy");
+    expect(yield* invoke("101", historyAction("restore", "100"))).toContain("Restore disabled");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("historical-only", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect("routes direct retained revision rollback through history review", () =>
+  Effect.gen(function* () {
+    const { invoke, h, data } = yield* sheetCommandHarness("rollback");
+    const rollback = data.options.find((o) => o.name === "rollback");
+    const revision = rollback?.options.find((o) => o.name === "revision_id");
+    for (const description of [rollback?.description, revision?.description]) {
+      expect(description).toContain("legacy");
+      expect(description).toContain("/sheet history");
+      expect(description?.length).toBeLessThanOrEqual(100);
+    }
+    expect(yield* invoke("100", historyOptions)).toContain("/sheet history revision_id:saved");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(historyLayer)),
 );

@@ -50,6 +50,7 @@ import {
   SchedulesDeliverUserSchedule,
   ServicesDeliverStatus,
   SheetSnapshotDeclaredFailure,
+  SheetConfigurationSaveDraft,
   SheetsVerifyMetadata,
   SheetsVerifyMetadataInput,
   SheetsDescribeInput,
@@ -502,6 +503,110 @@ describe("read-only Sheet Workflow Definition slice", () => {
     }),
   );
 
+  const candidateLayer = (calls: string[], policies: string[]) =>
+    readOnlyWorkflowDataSourceLayer.pipe(
+      Layer.provide(SheetSnapshotProvider.testLayer(makeSnapshotProvider(calls, policies))),
+      Layer.provide(
+        SheetBotCacheClient.testLayer({
+          get: () => makeAuthorizationBotClient(() => Effect.die("unused")),
+        }),
+      ),
+      Layer.provide(
+        Layer.succeed(
+          SheetDataProvider,
+          makeDataProvider(undefined, () =>
+            Effect.succeed(Option.some(Schema.decodeUnknownSync(SpreadsheetId)("candidate-sheet"))),
+          ),
+        ),
+      ),
+      Layer.provide(TrustedSheetPersistence.testLayer(makeTrustedSheetPersistenceMock())),
+      Layer.provide(allowAuthorizationLayer),
+      Layer.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ SHEET_BOT_GATEWAY_OAUTH_CLIENT_ID: "sheet-bot-client" }),
+        ),
+      ),
+    );
+
+  it.effect(
+    "checks a previously live spreadsheet before reading its metadata after replacement",
+    () => {
+      const calls: string[] = [];
+      return Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text, deleted_at integer, draft text, active_revision_id text, source text)`;
+        yield* sql`INSERT INTO sheet_db_config_workspace_sheet VALUES ('workspace-1',NULL,NULL,'current','{"kind":"owned","revisionId":"current"}')`;
+        yield* sql`CREATE TABLE sheet_db_config_workspace_sheet_revision(workspace_id text,revision_id text,spreadsheet_id text,configuration text,deleted_at integer)`;
+        yield* sql`INSERT INTO sheet_db_config_workspace_sheet_revision VALUES
+        ('workspace-1','current','candidate-sheet','{"spreadsheetId":"candidate-sheet"}',NULL),
+        ('workspace-1','saved','old-sheet','{"spreadsheetId":"old-sheet"}',NULL),
+        ('workspace-1','active','old-sheet','{"spreadsheetId":"old-sheet"}',NULL),
+        ('workspace-1','older','old-sheet','{"spreadsheetId":"old-sheet"}',NULL)`;
+        yield* sql`CREATE TABLE sheet_db_audit_sheet_configuration(workspace_id text, operation text, outcome text, deleted_at integer, metadata text)`;
+        yield* sql`INSERT INTO sheet_db_audit_sheet_configuration VALUES
+        ('other','activate','succeeded',NULL,'{"revisionId":"saved"}'),
+        ('workspace-1','activate','failed',NULL,'{"revisionId":"saved"}'),
+        ('workspace-1','rollback','succeeded',1,'{"revisionId":"saved"}'),
+        ('workspace-1','save','succeeded',NULL,'{"revisionId":"saved"}'),
+        ('workspace-1','activate','succeeded',NULL,'{"revisionId":"active"}'),
+        ('workspace-1','rollback','succeeded',NULL,'{"revisionId":"older"}')`;
+        const source = yield* ReadOnlyWorkflowDataSource;
+        const describe = (
+          historyRevisionId?: string,
+          spreadsheetId = "old-sheet",
+          workspaceId = "workspace-1",
+        ) =>
+          source.describeSheets(
+            Schema.decodeUnknownSync(SheetsDescribeInput)({
+              workspaceId,
+              spreadsheetId,
+              historyRevisionId,
+              readPolicy: "fresh",
+            }),
+            principal,
+          );
+        const expectMissing = <A, E>(read: Effect.Effect<A, E>) =>
+          Effect.gen(function* () {
+            const exit = yield* Effect.exit(read);
+            expect(Exit.findErrorOption(exit)).toMatchObject({
+              _tag: "Some",
+              value: { _tag: "ConfigurationMissing", configuration: "spreadsheet" },
+            });
+          });
+        for (const blocked of [
+          describe(),
+          describe("saved"),
+          describe("older", "unrelated"),
+          describe("older", "old-sheet", "other"),
+        ])
+          yield* expectMissing(blocked);
+        yield* expectMissing(
+          source.readSheetSnapshot(
+            Schema.decodeUnknownSync(SheetsReadSnapshotInput)({
+              workspaceId: "workspace-1",
+              spreadsheetId: "old-sheet",
+              sheetId: 0,
+              readPolicy: "fresh",
+              window: { startRow: 0, startColumn: 0, rowCount: 1, columnCount: 1 },
+            }),
+            principal,
+          ),
+        );
+        expect(calls).toEqual([]);
+        for (const id of ["active", "older"])
+          expect((yield* describe(id)).previouslyLiveRevisionId).toBe(id);
+        yield* sql`UPDATE sheet_db_config_workspace_sheet_revision SET configuration='{"spreadsheetId":"other"}' WHERE revision_id='active'`;
+        yield* expectMissing(describe("active"));
+        yield* sql`UPDATE sheet_db_audit_sheet_configuration SET deleted_at=2`;
+        yield* expectMissing(describe("older"));
+        expect(calls).toEqual(["describe:old-sheet", "describe:old-sheet"]);
+      }).pipe(
+        Effect.provide(candidateLayer(calls, [])),
+        Effect.provide(SqliteClient.layer({ filename: ":memory:" })),
+      );
+    },
+  );
+
   it.effect(
     "uses the authoritative candidate spreadsheet for an unsaved pre-activation preview",
     () => {
@@ -530,32 +635,7 @@ describe("read-only Sheet Workflow Definition slice", () => {
         expect(snapshot.spreadsheetId).toBe("candidate-sheet");
         expect(calls).toEqual(["describe:candidate-sheet", "snapshot:candidate-sheet"]);
         expect(policies).toEqual(["describe:fresh", "snapshot:fresh"]);
-      }).pipe(
-        Effect.provide(readOnlyWorkflowDataSourceLayer),
-        Effect.provide(SheetSnapshotProvider.testLayer(makeSnapshotProvider(calls, policies))),
-        Effect.provide(
-          SheetBotCacheClient.testLayer({
-            get: () => makeAuthorizationBotClient(() => Effect.die("unused")),
-          }),
-        ),
-        Effect.provide(
-          Layer.succeed(
-            SheetDataProvider,
-            makeDataProvider(undefined, () =>
-              Effect.succeed(
-                Option.some(Schema.decodeUnknownSync(SpreadsheetId)("candidate-sheet")),
-              ),
-            ),
-          ),
-        ),
-        Effect.provide(TrustedSheetPersistence.testLayer(makeTrustedSheetPersistenceMock())),
-        Effect.provide(allowAuthorizationLayer),
-        Effect.provide(
-          ConfigProvider.layer(
-            ConfigProvider.fromUnknown({ SHEET_BOT_GATEWAY_OAUTH_CLIENT_ID: "sheet-bot-client" }),
-          ),
-        ),
-      );
+      }).pipe(Effect.provide(candidateLayer(calls, policies)));
     },
   );
 
@@ -610,8 +690,8 @@ describe("read-only Sheet Workflow Definition slice", () => {
         if (Option.isSome(sql)) {
           const db = sql.value;
           yield* db`CREATE TABLE sheet_verified_binding(workspace_id text,spreadsheet_id text)`;
-          yield* db`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,draft_version integer,deleted_at integer,draft text,active_revision_id text,source text)`;
-          yield* db`INSERT INTO sheet_db_config_workspace_sheet VALUES ('workspace-1',1,NULL,${JSON.stringify(configurationRow.draft)},NULL,NULL)`;
+          yield* db`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,draft_version integer,deleted_at integer,draft text,active_revision_id text,source text,diagnostics text)`;
+          yield* db`INSERT INTO sheet_db_config_workspace_sheet VALUES ('workspace-1',1,NULL,${JSON.stringify(configurationRow.draft)},NULL,NULL,'[]')`;
           yield* db`INSERT INTO sheet_verified_binding VALUES ('other','candidate-sheet'),('workspace-1','different')`;
           if (binding === "recovered preview") {
             yield* db`UPDATE sheet_db_config_workspace_sheet SET active_revision_id='live',source='{"kind":"owned","revisionId":"live"}'`;
@@ -848,24 +928,33 @@ describe("read-only Sheet Workflow Definition slice", () => {
     }),
   );
 
-  it.effect("requires current workspace management for metadata verification", () =>
-    Effect.gen(function* () {
-      const input = Schema.decodeUnknownSync(SheetsVerifyMetadataInput)({
-        workspaceId: "workspace-1",
-        spreadsheetId: "candidate-sheet",
-      });
-      for (const roles of [["member-role"], []]) {
-        const auth = yield* authorizationWithBot(
-          makeAuthorizationBotClient(
-            () => Effect.succeed({ userId: accountId, roleIds: roles }),
-            "32",
-          ),
-        );
-        const access = auth.authorize(SheetsVerifyMetadata, principal, input);
-        if (roles.length) yield* access;
-        else expectUnauthorized(yield* Effect.exit(access));
-      }
-    }),
+  it.effect(
+    "requires current workspace management for metadata verification and history copies",
+    () =>
+      Effect.gen(function* () {
+        const input = Schema.decodeUnknownSync(SheetsVerifyMetadataInput)({
+          workspaceId: "workspace-1",
+          spreadsheetId: "candidate-sheet",
+        });
+        for (const roles of [["member-role"], []]) {
+          const auth = yield* authorizationWithBot(
+            makeAuthorizationBotClient(
+              () => Effect.succeed({ userId: accountId, roleIds: roles }),
+              "32",
+            ),
+          );
+          for (const access of [
+            auth.authorize(SheetsVerifyMetadata, principal, input),
+            auth.authorize(SheetConfigurationSaveDraft, principal, {
+              workspaceId: input.workspaceId,
+              historyCopy: { revisionId: "old", action: "replace", draftDigest: "a".repeat(64) },
+            }),
+          ]) {
+            if (roles.length) yield* access;
+            else expectUnauthorized(yield* Effect.exit(access));
+          }
+        }
+      }),
   );
 
   it.effect("keeps automatic tests manager-only and live check-ins monitor-only", () =>

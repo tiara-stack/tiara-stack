@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { SqlClient } from "effect/unstable/sql";
 import { mappingFingerprint } from "../../services/sheetReplacement";
@@ -8,11 +9,11 @@ import {
   ScheduleTimeReferenceMetadata,
   scheduleTimeReferenceMetadataForSource,
   type SheetConfigurationSource as SheetConfigurationSourceValue,
-  type WebSheetConfiguration,
+  WebSheetConfiguration,
 } from "sheet-domain";
 import type { SheetSnapshotTab, SheetSnapshotWindow } from "sheet-workflow-contracts";
-import { SpreadsheetId, WorkspaceId } from "sheet-workflow-contracts";
-import { UserId } from "sheet-auth/identity";
+import { SheetConfigurationSaveDraft, SpreadsheetId, WorkspaceId } from "sheet-workflow-contracts";
+import { EffectivePrincipal, UserId } from "sheet-auth/identity";
 import {
   SheetConfigurationWorkflowOperations,
   sheetConfigurationWorkflowOperationsLayer,
@@ -262,6 +263,7 @@ class ScheduleTimeReferenceTestState extends Context.Service<
 const makePersistence = (options: {
   readonly row: ConfigWorkspaceSheetRow;
   readonly revision?: ConfigWorkspaceSheetRevisionRow;
+  readonly historical?: ConfigWorkspaceSheetRevisionRow;
 }): Layer.Layer<TrustedSheetPersistence | ScheduleTimeReferenceTestState> => {
   const stateLayer = Layer.sync(ScheduleTimeReferenceTestState, () => {
     const base = makeTrustedSheetPersistenceMock();
@@ -344,7 +346,8 @@ const makePersistence = (options: {
         getSheetConfigurationRevisionById: ({ revisionId }) =>
           Effect.succeed(
             Option.fromUndefinedOr(
-              savedRevision?.revisionId === revisionId ? savedRevision : options.revision,
+              [savedRevision, options.historical].find((r) => r?.revisionId === revisionId) ??
+                options.revision,
             ),
           ),
         establishSheetConfigurationScheduleTimeReference: establish,
@@ -927,6 +930,189 @@ const withHistory =
       return yield* effect;
     }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" })));
 
+const historicalCopyFixture = (action: "copy" | "replace") => {
+  const configuration = makeOwnedConfiguration();
+  const source = { kind: "owned" as const, revisionId: "live" };
+  const draft =
+    action === "copy"
+      ? null
+      : {
+          ...configuration,
+          spreadsheetId: "B",
+          users: { ...configuration.users, userNotes: configuration.users.userIds },
+        };
+  const row = { ...makeSheetRow(source), draft };
+  const historical = {
+    workspaceId,
+    revisionId: "history",
+    spreadsheetId,
+    configuration,
+    createdBy: "user-1",
+    createdAt: 0,
+    updatedAt: 0,
+    deletedAt: null,
+  };
+  const revision = {
+    ...historical,
+    revisionId: "live",
+    spreadsheetId: "B",
+    configuration: { ...configuration, spreadsheetId: "B" },
+  };
+  const input = {
+    workspaceId,
+    source,
+    expectedDraftVersion: row.draftVersion,
+    baseRevisionId: "live",
+    baselineDigest: null,
+    legacyBinding: null,
+    configuration,
+    diagnostics: [],
+    historyCopy: {
+      revisionId: "history",
+      action,
+      draftDigest: createHash("sha256")
+        .update(
+          JSON.stringify([
+            Schema.decodeUnknownSync(Schema.NullOr(WebSheetConfiguration))(draft),
+            [],
+          ]),
+        )
+        .digest("hex"),
+    },
+  };
+  return { input, row, revision, historical };
+};
+
+for (const action of ["copy", "replace"] as const) {
+  it.effect(
+    "completes historical draft " + action + " after a file switch without granting publication",
+    () => {
+      const fixture = historicalCopyFixture(action);
+      const { input, row, historical } = fixture;
+      return runWith(
+        Effect.gen(function* () {
+          const operations = yield* SheetConfigurationWorkflowOperations;
+          const state = yield* ScheduleTimeReferenceTestState;
+          const saved = yield* operations.saveDraft(input, attribution);
+          expect(saved.draftVersion).toBe(row.draftVersion + 1);
+          expect(state.currentRow()).toMatchObject({
+            draft: historical.configuration,
+            activeRevisionId: "live",
+            source: row.source,
+          });
+          expect(saved.diagnostics).toContainEqual(
+            expect.objectContaining({ code: "Conflict", path: "historyCopy" }),
+          );
+          expect(
+            Exit.findErrorOption(yield* Effect.exit(operations.saveDraft(input, attribution))),
+          ).toMatchObject({
+            _tag: "Some",
+            value: { _tag: "InvalidRequest", code: "ConfigurationConflict" },
+          });
+          const ordinary = {
+            ...input,
+            historyCopy: undefined,
+            expectedDraftVersion: saved.draftVersion,
+          };
+          for (const attempt of [
+            Effect.asVoid(operations.saveDraft(ordinary, attribution)),
+            Effect.asVoid(operations.saveRevision({ ...ordinary, revisionId: "new" }, attribution)),
+          ]) {
+            const exit = yield* Effect.exit(attempt);
+            expect(Exit.findErrorOption(exit)).toMatchObject({
+              value: { code: "ConsentRequired" },
+            });
+          }
+          expect(state.draftWriteVersions).toEqual([row.draftVersion]);
+          expect(state.verifiedWrites).toEqual([]);
+        }),
+        makePersistence(fixture),
+        {
+          ...makeSnapshotProvider(),
+          describe: () => Effect.die("Copying retained values must not grant provider access"),
+        },
+      );
+    },
+  );
+}
+
+it.effect("copies an exact revision with a deleted tab on the live file for repair", () => {
+  const fixture = historicalCopyFixture("copy");
+  const { input, historical } = fixture;
+  const provider = makeSnapshotProvider();
+  return runWith(
+    Effect.gen(function* () {
+      const operations = yield* SheetConfigurationWorkflowOperations;
+      const saved = yield* operations.saveDraft(input, attribution);
+      expect(saved.configuration).toEqual(historical.configuration);
+      expect(saved.diagnostics).toContainEqual(expect.objectContaining({ code: "SheetMissing" }));
+      expect((yield* ScheduleTimeReferenceTestState).currentRow().activeRevisionId).toBe("live");
+    }),
+    makePersistence({ ...fixture, revision: { ...historical, revisionId: "live" } }),
+    {
+      ...provider,
+      describe: (file, policy) =>
+        provider.describe(file, policy).pipe(Effect.map((result) => ({ ...result, tabs: [] }))),
+    },
+  );
+});
+
+it.effect(
+  "rejects forged, stale and unauthorized historical draft copies before provider access",
+  () => {
+    const fixture = historicalCopyFixture("replace");
+    const { input } = fixture;
+    return runWith(
+      Effect.gen(function* () {
+        const operations = yield* SheetConfigurationWorkflowOperations;
+        const state = yield* ScheduleTimeReferenceTestState;
+        for (const attempt of [
+          { ...input, workspaceId: Schema.decodeUnknownSync(WorkspaceId)("other") },
+          { ...input, expectedDraftVersion: input.expectedDraftVersion - 1 },
+          { ...input, source: { kind: "owned" as const, revisionId: "other" } },
+          { ...input, baselineDigest: "different" },
+          { ...input, historyCopy: { ...input.historyCopy, action: "copy" as const } },
+          { ...input, historyCopy: { ...input.historyCopy, draftDigest: "a".repeat(64) } },
+          { ...input, historyCopy: { ...input.historyCopy, revisionId: "wrong" } },
+          { ...input, configuration: { ...input.configuration, spreadsheetId: "unrelated" } },
+          {
+            ...input,
+            configuration: {
+              ...input.configuration,
+              teams: [],
+              users: { ...input.configuration.users, userNotes: input.configuration.users.userIds },
+            },
+          },
+        ])
+          expect(
+            Exit.findErrorOption(yield* Effect.exit(operations.saveDraft(attempt, attribution))),
+          ).toMatchObject({
+            _tag: "Some",
+            value: { _tag: "InvalidRequest", code: "ConfigurationConflict" },
+          });
+        const service = Schema.decodeUnknownSync(EffectivePrincipal)({
+          kind: "service",
+          serviceId: "bot",
+          oauthClientId: "bot",
+        });
+        const denied = yield* Effect.exit(
+          operations.saveDraft(input, { ...attribution, principal: service }),
+        );
+        expect(Exit.findErrorOption(denied)).toMatchObject({
+          _tag: "Some",
+          value: {
+            _tag: "AuthorizationRevoked",
+            policy: SheetConfigurationSaveDraft.authorizationPolicy.policy,
+          },
+        });
+        expect(state.draftWriteVersions).toEqual([]);
+      }),
+      makePersistence(fixture),
+      { ...makeSnapshotProvider(), describe: () => Effect.die("unexpected metadata") },
+    );
+  },
+);
+
 it.effect(
   "keeps rollback to a trusted historical spreadsheet available after a blocked replacement",
   () => {
@@ -1393,11 +1579,61 @@ const reviewedReplacement = Effect.gen(function* () {
     deletedAt: null,
   };
   yield* sql`CREATE TABLE sheet_replacement_review(workspace_id text,spreadsheet_id text,active_revision_id text,draft_version integer,fingerprint text,approved integer,total integer)`;
-  yield* sql`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,deleted_at integer,source text,active_revision_id text,draft text)`;
-  yield* sql`INSERT INTO sheet_db_config_workspace_sheet VALUES (${workspaceId},NULL,${JSON.stringify(row.source)},'live',${JSON.stringify(configuration)})`;
+  yield* sql`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,deleted_at integer,source text,active_revision_id text,draft text,diagnostics text)`;
+  yield* sql`INSERT INTO sheet_db_config_workspace_sheet VALUES (${workspaceId},NULL,${JSON.stringify(row.source)},'live',${JSON.stringify(configuration)},'[]')`;
   yield* sql`INSERT INTO sheet_replacement_review VALUES (${workspaceId},${spreadsheetId},'live',${row.draftVersion},${mappingFingerprint(configuration, tabs)},6,7)`;
   return { sql, configuration, row, revision };
 });
+
+it.effect(
+  "copying a retained file cannot revive an earlier replacement grant for its deleted tab",
+  () =>
+    Effect.gen(function* () {
+      const { sql } = yield* reviewedReplacement;
+      const fixture = historicalCopyFixture("copy");
+      const { input } = fixture;
+      yield* sql`UPDATE sheet_replacement_review SET approved=total`;
+      yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft=NULL`;
+      const provider = makeSnapshotProvider();
+      const reads: string[] = [];
+      yield* runWith(
+        Effect.gen(function* () {
+          const operations = yield* SheetConfigurationWorkflowOperations;
+          const saved = yield* operations.saveDraft(input, attribution);
+          expect(saved.configuration).toEqual(input.configuration);
+          yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft=${JSON.stringify(saved.configuration)},diagnostics=${JSON.stringify(saved.diagnostics)}`.pipe(
+            Effect.orDie,
+          );
+          const result = yield* Effect.exit(
+            operations.saveRevision(
+              {
+                workspaceId,
+                configuration: input.configuration,
+                revisionId: "new",
+                expectedDraftVersion: saved.draftVersion,
+              },
+              attribution,
+            ),
+          );
+          expect(Exit.findErrorOption(result)).toMatchObject({
+            value: { code: "ConsentRequired" },
+          });
+          expect(reads).toEqual([]);
+        }),
+        makePersistence(fixture),
+        {
+          ...provider,
+          describe: (file, policy) =>
+            provider.describe(file, policy).pipe(
+              Effect.map((result) => {
+                reads.push(file);
+                return { ...result, tabs: result.tabs.filter((tab) => tab.sheetId !== 2) };
+              }),
+            ),
+        },
+      );
+    }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
 
 const expectReviewRejection = <A, E, R>(
   program: Effect.Effect<A, E, R>,

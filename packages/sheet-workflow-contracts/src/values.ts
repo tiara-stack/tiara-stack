@@ -135,6 +135,8 @@ export const SheetsVerifyMetadataSuccess = Schema.Struct({
 export type SheetsVerifyMetadataSuccess = typeof SheetsVerifyMetadataSuccess.Type;
 
 export const SheetsDescribeInput = Schema.Struct({
+  // History comparisons request a workspace-scoped rollback eligibility check.
+  historyRevisionId: Schema.optional(Identifier),
   ...WorkspaceFields,
   // A local native draft may not be persisted yet. The web editor supplies this candidate
   // identity so preview reads do not accidentally fall back to the legacy source.
@@ -154,6 +156,8 @@ export const RecoveredPreviewScope = Schema.Struct({
   revision: Schema.NonEmptyString,
 });
 export const SheetsDescribeSuccess = Schema.Struct({
+  // Older results and unverified revisions provide no evidence of prior activation.
+  previouslyLiveRevisionId: Schema.optional(Identifier),
   recoveredPreview: Schema.optional(RecoveredPreviewScope),
   ...WorkspaceFields,
   spreadsheetId: SpreadsheetId,
@@ -210,6 +214,14 @@ export type SheetConfigurationImportLegacySuccess = Schema.Schema.Type<
 >;
 
 export const SheetConfigurationSaveDraftInput = Schema.Struct({
+  // A reference to reviewed data, never a grant of spreadsheet access.
+  historyCopy: Schema.optional(
+    Schema.Struct({
+      revisionId: Identifier,
+      action: Schema.Literals(["copy", "replace"]),
+      draftDigest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
+    }),
+  ),
   ...WorkspaceFields,
   expectedDraftVersion: Schema.Int,
   source: SheetConfigurationSource,

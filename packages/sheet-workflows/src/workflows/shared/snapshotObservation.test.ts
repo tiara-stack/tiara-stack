@@ -24,8 +24,8 @@ const fixture = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`CREATE TABLE sheet_verified_binding(workspace_id text,spreadsheet_id text)`;
   yield* sql`CREATE TABLE sheet_db_config_workspace(workspace_id text,sheet_id text,deleted_at integer)`;
-  yield* sql`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,draft_version integer,deleted_at integer,draft text,active_revision_id text,source text)`;
-  yield* sql`INSERT INTO sheet_db_config_workspace_sheet VALUES ('w',3,NULL,'{"spreadsheetId":"pending"}','r1','{"kind":"owned","revisionId":"r1"}')`;
+  yield* sql`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,draft_version integer,deleted_at integer,draft text,active_revision_id text,source text,diagnostics text)`;
+  yield* sql`INSERT INTO sheet_db_config_workspace_sheet VALUES ('w',3,NULL,'{"spreadsheetId":"pending"}','r1','{"kind":"owned","revisionId":"r1"}','[]')`;
   yield* sql`CREATE TABLE sheet_db_config_workspace_sheet_revision(workspace_id text,revision_id text,spreadsheet_id text,configuration text,deleted_at integer)`;
   yield* sql`INSERT INTO sheet_db_config_workspace_sheet_revision VALUES ('w','r1','live','{"spreadsheetId":"live"}',NULL)`;
   yield* sql`CREATE TABLE sheet_connect_consent(preview_id text,preview_user_id text,discord_id text,workspace_id text,spreadsheet_id text,draft_version integer,active_revision_id text,expires_at text,stage_id text)`;
@@ -192,7 +192,7 @@ for (const loss of ["management", "expiry", "none"] as const) {
   it.effect("decides all rows together when list assembly encounters " + loss, () =>
     Effect.gen(function* () {
       const sql = yield* fixture;
-      yield* sql`INSERT INTO sheet_db_config_workspace_sheet SELECT 'x',draft_version,NULL,draft,active_revision_id,source FROM sheet_db_config_workspace_sheet`;
+      yield* sql`INSERT INTO sheet_db_config_workspace_sheet SELECT 'x',draft_version,NULL,draft,active_revision_id,source,diagnostics FROM sheet_db_config_workspace_sheet`;
       yield* sql`INSERT INTO sheet_db_config_workspace_sheet_revision SELECT 'x',revision_id,spreadsheet_id,configuration,NULL FROM sheet_db_config_workspace_sheet_revision`;
       yield* sql`INSERT INTO sheet_connect_consent SELECT 'other',preview_user_id,discord_id,'x',spreadsheet_id,draft_version,active_revision_id,expires_at,NULL FROM sheet_connect_consent`;
       let checks = 0;
@@ -298,4 +298,50 @@ it.effect("drops retained previews when consent expires during a refill", () =>
       .pipe(Effect.provide(auth));
     expect(runs).toEqual([]);
   }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("rechecks historical spreadsheet identity and activation on get and list", () =>
+  Effect.gen(function* () {
+    const sql = yield* fixture;
+    yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft=NULL`;
+    yield* sql`INSERT INTO sheet_db_config_workspace_sheet_revision VALUES ('w','previous','old','{"spreadsheetId":"old"}',NULL)`;
+    yield* sql`CREATE TABLE sheet_db_audit_sheet_configuration(workspace_id text, operation text, outcome text, deleted_at integer, metadata text)`;
+    yield* sql`INSERT INTO sheet_db_audit_sheet_configuration VALUES ('w','activate','succeeded',NULL,'{"revisionId":"previous"}')`;
+    const row = {
+      ...previewRow(1, "w", "unused"),
+      runId: invocationId,
+      result: {
+        tabs: [tab],
+        workspaceId: "w",
+        spreadsheetId: "old",
+        previouslyLiveRevisionId: "previous",
+        metadataFetchedAtEpochMs: 1,
+      },
+    };
+    const handler = yield* makeReadOnlyWorkflowTransportHandler({
+      enqueue: () => Effect.die("unexpected enqueue"),
+      get: () => Effect.succeed(row),
+      list: () => Effect.succeed([row]),
+    });
+    const get = handler.get(SheetsDescribe, context, invocationId);
+    const list = handler.list(SheetsDescribe, context, { limit: 10 });
+    expect(yield* get).toBeDefined();
+    expect(yield* list).toHaveLength(1);
+    yield* sql`UPDATE sheet_db_config_workspace_sheet_revision SET spreadsheet_id='other' WHERE revision_id='previous'`;
+    expect(Exit.findErrorOption(yield* Effect.exit(get))).toMatchObject({
+      _tag: "Some",
+      value: { _tag: "WorkflowObservationUnauthorized" },
+    });
+    expect(yield* list).toHaveLength(0);
+    yield* sql`UPDATE sheet_db_config_workspace_sheet_revision SET spreadsheet_id='old' WHERE revision_id='previous'`;
+    yield* sql`UPDATE sheet_db_audit_sheet_configuration SET workspace_id='other'`;
+    expect(Exit.findErrorOption(yield* Effect.exit(get))).toMatchObject({
+      _tag: "Some",
+      value: { _tag: "WorkflowObservationUnauthorized" },
+    });
+    expect(yield* list).toHaveLength(0);
+  }).pipe(
+    Effect.provide(SqliteClient.layer({ filename: ":memory:" })),
+    Effect.provide(Layer.mock(ReadOnlyWorkflowAuthorization)({ authorize: () => Effect.void })),
+  ),
 );
