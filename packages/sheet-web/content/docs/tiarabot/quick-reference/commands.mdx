@@ -40,7 +40,11 @@ Keep `day`, `hour`, `user` and `start_hour` where applicable. For `/slot list`, 
 
 Run `/context` privately to check the server, running channel and check-in destination.
 Corrections apply once. The current server is selected even in an unmapped channel.
-Choose one in DMs. An explicit server wins and switching clears the room.
+In DMs or when targeting another server, check how the command accepts `server`.
+For `/context` and `/room`, type a server name and select a suggestion from autocomplete.
+Pasting a Discord server ID alone won’t select it. For `/slot list`, enter the target server’s Discord ID.
+Owner-only `/feature` commands always require an explicit server ID.
+An explicit server wins and switching clears the room.
 Only a unique running-channel match supplies a room. In a check-in channel or an unmapped
 channel, choose a room when prompted. Selecting it completes a pending private lookup.
 

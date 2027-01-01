@@ -40,7 +40,11 @@ Keep `day`, `hour`, `user` and `start_hour` where applicable. For `/slot list`, 
 
 Run `/context` privately to check the server, running channel and check-in destination.
 Corrections apply once. The current server is selected even in an unmapped channel.
-Choose one in DMs. An explicit server wins and switching clears the room.
+In DMs or when targeting another server, check how the command accepts `server`.
+For `/context` and `/room`, type a server name and select a suggestion from autocomplete.
+Pasting a Discord server ID alone won’t select it. For `/slot list`, enter the target server’s Discord ID.
+Owner-only `/feature` commands always require an explicit server ID.
+An explicit server wins and switching clears the room.
 Only a unique running-channel match supplies a room. In a check-in channel or an unmapped
 channel, choose a room when prompted. Selecting it completes a pending private lookup.
 
@@ -285,7 +289,7 @@ Team submission has one availability gate: the server feature flag must be enabl
 
 ## Parameter defaults and targeting another server
 
-- For commands where `server` is optional, it defaults to the current Discord server. Supply the server's Discord ID when running the command in a DM or when intentionally targeting another server. The `/feature` commands always require it.
+- Omit an optional `server` to use the current Discord server. In DMs or for another server, select an autocomplete suggestion for `/context` and `/room`. Enter a Discord server ID for ID-based commands such as `/slot`. The owner must always supply the server ID for `/feature`.
 - Permissions are always checked against the targeted server. Supplying `server` does not bypass its monitor-role or Manage Server requirement.
 - `day` is the schedule-sheet day number.
 - `hour` is the schedule hour TiaraBot should use. If it is omitted, TiaraBot resolves the applicable hour from the interaction time.
