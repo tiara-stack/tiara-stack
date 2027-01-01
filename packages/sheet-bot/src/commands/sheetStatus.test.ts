@@ -1578,7 +1578,7 @@ const simulatePublicationRead =
   };
 
 const sheetCommandHarness = Effect.fnUntraced(function* (
-  subcommand: "edit" | "check" | "save" | "status" | "review",
+  subcommand: "discard" | "edit" | "check" | "save" | "status" | "review",
   writes: Partial<
     Pick<
       SheetWorkflowHttpClientShape,
@@ -1654,6 +1654,13 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                 });
               return success({ draftVersion: 6, activeRevisionId: revisionId });
             }),
+          enqueueSheetConfigurationDiscardDraft: (input) => {
+            h.queued.push(input);
+            return Effect.succeed({
+              ...ref,
+              contractIdentity: "sheetConfiguration.discardDraft" as const,
+            });
+          },
           enqueueSheetConfigurationSaveRevision: (input, options) => {
             if (h.simulation.rejectRevision)
               return Effect.fail(new WorkflowInputRejected({ message: "private details" }));
@@ -5956,3 +5963,250 @@ it.effect("bounds retry metadata verification and invalidates the stalled retry"
     expect(h.queued).toHaveLength(3);
   }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
 );
+
+for (const scenario of [
+  "success",
+  "cancel",
+  "baseline",
+  "expired",
+  "revoked",
+  "stale",
+  "caller",
+  "channel",
+] as const) {
+  it.effect("privately discards only the reviewed shared draft · " + scenario, () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("discard");
+      const review = yield* invoke("9901", [publicationServer]);
+      expect(review).toContain("confirm:9901");
+      expect(review).toContain("next-sheet");
+      expect(review).toContain("Cancel");
+      expect(h.queued).toEqual([]);
+      if (scenario === "expired") yield* TestClock.adjust("6 minutes");
+      if (scenario === "revoked") h.revoke();
+      if (scenario === "stale") h.advanceDraft();
+      if (scenario === "baseline") h.changeBaseline();
+      if (scenario === "cancel")
+        expect(
+          yield* invoke("9902", [
+            publicationServer,
+            { type: Kind.Boolean, name: "cancel", value: true },
+          ]),
+        ).toContain("Cancelled");
+      const confirm = [publicationServer, namedOption("confirm", "9901")];
+      const reply = yield* invoke(
+        "9903",
+        confirm,
+        scenario === "caller" || scenario === "channel" ? scenario : "original",
+      );
+      if (scenario === "success") {
+        expect(reply).toContain("discard queued");
+        expect(yield* invoke("9904", confirm)).toContain("expired");
+        expect(h.queued).toEqual([
+          { workspaceId: north, expectedDraftVersion: 4, expectedBaselineDigest: null },
+        ]);
+      } else {
+        expect(reply).toMatch(/expired|allowed/);
+        expect(reply).not.toContain("next-sheet");
+        expect(h.queued).toEqual([]);
+      }
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("pending", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+const delayedDiscard = Effect.fnUntraced(function* (readNumber: number, mode: Mode = "pending") {
+  const started = yield* Deferred.make<void>();
+  const release = yield* Deferred.make<void>();
+  const harness = Layer.sync(Harness, () => {
+    const h = makeHarness(mode, true, north);
+    let reads = 0;
+    return {
+      ...h,
+      client: {
+        ...h.client,
+        getSheetConfiguration: (id: string) =>
+          Effect.gen(function* () {
+            if (++reads === readNumber) {
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(release);
+            }
+            return yield* h.client.getSheetConfiguration(id);
+          }),
+      },
+    };
+  });
+  const { invoke, h } = yield* sheetCommandHarness("discard").pipe(Effect.provide(harness));
+  return { invoke, h, started, release };
+});
+
+it.effect("denies discard privately when access is revoked during confirmation", () =>
+  Effect.gen(function* () {
+    const { invoke, h, started, release } = yield* delayedDiscard(2);
+    expect(yield* invoke("9901", [publicationServer])).toContain("confirm:9901");
+    const confirming = yield* invoke("9902", [
+      publicationServer,
+      namedOption("confirm", "9901"),
+    ]).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    h.revoke();
+    yield* Deferred.succeed(release, undefined);
+    const denial = yield* Fiber.join(confirming);
+    expect(denial).toContain("aren't allowed");
+    expect(denial).not.toMatch(/next-sheet|live-sheet|confirm:|queued|Shared draft/);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("shows pending team and runner changes and shared discard consequences", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("discard");
+    const review = yield* invoke("9901", [publicationServer]);
+    expect(review).toContain("teams[0].name");
+    expect(review).toContain("Blue");
+    expect(review).toContain("teams[1]");
+    expect(review).toContain("runners[0]");
+    expect(review).toContain("Mika");
+    expect(review).toContain("removes all pending changes for everyone");
+    expect(review).toContain("invalidates draft candidates");
+    expect(review).toContain("Live settings and saved revisions stay unchanged");
+    expect(review).toContain("cancel:true");
+    expect(review).toContain("confirm:9901");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("redirects oversized discard reviews to SheetWeb without issuing approval", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("discard");
+    const review = yield* invoke("9901", [publicationServer]);
+    expect(review).toContain("full diff is too long");
+    expect(review).toContain("Review and discard in SheetWeb");
+    expect(review).not.toMatch(/confirm:|Blue|Later team/);
+    expect(yield* invoke("9902", [publicationServer, namedOption("confirm", "9901")])).toContain(
+      "expired",
+    );
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("overflow-teams", true, north, []))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+for (const action of ["cancel", "replace"] as const) {
+  it.effect("lets a later " + action + " supersede a delayed discard review", () =>
+    Effect.gen(function* () {
+      const { invoke, h, started, release } = yield* delayedDiscard(1);
+      const slow = yield* invoke("9901", [publicationServer]).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      const next = yield* invoke(
+        "9902",
+        action === "cancel"
+          ? [publicationServer, { type: Kind.Boolean, name: "cancel", value: true }]
+          : [publicationServer],
+      );
+      expect(next).toContain(action === "cancel" ? "Cancelled" : "confirm:9902");
+      yield* Deferred.succeed(release, undefined);
+      const late = yield* Fiber.join(slow);
+      expect(late).not.toContain("confirm:");
+      expect(late).not.toContain("next-sheet");
+      expect(yield* invoke("9903", [publicationServer, namedOption("confirm", "9901")])).toContain(
+        "expired",
+      );
+      expect(h.queued).toEqual([]);
+      if (action === "replace") {
+        expect(
+          yield* invoke("9904", [publicationServer, namedOption("confirm", "9902")]),
+        ).toContain("discard queued");
+        expect(h.queued).toHaveLength(1);
+      }
+    }).pipe(Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const scenario of ["matching", "stale", "absent", "legacy"] as const) {
+  it.effect("reviews a baseline-only draft privately · " + scenario, () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("discard");
+      if (scenario === "matching" || scenario === "stale") h.changeBaseline("private-baseline");
+      const review = yield* invoke("9901", [publicationServer]);
+      expect(review).not.toMatch(/private-baseline|private details/);
+      expect(h.queued).toEqual([]);
+      if (scenario === "absent" || scenario === "legacy") {
+        expect(review).toContain(
+          scenario === "legacy" ? "Legacy settings are read-only" : "no Sheet Configuration draft",
+        );
+        expect(review).not.toContain("confirm:");
+        return;
+      }
+      expect(review).toContain("No configuration fields");
+      expect(review).toContain("1 diagnostic");
+      expect(review).toContain("confirm:9901");
+      if (scenario === "stale") h.changeBaseline(null);
+      const result = yield* invoke("9902", [publicationServer, namedOption("confirm", "9901")]);
+      expect(result).toContain(scenario === "matching" ? "discard queued" : "expired");
+      expect(h.queued).toEqual(
+        scenario === "matching"
+          ? [
+              {
+                workspaceId: north,
+                expectedDraftVersion: 4,
+                expectedBaselineDigest: "private-baseline",
+              },
+            ]
+          : [],
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.sync(Harness, () =>
+          makeHarness(
+            scenario === "legacy" ? "needs-review" : "chapter",
+            true,
+            north,
+            scenario === "absent"
+              ? []
+              : [
+                  {
+                    code: "Conflict",
+                    severity: "error",
+                    path: "source",
+                    message: "private details",
+                  },
+                ],
+          ),
+        ),
+      ),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+        ),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+for (const mode of ["needs-review", "chapter"] as const) {
+  it.effect("hides discard state when access is revoked during the initial read · " + mode, () =>
+    Effect.gen(function* () {
+      const { invoke, h, started, release } = yield* delayedDiscard(1, mode);
+      const review = yield* invoke("9901", [publicationServer]).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      h.revoke();
+      yield* Deferred.succeed(release, undefined);
+      const denial = yield* Fiber.join(review);
+      expect(denial).toContain("aren't allowed");
+      expect(denial).not.toMatch(/legacy|import|SheetWeb|private-baseline|draft|confirm:|queued/i);
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
+        ),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}

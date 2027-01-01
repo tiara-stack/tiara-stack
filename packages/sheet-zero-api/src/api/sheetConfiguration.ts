@@ -1074,6 +1074,7 @@ export const makeSheetConfigurationGroup = <
       request: Schema.Struct({
         workspaceId: WorkspaceId,
         expectedDraftVersion: Schema.Int,
+        expectedBaselineDigest: Schema.NullOr(Schema.String),
         ...auditRequestFields,
       }),
       mutator: async ({ tx, args, ctx }) => {
@@ -1086,7 +1087,10 @@ export const makeSheetConfigurationGroup = <
         if (active === undefined) {
           throw makeArgumentError("There is no Sheet Configuration draft");
         }
-        if (active.draftVersion !== args.expectedDraftVersion) {
+        if (
+          active.draftVersion !== args.expectedDraftVersion ||
+          active.baselineDigest !== args.expectedBaselineDigest
+        ) {
           throw makeArgumentError("The Sheet Configuration draft changed in another session", {
             code: sheetConfigurationVersionConflictCode,
           });

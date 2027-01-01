@@ -432,6 +432,9 @@ export type SheetConfigurationRollbackSuccess = Schema.Schema.Type<
 export const SheetConfigurationDiscardDraftInput = Schema.Struct({
   ...WorkspaceFields,
   expectedDraftVersion: Schema.Int,
+  // Original v1 requests omit this key. Preserve their exact shape for replay.
+  // The workflow rejects missing evidence before executing a discard.
+  expectedBaselineDigest: Schema.optionalKey(Schema.NullOr(Identifier)),
 });
 export type SheetConfigurationDiscardDraftInput = Schema.Schema.Type<
   typeof SheetConfigurationDiscardDraftInput

@@ -2543,29 +2543,144 @@ const makeRollbackSubCommand = Effect.gen(function* () {
   );
 });
 
+type DiscardApproval = {
+  id: string;
+  version: number;
+  live: string | null;
+  baseline: string | null;
+};
+const makeDiscardApprovals = Effect.gen(function* () {
+  const cache = yield* Cache.make<string, DiscardApproval | symbol>({
+    capacity: 2048,
+    timeToLive: "5 minutes",
+    lookup: () => Effect.die("Unknown approval"),
+  });
+  const locked = (yield* Semaphore.make(1)).withPermits(1);
+  return {
+    cancel: (key: string) => locked(Cache.invalidate(cache, key)),
+    reserve: (key: string, owner: symbol) => locked(Cache.set(cache, key, owner)),
+    publish: (key: string, owner: symbol, value: DiscardApproval) =>
+      locked(
+        Effect.gen(function* () {
+          const current = yield* Cache.getOption(cache, key);
+          if (Option.isNone(current) || current.value !== owner) return false;
+          yield* Cache.set(cache, key, value);
+          return true;
+        }),
+      ),
+    consume: (key: string, value: DiscardApproval) =>
+      locked(
+        Effect.gen(function* () {
+          const current = yield* Cache.getOption(cache, key);
+          if (Option.isNone(current) || !Equal.equals(current.value, value))
+            return yield* publicationError("Review changed or expired. Run /sheet discard again.");
+          yield* Cache.invalidate(cache, key);
+        }),
+      ),
+  };
+});
+
+// Reauthorize before exposing either the state or a state-specific read error.
+const loadDiscardState = Effect.fn("sheet.loadDiscardState")(function* (
+  client: StatusClient,
+  workspaceId: typeof WorkspaceId.Type,
+  checkAccess: ReturnType<typeof requireSheetConfigurationManageAccess>,
+) {
+  yield* checkAccess;
+  const result = yield* Effect.result(loadConfigurationState(client, workspaceId));
+  yield* checkAccess;
+  const state = yield* Effect.fromResult(result);
+  if (state.source.kind === "legacy") return yield* legacyHandoff(workspaceId, state);
+  return { ...state, source: state.source };
+});
+
+const discardChanges = Effect.fn("sheet.discardChanges")(function* (
+  client: StatusClient,
+  workspaceId: string,
+  state: OwnedSheetConfigurationState,
+) {
+  if (state.configuration === null) {
+    if (state.baselineDigest === null) return undefined;
+    const count = state.diagnostics.length;
+    return `No configuration fields are pending. Discard will remove the saved baseline and ${count} diagnostic${count === 1 ? "" : "s"}.`;
+  }
+  const { live } = yield* loadLiveStatus(client, workspaceId, state);
+  return draftChanges(live, state.configuration) || "No pending field changes.";
+});
+
 const makeDiscardSubCommand = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
 
+  const approvals = yield* makeDiscardApprovals;
   return yield* CommandHelper.makeSubCommand(
     (builder) =>
       builder
         .setName("discard")
-        .setDescription("Discard the current Sheet Configuration draft")
+        .setDescription("Review all pending changes before discarding the shared draft")
+        .addStringOption((o) =>
+          o
+            .setName("confirm")
+            .setDescription("Discard draft using the ID from your private review"),
+        )
+        .addBooleanOption((o) =>
+          o.setName("cancel").setDescription("Cancel your review and keep the shared draft"),
+        )
         .addStringOption(serverIdOption("The server to configure")),
     (command) =>
-      runOwnedServerCommand(
+      runDeferredCommand(
         command.optionValueOptional("server_id"),
-        zeroClient,
-        workflowClient,
-        Effect.fn("sheet.discard")(function* ({ workspaceId, state }, response) {
-          if (state.configuration === null && state.baselineDigest === null) {
-            return yield* Effect.fail(
-              new SheetCommandError({
-                message: "There is no Sheet Configuration draft to discard.",
-              }),
-            );
+        Effect.fn("sheet.discard")(function* (target, response) {
+          const workspaceId = yield* resolveWorkspace(target);
+          const key = (yield* promptKey) + workspaceId;
+          const cancel = Option.getOrElse(command.optionValueOptional("cancel"), () => false);
+          const confirmation = Option.getOrUndefined(command.optionValueOptional("confirm"));
+          // Claim the slot before authorization and replica reads. A pending owner
+          // can be replaced or cancelled, but can never serve as an approval.
+          const owner = Symbol();
+          if (cancel) yield* approvals.cancel(key);
+          else if (confirmation === undefined) yield* approvals.reserve(key, owner);
+          const recheckAccess = requireSheetConfigurationManageAccess(
+            workflowClient,
+            zeroClient.observeAuthorizationLoadWorkspaceCapabilities,
+            workspaceId,
+          );
+          const state = yield* loadDiscardState(zeroClient, workspaceId, recheckAccess);
+          const reply = (content: string) =>
+            response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
+          if (cancel) {
+            return yield* reply("Cancelled. The shared draft was left unchanged.");
           }
+          const checkpoint = {
+            version: state.draftVersion,
+            live: state.source.revisionId,
+            baseline: state.baselineDigest,
+          };
+          if (confirmation === undefined) {
+            const result = yield* Effect.result(discardChanges(zeroClient, workspaceId, state));
+            yield* recheckAccess;
+            const changes = yield* Effect.fromResult(result);
+            if (changes === undefined)
+              return yield* reply("There is no Sheet Configuration draft to discard.");
+            const id = (yield* Ix.Interaction).id;
+            const content = [
+              `Server ${workspaceId} · Shared draft v${state.draftVersion} · Live → draft`,
+              changes,
+              "Discard draft removes all pending changes for everyone and invalidates draft candidates. Live settings and saved revisions stay unchanged.",
+              `Cancel and keep the draft: /sheet discard cancel:true server_id:${workspaceId}`,
+              `Discard draft here within five minutes: /sheet discard confirm:${id} server_id:${workspaceId}`,
+            ].join("\n");
+            if (content.length > 2000)
+              return yield* reply(
+                "The full diff is too long for Discord. Review and discard in SheetWeb. Nothing was discarded.",
+              );
+            if (!(yield* approvals.publish(key, owner, { id, ...checkpoint })))
+              return yield* reply("Review cancelled, replaced or expired. Nothing was discarded.");
+            return yield* reply(content);
+          }
+          const id = yield* requireString(confirmation, "confirm");
+          yield* recheckAccess;
+          yield* approvals.consume(key, { id, ...checkpoint });
           return yield* enqueueAndReport(
             response,
             workspaceId,
@@ -2576,6 +2691,7 @@ const makeDiscardSubCommand = Effect.gen(function* () {
                 {
                   workspaceId,
                   expectedDraftVersion: state.draftVersion,
+                  expectedBaselineDigest: state.baselineDigest,
                 },
                 options,
               ),

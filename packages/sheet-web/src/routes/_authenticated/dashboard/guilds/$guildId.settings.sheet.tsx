@@ -1854,6 +1854,7 @@ function StudioLoaded({
           await discard({
             workspaceId,
             expectedDraftVersion: state.draftVersion,
+            expectedBaselineDigest: state.baselineDigest,
           });
           setEditing(initialConfiguration);
           setSaved(initialConfiguration);

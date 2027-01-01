@@ -305,3 +305,50 @@ it("keeps a deleted revision ID reserved so its history cannot transfer", async 
   expect(writes).toEqual([]);
   expect(audits).toEqual([]);
 });
+
+for (const { baselineDigest, baseRevisionId } of [
+  { baselineDigest: null, baseRevisionId: null },
+  { baselineDigest: "private-baseline", baseRevisionId: "private-base-revision" },
+]) {
+  it(`discard clears a matching ${baselineDigest === null ? "null" : "non-null"} baseline and retains live state and history with value-free audit`, async () => {
+    const { tx, current, revision, writes, audits, reads } = fixture(20);
+    Object.assign(current, { activeRevisionId: "live", baselineDigest, baseRevisionId });
+    const expectedSource = structuredClone(current.source);
+    const original = structuredClone(revision);
+    reads.splice(1, 1);
+    await endpoints.discardSheetConfigurationDraft.mutator({
+      tx,
+      ctx,
+      args: { ...args, expectedBaselineDigest: baselineDigest },
+    });
+    expect(writes).toMatchObject([
+      {
+        source: expectedSource,
+        activeRevisionId: "live",
+        draftVersion: 5,
+        draft: null,
+        baseRevisionId: null,
+        baselineDigest: null,
+        diagnostics: [],
+      },
+    ]);
+    expect(revision).toEqual(original);
+    expect(audits).toMatchObject([{ operation: "discardDraft", metadata: { draftVersion: 5 } }]);
+    expect(audits[0].metadata).toEqual({ draftVersion: 5 });
+    expect(JSON.stringify(audits)).not.toMatch(
+      /private-file|private-baseline|private-base-revision/,
+    );
+  });
+}
+
+for (const changed of [{ draftVersion: 5 }, { baselineDigest: "other" }]) {
+  it("rejects discard after a change to " + Object.keys(changed)[0], async () => {
+    const { tx, current, writes, audits } = fixture(20);
+    Object.assign(current, changed);
+    await expect(
+      endpoints.discardSheetConfigurationDraft.mutator({ tx, ctx, args }),
+    ).rejects.toThrow();
+    expect(writes).toEqual([]);
+    expect(audits).toEqual([]);
+  });
+}

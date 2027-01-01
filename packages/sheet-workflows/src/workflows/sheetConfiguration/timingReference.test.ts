@@ -1,7 +1,7 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { SqlClient } from "effect/unstable/sql";
 import { mappingFingerprint } from "../../services/sheetReplacement";
-import { Context, Effect, Exit, Layer, Logger, Option, Schema } from "effect";
+import { Cause, Context, Effect, Exit, Layer, Logger, Option, Schema } from "effect";
 import { describe, expect, it } from "@effect/vitest";
 import {
   SheetConfigurationSource,
@@ -308,6 +308,10 @@ const makePersistence = (options: {
               createdBy: args.createdBy,
               deletedAt: null,
             };
+          }),
+        discardSheetConfigurationDraft: (args) =>
+          Effect.sync(() => {
+            verifiedWrites.push({ operation: "discard", ...args });
           }),
         rollbackSheetConfiguration: (args) =>
           Effect.sync(() => {
@@ -1674,4 +1678,33 @@ it.effect(
       makeSnapshotProvider(),
     );
   },
+);
+
+it.effect("rejects unreviewed v1 discard retries and forwards only explicit baselines", () =>
+  runWith(
+    Effect.gen(function* () {
+      const state = yield* ScheduleTimeReferenceTestState;
+      const operations = yield* SheetConfigurationWorkflowOperations;
+      const prior = { workspaceId, expectedDraftVersion: 4 };
+      for (const attempt of [prior, { ...prior }]) {
+        const exit = yield* Effect.exit(operations.discardDraft(attempt, attribution));
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit))
+          expect(Option.getOrThrow(Cause.findErrorOption(exit.cause))).toMatchObject({
+            _tag: "InvalidRequest",
+            code: "DiscardReviewRequired",
+          });
+      }
+      expect(state.verifiedWrites).toEqual([]);
+      yield* operations.discardDraft(
+        { ...prior, expectedBaselineDigest: null },
+        { ...attribution, invocationId: "fresh-review" },
+      );
+      expect(state.verifiedWrites).toMatchObject([
+        { operation: "discard", ...prior, expectedBaselineDigest: null },
+      ]);
+    }),
+    makePersistence({ row: makeSheetRow({ kind: "owned", revisionId: null }) }),
+    makeSnapshotProvider(),
+  ),
 );

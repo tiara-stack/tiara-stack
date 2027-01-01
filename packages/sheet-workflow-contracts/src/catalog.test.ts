@@ -262,3 +262,17 @@ describe("sheet Workflow Contract catalog", () => {
     );
   });
 });
+
+it("preserves omitted discard baselines for v1 replay without defaulting them to null", () => {
+  const contract = SheetWorkflowContracts.sheetConfiguration.discardDraft;
+  expect(contract.wireVersion).toBe("1");
+  const prior = { workspaceId: "workspace-1", expectedDraftVersion: 4 };
+  for (const input of [
+    prior,
+    { ...prior, expectedBaselineDigest: null },
+    { ...prior, expectedBaselineDigest: "digest" },
+  ]) {
+    const decoded = Schema.decodeUnknownSync(contract.input)(input);
+    expect(Schema.encodeSync(contract.input)(decoded)).toStrictEqual(input);
+  }
+});

@@ -2308,6 +2308,13 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
       attribution,
     ) =>
       Effect.gen(function* () {
+        if (input.expectedBaselineDigest === undefined)
+          return yield* Effect.fail(
+            interactiveInvalidRequest(
+              "DiscardReviewRequired",
+              "Refresh and review the shared draft before discarding it.",
+            ),
+          );
         const configurationPersistence = yield* optionalPersistence(persistence);
         const current = yield* configurationPersistence
           .getSheetConfiguration({ workspaceId: input.workspaceId })
@@ -2325,6 +2332,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           .discardSheetConfigurationDraft({
             workspaceId: input.workspaceId,
             expectedDraftVersion: input.expectedDraftVersion,
+            expectedBaselineDigest: input.expectedBaselineDigest,
             ...attributionFields(attribution),
           })
           .pipe(Effect.mapError(mapPersistenceError("sheetConfiguration.discardDraft")));
