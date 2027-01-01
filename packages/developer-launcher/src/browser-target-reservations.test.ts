@@ -1,3 +1,13 @@
+import { vi } from "vitest";
+import { makeOAuthResourceTokenAuthorizer } from "sheet-auth/oauth-resource-authorization";
+import {
+  PreviewSessionControllerHttpRoutes,
+  authenticatePreviewWorkload,
+} from "./preview-session-http";
+
+import { makeHttpPreviewSessionAuthority } from "sheet-auth/preview-session";
+import { Redacted, Schema } from "effect";
+import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http";
 import { expect, it } from "@effect/vitest";
 import { NodeServices } from "@effect/platform-node";
 import { SqliteClient } from "@effect/sql-sqlite-node";
@@ -58,7 +68,13 @@ const setup = (now: () => number, client = "client", targets = ["logical"]) =>
     yield* api.activate(id, generation, created.supervisorIdentity, "revision");
     return created;
   });
-const open = (id: string, now: () => number, issuer?: string, clientId = "client") =>
+const open = (
+  id: string,
+  now: () => number,
+  issuer?: string,
+  clientId = "client",
+  secret?: string,
+) =>
   Effect.gen(function* () {
     const binding = { sessionId: id, generation: 1, role };
     const token = {
@@ -85,6 +101,7 @@ const open = (id: string, now: () => number, issuer?: string, clientId = "client
       account,
       now,
       issuer === undefined ? undefined : { credentialIdentity: issuer },
+      secret === undefined ? undefined : Redacted.make(secret),
     );
     const handler = yield* HttpRouter.toHttpEffect(
       routes.pipe(Layer.provide(HttpRouter.layer)),
@@ -110,7 +127,13 @@ const open = (id: string, now: () => number, issuer?: string, clientId = "client
         return response.status;
       });
     const api = yield* makePreviewSessionController(now);
-    return { send, api, token, count: () => api.status(id).pipe(Effect.map((s) => s.unsettled)) };
+    return {
+      handler,
+      send,
+      api,
+      token,
+      count: () => api.status(id).pipe(Effect.map((s) => s.unsettled)),
+    };
   });
 const connect = <A, E>(
   filename: string,
@@ -407,7 +430,7 @@ const writers = (now: () => number) =>
       resourceId: "55",
       credentialIdentity: "other-bot",
     });
-    const targets = ["guild-a", "guild-b", "foreign-issuer"];
+    const targets = ["guild-a", "guild-b", "foreign-issuer", "logical"];
     const a = yield* setup(now, "client", targets);
     const b = yield* setup(now, "second", targets);
     return { a, b };
@@ -644,4 +667,388 @@ it.effect("excludes guild writers across independent connections to one file", (
       }),
     );
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+const authorityFixture = (id: string, now: () => number, issuer?: string) =>
+  Effect.gen(function* () {
+    const f = yield* open(id, now, issuer, "client", "private-authority");
+    const execute = (req: Request) =>
+      f.handler.pipe(
+        Effect.provideService(HttpServerRequest.HttpServerRequest, HttpServerRequest.fromWeb(req)),
+        Effect.map(HttpServerResponse.toWeb),
+        Effect.scoped,
+        Effect.orDie,
+      );
+    const httpClient = HttpClient.make((req) =>
+      Effect.gen(function* () {
+        const response = yield* execute(yield* HttpClientRequest.toWeb(req));
+        return HttpClientResponse.fromWeb(req, response);
+      }).pipe(Effect.orDie),
+    );
+    const client = makeHttpPreviewSessionAuthority({
+      controllerUrl: "https://controller.invalid",
+      authorityToken: Redacted.make("private-authority"),
+      httpClient,
+    });
+    const direct = client.authorizeExternalTargetWorkTransition;
+    const accepted = client.authorizeAcceptedWorkTransition;
+    if (!direct || !accepted) return yield* Effect.die("missing client");
+    const identity = { binding: { ...f.token.previewSession }, clientId: f.token.clientId };
+    const check = (work: typeof first, principal = identity) =>
+      Effect.promise(async () =>
+        Promise.all([
+          direct({ ...principal, ...work }),
+          accepted({ ...principal, ...work, kind: "external-target" }),
+        ]),
+      );
+    return { ...f, identity, check, execute };
+  });
+for (const kind of ["guild", "browser"])
+  it.live("checks exact committed " + kind + " authority on both HTTP paths", () =>
+    connect(
+      ":memory:",
+      Effect.gen(function* () {
+        const now = () => 1000;
+        const created = kind === "guild" ? (yield* writers(now)).a : yield* setup(now);
+        const id = created.session.id;
+        const f = yield* authorityFixture(
+          id,
+          now,
+          kind === "guild" ? guild.credentialIdentity : undefined,
+        );
+        const work = kind === "guild" ? delivery : first;
+        expect(yield* f.check(work)).toEqual([false, false]);
+        expect(yield* f.send("admit", kind === "guild" ? write(work) : read(work))).toBe(202);
+        expect(yield* f.check(work)).toEqual([true, true]);
+        const sql = yield* SqlClient.SqlClient;
+        const raw = { ...work, ...f.identity };
+        const outer = yield* sql.withTransaction(
+          f.execute(
+            new Request(
+              "https://controller.invalid/_internal/preview/v1/target/work/authorize-transition",
+              {
+                method: "POST",
+                headers: {
+                  authorization: "Bearer private-authority",
+                  "content-type": "application/json",
+                },
+                body: JSON.stringify(raw),
+              },
+            ),
+          ),
+        );
+        expect(yield* Effect.promise(() => outer.json())).toEqual({ authorized: false });
+        for (const patch of [{ sessionId: "foreign" }, { generation: 2 }, { role: "sheet-web" }]) {
+          expect(
+            yield* f.check(work, { ...f.identity, binding: { ...f.identity.binding, ...patch } }),
+          ).toEqual([false, false]);
+        }
+        expect(yield* f.check(work, { ...f.identity, clientId: "other" })).toEqual([false, false]);
+        expect(yield* f.check({ ...work, admissionAttemptId: next.admissionAttemptId })).toEqual([
+          false,
+          false,
+        ]);
+        expect(yield* f.count()).toBe(1);
+        yield* f.api.stop(id, created.ownerIdentity);
+        expect(yield* f.check(work)).toEqual([true, true]);
+        expect(yield* f.send("settle", work)).toBe(200);
+        expect(yield* f.check(work)).toEqual([true, true]);
+        expect(yield* f.send("settle", work)).toBe(200);
+        expect(yield* f.count()).toBe(0);
+      }),
+    ),
+  );
+it.live("does not transfer a prior authority decision to a replacement", () =>
+  connect(
+    ":memory:",
+    Effect.gen(function* () {
+      let time = 1000;
+      const now = () => time;
+      const {
+        session: { id },
+      } = yield* setup(now);
+      const f = yield* authorityFixture(id, now);
+      expect(yield* f.send("admit", read(first))).toBe(202);
+      expect(yield* f.check(first)).toEqual([true, true]);
+      expect(yield* f.send("settle", first)).toBe(200);
+      expect(yield* f.send("admit", read(next))).toBe(202);
+      expect(yield* f.check(first)).toEqual([false, false]);
+      expect(yield* f.send("settle", first)).toBe(503);
+      time += previewSessionLeaseMs;
+      expect(yield* f.check(next)).toEqual([false, false]);
+      expect(yield* f.count()).toBe(1);
+      expect(yield* f.check(next)).toEqual([true, true]);
+      expect(yield* f.send("quarantine", next)).toBe(200);
+      expect(yield* f.check(next)).toEqual([true, true]);
+      expect(yield* f.send("settle", next)).toBe(503);
+      expect(yield* f.count()).toBe(1);
+    }),
+  ),
+);
+
+it.live("refuses untrusted authority headers and non-target work without echoing credentials", () =>
+  connect(
+    ":memory:",
+    Effect.gen(function* () {
+      const now = () => 1000;
+      const {
+        session: { id },
+      } = yield* setup(now);
+      expect(yield* Effect.isFailure(open(id, now, undefined, "client", "  "))).toBe(true);
+      const f = yield* authorityFixture(id, now);
+      expect(yield* f.send("admit", read(first))).toBe(202);
+      const body = { ...first, ...f.identity, kind: "external-target" };
+      const post = (data: unknown, authorization = "Bearer private-authority") =>
+        Effect.gen(function* () {
+          const response = yield* f.execute(
+            new Request(
+              "https://controller.invalid/_internal/preview/v1/accepted-work/authorize-transition",
+              {
+                method: "POST",
+                headers: { authorization, "content-type": "application/json" },
+                body: JSON.stringify(data),
+              },
+            ),
+          );
+          expect(yield* Effect.promise(() => response.text())).not.toContain("private-authority");
+          return response.status;
+        });
+      for (const auth of ["", "Bearer ", "Bearer synthetic", "Bearer wrong"])
+        expect(yield* post(body, auth)).toBe(401);
+      for (const patch of [
+        { kind: "trigger" },
+        { kind: "smoke" },
+        { kind: "job" },
+        { admissionAttemptId: undefined },
+        { extra: true },
+        { binding: { ...f.identity.binding, other: true } },
+      ])
+        expect(yield* post({ ...body, ...patch })).toBe(400);
+      expect(yield* f.count()).toBe(1);
+    }),
+  ),
+);
+
+it.live("rejects a changed issuer and stale generation after actual resume", () =>
+  connect(
+    ":memory:",
+    Effect.gen(function* () {
+      let time = 1000;
+      const now = () => time;
+      const { a } = yield* writers(now);
+      const f = yield* authorityFixture(a.session.id, now, guild.credentialIdentity);
+      expect(yield* f.send("admit", write(delivery))).toBe(202);
+      const otherIssuer = yield* authorityFixture(a.session.id, now, "foreign");
+      expect(yield* otherIssuer.check(delivery)).toEqual([false, false]);
+      expect(yield* f.check(delivery)).toEqual([true, true]);
+      time += 31000;
+      const resumed = yield* f.api.resume(a.session.id, a.ownerIdentity);
+      expect(resumed.session.generation).toBe(2);
+      expect(yield* f.check(delivery)).toEqual([false, false]);
+      expect(yield* f.send("settle", delivery)).toBe(503);
+      expect(yield* f.count()).toBe(1);
+    }),
+  ),
+);
+
+it.live("denies both lookup paths after reservation schema drift", () =>
+  connect(
+    ":memory:",
+    Effect.gen(function* () {
+      const now = () => 1000;
+      const {
+        session: { id },
+      } = yield* setup(now);
+      const f = yield* authorityFixture(id, now);
+      expect(yield* f.send("admit", read(first))).toBe(202);
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DROP INDEX preview_browser_attempt_v1`;
+      expect(yield* f.check(first)).toEqual([false, false]);
+      expect(yield* f.send("settle", first)).toBe(503);
+      expect(yield* f.count()).toBe(1);
+    }),
+  ),
+);
+
+const verify = vi.hoisted(() => vi.fn());
+const verifierModule = await vi.hoisted(async () => {
+  const { createRequire } = await import("node:module");
+  return createRequire(import.meta.resolve("sheet-auth/oauth-resource-authorization")).resolve(
+    "@better-auth/oauth-provider/resource-client",
+  );
+});
+vi.mock(verifierModule, () => ({
+  oauthProviderResourceClient: () => ({ getActions: () => ({ verifyAccessToken: verify }) }),
+}));
+
+const preferred = "/_internal/preview/v1/accepted-work/authorize-transition";
+const oauthFixture = Effect.gen(function* () {
+  const now = () => 1000;
+  const { a } = yield* writers(now);
+  const id = a.session.id;
+  const api = yield* makePreviewSessionController(now);
+  const authorityToken = Redacted.make("private-authority");
+  const issuer = "https://auth.invalid";
+  const binding = { sessionId: id, generation: 1, role };
+  vi.stubGlobal("fetch", async () => Response.json({ issuer }));
+  verify.mockResolvedValue({
+    iss: issuer,
+    aud: "preview",
+    azp: "client",
+    scope: "workflow.enqueue",
+    exp: Math.floor(Date.now() / 1000) + 300,
+    tiara_preview_session: binding,
+  });
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      vi.unstubAllGlobals();
+      verify.mockReset();
+    }),
+  );
+  const requests: string[] = [];
+  const bodies: unknown[] = [];
+  let unavailable = false;
+  let afterLookup: () => Effect.Effect<void> = () => Effect.void;
+  let transport: (req: Request) => Effect.Effect<Response> = () => Effect.die("router not ready");
+  const httpClient = HttpClient.make((req) =>
+    Effect.gen(function* () {
+      const request = yield* HttpClientRequest.toWeb(req);
+      const path = new URL(request.url).pathname;
+      requests.push(path);
+      if (path === preferred) {
+        bodies.push(yield* Effect.promise(() => request.clone().json()));
+        if (unavailable)
+          return HttpClientResponse.fromWeb(req, new Response(null, { status: 503 }));
+      }
+      const response = yield* transport(request);
+      if (path === preferred) {
+        const action = afterLookup;
+        afterLookup = () => Effect.void;
+        if (
+          Schema.is(Schema.Struct({ authorized: Schema.Literal(true) }))(
+            yield* Effect.promise(() => response.clone().json()),
+          )
+        )
+          yield* action();
+      }
+      return HttpClientResponse.fromWeb(req, response);
+    }).pipe(Effect.orDie),
+  );
+  const previewSessionAuthority = makeHttpPreviewSessionAuthority({
+    controllerUrl: "https://controller.invalid",
+    authorityToken,
+    httpClient,
+  });
+  const oauth = yield* makeOAuthResourceTokenAuthorizer({
+    issuer,
+    audience: "preview",
+    requiredScopes: ["workflow.enqueue"],
+    requirePreviewSession: true,
+    previewSessionAuthority,
+  });
+  const ordinary = PreviewSessionControllerHttpRoutes(api, {
+    authorityToken,
+    administrationToken: Redacted.make("admin"),
+    authenticateWorkload: authenticatePreviewWorkload(oauth),
+  });
+  const targets = yield* makeBrowserReservationRoutes(
+    oauth,
+    account,
+    now,
+    { credentialIdentity: guild.credentialIdentity },
+    authorityToken,
+  );
+  const handler = yield* HttpRouter.toHttpEffect(
+    Layer.merge(ordinary, targets).pipe(Layer.provide(HttpRouter.layer)),
+  );
+  transport = (req) =>
+    handler.pipe(
+      Effect.provideService(HttpServerRequest.HttpServerRequest, HttpServerRequest.fromWeb(req)),
+      Effect.map(HttpServerResponse.toWeb),
+      Effect.scoped,
+      Effect.orDie,
+    );
+  const send = (op: string, body: unknown) =>
+    transport(
+      new Request("https://controller.invalid/_internal/preview/v1/target/work/" + op, {
+        method: "POST",
+        headers: { authorization: "Bearer synthetic", "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    ).pipe(Effect.map((r) => r.status));
+  return {
+    send,
+    requests,
+    bodies,
+    binding,
+    onAuthorized: (action: () => Effect.Effect<void>) => {
+      afterLookup = action;
+    },
+    failPreferred: (value: boolean) => {
+      unavailable = value;
+    },
+    stop: () => api.stop(id, a.ownerIdentity),
+    count: () => api.status(id).pipe(Effect.map((s) => s.unsettled)),
+  };
+});
+
+it.live("composes OAuth with exact target authorization after live admission ends", () =>
+  connect(
+    ":memory:",
+    Effect.gen(function* () {
+      const f = yield* oauthFixture;
+      expect(yield* f.send("admit", write(delivery))).toBe(202);
+      expect(yield* f.send("admit", write(other, "33"))).toBe(202);
+      yield* f.stop();
+      expect(yield* f.send("admit", write(distinct))).toBe(401);
+      expect(f.requests.at(-1)).toBe("/_internal/preview/v1/authorize");
+      f.requests.length = 0;
+      f.failPreferred(true);
+      expect(yield* f.send("settle", delivery)).toBe(401);
+      expect(f.requests).toEqual([preferred]);
+      expect(yield* f.count()).toBe(2);
+      f.failPreferred(false);
+      expect(
+        yield* f.send("settle", { ...delivery, admissionAttemptId: next.admissionAttemptId }),
+      ).toBe(401);
+      expect(yield* f.send("settle", delivery)).toBe(200);
+      expect(yield* f.send("settle", delivery)).toBe(200);
+      expect(f.bodies.at(-1)).toEqual({
+        ...delivery,
+        binding: f.binding,
+        clientId: "client",
+        kind: "external-target",
+      });
+      expect(yield* f.send("release-rejected", other)).toBe(503);
+      expect(yield* f.send("quarantine", other)).toBe(200);
+      expect(yield* f.send("settle", other)).toBe(503);
+      expect(yield* f.count()).toBe(1);
+      expect(f.requests).toEqual(Array(7).fill(preferred));
+      expect(verify).toHaveBeenCalledTimes(1);
+    }),
+  ),
+);
+
+it.live("rechecks browser ownership when an authorized reply races a successor", () =>
+  connect(
+    ":memory:",
+    Effect.gen(function* () {
+      const f = yield* oauthFixture;
+      expect(yield* f.send("admit", read(first))).toBe(202);
+      f.onAuthorized(() =>
+        Effect.gen(function* () {
+          expect(yield* f.send("settle", first)).toBe(200);
+          expect(yield* f.send("admit", read(next))).toBe(202);
+        }),
+      );
+      expect(yield* f.send("quarantine", first)).toBe(503);
+      expect(yield* f.count()).toBe(1);
+      expect(yield* f.send("settle", first)).toBe(401);
+      yield* f.stop();
+      expect(yield* f.send("settle", next)).toBe(200);
+      expect(yield* f.send("settle", next)).toBe(200);
+      expect(yield* f.count()).toBe(0);
+      expect(verify).toHaveBeenCalledTimes(1);
+    }),
+  ),
 );
