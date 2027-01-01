@@ -1,3 +1,13 @@
+import { choiceValue } from "./context";
+import {
+  WebSheetConfiguration,
+  parseSheetRange,
+  scheduleTimeReferenceMetadataForEvent,
+} from "sheet-domain";
+import {
+  SheetConfigurationEditDraftInput,
+  SheetConfigurationSaveDraftInput,
+} from "sheet-workflow-contracts";
 import { requestHandlers } from "./requests";
 import { TestClock } from "effect/testing";
 import { ZeroClientExecutorError } from "typhoon-zero/error";
@@ -1638,7 +1648,11 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
   const started = yield* Deferred.make<void>();
   const release = yield* Deferred.make<void>();
   const command = yield* makeSheetCommand((choice) =>
-    Effect.succeed(choice === "north-choice" ? { id: north, name: h.serverName } : undefined),
+    Effect.succeed(
+      choice === "north-choice" || choice === choiceValue({ id: north, name: h.serverName })
+        ? { id: north, name: h.serverName }
+        : undefined,
+    ),
   ).pipe(
     Effect.provideService(
       HttpClient.HttpClient,
@@ -2865,7 +2879,7 @@ for (const [mode, a1] of [
       expect(receipt).toContain("Save to draft queued");
       expect(receipt).toContain("Check status");
       expect(receipt).toContain(
-        "Live is unchanged. Check /sheet status for pending changes and diagnostics.",
+        `Live is unchanged. Check /sheet status server:${north} for pending changes and diagnostics.`,
       );
       expect(yield* invoke("7003", [savePreview])).toContain("start a new");
       expect(h.queued).toEqual([
@@ -4460,7 +4474,9 @@ it.effect(
         option.name === "revision_id" ? other : option,
       );
       const rejected = yield* invoke("9902", substituted);
-      expect(replyContent(rejected)).toBe("Review changed or expired. Run /sheet review again.");
+      expect(replyContent(rejected)).toBe(
+        `Review changed or expired. Run /sheet review server:${north} revision_id:other again.`,
+      );
       expect(requests).toEqual([]);
       expect(h.queued).toEqual([]);
 
@@ -6518,8 +6534,7 @@ it.effect("keeps import approval private to the previewed workspace for a manage
     const reply = yield* invoke("101", transferAction("replace", "100", south));
     expect(h.reads).toContain(south);
     expect(JSON.parse(reply)).toEqual({
-      content:
-        "Preview unavailable or expired. Re-upload the JSON file with /sheet import. Nothing was saved.",
+      content: `Preview unavailable or expired. Re-upload the JSON file with /sheet import server:${south}. Nothing was saved.`,
     });
     expect(files).toEqual([]);
     expect(h.queued).toEqual([]);
@@ -7451,4 +7466,182 @@ it.effect("does not borrow live timing to restore a retained revision without an
     Effect.provide(Layer.sync(Harness, () => makeHarness("historical-only", true, north))),
     Effect.provide(Unstorage.memoryLayer),
   ),
+);
+
+it.effect("follows North's save prompt from writable South without changing South", () =>
+  Effect.gen(function* () {
+    const status = yield* sheetCommandHarness("status");
+    const reply = yield* status.invoke("200", [
+      namedOption("server", choiceValue({ id: north, name: "North" })),
+    ]);
+    const target = /\/sheet review action:save server:(\d+)/.exec(reply)?.[1];
+    expect(target).toBe(north);
+    const save = yield* sheetCommandHarness("save");
+    expect(yield* save.invoke("201", [namedOption("server", target!)])).toContain("revision save");
+    expect(save.h.queued).toMatchObject([{ workspaceId: north, expectedDraftVersion: 4 }]);
+    expect(save.h.reads).not.toContain(south);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("pending", true, [north, south]))),
+    Effect.provide(Unstorage.memoryLayer),
+    Effect.provide(
+      ConfigProvider.layer(ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://host" })),
+    ),
+  ),
+);
+
+for (const path of ["import", "history", "review", "export"] as const) {
+  it.effect(
+    "rejects stale server choices on /sheet " + path + " without falling back to South",
+    () =>
+      Effect.gen(function* () {
+        const { invoke, h } = yield* sheetCommandHarness(path);
+        const selected = choiceValue({ id: north, name: h.serverName });
+        h.serverName = "Renamed";
+        const reply = yield* invoke("250", [
+          namedOption("server", selected),
+          ...(path === "review" ? [namedOption("revision_id", "saved")] : []),
+        ]);
+        expect(replyContent(reply)).toBe(
+          "I couldn’t access that selection. Check your selection or permissions.",
+        );
+        expect(h.reads).toEqual([]);
+        expect(h.queued).toEqual([]);
+      }).pipe(Effect.provide(transferLayer)),
+  );
+}
+
+it.effect(
+  "carries one connected draft through all five private edit groups and a complete check",
+  () =>
+    Effect.gen(function* () {
+      const connection = yield* connect("preview", "empty", true, "ok", "live-sheet");
+      expect(connection.reply).toContain("connect=google");
+      expect(connection.reads).toEqual(["live-sheet"]);
+      // Simulate the verified handoff with a schedule template. Feed each accepted
+      // write into the next interaction instead of resetting the draft per group.
+      let draft = Schema.decodeUnknownSync(WebSheetConfiguration)({
+        ...candidate,
+        teams: [],
+        runners: [],
+      });
+      const setup = Layer.sync(Harness, () => {
+        const h = makeHarness("initial", true, north, []);
+        h.metadata.observations = 1;
+        return {
+          ...h,
+          client: {
+            ...h.client,
+            getSheetConfiguration: (id: string) =>
+              h.client
+                .getSheetConfiguration(id)
+                .pipe(Effect.map(Option.map((current) => ({ ...current, draft })))),
+          },
+        };
+      });
+      yield* Effect.gen(function* () {
+        const { invoke, h, start } = yield* sheetCommandHarness("edit");
+        const groups = [
+          [
+            namedOption("group", "schedules"),
+            roomOption("Room A"),
+            dayOption(2),
+            fillOption,
+            namedOption("range", "'Day Two'!D8:D"),
+          ],
+          [usersGroup, namedOption("field", "names"), namedOption("range", "'Day Two'!C8:C")],
+          [namedOption("group", "event"), ...eventCorrection],
+          [
+            namedOption("group", "teams"),
+            namedOption("name", "Green"),
+            namedOption("tab", "Day Two"),
+            namedOption("users", "C8:C"),
+            namedOption("team_name", "A1"),
+            namedOption("isv", "D8:D,E8:E,F8:F"),
+          ],
+          [
+            namedOption("group", "runners"),
+            namedOption("name", "Kai"),
+            namedOption("hours", "3-4,8-10"),
+          ],
+        ];
+        for (const [index, options] of groups.entries()) {
+          const id = String(8000 + 2 * index);
+          const preview = yield* invoke(id, [start[0]!, ...options]);
+          expect(preview).toContain("save_to_draft:" + id);
+          expect(h.queued).toHaveLength(index);
+          const receipt = yield* invoke(String(Number(id) + 1), [namedOption("save_to_draft", id)]);
+          expect(receipt).toContain("Save to draft queued");
+          expect(receipt).toContain("/sheet status server:" + north);
+          expect(h.queued).toHaveLength(index + 1);
+          const write = h.queued[index];
+          expect(write).toMatchObject({ workspaceId: north, expectedDraftVersion: 4 + index });
+          draft = applySetupWrite(draft, write);
+          h.advanceDraft();
+        }
+        expect(draft).toMatchObject({
+          users: { userSheetNames: { startColumn: 2 } },
+          schedules: [{ fillRange: { startColumn: 3 } }],
+          teams: [{ name: "Green" }],
+          runners: [
+            {
+              name: "Kai",
+              hours: [
+                { start: 3, end: 4 },
+                { start: 8, end: 10 },
+              ],
+            },
+          ],
+          event: { startTimeEpochMs: 86400000 },
+        });
+        const check = yield* sheetCommandHarness("check");
+        const result = yield* check.invoke("8020", [namedOption("server", "north-choice")]);
+        expect(result).toContain("Draft v9");
+        expect(result).toContain("Readiness: ready");
+        expect(h.queued).toHaveLength(5);
+      }).pipe(Effect.provide(setup), Effect.provide(Unstorage.memoryLayer));
+    }),
+);
+
+const applySetupWrite = (draft: WebSheetConfiguration, write: unknown): WebSheetConfiguration => {
+  if (Schema.is(SheetConfigurationSaveDraftInput)(write))
+    return Schema.decodeUnknownSync(WebSheetConfiguration)(write.configuration);
+  const { edit } = Schema.decodeUnknownSync(SheetConfigurationEditDraftInput)(write);
+  if (edit.kind === "setEventStartTime")
+    return {
+      ...draft,
+      schemaVersion: 2,
+      event: {
+        startTimeEpochMs: edit.value,
+        scheduleTimeReference: scheduleTimeReferenceMetadataForEvent({
+          startTimeEpochMs: edit.value,
+        }),
+      },
+    };
+  if (edit.kind !== "setRange") throw new Error("Unexpected setup edit");
+  const range = parseSheetRange(edit.a1, 0);
+  if (!range) throw new Error("Invalid setup range");
+  if (edit.path === "users.userSheetNames")
+    return { ...draft, users: { ...draft.users, userSheetNames: range } };
+  expect(edit.path).toBe("schedules.fillRange");
+  const { sheetId, ...fillRange } = range;
+  expect(sheetId).toBe(0);
+  return {
+    ...draft,
+    schedules: draft.schedules.map((s) => (s.entryId === edit.entryId ? { ...s, fillRange } : s)),
+  };
+};
+
+it.effect("rechecks a selected server after a JSON preview before accepting the replacement", () =>
+  Effect.gen(function* () {
+    const upload = { text: JSON.stringify(portable), size: 100, status: 200 };
+    const { invoke, h } = yield* sheetCommandHarness("import", {}, upload);
+    const selected = choiceValue({ id: north, name: h.serverName });
+    const preview = yield* invoke("301", [namedOption("server", selected), transferFile]);
+    expect(preview).toContain("/sheet import server:" + north + " approval:301");
+    h.revoke();
+    const denied = yield* invoke("302", transferAction("replace", "301", selected));
+    expect(denied).toContain("allowed");
+    expect(denied).not.toMatch(/live-sheet|proposal.json|next-sheet/);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(transferLayer)),
 );

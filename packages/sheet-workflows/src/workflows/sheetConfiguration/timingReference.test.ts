@@ -249,6 +249,7 @@ type ConfigWorkspaceSheetRevisionRow = OptionValue<
 type ScheduleTimeReferenceTestStateShape = {
   readonly persistence: TrustedSheetPersistenceShape;
   readonly verifiedWrites: readonly unknown[];
+  readonly failureAudits: readonly unknown[];
   readonly draftWriteVersions: readonly number[];
   readonly currentRow: () => ConfigWorkspaceSheetRow;
   readonly establishCalls: () => number;
@@ -270,6 +271,7 @@ const makePersistence = (options: {
     let row = options.row;
     const draftWriteVersions: number[] = [];
     const verifiedWrites: unknown[] = [];
+    const failureAudits: unknown[] = [];
     let savedRevision: ConfigWorkspaceSheetRevisionRow | undefined;
     let establishCalls = 0;
     const bumpDraftVersion = () => {
@@ -297,6 +299,10 @@ const makePersistence = (options: {
       ...base,
       sheetConfiguration: {
         ...base.sheetConfiguration,
+        recordSheetConfigurationAudit: (audit) =>
+          Effect.sync(() => {
+            failureAudits.push(audit);
+          }),
         saveSheetConfigurationRevision: (args) =>
           Effect.sync(() => {
             verifiedWrites.push({ operation: "saveRevision", ...args });
@@ -357,6 +363,7 @@ const makePersistence = (options: {
       persistence,
       draftWriteVersions,
       verifiedWrites,
+      failureAudits,
       currentRow: () => row,
       establishCalls: () => establishCalls,
       bumpDraftVersion,
@@ -1941,6 +1948,39 @@ it.effect("rejects unreviewed v1 discard retries and forwards only explicit base
       ]);
     }),
     makePersistence({ row: makeSheetRow({ kind: "owned", revisionId: null }) }),
+    makeSnapshotProvider(),
+  ),
+);
+
+it.effect("records only the denial classification after workspace access is revoked", () =>
+  runWith(
+    Effect.gen(function* () {
+      const operations = yield* SheetConfigurationWorkflowOperations;
+      const state = yield* ScheduleTimeReferenceTestState;
+      yield* operations.recordFailureAudit({
+        workspaceId,
+        operation: "sheetConfiguration.saveDraft",
+        attribution,
+        error: {
+          _tag: "AuthorizationRevoked",
+          message: "private-file!C4:F15",
+          cause: { value: "private-cell" },
+        },
+      });
+      expect(state.failureAudits).toMatchObject([
+        {
+          workspaceId,
+          operation: "sheetConfiguration.saveDraft",
+          outcome: "denied",
+          reason: "AuthorizationRevoked",
+          metadata: { failureTag: "AuthorizationRevoked" },
+        },
+      ]);
+      expect(JSON.stringify(state.failureAudits)).not.toMatch(/private-file|private-cell|C4:F15/);
+      expect(state.draftWriteVersions).toEqual([]);
+      expect(state.verifiedWrites).toEqual([]);
+    }),
+    makePersistence({ row: makeSheetRow(legacySource) }),
     makeSnapshotProvider(),
   ),
 );

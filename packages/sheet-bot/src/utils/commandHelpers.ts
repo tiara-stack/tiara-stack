@@ -17,7 +17,7 @@ type DiscordUserIdentity = {
   readonly username: string;
 };
 
-const isDiscordSnowflakeId = (value: string): boolean => /^\d{17,20}$/.test(value);
+export const isDiscordSnowflakeId = (value: string): boolean => /^\d{17,20}$/.test(value);
 
 const decodeDiscordSnowflakeId = (value: string, label: string): Effect.Effect<string, Error> =>
   isDiscordSnowflakeId(value)

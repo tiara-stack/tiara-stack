@@ -298,7 +298,8 @@ const proposedRange = (input: EditInput, title: string, sheetId: number) => {
   return `${range ? "Invalid range. " : ""}Enter a tab-qualified range for ${literalDraftText(title)} in /sheet edit.`;
 };
 
-const workspaceCheck = "Workspace readiness is separate. Check workspace with /sheet check.";
+const workspaceCheck = (workspaceId: string) =>
+  `Check workspace with /sheet check server:${workspaceId}.`;
 type Field = typeof fields.Type;
 type GridRange = SheetScheduleConfiguration["hourRange"];
 const height = (range: GridRange, tab: Tabs[number]) =>
@@ -350,7 +351,12 @@ const dependencies = (field?: Field): readonly Field[] => {
   if (field === "hours") return fields.literals.filter(followsHours);
   return followsHours(field) ? [field, "hours"] : [field];
 };
-const focusedCheck = (row: SheetScheduleConfiguration, tab: Tabs[number], field?: Field) => {
+const focusedCheck = (
+  workspaceId: string,
+  row: SheetScheduleConfiguration,
+  tab: Tabs[number],
+  field?: Field,
+) => {
   const findings = dependencies(field).flatMap((name) => {
     const message = fieldError(row, tab, name);
     return message ? [{ name, message }] : [];
@@ -361,8 +367,10 @@ const focusedCheck = (row: SheetScheduleConfiguration, tab: Tabs[number], field?
       findings.map((f) => f.message).join(" ") +
       " Use /sheet edit resume:true with field and range inside the grid."
     : "Focused check passed for this selection only.";
-  const full = report + "\n" + workspaceCheck;
-  const summaries = first ? [full, first.message + " Check workspace with /sheet check."] : [full];
+  const full = report + "\n" + workspaceCheck(workspaceId);
+  const summaries = first
+    ? [full, first.message + ` Check workspace with /sheet check server:${workspaceId}.`]
+    : [full];
   return { report: full, summaries, repair: first?.name };
 };
 
@@ -372,6 +380,7 @@ const compactSummary = (input: EditInput, change: string, report: string) =>
   [input.field, input.range === undefined ? undefined : change, report].filter(Boolean).join("\n");
 
 const renderSchedule = (
+  workspaceId: string,
   row: SheetScheduleConfiguration,
   label: string,
   input: EditInput,
@@ -387,11 +396,11 @@ const renderSchedule = (
       preview:
         label +
         "\nSchedule tab unavailable. Replace the missing tab binding in SheetWeb even if a new tab has the same title. " +
-        workspaceCheck,
+        workspaceCheck(workspaceId),
     };
   const title = tab.title;
   if (!Schema.is(fields)(input.field)) {
-    const { report, repair, summaries } = focusedCheck(row, tab);
+    const { report, repair, summaries } = focusedCheck(workspaceId, row, tab);
     return {
       preview: label + "\n" + report + "\nChoose a field in /sheet edit, for example fill.",
       repair,
@@ -408,8 +417,17 @@ const renderSchedule = (
     repair,
     summaries: reports,
   } = invalidProposal
-    ? { report: workspaceCheck, repair: input.field, summaries: [workspaceCheck] }
-    : focusedCheck(needsRange ? row : { ...row, [path]: proposal.parsed }, tab, input.field);
+    ? {
+        report: workspaceCheck(workspaceId),
+        repair: input.field,
+        summaries: [workspaceCheck(workspaceId)],
+      }
+    : focusedCheck(
+        workspaceId,
+        needsRange ? row : { ...row, [path]: proposal.parsed },
+        tab,
+        input.field,
+      );
   const change = needsRange
     ? rangePrompt(input.field, input.range) + proposal
     : "Proposed: " + literalDraftText(proposal.a1);
@@ -561,6 +579,7 @@ const mergeUserInput = (input: EditInput, previous?: EditInput): EditInput => {
 };
 
 const usersPreview = (
+  workspaceId: string,
   input: EditInput,
   source: WebSheetConfiguration,
   draft: WebSheetConfiguration | null,
@@ -592,7 +611,7 @@ const usersPreview = (
     "Proposed: " +
       literalDraftText(next.range?.trim() || "Enter a tab-qualified range, e.g. Users!C8:C."),
     "Dependencies: " + dependency.guidance,
-    workspaceCheck,
+    workspaceCheck(workspaceId),
   ];
   const preview = lines.join("\n");
   return reviewUserRange(next, field, source.spreadsheetId, tabs, dependency, preview);
@@ -636,6 +655,7 @@ const reviewUserRange = (
 };
 
 export const rangePreview = (
+  workspaceId: string,
   supplied: EditInput,
   draft: WebSheetConfiguration | null,
   live: WebSheetConfiguration | null,
@@ -648,6 +668,7 @@ export const rangePreview = (
   const group = supplied.group ?? previous?.group;
   if (group === "users")
     return usersPreview(
+      workspaceId,
       supplied,
       source,
       draft,
@@ -659,6 +680,7 @@ export const rangePreview = (
   if (group !== undefined && group !== "schedules")
     return { preview: "Choose Schedules or Users as the configuration group.", next: supplied };
   return schedulePreview(
+    workspaceId,
     supplied,
     source,
     draft,
@@ -673,6 +695,7 @@ const lostSelection = (input: EditInput, count: number) =>
   (input.target !== undefined || input.choice !== undefined) && count !== 1;
 
 const schedulePreview = (
+  workspaceId: string,
   supplied: EditInput,
   source: WebSheetConfiguration,
   draft: WebSheetConfiguration | null,
@@ -722,7 +745,7 @@ const schedulePreview = (
     choiceKey(source, row),
     tabTitle(tabs, row),
   );
-  const result = renderSchedule(row, label(row), input, draft, live, tabs, liveTabs);
+  const result = renderSchedule(workspaceId, row, label(row), input, draft, live, tabs, liveTabs);
   const notice = renamed ? "Tab renamed. Same tab ID.\n" : "";
   return {
     ...result,

@@ -6,6 +6,7 @@ import {
   registerGlobalAutocompleteLayer,
 } from "../utils/registerGlobalCommandLayer";
 import { contextAutocompleteDefinition, makeReads, resolveServer, targetingLayer } from "./context";
+import { isDiscordSnowflakeId } from "../utils/commandHelpers";
 import { makeSheetCommand } from "./sheet";
 export const sheetCommandLayer = Layer.mergeAll(
   registerGlobalCommandLayer(
@@ -13,6 +14,8 @@ export const sheetCommandLayer = Layer.mergeAll(
       Effect.flatMap((reads) =>
         makeSheetCommand((value) =>
           Effect.gen(function* () {
+            if (value && isDiscordSnowflakeId(value))
+              return yield* resolveServer(reads, value, undefined);
             const ix = yield* Ix.Interaction;
             return yield* resolveServer(reads, ix.guild_id ?? ix.guild?.id, value);
           }),

@@ -40,6 +40,7 @@ Corrections apply once. The current server is selected even in an unmapped chann
 In DMs or when targeting another server, check how the command accepts `server`.
 For `/context` and `/room`, type a server name and select a suggestion from autocomplete.
 Pasting a Discord server ID alone won’t select it. For `/slot list`, enter the target server’s Discord ID.
+For `/sheet`, select a server suggestion. Follow the server ID included in private save and recovery instructions.
 Owner-only `/feature` commands always require an explicit server ID.
 An explicit server wins and switching clears the room.
 Only a unique running-channel match supplies a room. In a check-in channel or an unmapped
@@ -58,7 +59,7 @@ Use `/sheet status` to compare live and pending work. Connect a file with `/shee
 A private `/sheet edit` preview changes nothing. To stage your correction in the shared draft,
 run `/sheet edit save_to_draft:…` with the latest private preview number in the same channel within five minutes.
 If the preview expires, request a new one. Wait for confirmation, then run `/sheet check` and
-review the full draft before using `/sheet review action:save`. Without a draft, the check reads live settings.
+review the full draft before using `/sheet review action:save server:…`. Without a draft, the check reads live settings.
 Only a complete check establishes readiness.
 
 For direct publication instead of staging, use the approval command offered in the private preview
