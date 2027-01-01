@@ -122,11 +122,13 @@ const requireActiveConfiguration = (
   persistence: TrustedSheetPersistence["Service"],
   workspaceId: WorkspaceId,
   workspace: AutoCheckinWorkspace,
+  verifyRows = false,
 ): Effect.Effect<AuthoritativeSheetConfiguration, AutonomousTriggerError> =>
   resolveAuthoritativeSheetConfigurationForWorkspace(
     persistence,
     workspaceId,
     Option.some(workspace),
+    verifyRows,
   ).pipe(
     Effect.mapError(
       (cause) =>
@@ -415,7 +417,16 @@ export class AutonomousTriggerService extends Context.Service<
               const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(
                 workspace.workspaceId,
               );
-              const active = yield* requireActiveConfiguration(persistence, workspaceId, workspace);
+              const active = yield* requireActiveConfiguration(
+                persistence,
+                workspaceId,
+                workspace,
+                true,
+              );
+              const admittedTarget = structuredClone({
+                spreadsheetId: active.spreadsheetId,
+                source: active.source,
+              });
               const conversations = yield* persistence.workspaces.getWorkspaceConversations({
                 workspaceId,
                 running: true,
@@ -451,6 +462,7 @@ export class AutonomousTriggerService extends Context.Service<
                         workspaceId,
                         conversationId: conversation.conversationId,
                         hour: cleanupHour,
+                        admittedTarget,
                       } satisfies typeof MembersKick.input.Type,
                       principal: roleCleanupPrincipal,
                       actorProvenance: roleCleanupActor,

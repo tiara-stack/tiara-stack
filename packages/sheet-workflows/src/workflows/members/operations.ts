@@ -18,7 +18,7 @@ import { config } from "@/config";
 import { SheetBotCacheClient } from "@/services/sheetBotCacheClient";
 import { SheetBotDeliveryClient } from "@/services/sheetBotDeliveryClient";
 import {
-  resolveAuthoritativeSheetConfiguration,
+  type AuthoritativeSheetConfiguration,
   resolveAuthoritativeSheetConfigurationForWorkspace,
 } from "@/services/authoritativeSheetConfiguration";
 import {
@@ -58,6 +58,20 @@ const sourceIdentity = (source: SheetConfigurationSource) => ({
   kind: source.kind,
   revisionId: source.kind === "owned" ? source.revisionId : null,
 });
+
+const changed = () =>
+  interactiveInvalidRequest(
+    "SheetConfigurationChanged",
+    "The authoritative spreadsheet or configuration changed before member cleanup",
+  );
+const targetOf = ({ spreadsheetId, source }: AuthoritativeSheetConfiguration) => ({
+  spreadsheetId,
+  source,
+});
+const matchesTarget = (
+  target: MembersKickInput["admittedTarget"],
+  active: AuthoritativeSheetConfiguration,
+) => target === undefined || Equal.equals(target, targetOf(active));
 
 const operationError = (operation: string, cause: unknown) =>
   new MemberKickWorkflowOperationsError({ operation, cause });
@@ -314,6 +328,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
           persistence,
           input.workspaceId,
           Option.some(workspace),
+          true,
         ).pipe(
           Effect.timeout("30 seconds"),
           Effect.mapError((cause) => operationError(`${resolveOperation}.source`, cause)),
@@ -323,6 +338,9 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
             interactiveConfigurationMissing("workspace.sheetConfiguration"),
           );
         }
+        if (!matchesTarget(input.admittedTarget, active.value))
+          return yield* Effect.fail(changed());
+        const admittedTarget = structuredClone(targetOf(active.value));
         const spreadsheetId = active.value.spreadsheetId;
         const hour = Predicate.isNotUndefined(input.hour)
           ? input.hour
@@ -339,7 +357,8 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
             clientId: client.clientId,
             workspaceId: input.workspaceId,
             spreadsheetId,
-            source: sourceIdentity(active.value.source),
+            source: sourceIdentity(admittedTarget.source),
+            admittedTarget,
             runningConversationId: conversation.conversationId,
             conversationName: conversation.name,
             roleId: null,
@@ -354,7 +373,8 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
           clientId: client.clientId,
           workspaceId: input.workspaceId,
           spreadsheetId,
-          source: sourceIdentity(active.value.source),
+          source: sourceIdentity(admittedTarget.source),
+          admittedTarget,
           runningConversationId: conversation.conversationId,
           conversationName: conversation.name,
           roleId: conversation.roleId,
@@ -365,6 +385,47 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
         };
       });
 
+    const currentTarget = Effect.fnUntraced(function* (
+      execution: Parameters<typeof MemberKickWorkflowOperations.Service.loadSchedule>[0],
+      operation: string,
+    ) {
+      const { context } = execution;
+      const input = yield* decodeMemberKickInput(execution.input);
+      if (
+        context.workspaceId !== input.workspaceId ||
+        context.clientId !== clientId ||
+        context.principalKind !== execution.principal.kind ||
+        context.status !== "ready"
+      )
+        return yield* Effect.fail(changed());
+      const active = yield* persistence.workspaces
+        .getWorkspaceConfigByWorkspaceId({ workspaceId: input.workspaceId })
+        .pipe(
+          Effect.flatMap((workspace) =>
+            resolveAuthoritativeSheetConfigurationForWorkspace(
+              persistence,
+              input.workspaceId,
+              workspace,
+              true,
+            ),
+          ),
+          Effect.timeout("30 seconds"),
+          Effect.mapError((cause) => operationError(operation + ".source", cause)),
+        );
+      if (Option.isNone(active))
+        return yield* Effect.fail(interactiveConfigurationMissing("workspace.sheetConfiguration"));
+      const value = active.value;
+      if (
+        ![
+          context.spreadsheetId === value.spreadsheetId,
+          Equal.equals(context.source, sourceIdentity(value.source)),
+          matchesTarget(input.admittedTarget, value),
+          matchesTarget(context.admittedTarget, value),
+        ].every(Boolean)
+      )
+        return yield* Effect.fail(changed());
+      return value;
+    });
     const loadSchedule: typeof MemberKickWorkflowOperations.Service.loadSchedule = (execution) =>
       Effect.gen(function* () {
         yield* reauthorize(execution, scheduleOperation);
@@ -374,38 +435,13 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
             operationError(scheduleOperation, "Resolved member cleanup context is incomplete"),
           );
         }
-        const active = yield* resolveAuthoritativeSheetConfiguration(
-          persistence,
-          context.workspaceId,
-        ).pipe(
-          Effect.timeout("30 seconds"),
-          Effect.mapError((cause) => operationError(`${scheduleOperation}.source`, cause)),
-        );
-        if (Option.isNone(active)) {
-          return yield* Effect.fail(
-            interactiveConfigurationMissing("workspace.sheetConfiguration"),
-          );
-        }
-        const activeSource = sourceIdentity(active.value.source);
-        if (
-          active.value.spreadsheetId !== context.spreadsheetId ||
-          context.source === null ||
-          context.source.kind !== activeSource.kind ||
-          context.source.revisionId !== activeSource.revisionId
-        ) {
-          return yield* Effect.fail(
-            interactiveInvalidRequest(
-              "SheetConfigurationChanged",
-              "The authoritative spreadsheet changed before the member cleanup schedule was read",
-            ),
-          );
-        }
-        return yield* provider
+        const active = yield* currentTarget(execution, scheduleOperation);
+        const schedule = yield* provider
           .loadSchedule(
             context.spreadsheetId,
             context.conversationName,
             context.hour,
-            active.value.configuration,
+            active.configuration,
           )
           .pipe(
             Effect.catchTag("MemberKickProviderError", providerRejected),
@@ -414,6 +450,8 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
               scheduledMemberIds: canonicalSort([...new Set(scheduledMemberIds)]),
             })),
           );
+        yield* currentTarget(execution, scheduleOperation);
+        return schedule;
       });
 
     const roomStillMatches = (context: MemberKickContext, operation: string) =>
@@ -466,6 +504,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
           }
           pageCount += 1;
           yield* reauthorize(execution, `${discoverOperation}.page`);
+          yield* currentTarget(execution, discoverOperation);
           const page = yield* cache
             .get()
             .cache.listMembers({
@@ -486,6 +525,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
                 ),
               ),
             );
+          yield* currentTarget(execution, discoverOperation);
           if (
             page.items.length > maximumBotCollectionPageSize ||
             (page.items.length === 0 && Predicate.isNotUndefined(page.nextCursor))
@@ -517,7 +557,10 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
               return { memberIds: [] };
             }
             const { recovery, preview, reviewed } = yield* decodeMemberKickInput(execution.input);
-            if (!recovery) return { memberIds: canonicalSort(targetIds) };
+            if (!recovery) {
+              yield* currentTarget(execution, discoverOperation);
+              return { memberIds: canonicalSort(targetIds) };
+            }
             const outstanding = new Set(recovery.memberIds);
             const roleId = context.roleId;
             // Reserve time for workflow completion and the private reply. Older
@@ -587,6 +630,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
                 orElse: () => Effect.void,
               }),
             );
+            yield* currentTarget(execution, discoverOperation);
             return { memberIds: canonicalSort(safe) };
           }
           if (seenCursors.has(page.nextCursor)) {
@@ -599,6 +643,20 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
         }
       });
 
+    // Pin the checked source across the second lookup, including for old
+    // durable contexts that only recorded the spreadsheet and revision.
+    const refreshHour = Effect.fnUntraced(function* (
+      execution: Parameters<typeof loadSchedule>[0],
+    ) {
+      const active = yield* currentTarget(execution, scheduleOperation);
+      const input = yield* decodeMemberKickInput(execution.input);
+      return yield* resolve({
+        ...execution,
+        input: { ...input, admittedTarget: targetOf(active) },
+        acceptedAt: yield* Clock.currentTimeMillis,
+      });
+    });
+
     const validateCurrentSchedule = Effect.fnUntraced(function* (
       execution: Parameters<typeof loadSchedule>[0],
       memberId: string,
@@ -608,7 +666,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
       const { context } = execution;
       const current =
         hourOverride === undefined
-          ? yield* resolve({ ...execution, acceptedAt: yield* Clock.currentTimeMillis })
+          ? yield* refreshHour(execution)
           : { status: "ready", hour: hourOverride };
       if (
         current.status !== "ready" ||
@@ -695,7 +753,13 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
     ) =>
       Effect.gen(function* () {
         const { context } = execution;
-        const { recovery } = yield* decodeMemberKickInput(execution.input);
+        const { recovery, workspaceId } = yield* decodeMemberKickInput(execution.input);
+        if (
+          workspaceId !== context.workspaceId ||
+          context.principalKind !== execution.principal.kind ||
+          context.clientId !== clientId
+        )
+          return yield* Effect.fail(changed());
         const deliveryKey = recovery
           ? makeMemberKickRemovalDeliveryKey(recovery.invocationId, memberId)
           : attemptKey;
@@ -731,10 +795,13 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
                 .pipe(Effect.timeout("30 seconds"), Effect.mapError(mapError)),
             ),
           );
-        let receipt = manual ? yield* lookup() : null;
+        // A confirmed original delivery is evidence only. A missing receipt
+        // still requires all applicable checks against the current target.
+        let receipt = yield* lookup();
         if (receipt === null) {
           if (manual) yield* validateManualRemoval(execution, memberId, context.roleId);
           yield* reauthorize(execution, removeOperation);
+          yield* currentTarget(execution, removeOperation);
           receipt = yield* delivery
             .get()
             .delivery.setMemberRole({ payload })
@@ -799,6 +866,21 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
             ),
           );
         }
+        if (execution.context.status === "ready")
+          yield* currentTarget(execution, responseOperation).pipe(
+            Effect.catch((error) =>
+              Effect.fail(
+                recoveryRequired
+                  ? interactiveDeliveryRejected(
+                      responseOperation,
+                      "Cleanup response target could not be verified",
+                      true,
+                      committedReference,
+                    )
+                  : error,
+              ),
+            ),
+          );
         const receipt = yield* delivery
           .get()
           .delivery.respond({
