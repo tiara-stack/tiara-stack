@@ -42,20 +42,50 @@ const splitPositions = (names: readonly string[]) => {
 const fragment = (name: string, start: number, length: number) =>
   name.slice(start, start + length).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/gu, "");
 
-// Show context around each split. If the budget cannot fit them all, sample
-// across the path, retaining the first and last split and a unique number.
-const roomDetail = (name: string, offsets: readonly number[], budget: number) => {
-  const start = Math.max(0, (offsets[0] ?? 0) - 8);
-  // Allow at least nine UTF-16 units per fragment plus one separator.
-  const count = Math.min(offsets.length, Math.floor((budget + 1) / 10));
-  if (count < 2 || (offsets.at(-1) ?? 0) + 8 <= start + budget)
-    return fragment(name, start, budget);
+type SplitWindow = { start: number; end: number };
+
+// Offsets are sorted UTF-16 indices. Include both halves of the differing
+// character, then merge overlaps and one-unit gaps (the cost of an ellipsis).
+const splitWindows = (name: string, offsets: readonly number[], context: number) => {
+  const windows: SplitWindow[] = [];
+  for (const offset of offsets) {
+    const index = Math.min(offset, name.length - 1);
+    const point = /[\uDC00-\uDFFF]/u.test(name.charAt(index)) ? index - 1 : index;
+    const size = (name.codePointAt(point) ?? 0) > 0xffff ? 2 : 1;
+    const start = Math.max(0, point - context);
+    const end = Math.min(name.length, point + size + 2 * context);
+    const last = windows.at(-1);
+    if (last && start <= last.end + 1) last.end = Math.max(last.end, end);
+    else windows.push({ start, end });
+  }
+  return windows;
+};
+
+// Only sample when even the differing characters alone exceed the budget.
+// Use the edges of each run so adjacent differences cannot crowd out other runs.
+const sampleWindows = (name: string, windows: readonly SplitWindow[], budget: number) => {
+  const edges = windows.flatMap(({ start, end }) => (end - start > 1 ? [start, end - 1] : [start]));
+  const count = Math.min(edges.length, Math.floor((budget + 1) / 10));
+  if (count < 2) return fragment(name, edges[0] ?? 0, budget);
   const width = Math.floor((budget + 1) / count) - 1;
   const context = Math.min(8, Math.floor(width / 3));
   return Array.from({ length: count }, (_, i) => {
-    const index = Math.round((i * (offsets.length - 1)) / (count - 1));
-    return fragment(name, Math.max(0, offsets[index]! - context), width);
+    const index = Math.round((i * (edges.length - 1)) / (count - 1));
+    return fragment(name, Math.max(0, edges[index]! - context), width);
   }).join("…");
+};
+
+const roomDetail = (name: string, offsets: readonly number[], budget: number) => {
+  const start = Math.max(0, (offsets[0] ?? 0) - 8);
+  if ((offsets.at(-1) ?? 0) + 8 <= start + budget) return fragment(name, start, budget);
+  let windows: SplitWindow[] = [];
+  for (const context of [8, 4, 2, 1, 0]) {
+    windows = splitWindows(name, offsets, context);
+    const length = windows.reduce((total, w) => total + w.end - w.start + 1, -1);
+    if (length <= budget)
+      return windows.map((w) => fragment(name, w.start, w.end - w.start)).join("…");
+  }
+  return sampleWindows(name, windows, budget);
 };
 
 // Reserve literal labels too: a user-supplied room can look like a generated choice.

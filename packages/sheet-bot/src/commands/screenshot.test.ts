@@ -1360,3 +1360,78 @@ it("bounds deep collision groups and keeps the final Unicode difference", () => 
     expect(visible.at(-1)).toContain("🌎West");
   }
 });
+
+const clusteredRoom = (direction: string, left = "AAAA", right = "AAAA") =>
+  nestedRoom(left + "x".repeat(100) + direction + "y".repeat(100) + right);
+const codeVariants = ["BAAA", "ABAA", "AABA", "AAAB"];
+const clusteredRooms = [
+  clusteredRoom("East"),
+  clusteredRoom("West"),
+  ...codeVariants.map((code) => clusteredRoom("East", code)),
+  ...codeVariants.flatMap((code) =>
+    ["East", "West"].map((direction) => clusteredRoom(direction, "AAAA", code)),
+  ),
+];
+
+for (const limit of [56, 100] as const) {
+  it("merges adjacent code differences without hiding direction at " + limit + " units", () => {
+    const label = roomLabels(clusteredRooms, limit);
+    const reordered = roomLabels([...clusteredRooms].reverse(), limit);
+    expect(clusteredRooms).toHaveLength(14);
+    expectValidLabels(clusteredRooms.map(label));
+    for (const name of clusteredRooms) {
+      expect(label(name)).toBe(reordered(name));
+      expect(label(name).length).toBeLessThanOrEqual(limit);
+    }
+    for (const direction of ["East", "West"]) {
+      expect(label(clusteredRoom(direction))).toContain(direction);
+    }
+  });
+}
+for (const command of ["screenshot", "fillers"] as const) {
+  for (const direction of ["East", "West"]) {
+    it.effect(
+      command +
+        " retains " +
+        direction +
+        " in filtered 14-room choices and delivers the exact name",
+      () =>
+        Effect.gen(function* () {
+          const { reads, state, events, delivered, remote, ix, submitLookup, selectLookup } =
+            yield* lookupSession(command);
+          const server = choiceValue(remote);
+          state.names = clusteredRooms;
+          yield* submitLookup(server);
+          const menu = events.at(-1);
+          const name = clusteredRoom(direction);
+          const pickedLabel = page(menu).options[clusteredRooms.indexOf(name)]!.label;
+          expect(pickedLabel).toContain(direction);
+          state.names = [...clusteredRooms].reverse();
+          const choices = yield* lookupAutocomplete(reads, command, ix, {
+            server,
+            query: direction,
+          });
+          const choice = choices.find((c) => c.name === pickedLabel);
+          expect(choice?.name).toContain(direction);
+          expect(choice?.value).toEqual("room:" + choiceValue({ id: remote.id, name }));
+          yield* selectLookup(choose(menu, pickedLabel));
+          yield* submitLookup(server, choice!.value);
+          const expected = expectedLookup(command, remote.id, name);
+          expect(delivered).toEqual([expected, expected]);
+        }).pipe(Effect.provide(lookupStateLayer)),
+    );
+  }
+}
+
+it("keeps whole emoji when clustered directions split at the low surrogate", () => {
+  const names = clusteredRooms.map((name) =>
+    name.replace("East", "🌍East").replace("West", "🌎West"),
+  );
+  for (const limit of [56, 100] as const) {
+    const visible = names.map(roomLabels(names, limit));
+    expectValidLabels(visible);
+    expect(visible.every((label) => label.length <= limit)).toBe(true);
+    expect(visible[0]).toContain("🌍East");
+    expect(visible[1]).toContain("🌎West");
+  }
+});
