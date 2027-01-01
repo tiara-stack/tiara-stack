@@ -32,7 +32,11 @@ describe("makeUpdateAnnouncementWorkflowRequests", () => {
       "https://host/sheetweb/docs/tiarabot/monitors/post-schedule",
     );
     expect(pathPrefixedAnnouncements[7]?.description).toContain("/slot remove");
-    expect(pathPrefixedAnnouncements[8]?.description).toContain("/feature.");
+    expect(pathPrefixedAnnouncements[7]?.description).toContain("/slot post day:");
+    for (const action of ["enable", "disable"]) {
+      expect(pathPrefixedAnnouncements[8]?.description).toContain("/feature " + action);
+    }
+    expect(pathPrefixedAnnouncements[8]?.description).toContain("flag_name and server");
     expect(pathPrefixedAnnouncements[8]?.description).toContain(
       "https://host/sheetweb/docs/tiarabot/command-reference",
     );
@@ -40,11 +44,19 @@ describe("makeUpdateAnnouncementWorkflowRequests", () => {
     expect(pathPrefixedAnnouncements[9]?.description).toContain(
       "https://host/sheetweb/docs/sheetweb/sheet-configuration",
     );
-    expect(pathPrefixedAnnouncements[10]?.description).toContain("/checkin edit");
+    expect(pathPrefixedAnnouncements[10]?.description).toContain("/checkin edit hour:");
     expect(pathPrefixedAnnouncements[10]?.description).toContain(
       "https://host/sheetweb/docs/tiarabot/monitors/check-in-messages",
     );
-    expect(pathPrefixedAnnouncements[11]?.description).toContain("/fillers");
+    const lookup = pathPrefixedAnnouncements[11]?.description;
+    const migration = pathPrefixedAnnouncements.find(
+      (entry) => entry.id === "command-migration-2027-01-01",
+    );
+    for (const description of [lookup, migration?.description]) {
+      expect(description).toContain("/fillers start_hour:8 end_hour:10");
+      expect(description).not.toMatch(/finish_hour|channel_name|configured channel|\/fillers list/);
+    }
+    expect(lookup).toContain("room is optional");
     expect(pathPrefixedAnnouncements[11]?.description).toContain(
       "raw Discord mention tokens in a code block",
     );
