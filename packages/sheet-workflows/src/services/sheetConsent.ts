@@ -18,6 +18,7 @@ export const verifiedDraftVersion = (
       draft_version: number;
     }>`SELECT s.draft_version FROM sheet_verified_binding b JOIN sheet_db_config_workspace_sheet s ON b.workspace_id=s.workspace_id
  WHERE b.workspace_id=${workspaceId} AND b.spreadsheet_id=${spreadsheetId} AND s.deleted_at IS NULL
+ AND coalesce(s.diagnostics->0->>'path','')<>'historyCopy'
  AND s.active_revision_id IS NULL AND s.draft->>'spreadsheetId'=b.spreadsheet_id`;
     return rows[0]?.draft_version;
   });
@@ -117,12 +118,15 @@ export const consentStore = Effect.gen(function* () {
       Effect.orElseSucceed(() => false),
     );
   };
+  // Copying a retained file can match an old review for the same live/file pair.
+  // Only a new connect review may replace the leading historyCopy diagnostic.
   const replacement = ({ workspaceId, spreadsheetId }: Candidate) => {
     if (!sql) return Effect.succeed(undefined);
     return sql<{ fingerprint: string; approved: number; total: number; draft_version: number }>`
       SELECT a.fingerprint,a.approved,a.total,a.draft_version FROM sheet_replacement_review a
       JOIN sheet_db_config_workspace_sheet s ON a.workspace_id=s.workspace_id
       WHERE s.workspace_id=${workspaceId} AND s.deleted_at IS NULL AND s.source->>'kind'='owned'
+      AND coalesce(s.diagnostics->0->>'path','')<>'historyCopy'
       AND a.spreadsheet_id=${spreadsheetId} AND s.draft->>'spreadsheetId'=a.spreadsheet_id
       AND coalesce(a.active_revision_id,'')=coalesce(s.active_revision_id,'')
       AND coalesce(s.source->>'revisionId','')=coalesce(s.active_revision_id,'')`.pipe(

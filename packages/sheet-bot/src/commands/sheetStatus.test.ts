@@ -6580,6 +6580,11 @@ it.effect("compares a retained revision separately and requires reviewed draft r
     expect(yield* invoke("102", historyAction("replace", "100"))).toContain("queued");
     expect(h.queued).toEqual([
       expect.objectContaining({
+        historyCopy: {
+          revisionId: "saved",
+          action: "replace",
+          draftDigest: expect.stringMatching(/^[a-f0-9]{64}$/u),
+        },
         expectedDraftVersion: 4,
         configuration: { ...candidate, spreadsheetId: "next-sheet" },
       }),
@@ -6714,6 +6719,11 @@ it.effect("keeps a retained revision available for repair after a tab is deleted
     expect(yield* invoke("102", historyAction("copy", "100"))).toContain("queued");
     expect(h.queued).toEqual([
       expect.objectContaining({
+        historyCopy: {
+          revisionId: "saved",
+          action: "copy",
+          draftDigest: expect.stringMatching(/^[a-f0-9]{64}$/u),
+        },
         expectedDraftVersion: 4,
         configuration: { ...candidate, spreadsheetId: "next-sheet" },
       }),

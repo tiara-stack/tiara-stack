@@ -435,7 +435,7 @@ export const readConfigurationAttachment = Effect.fn("sheet.readConfigurationAtt
 );
 
 const saveConfigurationImport = (options: {
-  readonly operation?: string;
+  readonly historyCopy?: NonNullable<typeof SheetConfigurationSaveDraftInput.Type.historyCopy>;
   readonly response: Pick<CommandInteractionResponseContext, "editReply">;
   readonly workflowClient: Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationSaveDraft">;
   readonly workspaceId: typeof WorkspaceId.Type;
@@ -450,6 +450,7 @@ const saveConfigurationImport = (options: {
       {
         workspaceId: options.workspaceId,
         expectedDraftVersion: options.state.draftVersion,
+        ...(options.historyCopy ? { historyCopy: options.historyCopy } : {}),
         source: options.state.source,
         legacyBinding: null,
         baseRevisionId: options.state.baseRevisionId ?? options.state.activeRevisionId,
@@ -462,7 +463,7 @@ const saveConfigurationImport = (options: {
     return yield* enqueueAndReport(
       options.response,
       options.workspaceId,
-      options.operation ?? "Sheet Configuration import",
+      options.historyCopy ? "Sheet Configuration history copy" : "Sheet Configuration import",
       "sheetConfiguration.saveDraft",
       (dispatch) => options.workflowClient.enqueueSheetConfigurationSaveDraft(input, dispatch),
       `Saving ${summary} as the draft. The active source remains unchanged until activation.`,
@@ -833,7 +834,10 @@ const statusWithoutDiff = ({ state, live, editor }: StatusContext) => {
 
 const replacementBlocker = (diagnostics: SheetConfigurationState["diagnostics"]) => {
   const conflict = diagnostics.find(
-    (d) => d.code === "Conflict" && d.path === "spreadsheetId" && d.severity === "error",
+    (d) =>
+      d.code === "Conflict" &&
+      (d.path === "spreadsheetId" || d.path === "historyCopy") &&
+      d.severity === "error",
   );
   if (!conflict) return undefined;
   const progress = /^Replacement review: (\d+ of \d+) approved\./u.exec(conflict.message)?.[1];
@@ -2895,7 +2899,7 @@ const historyInstructions = (
     copyAction === "replace"
       ? "Copy to draft replaces the entire shared draft (action:replace). Back up with /sheet export source:draft."
       : "Copy to draft (action:copy).",
-    "Copy preserves live and history.",
+    "Copy preserves live and history. For a different file, use /sheet connect before editing or publishing.",
     blocker
       ? "Restore disabled. " + blocker
       : "Restore live (action:restore) rolls back live settings and resets the shared draft. Only previously live revisions qualify.",
@@ -3057,7 +3061,13 @@ const makeHistorySubCommand = Effect.gen(function* () {
               state,
               configuration: revision,
               diagnostics: validateDecodedWebSheetConfiguration(revision),
-              operation: "Sheet Configuration history copy",
+              historyCopy: {
+                revisionId: row.revisionId,
+                action,
+                draftDigest: createHash("sha256")
+                  .update(JSON.stringify([state.configuration, state.diagnostics]))
+                  .digest("hex"),
+              },
             });
           }
 

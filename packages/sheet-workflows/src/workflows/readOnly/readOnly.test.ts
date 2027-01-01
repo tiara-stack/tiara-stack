@@ -50,6 +50,7 @@ import {
   SchedulesDeliverUserSchedule,
   ServicesDeliverStatus,
   SheetSnapshotDeclaredFailure,
+  SheetConfigurationSaveDraft,
   SheetsVerifyMetadata,
   SheetsVerifyMetadataInput,
   SheetsDescribeInput,
@@ -683,8 +684,8 @@ describe("read-only Sheet Workflow Definition slice", () => {
         if (Option.isSome(sql)) {
           const db = sql.value;
           yield* db`CREATE TABLE sheet_verified_binding(workspace_id text,spreadsheet_id text)`;
-          yield* db`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,draft_version integer,deleted_at integer,draft text,active_revision_id text,source text)`;
-          yield* db`INSERT INTO sheet_db_config_workspace_sheet VALUES ('workspace-1',1,NULL,${JSON.stringify(configurationRow.draft)},NULL,NULL)`;
+          yield* db`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,draft_version integer,deleted_at integer,draft text,active_revision_id text,source text,diagnostics text)`;
+          yield* db`INSERT INTO sheet_db_config_workspace_sheet VALUES ('workspace-1',1,NULL,${JSON.stringify(configurationRow.draft)},NULL,NULL,'[]')`;
           yield* db`INSERT INTO sheet_verified_binding VALUES ('other','candidate-sheet'),('workspace-1','different')`;
           if (binding === "recovered preview") {
             yield* db`UPDATE sheet_db_config_workspace_sheet SET active_revision_id='live',source='{"kind":"owned","revisionId":"live"}'`;
@@ -921,24 +922,33 @@ describe("read-only Sheet Workflow Definition slice", () => {
     }),
   );
 
-  it.effect("requires current workspace management for metadata verification", () =>
-    Effect.gen(function* () {
-      const input = Schema.decodeUnknownSync(SheetsVerifyMetadataInput)({
-        workspaceId: "workspace-1",
-        spreadsheetId: "candidate-sheet",
-      });
-      for (const roles of [["member-role"], []]) {
-        const auth = yield* authorizationWithBot(
-          makeAuthorizationBotClient(
-            () => Effect.succeed({ userId: accountId, roleIds: roles }),
-            "32",
-          ),
-        );
-        const access = auth.authorize(SheetsVerifyMetadata, principal, input);
-        if (roles.length) yield* access;
-        else expectUnauthorized(yield* Effect.exit(access));
-      }
-    }),
+  it.effect(
+    "requires current workspace management for metadata verification and history copies",
+    () =>
+      Effect.gen(function* () {
+        const input = Schema.decodeUnknownSync(SheetsVerifyMetadataInput)({
+          workspaceId: "workspace-1",
+          spreadsheetId: "candidate-sheet",
+        });
+        for (const roles of [["member-role"], []]) {
+          const auth = yield* authorizationWithBot(
+            makeAuthorizationBotClient(
+              () => Effect.succeed({ userId: accountId, roleIds: roles }),
+              "32",
+            ),
+          );
+          for (const access of [
+            auth.authorize(SheetsVerifyMetadata, principal, input),
+            auth.authorize(SheetConfigurationSaveDraft, principal, {
+              workspaceId: input.workspaceId,
+              historyCopy: { revisionId: "old", action: "replace", draftDigest: "a".repeat(64) },
+            }),
+          ]) {
+            if (roles.length) yield* access;
+            else expectUnauthorized(yield* Effect.exit(access));
+          }
+        }
+      }),
   );
 
   it.effect("keeps automatic tests manager-only and live check-ins monitor-only", () =>

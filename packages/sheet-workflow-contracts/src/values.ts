@@ -214,6 +214,14 @@ export type SheetConfigurationImportLegacySuccess = Schema.Schema.Type<
 >;
 
 export const SheetConfigurationSaveDraftInput = Schema.Struct({
+  // A reference to reviewed data, never a grant of spreadsheet access.
+  historyCopy: Schema.optional(
+    Schema.Struct({
+      revisionId: Identifier,
+      action: Schema.Literals(["copy", "replace"]),
+      draftDigest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
+    }),
+  ),
   ...WorkspaceFields,
   expectedDraftVersion: Schema.Int,
   source: SheetConfigurationSource,

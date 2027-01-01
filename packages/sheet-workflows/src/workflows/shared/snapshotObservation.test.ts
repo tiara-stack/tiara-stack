@@ -24,8 +24,8 @@ const fixture = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`CREATE TABLE sheet_verified_binding(workspace_id text,spreadsheet_id text)`;
   yield* sql`CREATE TABLE sheet_db_config_workspace(workspace_id text,sheet_id text,deleted_at integer)`;
-  yield* sql`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,draft_version integer,deleted_at integer,draft text,active_revision_id text,source text)`;
-  yield* sql`INSERT INTO sheet_db_config_workspace_sheet VALUES ('w',3,NULL,'{"spreadsheetId":"pending"}','r1','{"kind":"owned","revisionId":"r1"}')`;
+  yield* sql`CREATE TABLE sheet_db_config_workspace_sheet(workspace_id text,draft_version integer,deleted_at integer,draft text,active_revision_id text,source text,diagnostics text)`;
+  yield* sql`INSERT INTO sheet_db_config_workspace_sheet VALUES ('w',3,NULL,'{"spreadsheetId":"pending"}','r1','{"kind":"owned","revisionId":"r1"}','[]')`;
   yield* sql`CREATE TABLE sheet_db_config_workspace_sheet_revision(workspace_id text,revision_id text,spreadsheet_id text,configuration text,deleted_at integer)`;
   yield* sql`INSERT INTO sheet_db_config_workspace_sheet_revision VALUES ('w','r1','live','{"spreadsheetId":"live"}',NULL)`;
   yield* sql`CREATE TABLE sheet_connect_consent(preview_id text,preview_user_id text,discord_id text,workspace_id text,spreadsheet_id text,draft_version integer,active_revision_id text,expires_at text,stage_id text)`;
@@ -192,7 +192,7 @@ for (const loss of ["management", "expiry", "none"] as const) {
   it.effect("decides all rows together when list assembly encounters " + loss, () =>
     Effect.gen(function* () {
       const sql = yield* fixture;
-      yield* sql`INSERT INTO sheet_db_config_workspace_sheet SELECT 'x',draft_version,NULL,draft,active_revision_id,source FROM sheet_db_config_workspace_sheet`;
+      yield* sql`INSERT INTO sheet_db_config_workspace_sheet SELECT 'x',draft_version,NULL,draft,active_revision_id,source,diagnostics FROM sheet_db_config_workspace_sheet`;
       yield* sql`INSERT INTO sheet_db_config_workspace_sheet_revision SELECT 'x',revision_id,spreadsheet_id,configuration,NULL FROM sheet_db_config_workspace_sheet_revision`;
       yield* sql`INSERT INTO sheet_connect_consent SELECT 'other',preview_user_id,discord_id,'x',spreadsheet_id,draft_version,active_revision_id,expires_at,NULL FROM sheet_connect_consent`;
       let checks = 0;
