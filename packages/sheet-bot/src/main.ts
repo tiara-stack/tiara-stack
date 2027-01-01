@@ -1,23 +1,7 @@
 import { NodeFileSystem, NodeHttpClient, NodeRuntime } from "@effect/platform-node";
 import { Layer, Logger } from "effect";
 import { dotEnvConfigProviderLayer } from "typhoon-core/config";
-import { channelCommandLayer } from "./commands/channel";
-import { checkinCommandLayer } from "./commands/checkin";
-import { contextCommandLayer } from "./commands/context";
-import { roomCommandLayer } from "./commands/room";
-import { featureFlagCommandLayer } from "./commands/featureFlags";
-import { fillersCommandLayer } from "./commands/fillers";
-import { kickCommandLayer } from "./commands/kick";
-import { preferenceCommandLayer } from "./commands/preference";
-import { roomOrderCommandLayer } from "./commands/roomOrder";
-import { scheduleCommandLayer } from "./commands/schedule";
-import { requestsCommandLayer } from "./commands/requests";
-import { sheetCommandLayer } from "./commands/sheetLayer";
-import { screenshotCommandLayer } from "./commands/screenshot";
-import { serverCommandLayer } from "./commands/server";
-import { slotCommandLayer } from "./commands/slot";
-import { statusCommandLayer } from "./commands/status";
-import { teamCommandLayer } from "./commands/team";
+import { commandLayers } from "./commands/layers";
 import { guildWelcomeEventLayer } from "./events/guildWelcome";
 import { slotStickyEventLayer } from "./events/slotSticky";
 import { teamSubmissionMonitorEventLayer } from "./events/teamSubmissionMonitor";
@@ -31,23 +15,7 @@ import { MetricsLive } from "./metrics";
 import { TracesLive } from "./traces";
 
 const botLayer = Layer.mergeAll(
-  channelCommandLayer,
-  checkinCommandLayer,
-  contextCommandLayer,
-  roomCommandLayer,
-  featureFlagCommandLayer,
-  fillersCommandLayer,
-  kickCommandLayer,
-  preferenceCommandLayer,
-  roomOrderCommandLayer,
-  screenshotCommandLayer,
-  scheduleCommandLayer,
-  sheetCommandLayer,
-  requestsCommandLayer,
-  serverCommandLayer,
-  slotCommandLayer,
-  statusCommandLayer,
-  teamCommandLayer,
+  ...commandLayers,
   guildWelcomeEventLayer,
   slotStickyEventLayer,
   teamSubmissionMonitorEventLayer,

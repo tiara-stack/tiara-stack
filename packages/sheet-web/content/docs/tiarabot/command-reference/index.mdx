@@ -5,6 +5,92 @@ description: Caller access, required parameters, optional parameters, defaults, 
 
 This page lists the authorization TiaraBot checks for the person running each command. Discord must also allow TiaraBot to view and send messages in the selected channels.
 
+## Command migration
+
+Use `/help` for tasks. The table shows the planned final names. Rows marked **Planned** are still changing.
+Today, `/sheet status`, `/sheet check`, `/sheet connect` and `/sheet edit` use `server`.
+For `/sheet export`, `/sheet import`, `/sheet save`, `/sheet review`, `/sheet activate`,
+`/sheet discard` and `/sheet rollback`, use `server_id` until the switch to `server`.
+Replace `channel_name` with `room` and use `channel` for a Discord conversation.
+Keep `day`, `hour`, `user` and `start_hour` where applicable. For `/slot list`, replace
+`message_type:ephemeral` with `visibility:private` and `message_type:persistent` with `visibility:public`.
+
+| Previous command                                                                 | What to use now                                                                                                |
+| -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `/schedule list`, `/fillers list`, `/team list`                                  | `/schedule`, `/fillers`, `/team`. Rename `finish_hour` to `end_hour`                                           |
+| `/screenshot`, `/status`                                                         | Keep both. Status reports bot readiness                                                                        |
+| `/room_order manual`                                                             | `/order` with `healers` replacing `heal`                                                                       |
+| `/kick manual`                                                                   | **Planned** — `/kick`. Keep using `/kick manual` until cutover.                                                |
+| `/checkin manual`, `/checkin saved`, `/checkin test_auto`                        | `/checkin send`, `/checkin edit`, `/checkin test`. Edit the saved message for one hour                         |
+| `/slot button`, `/slot list`, `/slot remove`                                     | `/slot post`, `/slot list`, `/slot remove`                                                                     |
+| `/channel list_config`, `/channel set`, `/channel unset`                         | `/room status`, `/room set`, `/room unset`. Select `room`, `channel` and `checkin_channel` separately          |
+| `/channel lockdown_setup`, `/channel lockdown_undo`                              | `/lockdown setup`, `/lockdown undo` on a physical channel                                                      |
+| `/server list_config`, `/server add monitor_role`, `/server remove monitor_role` | `/server status`, `/server monitor add`, `/server monitor remove`                                              |
+| `/server set auto_checkin`                                                       | `/server checkin`                                                                                              |
+| `/server set` or unset monitor_channel, announcement_channel                     | `/server monitor-channel`, `/server announcement-channel`. Omission shows settings. Select **Clear** to remove |
+| `/feature_flag enable`, `/feature_flag disable`                                  | `/feature enable`, `/feature disable`. Owner only with explicit `server` and `flag_name`                       |
+| `/preference checkin-dm`, `/preference monitor-dm`, `/preference dm client`      | `/dm checkin`, `/dm monitor` with status, enable and disable, plus `/dm client`                                |
+| `/sheet list`, `/server set sheet`, `/sheet set`                                 | `/sheet status` for inspection, `/sheet connect` for either setup path                                         |
+| `/sheet edit_scalar`, `/sheet edit_range`, `/sheet edit_entry`                   | `/sheet edit` with guided or direct inputs                                                                     |
+| `/sheet save`, `/sheet activate`, `/sheet discard`                               | **Planned** — consolidated actions in `/sheet review`. Today use separate commands below.                      |
+| `/sheet rollback`                                                                | **Planned** — `/sheet history`. Today use **Roll back** in Sheet mappings.                                     |
+| `/sheet export`, `/sheet import`                                                 | Keep `/sheet export` and `/sheet import`. Replace the import `confirm` flag with exact-file preview approval   |
+
+### Choose a destination
+
+Run `/context` privately to check the server, running channel and check-in destination.
+Corrections apply once. The current server is selected even in an unmapped channel.
+In DMs or when targeting another server, check how the command accepts `server`.
+For `/context` and `/room`, type a server name and select a suggestion from autocomplete.
+Pasting a Discord server ID alone won’t select it. For `/slot list`, enter the target server’s Discord ID.
+Owner-only `/feature` commands always require an explicit server ID.
+An explicit server wins and switching clears the room.
+Only a unique running-channel match supplies a room. In a check-in channel or an unmapped
+channel, choose a room when prompted. Selecting it completes a pending private lookup.
+
+Try `/schedule day:2` for your own server-wide schedule or `/screenshot day:2` in the running channel.
+Schedule, fillers and screenshot results are private. Only `/slot list` accepts `visibility`.
+It defaults to private. Monitors can share slots with `/slot list day:2 visibility:public` in the same server. Slot posts stay in the invoking channel and tests stay in this server.
+Review the destination before sending a remote check-in. Only the selected room’s check-in
+channel receives the post. Use `/kick manual` to review affected members before confirming lockdown role removal. Kick results and action receipts stay private.
+Use `/requests` or `/requests number:123` to recover your own interrupted work.
+
+### Review sheet changes privately
+
+Use `/sheet status` to compare live and pending work. Connect a file with `/sheet connect` if needed.
+A private `/sheet edit` preview changes nothing. To stage your correction in the shared draft,
+run `/sheet edit save_to_draft:…` with the latest private preview number in the same channel within five minutes.
+If the preview expires, request a new one. Wait for confirmation, then run `/sheet check` and
+review the full draft before using `/sheet save`. Without a draft, the check reads live settings.
+Only a complete check establishes readiness.
+
+For direct publication instead of staging, use the approval command offered in the private preview
+in the same channel within five minutes.
+
+- `/sheet apply_now approval:…` saves and activates one eligible, isolated correction.
+- `/sheet apply_all approval:…` publishes **all reviewed pending changes**, including your proposal.
+  Review the full draft first. Choose **Save to draft** instead to stage only your correction.
+
+Both commands are available today. Consolidating actions under `/sheet review` is planned.
+
+Use `/sheet save` to create a revision without changing live settings. Pass its ID to
+`/sheet review` as `revision_id`. Inspect the private preview before using `/sheet activate`
+with the revision ID and approval number. Use `/sheet discard` to review a draft before discarding it.
+To restore an earlier revision, open **Dashboard → Server settings → Sheet mappings** and choose
+**Roll back** in activation history. **Restore legacy source** returns to the retained legacy settings.
+
+Export defaults to Live even with a draft.
+Choose `source:draft` or `source:previous` with `revision_id` explicitly. If nothing is live, select Draft to export it.
+For `/sheet import`, attach a `file` for preview. Within five minutes, use the same server and channel
+with the displayed `approval` number and an `action` such as **Save to draft** or **Cancel**.
+Back up pending work with **Export existing draft** before separately confirming **Replace draft**.
+Preview the exact JSON upload before approving replacement of the shared draft. A different file needs a new preview.
+An incomplete draft can be repaired before activation.
+
+See the [Dashboard → Server settings → Sheet mappings guide](/docs/sheetweb/sheet-configuration)
+for visual grid selection and legacy import or review. Follow the selected server’s link from
+sheet status. Opening the dashboard leaves your proposal unsaved.
+
 ## Permission labels
 
 | Label                    | Requirement                                                                                                                                                     |
@@ -17,27 +103,29 @@ This page lists the authorization TiaraBot checks for the person running each co
 | Check-in filler          | You must be one of the fillers recorded on that check-in prompt.                                                                                                |
 | Original submitter       | You must be the Discord account that sent the team submission.                                                                                                  |
 
-Monitor roles are registered with `/server add monitor_role`. Manage Server is called Manage Guild in some Discord API output.
+Monitor roles are registered with `/server monitor add`. Manage Server is called Manage Guild in some Discord API output.
+
+## Find help and recover a request
+
+Anyone can use `/help` without parameters. Use `/context` with optional `server` and `room` to inspect accessible destinations. Use `/requests` with optional `number` for your own requests.
 
 ## Schedule, slots, teams, and status
 
-| Command          | Caller access                                               | Required parameters                         | Optional parameters         |
-| ---------------- | ----------------------------------------------------------- | ------------------------------------------- | --------------------------- |
-| `/schedule list` | Self. Monitor when `user` is another person.                | `day`                                       | `user`, `server_id`         |
-| `/fillers list`  | Monitor.                                                    | `channel_name`, `start_hour`, `finish_hour` | `server_id`                 |
-| `/slot list`     | Any Discord user for `ephemeral`. Monitor for `persistent`. | `day`                                       | `server_id`, `message_type` |
-| `/slot button`   | Monitor.                                                    | `day`                                       | `server_id`                 |
-| `/slot remove`   | Monitor.                                                    | None                                        | `server_id`                 |
-| `/team list`     | Self. Monitor when `user` is another person.                | None                                        | `user`, `server_id`         |
-| `/screenshot`    | Monitor.                                                    | `channel_name`, `day`                       | `server_id`                 |
-| `/status`        | Any Discord user.                                           | None                                        | None                        |
+| Command        | Caller access                                         | Required parameters      | Optional parameters    |
+| -------------- | ----------------------------------------------------- | ------------------------ | ---------------------- |
+| `/schedule`    | Self. Monitor when `user` is another person.          | `day`                    | `user`, `server`       |
+| `/fillers`     | Monitor.                                              | `start_hour`, `end_hour` | `server`, `room`       |
+| `/slot list`   | Any Discord user for `private`. Monitor for `public`. | `day`                    | `server`, `visibility` |
+| `/slot post`   | Monitor.                                              | `day`                    | `server`               |
+| `/slot remove` | Monitor.                                              | None                     | `server`               |
+| `/team`        | Self. Monitor when `user` is another person.          | None                     | `user`, `server`       |
+| `/screenshot`  | Monitor.                                              | `day`                    | `server`, `room`       |
+| `/status`      | Any Discord user.                                     | None                     | None                   |
 
-`/slot list` defaults to an ephemeral response. Set `message_type` to `persistent` only when the result should remain in the channel. `/screenshot` returns an image of the configured schedule-sheet range. Its `channel_name` is the logical running-channel name stored in TiaraBot, not a Discord channel mention.
+Choose a suggested room for screenshots and fillers, including scheduled rooms without a running channel.
 
-For every `channel_name` option, start typing and choose the autocomplete result for the configured running channel. The suggestion inserts the logical name expected by TiaraBot.
-
-`/fillers list` returns each unique filler scheduled in the selected running channel from
-`start_hour` through `finish_hour`, inclusive. TiaraBot reads Fill cells, skips blanks and break
+`/fillers` returns each unique filler scheduled in the selected running channel from
+`start_hour` through `end_hour`, inclusive. TiaraBot reads Fill cells, skips blanks and break
 rows, includes rows that are not yet publicly visible, and collapses repeated assignments for the same linked
 account. The result is a fenced code block. Linked accounts appear as raw Discord user mention
 tokens such as `<@123456789012345678>`. Copy the lines from the code block and paste them into a
@@ -54,37 +142,21 @@ change the schedule.
 All `/sheet` commands require Manage server or Administrator access. The `export` and `import`
 commands work with the portable `tiarastack.sheet-configuration` JSON format used by SheetWeb.
 
-| Command              | Caller access | Required parameters    | Optional parameters                            |
-| -------------------- | ------------- | ---------------------- | ---------------------------------------------- |
-| `/sheet check`       | Manage server | None                   | `server`, `action`                             |
-| `/sheet connect`     | Manage server | `spreadsheet`          | `server`, `action`                             |
-| `/sheet export`      | Manage server | None                   | `server_id`, `source`, `revision_id`           |
-| `/sheet import`      | Manage server | None                   | `server_id`, `file`, `action`, `approval`      |
-| `/sheet list`        | Manage server | None                   | `server_id`                                    |
-| `/sheet set`         | Manage server | `spreadsheet_id`       | `server_id`                                    |
-| `/sheet edit_scalar` | Manage server | `field`                | `entry_id`, `text`, `number`, `server_id`      |
-| `/sheet edit_range`  | Manage server | `field`, `range`       | `entry_id`, `server_id`                        |
-| `/sheet edit_entry`  | Manage server | `collection`, `action` | `entry_id`, `position`, `confirm`, `server_id` |
-| `/sheet save`        | Manage server | None                   | `server_id`                                    |
-| `/sheet activate`    | Manage server | `revision_id`          | `server_id`                                    |
-| `/sheet rollback`    | Manage server | `revision_id`          | `server_id`                                    |
-| `/sheet discard`     | Manage server | None                   | `server_id`                                    |
-
-Run `/sheet connect` with a Google Sheets link or ID. Follow the private link and verify
-access with Google. For a replacement, compare the full file IDs before staging. Staging keeps
-other pending edits and leaves live unchanged. Approve each range separately, even if the
-tab and coordinates match. Repair missing ranges in SheetWeb from `/sheet status`. Resume
-with `/sheet connect` using the pending file ID. Draft edits restart review. After approval,
-check the draft, save a revision and activate it separately. Use `/sheet rollback` to restore
-a revision that was previously live in this server. A saved revision that has never been live
-must go through `/sheet activate`.
-
-Run `/sheet check` for a private report on the shared draft. If there is no draft, it checks
-the live revision. Choose **Check live** (`action:live`) to check the active revision while a
-draft exists. The report separates configuration errors from fresh Google Sheets read access,
-tab IDs, and grid bounds. It cannot confirm assignment contents, write access, or future availability.
-If verification fails, check sharing and retry. You can keep editing a trusted draft, but publication
-requires fresh verification. Use SheetWeb for legacy settings.
+| Command            | Caller access | Required parameters | Optional parameters                                                                            |
+| ------------------ | ------------- | ------------------- | ---------------------------------------------------------------------------------------------- |
+| `/sheet check`     | Manage server | None                | `server`, `action`                                                                             |
+| `/sheet connect`   | Manage server | `spreadsheet`       | `server`, `action`                                                                             |
+| `/sheet export`    | Manage server | None                | `server_id`, `source`, `revision_id`                                                           |
+| `/sheet import`    | Manage server | None                | `server_id`, `file`, `action`, `approval`                                                      |
+| `/sheet status`    | Manage server | None                | `server`                                                                                       |
+| `/sheet edit`      | Manage server | None                | `server`, `save_to_draft`, guided or direct group inputs such as `room`, `day`, `tab`, `range` |
+| `/sheet apply_now` | Manage server | `approval`          | None                                                                                           |
+| `/sheet apply_all` | Manage server | `approval`          | None                                                                                           |
+| `/sheet save`      | Manage server | None                | `server_id`                                                                                    |
+| `/sheet review`    | Manage server | `revision_id`       | `server_id`                                                                                    |
+| `/sheet activate`  | Manage server | `revision_id`       | `server_id`, `approval`                                                                        |
+| `/sheet discard`   | Manage server | None                | `server_id`, `confirm`, `cancel`                                                               |
+| `/sheet rollback`  | Manage server | `revision_id`       | `server_id`                                                                                    |
 
 Use `/sheet export` for Live, `source:draft` for the shared draft, or `source:previous` with
 `revision_id` for a specific non-live revision. Check the workspace and source in the private receipt.
@@ -103,17 +175,17 @@ preview.
 
 ## Check-in and room operations
 
-| Command              | Caller access             | Required parameters | Optional parameters                             |
-| -------------------- | ------------------------- | ------------------- | ----------------------------------------------- |
-| `/checkin manual`    | Monitor.                  | None                | `channel_name`, `hour`, `server_id`, `template` |
-| `/checkin saved`     | Monitor or Manage Server. | `hour`              | `channel_name`, `server_id`                     |
-| `/checkin test`      | Manage Server.            | None                | `hour`                                          |
-| `/room_order manual` | Monitor.                  | None                | `channel_name`, `hour`, `heal`, `server_id`     |
-| `/kick manual`       | Monitor.                  | None                | `hour`, `channel_name`, `server_id`             |
+| Command         | Caller access             | Required parameters | Optional parameters                  |
+| --------------- | ------------------------- | ------------------- | ------------------------------------ |
+| `/checkin send` | Monitor.                  | None                | `room`, `hour`, `server`, `template` |
+| `/checkin edit` | Monitor or Manage Server. | `hour`              | `room`, `server`                     |
+| `/checkin test` | Manage Server.            | None                | `hour`                               |
+| `/order`        | Monitor.                  | None                | `room`, `hour`, `healers`, `server`  |
+| `/kick manual`  | Monitor.                  | None                | `hour`, `room`, `server`, `retry`    |
 
-When `channel_name` is omitted, the manual check-in, room-order, and kick commands use the current Discord channel to resolve the running room. The optional `template` on `/checkin manual` is an advanced Handlebars message template. The optional `heal` value tells room order how many healer positions are needed.
+When `room` is omitted, the manual check-in, room-order, and kick commands use the current Discord channel to resolve the running room. The optional `template` on `/checkin send` is an advanced Handlebars message template. The optional `healers` value tells room order how many healer positions are needed.
 
-`/checkin saved` opens a native one-hour editor for the selected running channel and event-relative hour. The template supports `{{mentionsString}}`, `{{conversationString}}`, `{{hourString}}`, and `{{timeStampString}}`; all are optional. Submit a blank value to restore the Random default. TiaraBot rejects an outdated save without applying it, so the draft can be reviewed and submitted again.
+`/checkin edit` opens a native one-hour editor for the selected running channel and event-relative hour. The template supports `{{mentionsString}}`, `{{conversationString}}`, `{{hourString}}`, and `{{timeStampString}}`; all are optional. Submit a blank value to restore the Random default. TiaraBot rejects an outdated save without applying it, so the draft can be reviewed and submitted again.
 
 See [Configure hourly check-in messages](/docs/tiarabot/monitors/check-in-messages) for the
 cross-client workflow and message selection rules.
@@ -122,15 +194,15 @@ For automatic-check-in servers, TiaraBot cleans each configured running channel�
 
 ## Personal DM preferences
 
-| Command                          | Caller access     | Required parameters | Optional parameters     |
-| -------------------------------- | ----------------- | ------------------- | ----------------------- |
-| `/preference checkin-dm status`  | Any Discord user. | None                | `platform`              |
-| `/preference checkin-dm enable`  | Any Discord user. | None                | `platform`, `client_id` |
-| `/preference checkin-dm disable` | Any Discord user. | None                | `platform`              |
-| `/preference monitor-dm status`  | Any Discord user. | None                | `platform`              |
-| `/preference monitor-dm enable`  | Any Discord user. | None                | `platform`, `client_id` |
-| `/preference monitor-dm disable` | Any Discord user. | None                | `platform`              |
-| `/preference dm client`          | Any Discord user. | `client_id`         | `platform`              |
+| Command               | Caller access     | Required parameters | Optional parameters     |
+| --------------------- | ----------------- | ------------------- | ----------------------- |
+| `/dm checkin status`  | Any Discord user. | None                | `platform`              |
+| `/dm checkin enable`  | Any Discord user. | None                | `platform`, `client_id` |
+| `/dm checkin disable` | Any Discord user. | None                | `platform`              |
+| `/dm monitor status`  | Any Discord user. | None                | `platform`              |
+| `/dm monitor enable`  | Any Discord user. | None                | `platform`, `client_id` |
+| `/dm monitor disable` | Any Discord user. | None                | `platform`              |
+| `/dm client`          | Any Discord user. | `client_id`         | `platform`              |
 
 `platform` currently supports `discord` and defaults to it. On either `enable` command, `client_id` defaults to the current TiaraBot client. Monitor DMs matter only when you are assigned as moni even though anyone can configure their own preference.
 
@@ -141,19 +213,18 @@ The same fields are available from a server's **Dashboard → Settings → Serve
 same permission requirement, including the optional **Update announcement channel** setting.
 Configure the field there or with the slash commands below.
 
-| Command                              | Required parameters | Optional parameters |
-| ------------------------------------ | ------------------- | ------------------- |
-| `/server list_config`                | None                | `server_id`         |
-| `/server add monitor_role`           | `role`              | `server_id`         |
-| `/server remove monitor_role`        | `role`              | `server_id`         |
-| `/server set sheet`                  | `sheet_id`          | `server_id`         |
-| `/server set auto_checkin`           | `auto_checkin`      | `server_id`         |
-| `/server set monitor_channel`        | `channel`           | `server_id`         |
-| `/server set announcement_channel`   | `channel`           | `server_id`         |
-| `/server unset monitor_channel`      | None                | `server_id`         |
-| `/server unset announcement_channel` | None                | `server_id`         |
+| Command                        | Required parameters | Optional parameters |
+| ------------------------------ | ------------------- | ------------------- |
+| `/server status`               | None                | `server`            |
+| `/server monitor add`          | `role`              | `server`            |
+| `/server monitor remove`       | `role`              | `server`            |
+| `/server checkin`              | `auto_checkin`      | `server`            |
+| `/server monitor-channel`      | None                | `channel`, `server` |
+| `/server announcement-channel` | None                | `channel`, `server` |
 
-`auto_checkin` is a required true or false choice. Turning it off does not prevent manual check-ins. Mana/moni can continue to use `/checkin manual` with server-chosen timing.
+Omit the channel to inspect either setting. Select **Clear** to remove it.
+
+`auto_checkin` is a required true or false choice. Turning it off does not prevent manual check-ins. Mana/moni can continue to use `/checkin send` with server-chosen timing.
 
 `monitor_channel` is the shared destination for automatic monitor summaries and handoff check-ins.
 It cannot be a running channel. TiaraBot must be able to view and send messages in it. Unsetting it
@@ -175,10 +246,10 @@ Only the TiaraBot application owner can change server feature flags. These comma
 target server's Discord ID because the owner may run them from a direct message or without being a
 member of the target server.
 
-| Command                 | Caller access       | Required parameters      | Optional parameters |
-| ----------------------- | ------------------- | ------------------------ | ------------------- |
-| `/feature_flag enable`  | TiaraBot owner only | `flag_name`, `server_id` | None                |
-| `/feature_flag disable` | TiaraBot owner only | `flag_name`, `server_id` | None                |
+| Command            | Caller access       | Required parameters   | Optional parameters |
+| ------------------ | ------------------- | --------------------- | ------------------- |
+| `/feature enable`  | TiaraBot owner only | `flag_name`, `server` | None                |
+| `/feature disable` | TiaraBot owner only | `flag_name`, `server` | None                |
 
 After the workflow commits the change, TiaraBot posts an enabled or disabled announcement in the
 target server's first available sendable channel.
@@ -188,19 +259,19 @@ target server's first available sendable channel.
 Channel configuration commands require Manage Server or Administrator in the target server. Lockdown setup and undo allow either a configured monitor role or Manage Server.
 The **Dashboard → Settings → Channels** page provides the same configuration and lockdown operations. Monitor-role users can select a channel and run lockdown actions there, but cannot view stored server or channel configuration.
 
-| Command                   | Caller access             | Required parameters | Optional parameters                                                  |
-| ------------------------- | ------------------------- | ------------------- | -------------------------------------------------------------------- |
-| `/channel list_config`    | Manage Server.            | None                | `channel`, `server_id`                                               |
-| `/channel set`            | Manage Server.            | None                | `channel`, `running`, `name`, `role`, `checkin_channel`, `server_id` |
-| `/channel unset`          | Manage Server.            | None                | `channel`, `running`, `name`, `role`, `checkin_channel`, `server_id` |
-| `/channel lockdown_setup` | Monitor or Manage Server. | `channel`           | None                                                                 |
-| `/channel lockdown_undo`  | Monitor or Manage Server. | `channel`           | None                                                                 |
+| Command           | Caller access             | Required parameters | Optional parameters                                            |
+| ----------------- | ------------------------- | ------------------- | -------------------------------------------------------------- |
+| `/room status`    | Manage Server.            | None                | `room`, `server`                                               |
+| `/room set`       | Manage Server.            | None                | `room`, `channel`, `name`, `role`, `checkin_channel`, `server` |
+| `/room unset`     | Manage Server.            | None                | `room`, `channel`, `role`, `checkin_channel`, `server`         |
+| `/lockdown setup` | Monitor or Manage Server. | `channel`           | None                                                           |
+| `/lockdown undo`  | Monitor or Manage Server. | `channel`           | None                                                           |
 
-`channel` defaults to the current Discord channel. On `/channel unset`, set each field flag to true when that stored value should be cleared. The optional `role` is the running-channel lockdown role, which `/channel list_config` labels **Lockdown role**. It is separate from the server-level TiaraBot monitor roles that authorize commands labeled **Monitor** in this reference. If it is not set, TiaraBot does not grant or remove lockdown roles and `/kick manual` is not needed.
+For local setup you can use the current unmapped channel. For remote setup choose a channel in the target server. The lockdown role is separate from the monitor roles that authorize commands.
 
 The configuration commands store TiaraBot's channel mapping. If a lockdown role is configured, TiaraBot needs Manage Roles and its bot role must sit above that role.
 
-`/channel lockdown_setup` replaces the selected channel's overwrites with the standard lockdown permissions: the Lockdown role can view, read, send, and use external emojis; configured monitor roles also receive Manage Channels and Pin Messages; and View Channel is denied for everyone else. `/channel lockdown_undo` removes all permission overwrites from the channel so its inherited permissions apply again. See [Set up lockdown channel permissions](/docs/tiarabot/monitors/lockdown-channels) before using either command.
+`/lockdown setup` replaces the selected channel's overwrites with the standard lockdown permissions: the Lockdown role can view, read, send, and use external emojis; configured monitor roles also receive Manage Channels and Pin Messages; and View Channel is denied for everyone else. `/lockdown undo` removes all permission overwrites from the channel so its inherited permissions apply again. See [Set up lockdown channel permissions](/docs/tiarabot/monitors/lockdown-channels) before using either command.
 
 The web Setup confirmation warns that every existing overwrite will be replaced. The Undo confirmation separately warns that every explicit channel overwrite will be removed so inherited permissions apply again.
 
@@ -218,8 +289,8 @@ Team submission has one availability gate: the server feature flag must be enabl
 
 ## Parameter defaults and targeting another server
 
-- For commands where `server_id` is optional, it defaults to the current Discord server. Supply the server's Discord ID when running the command in a DM or when intentionally targeting another server. The `/feature_flag` commands always require it.
-- Permissions are always checked against the targeted server. Supplying `server_id` does not bypass its monitor-role or Manage Server requirement.
+- Omit an optional `server` to use the current Discord server. In DMs or for another server, select an autocomplete suggestion for `/context` and `/room`. Enter a Discord server ID for ID-based commands such as `/slot`. The owner must always supply the server ID for `/feature`.
+- Permissions are always checked against the targeted server. Supplying `server` does not bypass its monitor-role or Manage Server requirement.
 - `day` is the schedule-sheet day number.
 - `hour` is the schedule hour TiaraBot should use. If it is omitted, TiaraBot resolves the applicable hour from the interaction time.
 - `user` defaults to the person running the command.

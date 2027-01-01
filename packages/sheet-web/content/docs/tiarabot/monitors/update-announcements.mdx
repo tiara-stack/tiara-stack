@@ -31,9 +31,9 @@ By default, TiaraBot chooses one sendable server conversation in this order:
 
 The `#general` name match is case-insensitive. A server manager can set an explicit destination
 with **Dashboard → Settings → Server → Update announcement channel** or
-`/server set announcement_channel channel:#announcements`. TiaraBot uses that channel for updates
+`/server announcement-channel channel:#announcements`. TiaraBot uses that channel for updates
 while it remains available and sendable. Choose **Automatic routing** in the dashboard or use
-`/server unset announcement_channel` to clear the setting. Clearing it restores the system-channel,
+`/server announcement-channel` and select **Clear** to clear the setting. Clearing it restores the system-channel,
 `#general`, then first-sendable-channel order above. An unset channel does not disable the feed.
 
 The server must allow TiaraBot to view and send messages in the selected channel. If the configured
@@ -58,4 +58,5 @@ updates the next time TiaraBot processes its guild membership event.
 The `update-announcements` flag always gates delivery. A server receives no update while the flag
 is disabled, even when an announcement channel is configured. Setting or clearing the channel does
 not enable the feed. The TiaraBot application owner can enable or disable the flag with
-`/feature_flag`; contact the TiaraBot maintainer when the server should be enabled or disabled.
+`/feature enable server:123456789012345678 flag_name:update-announcements` or
+`/feature disable server:123456789012345678 flag_name:update-announcements`. Replace the example ID with your server ID. Contact the TiaraBot maintainer when the server should be enabled or disabled.

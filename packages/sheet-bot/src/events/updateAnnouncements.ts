@@ -1,3 +1,4 @@
+import { makeSheetWebDocumentationUrl, commandMigrationUrl } from "../utils/documentation";
 import { DiscordGateway } from "dfx/gateway";
 import { Effect, Layer, Predicate, Schema } from "effect";
 import { workflowWorkspaceIdFromString } from "sheet-workflow-http-client";
@@ -29,15 +30,6 @@ interface UpdateAnnouncementSource {
 }
 
 const defaultSheetWebBaseUrl = new URL("https://schedule.theerapakg.moe");
-
-const makeSheetWebDocumentationUrl = (sheetWebBaseUrl: URL, path: string) => {
-  const baseUrl = new URL(sheetWebBaseUrl);
-  if (!baseUrl.pathname.endsWith("/")) {
-    baseUrl.pathname += "/";
-  }
-
-  return new URL(path, baseUrl).href;
-};
 
 export const makeUpdateAnnouncements = (sheetWebBaseUrl: URL = defaultSheetWebBaseUrl) =>
   [
@@ -135,6 +127,13 @@ export const makeUpdateAnnouncements = (sheetWebBaseUrl: URL = defaultSheetWebBa
       publishedAt: "2026-09-10T00:00:00.000Z",
       title: "Choose an update-announcement channel",
       description: `Server managers can now choose where TiaraBot posts product and service updates with /server announcement-channel. Run it without a channel and select Clear to restore the existing system-channel, #general, then first-sendable-channel routing. The update-announcements flag still controls delivery, so setting a channel does not enable the feed. Read the TiaraDocs guide: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/monitors/update-announcements")}`,
+      color: 0x33ccbb,
+    },
+    {
+      id: "command-migration-2027-01-01",
+      publishedAt: "2027-01-01T00:00:00.000Z",
+      title: "Find your TiaraBot commands",
+      description: `Check your room privately with /context. Try /schedule day:2, /fillers or /order for your event. Review a saved revision privately with /sheet review revision_id:… before activation. Find replacements in /help or open the migration guide: ${commandMigrationUrl(sheetWebBaseUrl)}`,
       color: 0x33ccbb,
     },
   ] as const satisfies ReadonlyArray<UpdateAnnouncementSource>;
