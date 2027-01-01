@@ -2948,12 +2948,15 @@ const makeHistorySubCommand = Effect.gen(function* () {
     );
     const rows = revisions.filter((r) => r.workspaceId === workspaceId && r.deletedAt === null);
     const retained = rows.filter((r) => r.revisionId !== state.source.revisionId);
-    if (!revisionId && action === "compare")
+    if (!revisionId && action === "compare") {
+      const ids = retained.map((row) => row.revisionId);
       return {
-        listing:
-          retained.map((r) => literalDraftText(r.revisionId)).join("\n") ||
-          "No retained revisions.",
+        listing: {
+          inline: ids.map(literalDraftText).join("\n") || "No retained revisions.",
+          plain: ids.join("\n"),
+        },
       };
+    }
     const row = retained.find((r) => r.revisionId === revisionId);
     if (!row)
       return yield* publicationError(
@@ -3052,13 +3055,13 @@ const makeHistorySubCommand = Effect.gen(function* () {
           );
           const state = yield* loadReviewedState(client, workspaceId, access);
           const revisionId = Option.getOrUndefined(command.optionValueOptional("revision_id"));
-          const send = (content: string, report: string) => {
+          const send = (content: string, report: string, attachment = report) => {
             const payload = { content, allowed_mentions: { parse: [] } };
             const full = content + "\n" + report;
             return full.length <= 2000
               ? response.editReply({ payload: { ...payload, content: full } })
               : response.editReplyWithFiles(
-                  [new File([report], "history.txt", { type: "text/plain" })],
+                  [new File([attachment], "history.txt", { type: "text/plain" })],
                   { payload: { ...payload, content: content + "\nReview the attached report." } },
                 );
           };
@@ -3069,7 +3072,8 @@ const makeHistorySubCommand = Effect.gen(function* () {
                 workspaceId +
                 " · Compare with /sheet history revision_id:<ID> server_id:" +
                 workspaceId,
-              selection.listing,
+              selection.listing.inline,
+              selection.listing.plain,
             );
           const { row, active } = selection;
           const { live, revision, draft, copyAction, checkpoint, blocker } = yield* compareHistory(

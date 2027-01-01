@@ -6566,6 +6566,42 @@ const historyAction = (action: string, approval: string) => [
   ...transferAction(action, approval).slice(1),
 ];
 
+it.effect("escapes inline history IDs and disables mentions", () =>
+  Effect.gen(function* () {
+    const { invoke, files, h } = yield* sheetCommandHarness("history");
+    const reply = yield* invoke("100", [transferServer]);
+    expect(replyContent(reply)).toContain("release\\_1\n\\*\\*@everyone\\*\\*");
+    expect(reply).toContain('"allowed_mentions":{"parse":[]}');
+    expect(files).toHaveLength(0);
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(revisionLayer("release_1", "**@everyone**")),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect("preserves exact history IDs for lookup from an overflow attachment", () => {
+  const ids = Array.from({ length: 200 }, (_, i) => "release_" + (i + 1));
+  return Effect.gen(function* () {
+    const { invoke, files, h } = yield* sheetCommandHarness("history");
+    const reply = yield* invoke("100", [transferServer]);
+    expect(reply).toContain('"allowed_mentions":{"parse":[]}');
+    expect(replyContent(reply)).toContain("Review the attached report");
+    expect(files).toHaveLength(1);
+    const file = files[0]!;
+    expect(file.name).toBe("history.txt");
+    const lines = (yield* Effect.promise(() => file.text())).split("\n");
+    expect(lines).toEqual(ids);
+    const comparison = yield* invoke("101", [
+      transferServer,
+      namedOption("revision_id", lines[0]!),
+    ]);
+    expect(comparison).toContain("revision_id:release_1 approval:101");
+    expect(comparison).toContain("Live → revision");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(revisionLayer(...ids)), Effect.provide(Unstorage.memoryLayer));
+});
+
 it.effect("compares a retained revision separately and requires reviewed draft replacement", () =>
   Effect.gen(function* () {
     const { invoke, h } = yield* sheetCommandHarness("history");
