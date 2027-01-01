@@ -565,34 +565,40 @@ describe("read-only Sheet Workflow Definition slice", () => {
             }),
             principal,
           );
+        const expectMissing = <A, E>(read: Effect.Effect<A, E>) =>
+          Effect.gen(function* () {
+            const exit = yield* Effect.exit(read);
+            expect(Exit.findErrorOption(exit)).toMatchObject({
+              _tag: "Some",
+              value: { _tag: "ConfigurationMissing", configuration: "spreadsheet" },
+            });
+          });
         for (const blocked of [
           describe(),
           describe("saved"),
           describe("older", "unrelated"),
           describe("older", "old-sheet", "other"),
         ])
-          expect(yield* Effect.isFailure(blocked)).toBe(true);
-        expect(
-          yield* Effect.isFailure(
-            source.readSheetSnapshot(
-              Schema.decodeUnknownSync(SheetsReadSnapshotInput)({
-                workspaceId: "workspace-1",
-                spreadsheetId: "old-sheet",
-                sheetId: 0,
-                readPolicy: "fresh",
-                window: { startRow: 0, startColumn: 0, rowCount: 1, columnCount: 1 },
-              }),
-              principal,
-            ),
+          yield* expectMissing(blocked);
+        yield* expectMissing(
+          source.readSheetSnapshot(
+            Schema.decodeUnknownSync(SheetsReadSnapshotInput)({
+              workspaceId: "workspace-1",
+              spreadsheetId: "old-sheet",
+              sheetId: 0,
+              readPolicy: "fresh",
+              window: { startRow: 0, startColumn: 0, rowCount: 1, columnCount: 1 },
+            }),
+            principal,
           ),
-        ).toBe(true);
+        );
         expect(calls).toEqual([]);
         for (const id of ["active", "older"])
           expect((yield* describe(id)).previouslyLiveRevisionId).toBe(id);
         yield* sql`UPDATE sheet_db_config_workspace_sheet_revision SET configuration='{"spreadsheetId":"other"}' WHERE revision_id='active'`;
-        expect(yield* Effect.isFailure(describe("active"))).toBe(true);
+        yield* expectMissing(describe("active"));
         yield* sql`UPDATE sheet_db_audit_sheet_configuration SET deleted_at=2`;
-        expect(yield* Effect.isFailure(describe("older"))).toBe(true);
+        yield* expectMissing(describe("older"));
         expect(calls).toEqual(["describe:old-sheet", "describe:old-sheet"]);
       }).pipe(
         Effect.provide(candidateLayer(calls, [])),

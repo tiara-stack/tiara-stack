@@ -12,7 +12,7 @@ import {
   WebSheetConfiguration,
 } from "sheet-domain";
 import type { SheetSnapshotTab, SheetSnapshotWindow } from "sheet-workflow-contracts";
-import { SpreadsheetId, WorkspaceId } from "sheet-workflow-contracts";
+import { SheetConfigurationSaveDraft, SpreadsheetId, WorkspaceId } from "sheet-workflow-contracts";
 import { EffectivePrincipal, UserId } from "sheet-auth/identity";
 import {
   SheetConfigurationWorkflowOperations,
@@ -1003,7 +1003,12 @@ for (const action of ["copy", "replace"] as const) {
           expect(saved.diagnostics).toContainEqual(
             expect.objectContaining({ code: "Conflict", path: "historyCopy" }),
           );
-          expect(yield* Effect.isFailure(operations.saveDraft(input, attribution))).toBe(true);
+          expect(
+            Exit.findErrorOption(yield* Effect.exit(operations.saveDraft(input, attribution))),
+          ).toMatchObject({
+            _tag: "Some",
+            value: { _tag: "InvalidRequest", code: "ConfigurationConflict" },
+          });
           const ordinary = {
             ...input,
             historyCopy: undefined,
@@ -1079,17 +1084,27 @@ it.effect(
             },
           },
         ])
-          expect(yield* Effect.isFailure(operations.saveDraft(attempt, attribution))).toBe(true);
+          expect(
+            Exit.findErrorOption(yield* Effect.exit(operations.saveDraft(attempt, attribution))),
+          ).toMatchObject({
+            _tag: "Some",
+            value: { _tag: "InvalidRequest", code: "ConfigurationConflict" },
+          });
         const service = Schema.decodeUnknownSync(EffectivePrincipal)({
           kind: "service",
           serviceId: "bot",
           oauthClientId: "bot",
         });
-        expect(
-          yield* Effect.isFailure(
-            operations.saveDraft(input, { ...attribution, principal: service }),
-          ),
-        ).toBe(true);
+        const denied = yield* Effect.exit(
+          operations.saveDraft(input, { ...attribution, principal: service }),
+        );
+        expect(Exit.findErrorOption(denied)).toMatchObject({
+          _tag: "Some",
+          value: {
+            _tag: "AuthorizationRevoked",
+            policy: SheetConfigurationSaveDraft.authorizationPolicy.policy,
+          },
+        });
         expect(state.draftWriteVersions).toEqual([]);
       }),
       makePersistence(fixture),

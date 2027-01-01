@@ -6792,6 +6792,68 @@ it.effect("keeps the selected server in history comparison instructions remotely
   }).pipe(Effect.provide(historyLayer)),
 );
 
+for (const destination of ["remote", "DM"]) {
+  it.effect("targets history recovery commands at the selected server in " + destination, () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("history");
+      if (destination === "DM") {
+        delete h.interaction.guild;
+        h.interaction.channel.type = ChannelType.DM;
+      }
+      const review = yield* invoke("100", historyOptions);
+      expect(review).toContain("/sheet export source:draft server_id:" + north);
+      expect(review).toContain("/sheet discard server_id:" + north);
+      expect(review).toContain("/sheet connect server:" + north);
+      const blocked = yield* invoke("101", historyAction("restore", "100"));
+      expect(blocked).toContain("/sheet discard server_id:" + north);
+      expect(blocked).toContain("/sheet history server_id:" + north);
+      expect(yield* invoke("102", historyAction("replace", "wrong"))).toContain(
+        "/sheet history server_id:" + north,
+      );
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(transferLayer)),
+  );
+}
+
+for (const pending of ["baseline", "diagnostics"]) {
+  it.effect("reports pending " + pending + " when draft fields match live", () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("history");
+      if (pending === "baseline") h.changeBaseline("private-baseline");
+      const review = yield* invoke("100", historyOptions);
+      expect(review).toContain("No pending field changes");
+      expect(review).toContain(pending === "baseline" ? "Saved baseline" : "1 diagnostic");
+      expect(review).toContain("action:replace");
+      expect(review).toContain("Restore disabled");
+      expect(review).not.toMatch(
+        /No pending changes|private-baseline|private-message|private-path|action:restore/,
+      );
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        Layer.sync(Harness, () =>
+          makeHarness(
+            "active",
+            true,
+            north,
+            pending === "baseline"
+              ? []
+              : [
+                  {
+                    code: "Conflict",
+                    severity: "error",
+                    path: "private-path",
+                    message: "private-message",
+                  },
+                ],
+          ),
+        ),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
 it.effect("keeps stored history available to managers when only Sheets denies access", () =>
   Effect.gen(function* () {
     const { invoke, h } = yield* sheetCommandHarness("history");

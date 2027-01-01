@@ -328,11 +328,17 @@ it.effect("rechecks historical spreadsheet identity and activation on get and li
     expect(yield* get).toBeDefined();
     expect(yield* list).toHaveLength(1);
     yield* sql`UPDATE sheet_db_config_workspace_sheet_revision SET spreadsheet_id='other' WHERE revision_id='previous'`;
-    expect(yield* Effect.isFailure(get)).toBe(true);
+    expect(Exit.findErrorOption(yield* Effect.exit(get))).toMatchObject({
+      _tag: "Some",
+      value: { _tag: "WorkflowObservationUnauthorized" },
+    });
     expect(yield* list).toHaveLength(0);
     yield* sql`UPDATE sheet_db_config_workspace_sheet_revision SET spreadsheet_id='old' WHERE revision_id='previous'`;
     yield* sql`UPDATE sheet_db_audit_sheet_configuration SET workspace_id='other'`;
-    expect(yield* Effect.isFailure(get)).toBe(true);
+    expect(Exit.findErrorOption(yield* Effect.exit(get))).toMatchObject({
+      _tag: "Some",
+      value: { _tag: "WorkflowObservationUnauthorized" },
+    });
     expect(yield* list).toHaveLength(0);
   }).pipe(
     Effect.provide(SqliteClient.layer({ filename: ":memory:" })),
