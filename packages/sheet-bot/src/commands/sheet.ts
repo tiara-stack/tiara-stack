@@ -9,6 +9,7 @@ import {
   eventPreview,
   userFields,
   rangePreview,
+  addSchedulePreview,
   type Tabs,
   type EditInput,
 } from "./sheetPreview";
@@ -76,6 +77,8 @@ import {
   sourceForLegacySettings,
 } from "sheet-domain";
 import {
+  type SheetConnectContinuation,
+  type SheetConnectPreview,
   SheetConfigurationEditDraftInput,
   SheetConfigurationSaveDraftInput,
   SpreadsheetId,
@@ -1291,7 +1294,69 @@ const makeImportSubCommand = Effect.gen(function* () {
   );
 });
 
-const connectActions = Schema.Literals(["preview", "cancel"]);
+const connectActions = Schema.Literals([
+  "preview",
+  "cancel",
+  "resume",
+  "stage",
+  "replace",
+  "approve",
+]);
+type ConnectTurn = { ticket: string; nonce?: string };
+const makeConnectTurns = Cache.make<string, ConnectTurn>({
+  capacity: 2048,
+  timeToLive: "5 minutes",
+  lookup: () => Effect.die("Unknown connection prompt"),
+});
+type ConnectSession = {
+  turns: Effect.Success<typeof makeConnectTurns>;
+  approval: string | undefined;
+};
+const connectInstructions = (workspaceId: string, number: string, action: string) =>
+  `/sheet connect server:${workspaceId} spreadsheet:<same ID> action:${action} approval:${number}`;
+const connectReview = (
+  workspaceId: string,
+  file: string,
+  preview: typeof SheetConnectPreview.Type,
+  number: string,
+) => {
+  const { review } = preview;
+  const lines = [
+    `Server ${workspaceId} · ${literalDraftText(preview.title).slice(0, 150)} · ID ending ${file.slice(-6)}`,
+    `Verified ${preview.verifiedAt} · Tabs: ${literalDraftText(preview.tabNames.join(", ")).slice(0, 240)}`,
+  ];
+  if (!review)
+    lines.push(
+      "Stage incomplete setup. Live stays unchanged.",
+      connectInstructions(workspaceId, number, "stage"),
+    );
+  else {
+    lines.push(
+      `Live ID ending ${review.liveId?.slice(-6) ?? "none"} · Pending ID ending ${review.pendingId?.slice(-6) ?? "none"}`,
+      `${review.approved} of ${review.total} approved.`,
+    );
+    if (review.path)
+      lines.push(
+        literalDraftText(review.path),
+        "Live: " + literalDraftText(review.liveRange),
+        "Proposed: " + literalDraftText(review.proposed),
+      );
+    if (!review.staged)
+      lines.push(
+        "Stage replacement without approving any ranges. Keep other pending settings.",
+        connectInstructions(workspaceId, number, "replace"),
+      );
+    else if (review.repair)
+      lines.push(`Repair this mapping with /sheet edit server:${workspaceId}, then reconnect.`);
+    else if (review.path)
+      lines.push("Approve only this mapping.", connectInstructions(workspaceId, number, "approve"));
+    else lines.push(`Run /sheet check server:${workspaceId}.`);
+  }
+  const content = lines.join("\n");
+  return content.length <= 2000
+    ? content
+    : "Review too long for Discord. Use the private SheetWeb link to review the mappings.";
+};
 type MetadataReader = SheetWorkflowHttpClientShape["sheetsVerifyMetadata"];
 const loadMetadata = SheetWorkflowHttpRequestContext.asInteractionUser(
   (
@@ -1299,9 +1364,15 @@ const loadMetadata = SheetWorkflowHttpRequestContext.asInteractionUser(
     workspaceId: typeof WorkspaceId.Type,
     spreadsheetId: typeof SpreadsheetId.Type,
     version: number,
+    continuation?: typeof SheetConnectContinuation.Type,
   ) =>
     Effect.gen(function* () {
-      const reference = yield* reader.enqueue({ workspaceId, spreadsheetId, version });
+      const reference = yield* reader.enqueue({
+        workspaceId,
+        spreadsheetId,
+        version,
+        ...(continuation ? { continuation } : {}),
+      });
       const run = yield* terminalRunFromSubscription(() =>
         Stream.suspend(() => reader.get(reference)).pipe(
           Stream.repeat(Schedule.spaced("500 millis")),
@@ -1343,9 +1414,10 @@ const verifySpreadsheet = Effect.fn("sheet.verifySpreadsheet")(function* (
   workspaceId: typeof WorkspaceId.Type,
   read: MetadataReader,
   version: number,
+  continuation?: typeof SheetConnectContinuation.Type,
 ) {
   const failure = "Could not start private verification. Check the link and retry.";
-  const result = yield* loadMetadata(read, workspaceId, id, version).pipe(
+  const result = yield* loadMetadata(read, workspaceId, id, version, continuation).pipe(
     Effect.timeout("20 seconds"),
     Effect.option,
   );
@@ -1355,7 +1427,83 @@ const verifySpreadsheet = Effect.fn("sheet.verifySpreadsheet")(function* (
     result.value.spreadsheetId !== id
   )
     return yield* Effect.fail(new SheetCommandError({ message: failure }));
-  return { id, ticket: result.value.ticket };
+  return result.value;
+});
+
+const connectionTurn = Effect.fn("sheet.connectionTurn")(function* (
+  session: ConnectSession | undefined,
+  prefix: string,
+  action: Exclude<typeof connectActions.Type, "cancel">,
+) {
+  if (action === "preview") return;
+  const turn = session?.approval
+    ? Option.getOrUndefined(yield* Cache.getOption(session.turns, prefix + session.approval))
+    : undefined;
+  if (!turn || (action !== "resume" && !turn.nonce))
+    return yield* publicationError(
+      "This connection review changed or expired. Start a fresh /sheet connect.",
+    );
+  return { ...turn, action };
+});
+const connectionReply = Effect.fn("sheet.connectionReply")(function* ({
+  session,
+  prefix,
+  workspaceId,
+  id,
+  number,
+  ticket,
+  selected,
+  preview,
+}: {
+  session: ConnectSession | undefined;
+  prefix: string;
+  workspaceId: string;
+  id: string;
+  number: string;
+  ticket: string;
+  selected: typeof connectActions.Type;
+  preview: typeof SheetConnectPreview.Type | undefined;
+}) {
+  if (session)
+    yield* Cache.set(session.turns, prefix + number, {
+      ticket,
+      ...(preview ? { nonce: preview.nonce } : {}),
+    });
+  if (preview) return connectReview(workspaceId, id, preview, number);
+  const url = new URL("/dashboard/?connect=google", yield* config.sheetWebBaseUrl);
+  url.hash = ticket;
+  const resume = connectInstructions(workspaceId, number, "resume");
+  if (selected !== "preview") {
+    url.searchParams.set("request", number);
+    const next = Match.value(selected).pipe(
+      Match.when("stage", () => `Run /sheet status server:${workspaceId} to start editing.`),
+      Match.when(
+        "approve",
+        () =>
+          `If all mappings are approved, run /sheet check server:${workspaceId}. Otherwise use ${resume}.`,
+      ),
+      Match.orElse(() => `Use ${resume}.`),
+    );
+    return `[Authorize Google read access](${url.href}) to finish ${selected}. Live remains unchanged. ${next}`;
+  }
+  return (
+    "[Continue privately in SheetWeb](" +
+    url.href +
+    `). To replace a file, compare IDs and review each range individually. Staging leaves live unchanged. Sign in with this Discord account and grant one-time Google read access within five minutes. Nothing is staged until you confirm. Return here and use ${resume}.`
+  );
+});
+const cancelConnectPrompt = Effect.fn("sheet.cancelConnectPrompt")(function* (
+  session: ConnectSession | undefined,
+  server: Option.Option<string>,
+  input: string,
+) {
+  if (!session?.approval) return;
+  const workspaceId = yield* resolveWorkspace(server);
+  const id = yield* connectId(input);
+  yield* Cache.invalidate(
+    session.turns,
+    (yield* promptKey) + ":" + workspaceId + ":" + id + ":" + session.approval,
+  );
 });
 
 export const runSheetConnect = (
@@ -1365,23 +1513,33 @@ export const runSheetConnect = (
   client: StatusClient,
   workflow: SheetConfigurationAuthorizationClient &
     Pick<SheetWorkflowHttpClientShape, "sheetsVerifyMetadata">,
+  session?: ConnectSession,
 ) =>
   runDeferredCommand(server, (target, response) =>
     Effect.gen(function* () {
       const reply = (content: string) =>
         response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
-      if (action === "cancel") return yield* reply("Cancelled. Nothing was saved.");
+      const selected = yield* decodeCommandValue(connectActions, action, "action");
+      if (selected === "cancel") {
+        yield* cancelConnectPrompt(session, target, input);
+        return yield* reply("Cancelled. Nothing was saved.");
+      }
       const { workspaceId, state } = yield* loadOwnedCommandState(client, workflow, target);
       const id = yield* connectId(input);
       const existing = yield* existingSetup(client, workspaceId, state, id);
-      const ticket = existing
-        ? null
-        : (yield* verifySpreadsheet(
+      const prefix = (yield* promptKey) + ":" + workspaceId + ":" + id + ":";
+      const number = (yield* Ix.Interaction).id;
+      const continuation = yield* connectionTurn(session, prefix, selected);
+      const result = existing
+        ? undefined
+        : yield* verifySpreadsheet(
             id,
             workspaceId,
             workflow.sheetsVerifyMetadata,
             state.draftVersion,
-          )).ticket;
+            continuation,
+          );
+
       // Looking up revisions or preparing the handoff can outlast the manager's access.
       yield* requireSheetConfigurationManageAccess(
         workflow,
@@ -1390,16 +1548,21 @@ export const runSheetConnect = (
       );
 
       if (existing) return yield* reply(existing);
-      if (ticket === null)
+      if (!result?.ticket)
         return yield* reply(
           `This spreadsheet is already verified and pending. Nothing changed. Resume with /sheet status server:${workspaceId}.`,
         );
-      const url = new URL("/dashboard/?connect=google", yield* config.sheetWebBaseUrl);
-      url.hash = ticket;
       return yield* reply(
-        "[Continue privately in SheetWeb](" +
-          url.href +
-          `). To replace a file, compare IDs and review each range individually. Staging leaves live unchanged. Sign in with this Discord account and grant one-time Google read access within five minutes. Nothing is staged until you confirm. Resume with /sheet status server:${workspaceId}.`,
+        yield* connectionReply({
+          session,
+          prefix,
+          workspaceId,
+          id,
+          number,
+          ticket: result.ticket,
+          selected,
+          preview: result.preview,
+        }),
       );
     }),
   );
@@ -1667,6 +1830,7 @@ const makeCheckSubCommand = Effect.gen(function* () {
 });
 
 const makeConnectSubCommand = Effect.gen(function* () {
+  const turns = yield* makeConnectTurns;
   const client = yield* SheetZeroClient;
   const workflow = yield* SheetWorkflowHttpClient;
   return yield* CommandHelper.makeSubCommand(
@@ -1683,8 +1847,13 @@ const makeConnectSubCommand = Effect.gen(function* () {
         .addStringOption((option) =>
           option
             .setName("action")
-            .setDescription("Continue in SheetWeb or cancel without saving.")
+            .setDescription(
+              "Resume after Google authorization, stage a draft or approve one mapping",
+            )
             .addChoices(...connectActions.literals.map((value) => ({ name: value, value }))),
+        )
+        .addStringOption((o) =>
+          o.setName("approval").setDescription("Private connection preview number"),
         )
         .addStringOption(serverOption),
     (command) =>
@@ -1694,6 +1863,7 @@ const makeConnectSubCommand = Effect.gen(function* () {
         String(Option.getOrElse(command.optionValueOptional("action"), () => "preview")),
         client,
         workflow,
+        { turns, approval: Option.getOrUndefined(command.optionValueOptional("approval")) },
       ),
   );
 });
@@ -1853,7 +2023,10 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
   );
   if (!current)
     return `Could not verify the current configuration. Check /sheet status server:${workspaceId} before reviewing again.`;
-  if (!Equal.equals(state, current)) return configurationChanged(workspaceId);
+  if (!Equal.equals(state, current))
+    return phase === "staged" || phase === "saved"
+      ? "Configuration changed."
+      : configurationChanged(workspaceId);
   return metadata.tabs;
 });
 
@@ -2028,46 +2201,42 @@ const invalidReview = () =>
     }),
   );
 
-// A preview already binds the target. Never let a follow-up retarget it.
-const applyPreview = (
-  edit: ReturnType<typeof continueEdit>,
-  approvals: Approvals,
-  action: "apply_all" | "apply_now",
-  input: {
-    approval: string | undefined;
-    server: Option.Option<string>;
-    revisionId: string | undefined;
-  },
-) => {
-  if (!input.approval || input.revisionId !== undefined || Option.isSome(input.server))
-    return invalidReview();
-  return edit(
-    undefined,
-    {},
-    false,
-    input.approval,
-    action === "apply_all",
-    action === "apply_now" ? approvals : undefined,
-  );
-};
-
-const validReviewOptions = (
-  action: string,
-  options: {
-    confirm: string | undefined;
-    cancel: boolean;
-    approval: string | undefined;
-    revisionId: string | undefined;
-  },
-) => {
-  const hasDiscardInput = options.confirm !== undefined || options.cancel;
-  const hasRevisionInput = options.revisionId !== undefined || options.approval !== undefined;
-  if (action === "discard")
-    return !hasRevisionInput && !(options.confirm !== undefined && options.cancel);
-  if (hasDiscardInput) return false;
-  if (action === "review") return options.approval === undefined;
-  return action !== "save" || !hasRevisionInput;
-};
+// Preview numbers already bind the server. Never accept an override on apply.
+const noDiscard = { confirm: Schema.Undefined, cancel: Schema.Literal(false) };
+const noRevision = { revisionId: Schema.Undefined, approval: Schema.Undefined };
+const reviewRequest = Schema.Union([
+  Schema.Struct({ action: Schema.Literal("save"), ...noRevision, ...noDiscard }),
+  Schema.Struct({
+    action: Schema.Literal("discard"),
+    ...noRevision,
+    confirm: Schema.UndefinedOr(Schema.NonEmptyString),
+    cancel: Schema.Boolean,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("review"),
+    revisionId: Schema.NonEmptyString,
+    approval: Schema.Undefined,
+    ...noDiscard,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("activate"),
+    revisionId: Schema.NonEmptyString,
+    approval: Schema.UndefinedOr(Schema.NonEmptyString),
+    ...noDiscard,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("apply_all"),
+    revisionId: Schema.Undefined,
+    approval: Schema.NonEmptyString,
+    ...noDiscard,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("apply_now"),
+    revisionId: Schema.Undefined,
+    approval: Schema.NonEmptyString,
+    ...noDiscard,
+  }),
+]);
 
 const makeReviewSubCommand = (approvals: Approvals, edit: ReturnType<typeof continueEdit>) =>
   Effect.gen(function* () {
@@ -2112,62 +2281,76 @@ const makeReviewSubCommand = (approvals: Approvals, edit: ReturnType<typeof cont
         const approval = Option.getOrUndefined(command.optionValueOptional("approval"));
         const confirm = Option.getOrUndefined(command.optionValueOptional("confirm"));
         const cancel = command.optionValueOrElse("cancel", () => false);
-        if (!validReviewOptions(action, { confirm, cancel, approval, revisionId }))
-          return invalidReview();
-        if (action === "discard") return discard(server, cancel, confirm);
-        if (action === "save") return save(server);
-        if (action === "apply_all" || action === "apply_now")
-          return applyPreview(edit, approvals, action, { approval, server, revisionId });
-        if (!revisionId) return invalidReview();
-        if (action === "activate")
-          return runSheetActivation(server, client, workflow, revisionId, {
-            approvals,
-            id: command.optionValueOrElse("approval", () => ""),
-            workflow,
-          });
-        if (action !== "review") return invalidReview();
-        return runOwnedServerCommand(
-          server,
-          client,
-          workflow,
-          Effect.fn("sheet.review")(function* ({ workspaceId, state }, response) {
-            const { candidate, live } = yield* matchingRevision(
-              client,
-              workspaceId,
-              state,
-              revisionId,
-            );
-            yield* requireSheetConfigurationManageAccess(
-              workflow,
-              client.observeAuthorizationLoadWorkspaceCapabilities,
-              workspaceId,
-            );
-            const id = (yield* Ix.Interaction).id;
-            yield* approvals.remember((yield* promptKey) + workspaceId, {
-              id,
-              revisionId,
-              version: state.draftVersion,
-              live: state.source.revisionId,
-            });
-            return yield* response.editReply({
-              payload: {
-                allowed_mentions: { parse: [] },
-                content: activationInstructions(
-                  [
-                    `Server ${workspaceId} · Draft v${state.draftVersion}`,
-                    `Live: ${live ? statusId(live.spreadsheetId) : "none"} → ${statusId(candidate.spreadsheetId)}`,
-                    "Changed: " + changedSections(live, candidate).join(", "),
-                    formatSheetConfigurationSummary(candidate),
-                    "Live unchanged. To recheck and activate here within five minutes:",
-                  ].join("\n"),
-                  revisionId,
-                  id,
-                  workspaceId,
-                ),
-              },
-            });
+        const request = Schema.decodeUnknownOption(reviewRequest)({
+          action,
+          revisionId,
+          approval,
+          confirm,
+          cancel,
+        });
+        if (Option.isNone(request)) return invalidReview();
+        const apply = (id: string, all: boolean) =>
+          Option.isSome(server)
+            ? invalidReview()
+            : edit(undefined, {}, false, id, all, all ? undefined : approvals);
+        return Match.value(request.value).pipe(
+          Match.discriminatorsExhaustive("action")({
+            save: () => save(server),
+            discard: (r) =>
+              r.confirm && r.cancel ? invalidReview() : discard(server, r.cancel, r.confirm),
+            apply_all: (r) => apply(r.approval, true),
+            apply_now: (r) => apply(r.approval, false),
+            activate: (r) =>
+              runSheetActivation(server, client, workflow, r.revisionId, {
+                approvals,
+                id: r.approval ?? "",
+                workflow,
+              }),
+            review: ({ revisionId }) =>
+              runOwnedServerCommand(
+                server,
+                client,
+                workflow,
+                Effect.fn("sheet.review")(function* ({ workspaceId, state }, response) {
+                  const { candidate, live } = yield* matchingRevision(
+                    client,
+                    workspaceId,
+                    state,
+                    revisionId,
+                  );
+                  yield* requireSheetConfigurationManageAccess(
+                    workflow,
+                    client.observeAuthorizationLoadWorkspaceCapabilities,
+                    workspaceId,
+                  );
+                  const id = (yield* Ix.Interaction).id;
+                  yield* approvals.remember((yield* promptKey) + workspaceId, {
+                    id,
+                    revisionId,
+                    version: state.draftVersion,
+                    live: state.source.revisionId,
+                  });
+                  return yield* response.editReply({
+                    payload: {
+                      allowed_mentions: { parse: [] },
+                      content: activationInstructions(
+                        [
+                          `Server ${workspaceId} · Draft v${state.draftVersion}`,
+                          `Live: ${live ? statusId(live.spreadsheetId) : "none"} → ${statusId(candidate.spreadsheetId)}`,
+                          "Changed: " + changedSections(live, candidate).join(", "),
+                          formatSheetConfigurationSummary(candidate),
+                          "Live unchanged. To recheck and activate here within five minutes:",
+                        ].join("\n"),
+                        revisionId,
+                        id,
+                        workspaceId,
+                      ),
+                    },
+                  });
+                }),
+                "publication",
+              ),
           }),
-          "publication",
         );
       },
     );
@@ -3164,6 +3347,23 @@ const previewSource = (
 const hasEventOptions = (input: EditInput) =>
   [input.localStart, input.timeZone, input.currentZone].some(Predicate.isNotUndefined);
 
+const isNamedGroup = Schema.is(Schema.Literals(["teams", "runners"]));
+const addingSchedule = (input: EditInput, previous?: EditInput) => {
+  const group = input.group ?? previous?.group;
+  return (
+    (input.field ?? previous?.field) === "add" && (group === undefined || group === "schedules")
+  );
+};
+const previewScheduleCreation = Effect.fn("sheet.previewScheduleCreation")(function* (
+  source: typeof WebSheetConfiguration.Type,
+  tabs: Tabs,
+  input: EditInput,
+  previous?: EditInput,
+) {
+  const key =
+    previous?.field === "add" && previous.entryKey ? previous.entryKey : yield* Random.nextUUIDv4;
+  return addSchedulePreview(source, tabs, key, input, previous);
+});
 const isEventEdit = (input: EditInput, previous?: EditInput) =>
   (input.group ?? previous?.group) === "event" || hasEventOptions(input);
 
@@ -3563,13 +3763,7 @@ const publishCombinedDraft = Effect.fn("sheet.publishCombinedDraft")(function* (
   );
 });
 
-const stagedVerificationFailure = (
-  workspaceId: string,
-  tabs: Tabs | string,
-  save: ReviewedEdit,
-  now: number,
-) => {
-  if (tabs === configurationChanged(workspaceId)) return "Configuration changed.";
+const stagedVerificationFailure = (tabs: Tabs | string, save: ReviewedEdit, now: number) => {
   if (Predicate.isString(tabs)) return tabs;
   if (save.correction && !Equal.equals(tabs, save.correction.tabs)) return "Spreadsheet changed.";
   if (now >= save.expiresAt) return "Review expired.";
@@ -3606,12 +3800,7 @@ const saveReviewedDraft = Effect.fn("sheet.saveReviewedDraft")(function* (
     configuration,
     "staged",
   );
-  const stopped = stagedVerificationFailure(
-    workspaceId,
-    stagedTabs,
-    save,
-    yield* Clock.currentTimeMillis,
-  );
+  const stopped = stagedVerificationFailure(stagedTabs, save, yield* Clock.currentTimeMillis);
   if (stopped) return yield* publicationError(stagedReceipt(workspaceId, stopped));
   const revisionId = yield* Random.nextUUIDv4;
   let revisionRef: typeof RequestRecord.Type.reference | undefined;
@@ -3877,12 +4066,7 @@ const activateCombinedRevision = Effect.fn("sheet.activateCombinedRevision")(fun
     stop,
   );
   const tabs = yield* checkPublication(client, workflow, workspaceId, current, candidate, "saved");
-  const stopped = stagedVerificationFailure(
-    workspaceId,
-    tabs,
-    save,
-    yield* Clock.currentTimeMillis,
-  );
+  const stopped = stagedVerificationFailure(tabs, save, yield* Clock.currentTimeMillis);
   if (stopped) return yield* stop(stopped);
   if (save.applyNow && save.correction)
     return yield* activateCorrection(
@@ -4048,13 +4232,15 @@ export const runSheetEdit = (
       );
       const result = yield* Effect.gen(function* () {
         const group = input.group ?? previous?.group;
-        if (group === "teams" || group === "runners")
+        if (isNamedGroup(group))
           return yield* previewNamedGroup(group, input, previous, source, () => read);
         const conflict = editConflict(input, previous);
         if (conflict) return conflict;
         if (isEventEdit(input, previous))
           return eventPreview(input, previous, hourOne(source, state.source, draft !== null));
         const tabs = yield* read;
+        if (addingSchedule(input, previous))
+          return yield* previewScheduleCreation(source, tabs, input, previous);
         const liveTabs =
           live && live.spreadsheetId !== source.spreadsheetId
             ? yield* describe(workspaceId, live.spreadsheetId)
@@ -4405,15 +4591,18 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
             o
               .setName("field")
               .setDescription(
-                "Users or schedule field, or before/after/remove for teams and runners",
+                "Users or schedule field, add a schedule, or before/after/remove for teams and runners",
               )
               .addChoices(
-                ...[...fields.literals, ...userFields.literals, ...namedActions.literals].map(
-                  (value) => ({
-                    name: value,
-                    value,
-                  }),
-                ),
+                ...[
+                  ...fields.literals,
+                  ...userFields.literals,
+                  ...namedActions.literals,
+                  "add",
+                ].map((value) => ({
+                  name: value,
+                  value,
+                })),
               ),
           )
           .addStringOption((o) =>

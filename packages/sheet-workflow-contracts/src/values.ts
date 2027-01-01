@@ -120,7 +120,34 @@ export const SheetSnapshotMerge = Schema.Struct({
 export type SheetSnapshotMerge = Schema.Schema.Type<typeof SheetSnapshotMerge>;
 
 // A candidate has no workspace binding yet. This operation cannot request cell data.
+const connectNonce = Schema.String.check(Schema.isUUID());
+export const SheetConnectContinuation = Schema.Struct({
+  ticket: connectNonce,
+  action: Schema.Literals(["resume", "stage", "replace", "approve"]),
+  nonce: Schema.optional(connectNonce),
+});
+export const SheetConnectPreview = Schema.Struct({
+  nonce: connectNonce,
+  title: Schema.String,
+  verifiedAt: Schema.String,
+  tabNames: Schema.Array(Schema.String),
+  review: Schema.optional(
+    Schema.Struct({
+      liveId: Schema.NullOr(Schema.String),
+      pendingId: Schema.NullOr(Schema.String),
+      fingerprint: Schema.NonEmptyString,
+      approved: NonNegativeInt,
+      total: NonNegativeInt,
+      staged: Schema.Boolean,
+      path: Schema.String,
+      liveRange: Schema.String,
+      proposed: Schema.String,
+      repair: Schema.Boolean,
+    }),
+  ),
+});
 export const SheetsVerifyMetadataInput = Schema.Struct({
+  continuation: Schema.optional(SheetConnectContinuation),
   ...WorkspaceFields,
   version: Schema.optional(Schema.Int),
   probe: Schema.optional(Schema.Boolean),
@@ -128,6 +155,7 @@ export const SheetsVerifyMetadataInput = Schema.Struct({
 });
 export type SheetsVerifyMetadataInput = typeof SheetsVerifyMetadataInput.Type;
 export const SheetsVerifyMetadataSuccess = Schema.Struct({
+  preview: Schema.optional(SheetConnectPreview),
   ...WorkspaceFields,
   spreadsheetId: SpreadsheetId,
   ticket: Schema.NullOr(Schema.String.check(Schema.isUUID())),

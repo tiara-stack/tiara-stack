@@ -309,3 +309,49 @@ it("requires repair, then reviews the corrected mappings from a new private link
   expect(screen.getByText(/All ranges approved.*sheet check.*Live is unchanged/)).toBeTruthy();
   expect(screen.queryByRole("button")).toBeNull();
 });
+
+it("requests Google consent for just the mapping selected in Discord", async () => {
+  const { fetch, callbacks } = setup();
+  const review = {
+    liveId: "old",
+    pendingId: "new",
+    fingerprint: "same-title",
+    approved: 0,
+    total: 2,
+    staged: true,
+    path: "users.userIds",
+    liveRange: "tab 7!A1:A4",
+    proposed: "Roster!A1:A4",
+    repair: false,
+  };
+  fetch.mockResolvedValueOnce(
+    Response.json({ ...begin, previewOnly: true, chat: { action: "approve", review } }),
+  );
+  const script = document.querySelector('script[src*="accounts.google.com"]');
+  if (!script) throw new Error("missing consent script");
+  fireEvent.load(script);
+  fireEvent.click(await screen.findByText("Authorize the Discord request with Google"));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  fetch.mockResolvedValueOnce(
+    Response.json({
+      title: "Tournament",
+      spreadsheetId: "new",
+      tabNames: ["Roster"],
+      verifiedAt: "now",
+      previewOnly: true,
+      review: { ...review, approved: 1, path: "users.userSheetNames" },
+    }),
+  );
+  await act(async () => callbacks[0]?.({ code: "simulated" }));
+  expect(await screen.findByText("1 of 2 approved")).toBeTruthy();
+  expect(screen.queryByText(/^Approve /)).toBeNull();
+  const request = fetch.mock.calls[1];
+  if (!request) throw new Error("Missing consent request");
+  expect(await new Request(...request).json()).toMatchObject({
+    ticket: first,
+    action: "approve",
+    fingerprint: "same-title",
+    approved: 0,
+    state: first,
+  });
+});

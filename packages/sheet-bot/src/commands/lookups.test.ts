@@ -1,3 +1,4 @@
+import { GuildsCache } from "dfx-discord-utils/discord/cache";
 import { expect, it } from "@effect/vitest";
 import { DiscordREST, Ix } from "dfx";
 import { CommandHelper } from "dfx/Interactions/commandHelper";
@@ -45,6 +46,7 @@ import {
   SlotsOpen,
 } from "sheet-workflow-contracts";
 import { SheetWorkflowHttpClient, SheetZeroClient, BotCapabilityStore } from "../services";
+import { choiceValue, denied } from "./context";
 import { makeScheduleCommand } from "./schedule";
 import { makeTeamCommand } from "./team";
 import { makeSlotButton } from "../messageComponents/buttons/slot";
@@ -77,8 +79,9 @@ const fixtureLayer = Layer.sync(LookupFixture, () => ({
 }));
 
 type Options = NonNullable<APIChatInputApplicationCommandInteraction["data"]["options"]>;
-type Access = "member" | "monitor" | "stalled" | "denied";
+type Access = "revoked" | "member" | "monitor" | "stalled" | "denied";
 const capabilities = {
+  revoked: [],
   member: ["member"],
   monitor: ["monitor"],
   denied: ["member"],
@@ -126,6 +129,12 @@ it.effect("registers direct user lookups and an optional private or public slot 
   }).pipe(
     Effect.provide(
       Layer.mergeAll(
+        Layer.mock(GuildsCache, {}),
+        Layer.mock(DiscordREST, {
+          httpClient: HttpClient.make(() => Effect.die("unexpected")),
+          withFormData: () => () => Effect.die("unexpected"),
+          withFiles: () => () => Effect.die("unexpected"),
+        }),
         Layer.mock(BotCapabilityStore, {}),
         Layer.mock(SheetWorkflowHttpClient, {
           sheetsVerifyMetadata: unusedWorkflow,
@@ -202,7 +211,9 @@ const run = (
       contractIdentity: AuthorizationLoadWorkspaceCapabilities.identity,
       wireVersion: AuthorizationLoadWorkspaceCapabilities.wireVersion,
     };
+    let requestedGuild = guildId;
     const services = Layer.mergeAll(
+      Layer.mock(GuildsCache, {}),
       Layer.mock(BotCapabilityStore, {
         issueResponseReference: ({ workspaceId }) => {
           calls.push(workspaceId);
@@ -221,7 +232,8 @@ const run = (
         enqueueSlotsPublishButton: (input) => capture(SlotsPublishButton, input),
         enqueueSlotsRemoveButton: (input) => capture(SlotsRemoveButton, input),
         authorizationLoadWorkspaceCapabilities: {
-          enqueue: () => {
+          enqueue: ({ workspaceId }) => {
+            requestedGuild = workspaceId;
             if (name === "slot" && options[0]?.name === "post") {
               return Effect.die("Slot posts must not load workspace capabilities");
             }
@@ -236,7 +248,7 @@ const run = (
           if (access === "stalled") return Stream.never;
           const now = new Date(0);
           const value = Schema.decodeUnknownSync(AuthorizationLoadWorkspaceCapabilities.success)({
-            workspaceId: guildId,
+            workspaceId: requestedGuild,
             capabilities: capabilities[access],
           });
           return Stream.succeed(
@@ -325,6 +337,18 @@ const run = (
       Effect.provide(services),
       Effect.provide(
         Layer.mock(DiscordREST, {
+          listMyGuilds: () =>
+            Effect.succeed([
+              {
+                id: otherGuildId,
+                name: "North",
+                icon: null,
+                banner: null,
+                owner: false,
+                permissions: "0",
+                features: [],
+              },
+            ]),
           httpClient: HttpClient.make(unexpected),
           withFormData: () => unexpected,
           withFiles: () => unexpected,
@@ -529,6 +553,27 @@ it.effect("reports rejected other-user lookups privately in the selected server"
         replies: [privateReply, { content: `You aren't allowed to view that user's ${subject}.` }],
         calls: [otherGuildId],
       });
+    }
+  }),
+);
+
+it.effect("revalidates a named schedule server and never falls back to the invocation guild", () =>
+  Effect.gen(function* () {
+    const choice = { ...server, value: choiceValue({ id: otherGuildId, name: "North" }) };
+    const selected = yield* run("schedule", [day, choice], "member", true);
+    expect(selected.replies).toEqual([privateReply]);
+    expect(selected.calls).toMatchObject([
+      otherGuildId,
+      { workspaceId: otherGuildId, day: 2, targetUserId: invokingUserId },
+    ]);
+    for (const result of [
+      yield* run("schedule", [day, choice], "revoked"),
+      yield* run("schedule", [
+        day,
+        { ...choice, value: choiceValue({ id: otherGuildId, name: "Old North" }) },
+      ]),
+    ]) {
+      expect(result).toEqual({ replies: [privateReply, { content: denied }], calls: [] });
     }
   }),
 );

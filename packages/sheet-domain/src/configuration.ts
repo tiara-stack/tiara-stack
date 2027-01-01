@@ -826,3 +826,32 @@ export const configurationBindingDiagnostics = (
   }
   return diagnostics;
 };
+
+export const starterSheetConfiguration = (spreadsheetId: string): WebSheetConfiguration => {
+  const range = {
+    sheetId: 0,
+    startRow: 7,
+    endRow: "sheet-end",
+    startColumn: 0,
+    endColumn: 0,
+  } as const;
+  return {
+    schemaVersion: 1 as const,
+    spreadsheetId,
+    users: { userIds: range, userSheetNames: range },
+    teams: [],
+    schedules: [],
+    runners: [],
+    event: { startTimeEpochMs: 0 },
+  };
+};
+
+export const replacementProgressDiagnostic = (
+  approved: number,
+  total: number,
+): SheetConfigurationDiagnostic => ({
+  code: "Conflict",
+  severity: "error",
+  path: "spreadsheetId",
+  message: `Replacement review: ${approved} of ${total} approved. Resume with /sheet connect.`,
+});

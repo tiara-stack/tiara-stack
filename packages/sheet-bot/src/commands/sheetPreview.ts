@@ -5,10 +5,11 @@ import {
   parseSheetRange,
   sheetTitleFromRange,
   sheetRangeFromCoordinates,
+  sheetRangeCoordinatesFrom,
   type WebSheetConfiguration,
-  type SheetScheduleConfiguration,
+  SheetScheduleConfiguration,
 } from "sheet-domain";
-import { DateTime, Option, Schema } from "effect";
+import { DateTime, Option, Schema, Equal, Predicate } from "effect";
 
 export const fields = Schema.Literals([
   "fill",
@@ -368,9 +369,7 @@ const focusedCheck = (
       " Use /sheet edit resume:true with field and range inside the grid."
     : "Focused check passed for this selection only.";
   const full = report + "\n" + workspaceCheck(workspaceId);
-  const summaries = first
-    ? [full, first.message + ` Check workspace with /sheet check server:${workspaceId}.`]
-    : [full];
+  const summaries = first ? [full, first.message + " " + workspaceCheck(workspaceId)] : [full];
   return { report: full, summaries, repair: first?.name };
 };
 
@@ -720,7 +719,7 @@ const schedulePreview = (
 
   if (!row)
     return prompt(
-      "No match. Correct the room, day, tab or hours in /sheet edit. Nothing was created.",
+      "No match. Correct the room, day, tab or hours in /sheet edit. Nothing was created. Use field:add to create a schedule.",
     );
   const labelForRoom = roomLabels(source.schedules);
   const context = (r: SheetScheduleConfiguration) =>
@@ -820,5 +819,80 @@ export const eventPreview = (
       (delta > 0 ? "later" : "earlier") +
       ".",
     edit: { kind: "setEventStartTime" as const, value },
+  };
+};
+
+const newScheduleInput = (key: string, input: EditInput, previous?: EditInput) => {
+  const prior = previous?.field === "add" ? previous : {};
+  const next: EditInput = {
+    group: "schedules",
+    field: "add",
+    entryKey: key,
+    room: input.room ?? prior.room,
+    day: input.day ?? prior.day,
+    tab: input.tab ?? prior.tab,
+    range: input.range ?? prior.range,
+  };
+  return next;
+};
+const matchesSchedule = (row: SheetScheduleConfiguration) => (r: SheetScheduleConfiguration) =>
+  r.channel === row.channel &&
+  r.day === row.day &&
+  r.sheetId === row.sheetId &&
+  Equal.equals(r.hourRange, row.hourRange);
+
+// Creation is explicit. A failed lookup never turns into a new entry.
+export const addSchedulePreview = (
+  source: WebSheetConfiguration,
+  tabs: Tabs,
+  key: string,
+  input: EditInput,
+  previous?: EditInput,
+): ReturnType<typeof import("./sheetEntries").entryPreview> => {
+  const next = newScheduleInput(key, input, previous);
+  const prompt = (preview: string) => ({ next, preview });
+  const tab = tabs.find((t) => t.title === next.tab);
+  const room = next.room?.trim();
+  if ([input.choice, input.page, input.hours].some(Predicate.isNotUndefined))
+    return prompt("Omit lookup filters when adding a schedule.");
+  if (!room || !next.day || !tab || !next.range)
+    return prompt(
+      "Add a schedule with room, day, tab and five comma-separated ranges for hours, fill, overfill, standby and visibility. Example: B8:B,C8:C,D8:D,E8:E,F8.",
+    );
+  const parts = next.range.split(",").map((value) => {
+    const r = parseSheetRange(
+      "'" + tab.title.replaceAll("'", "''") + "'!" + value.trim(),
+      tab.sheetId,
+    );
+    return r && sheetRangeCoordinatesFrom(r);
+  });
+  const [hourRange, fillRange, overfillRange, standbyRange, visibleCell] = parts;
+  const row = {
+    entryId: key,
+    channel: room,
+    day: next.day,
+    sheetId: tab.sheetId,
+    hourRange,
+    fillRange,
+    overfillRange,
+    standbyRange,
+    visibleCell,
+    encoding: "none",
+    breakRange: "auto",
+  };
+  if (parts.length !== 5 || !Schema.is(SheetScheduleConfiguration)(row))
+    return prompt("Enter five valid ranges on the selected tab and a positive day.");
+  const error = fields.literals.map((f) => fieldError(row, tab, f)).find(Boolean);
+  if (error) return prompt(error);
+  if (source.schedules.some(matchesSchedule(row)))
+    return prompt("This schedule already exists. Select it without field:add.");
+  return {
+    next,
+    configuration: { ...source, schedules: [...source.schedules, row] },
+    sheetId: tab.sheetId,
+    warning: "",
+    preview: `Add ${literalDraftText(room)} · Day ${row.day} · ${literalDraftText(tab.title)} (tab ${tab.sheetId})
+Hours, fill, overfill, standby, visibility: ${literalDraftText(next.range)}
+Breaks: auto. Encoding: none.`,
   };
 };

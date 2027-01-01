@@ -137,9 +137,10 @@ const release = {
   "dm client": "client_id! platform=discord",
   order: "server~ room~ hour:number healers:number",
   screenshot: "day!:number room~ server",
-  schedule: "day!:number user:user server",
+  schedule: "day!:number user:user server~",
   "sheet check": "action=live server~",
-  "sheet connect": "spreadsheet! action=preview,cancel server~",
+  "sheet connect":
+    "spreadsheet! action=preview,cancel,resume,stage,replace,approve approval server~",
   "sheet status": "server~",
   "sheet export": "source=live,draft,previous revision_id server~",
   "sheet import": "file:attachment action=preview,save,cancel,export,replace approval server~",
@@ -147,7 +148,7 @@ const release = {
     "action=save,activate,discard,apply_now,apply_all revision_id approval confirm cancel:boolean server~",
   "sheet history": "revision_id revision_json action=compare,copy,replace,restore approval server~",
   "sheet edit":
-    "server~ group=schedules,event,users,teams,runners name copy_from rename users team_name isv tags tags_json oshi resume:boolean page:integer choice:integer local_start time_zone current_zone room day:integer tab hours field=fill,hours,break,monitor,overfill,standby,screenshot,note,visible,ids,names,notes,monitor_ids,monitor_names,oshis,before,after,remove range save_to_draft cancel:boolean",
+    "server~ group=schedules,event,users,teams,runners name copy_from rename users team_name isv tags tags_json oshi resume:boolean page:integer choice:integer local_start time_zone current_zone room day:integer tab hours field=fill,hours,break,monitor,overfill,standby,screenshot,note,visible,ids,names,notes,monitor_ids,monitor_names,oshis,before,after,remove,add range save_to_draft cancel:boolean",
   requests: "number",
   "server status": "server",
   "server monitor add": "role!:role server",

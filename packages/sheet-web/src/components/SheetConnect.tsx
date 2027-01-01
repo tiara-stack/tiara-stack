@@ -10,12 +10,6 @@ import { useEffect, useState, useSyncExternalStore, useRef } from "react";
 import { sheetWorkflowsBaseUrlAtom } from "#/lib/configAtoms";
 import { ensureSheetWebOAuthAccessToken } from "#/lib/oauth";
 
-const Start = Schema.Struct({
-  clientId: Schema.NonEmptyString,
-  recoverable: Schema.optional(Schema.Boolean),
-  previewOnly: Schema.optional(Schema.Boolean),
-  state: Schema.String.check(Schema.isUUID()),
-});
 const Review = Schema.Struct({
   liveId: Schema.NullOr(Schema.String),
   pendingId: Schema.NullOr(Schema.String),
@@ -27,6 +21,18 @@ const Review = Schema.Struct({
   liveRange: Schema.String,
   proposed: Schema.String,
   repair: Schema.Boolean,
+});
+const Start = Schema.Struct({
+  chat: Schema.optional(
+    Schema.Struct({
+      action: Schema.Literals(["stage", "replace", "approve"]),
+      review: Schema.optional(Review),
+    }),
+  ),
+  clientId: Schema.NonEmptyString,
+  recoverable: Schema.optional(Schema.Boolean),
+  previewOnly: Schema.optional(Schema.Boolean),
+  state: Schema.String.check(Schema.isUUID()),
 });
 const Preview = Schema.Struct({
   review: Schema.optional(Review),
@@ -184,6 +190,8 @@ const consentActions = (
   start: typeof Start.Type,
   preview: typeof Preview.Type | undefined,
 ): ReadonlyArray<{ action: ConsentAction; label: string }> => {
+  if (start.chat)
+    return [{ action: start.chat.action, label: "Authorize the Discord request with Google" }];
   if (!preview) {
     if (start.recoverable)
       return [
@@ -210,6 +218,23 @@ const reviewComplete = (info: typeof Preview.Type) =>
   info.review && info.review.approved === info.review.total;
 const canContinue = (info: typeof Preview.Type) => !info.previewOnly || info.review;
 
+function ConsentNotice({ start }: { start: typeof Start.Type | undefined }) {
+  if (!start?.chat) return <PreviewNotice start={start} />;
+  return (
+    <p>
+      Discord requested {start.chat.action} {start.chat.review?.path}. Authorize read access to
+      finish that request. Return to Discord to continue.
+    </p>
+  );
+}
+const selectedReview = (
+  start: typeof Start.Type | undefined,
+  preview: typeof Preview.Type | undefined,
+) => start?.chat?.review ?? preview?.review;
+const approvalDetails = (review: typeof Review.Type | undefined) => ({
+  fingerprint: review?.fingerprint,
+  approved: review?.approved,
+});
 function TicketConsent({ ticket }: { readonly ticket: string }) {
   const base = useAtomSuspense(sheetWorkflowsBaseUrlAtom).value;
   const mounted = useRef(false);
@@ -256,7 +281,7 @@ function TicketConsent({ ticket }: { readonly ticket: string }) {
     setBusy(false);
     setMessage(failed);
   };
-  const review = preview?.review;
+  const review = selectedReview(start, preview);
   const consent = (action: ConsentAction) => {
     const google = window.google;
     if (!start || !google) return fail();
@@ -268,8 +293,7 @@ function TicketConsent({ ticket }: { readonly ticket: string }) {
         action,
         state: start.state,
         code,
-        fingerprint: review?.fingerprint,
-        approved: review?.approved,
+        ...approvalDetails(review),
       };
       if (action === "stage") {
         await post(base, payload, Done);
@@ -281,17 +305,25 @@ function TicketConsent({ ticket }: { readonly ticket: string }) {
       } else {
         const info = await post(base, payload, Preview);
         if (!isCurrent()) return;
-        if (action === "recover") {
-          setStart(undefined);
-          setMessage(
-            "Draft preview restored for your account until this link expires. Reopen the draft from /sheet status. Nothing was staged or approved.",
-          );
-        } else if (reviewComplete(info)) {
+        if (reviewComplete(info)) {
           setStart(undefined);
           setMessage(
             "All ranges approved. Run /sheet check before saving a revision. Live is unchanged.",
           );
+        } else if (start.chat) {
+          setStart(undefined);
+          setMessage(
+            "Google access confirmed. Return to Discord and use the resume command in your private reply.",
+          );
+        } else if (action === "recover") {
+          setStart(undefined);
+          setMessage(
+            "Draft preview restored for your account until this link expires. Reopen the draft from /sheet status. Nothing was staged or approved.",
+          );
         } else if (canContinue(info)) {
+          setMessage(
+            "You can also return to your private Discord reply and run the suggested /sheet connect resume command.",
+          );
           setStart(await post(base, { ticket, action: "begin" }, Start));
         }
         setPreview(info);
@@ -325,7 +357,7 @@ function TicketConsent({ ticket }: { readonly ticket: string }) {
         Google will ask for read-only access to your spreadsheets. We request only this file’s ID,
         title, tab IDs, names and grid bounds. We discard the Google token after each check.
       </p>
-      {!preview && <PreviewNotice start={start} />}
+      {!preview && <ConsentNotice start={start} />}
       <p role="status">{message}</p>
       {preview && <FilePreview preview={preview} />}
       {start && (
