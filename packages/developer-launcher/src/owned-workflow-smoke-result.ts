@@ -1,3 +1,10 @@
+import { createHash } from "node:crypto";
+import { ownedWorkflowPostgresIdentityForPlan } from "./owned-workflow-postgres";
+import { WorkflowDatabaseOid } from "./owned-workflow-postgres-credential-binding";
+import {
+  RepositoryOwnedWorkflowProviderPlanSchema,
+  repositoryOwnedWorkflowProviderPlanMatchesAttempt,
+} from "./owned-workflow-provider-plan";
 import { Effect, Schema } from "effect";
 import type { SqlClient } from "effect/unstable/sql/SqlClient";
 import {
@@ -124,6 +131,131 @@ export const observeSmokeResult = ({
     )
       return yield* deny();
     return { resultDigest: verified.resultDigest, observedAt: start };
+  }).pipe(
+    Effect.timeout("5 seconds"),
+    Effect.mapError(() => new Unverified({})),
+  );
+
+type Plan = typeof RepositoryOwnedWorkflowProviderPlanSchema.Type;
+type Observer = Parameters<typeof observeSmokeResult>[0];
+type ScopeRequest = Pick<
+  Pin,
+  "sessionId" | "generation" | "attemptId" | "sourceRevision" | "storeIdentityDigest"
+> & { owner: string; targetIds: readonly ["smoke.echo"] };
+type Authority = {
+  configuration: Parameters<typeof ownedWorkflowPostgresIdentityForPlan>[0];
+  plan: Plan;
+  attempt: Plan["attempt"];
+  resources: Plan["resourceBindings"];
+  databaseOid: string;
+  shard: string;
+  accepted: Binding;
+};
+
+const derive = Effect.fnUntraced(function* (pins: Authority) {
+  const plan = yield* Schema.decodeUnknownEffect(RepositoryOwnedWorkflowProviderPlanSchema)(
+    pins.plan,
+    strict,
+  );
+  const runtime = plan.workflowRuntime.runtimeBindings;
+  if (!repositoryOwnedWorkflowProviderPlanMatchesAttempt(plan, pins.attempt, pins.resources))
+    return yield* deny();
+  if (
+    !runtime.smokeEnabled ||
+    !runtime.ownedInertSmokeTarget ||
+    runtime.smokeTargets.length ||
+    runtime.triggers.length
+  )
+    return yield* deny();
+  const id = yield* ownedWorkflowPostgresIdentityForPlan(pins.configuration, plan);
+  const storeIdentityDigest = createHash("sha256")
+    .update(
+      JSON.stringify([
+        id.clusterStore,
+        plan.workflowRuntime.workflowGroupTarget,
+        id.executionDatabaseIdentity,
+        id.groupDigest,
+      ]),
+    )
+    .digest("hex");
+  const {
+    sessionId,
+    generation,
+    attemptId,
+    sourceRevision,
+    clusterStore,
+    executionDatabaseIdentity,
+  } = id;
+  const expected = yield* Schema.decodeUnknownEffect(scope)({
+    sessionId,
+    generation,
+    attemptId,
+    sourceRevision,
+    clusterStore,
+    executionDatabaseIdentity,
+    storeIdentityDigest,
+    shard: pins.shard,
+  });
+  const accepted = yield* Schema.decodeUnknownEffect(Binding)(pins.accepted, strict);
+  if (!matches(expected, accepted)) return yield* deny();
+  const request: ScopeRequest = {
+    sessionId,
+    generation,
+    attemptId,
+    sourceRevision,
+    storeIdentityDigest,
+    owner: sessionId,
+    targetIds: ["smoke.echo"],
+  };
+  return { expected, accepted, request };
+});
+
+const boundedClock = (now: () => number, start: number) => {
+  let previous = start;
+  return () => {
+    const current = now();
+    if (!fresh(start, current) || current < previous) return NaN;
+    previous = current;
+    return current;
+  };
+};
+
+// The caller authenticates the plan, independent accepted work, attempt, resource,
+// OID and shard. Keep a dedicated isolated read-only snapshot of the verified
+// tables open and current throughout. Preparation is a trusted pure capability,
+// never a verifier supplied by the observed store.
+export const observePlannedSmoke = ({
+  authority,
+  snapshot,
+  prepare,
+  now,
+}: {
+  authority: Authority;
+  snapshot: Observer["snapshot"] & { databaseOid: string };
+  prepare: (request: ScopeRequest) => Effect.Effect<Observer["prepared"], unknown>;
+  now: () => number;
+}) =>
+  Effect.gen(function* () {
+    const start = now();
+    if (!Schema.is(Schema.Int.check(Schema.isGreaterThan(0)))(start)) return yield* deny();
+    const pins = yield* Effect.try({
+      try: () => structuredClone(authority),
+      catch: () => new Unverified({}),
+    });
+    const { identity, sql, databaseOid } = snapshot;
+    const actual = yield* Schema.decodeUnknownEffect(scope)(identity, strict);
+    if (!Schema.is(WorkflowDatabaseOid)(databaseOid) || pins.databaseOid !== databaseOid)
+      return yield* deny();
+    const { expected, accepted, request } = yield* derive(pins);
+    if (!Schema.toEquivalence(scope)(expected, actual)) return yield* deny();
+    const prepared = yield* prepare(request);
+    return yield* observeSmokeResult({
+      expected,
+      expectedBinding: accepted,
+      snapshot: { identity: actual, sql },
+      prepared,
+      now: boundedClock(now, start),
+    });
   }).pipe(
     Effect.timeout("5 seconds"),
     Effect.mapError(() => new Unverified({})),
