@@ -1,3 +1,4 @@
+import { ResolveScreenshotSourceAction, CaptureAndDeliverScreenshotAction } from "./definition";
 import type { sheets_v4 } from "@googleapis/sheets";
 import { describe, expect, it } from "@effect/vitest";
 import { Cause, ConfigProvider, Effect, Exit, Layer, Option, Schema } from "effect";
@@ -57,7 +58,7 @@ const execution = Schema.decodeUnknownSync(ScreenshotExecution)({
 });
 const captureExecution = Schema.decodeUnknownSync(ScreenshotCaptureExecution)({
   ...execution,
-  target: { url: "https://docs.google.com/render" },
+  target: { spreadsheetId: "sheet_1", url: makeGoogleEmbeddedTableUrl("sheet_1", 42, "B2:D4") },
 });
 
 const makeAuthorization = (
@@ -119,8 +120,9 @@ const captureOperations = (options: {
   return ScreenshotCaptureOperations.pipe(
     Effect.provide(screenshotCaptureOperationsLayer),
     Effect.provideService(ScreenshotBrowser, {
-      capture: () =>
+      capture: (target) =>
         Effect.sync(() => {
+          expect(target.spreadsheetId).toBe("sheet_1");
           options.effects.push("capture");
           return new Uint8Array([1, 2, 3, 4]);
         }),
@@ -264,10 +266,18 @@ describe("screenshot capture workflow", () => {
           },
         } as unknown /* oxlint-disable typescript/no-unsafe-type-assertion -- inherited master site */ as sheets_v4.Sheets /* oxlint-enable typescript/no-unsafe-type-assertion -- inherited master site */;
 
+        for (const invalid of ["", " sheet_1", "a/b", "%2F", "a".repeat(257)])
+          expect(
+            yield* Effect.isFailure(
+              makeScreenshotSourceProvider(client).resolve(invalid, "alpha", 2),
+            ),
+          ).toBe(true);
+        expect(calls).toEqual([]);
         const target = yield* makeScreenshotSourceProvider(client).resolve("sheet_1", "alpha", 2);
 
         expect(calls.sort()).toEqual(["metadata", "schedule"]);
         expect(target).toEqual({
+          spreadsheetId: "sheet_1",
           url: makeGoogleEmbeddedTableUrl("sheet_1", 42, "B2:D4"),
         });
         expect(target.url).toContain("https://docs.google.com/spreadsheets/d/sheet_1/htmlembed?");
@@ -347,6 +357,7 @@ describe("screenshot capture workflow", () => {
     });
     expect(
       Schema.decodeUnknownSync(ScreenshotRenderTargetSchema)({
+        spreadsheetId: "sheet_1",
         url: "https://docs.google.com/spreadsheets/d/sheet_1/htmlembed",
       }),
     ).toBeDefined();
@@ -434,7 +445,11 @@ describe("screenshot capture workflow", () => {
     Effect.gen(function* () {
       const deliveryKey = makeScreenshotDeliveryKey(invocationId);
       const result = yield* makeScreenshotsCaptureAndDeliverWorkflowBody({
-        resolve: () => Effect.succeed({ url: "https://docs.google.com/render" }),
+        resolve: () =>
+          Effect.succeed({
+            spreadsheetId: "sheet_1",
+            url: makeGoogleEmbeddedTableUrl("sheet_1", 42, "B2:D4"),
+          }),
         captureAndDeliver: () =>
           Effect.succeed({
             receipt: {
@@ -459,7 +474,7 @@ describe("screenshot capture workflow", () => {
           },
         ],
       });
-      expect(JSON.stringify(result)).not.toContain("https://docs.google.com/render");
+      expect(JSON.stringify(result)).not.toContain("https://docs.google.com/");
       expect(JSON.stringify(result)).not.toContain("content");
     }),
   );
@@ -473,7 +488,10 @@ describe("screenshot capture workflow", () => {
           resolve: () =>
             Effect.sync(() => {
               effects.push("resolve");
-              return { url: "https://docs.google.com/render" };
+              return {
+                spreadsheetId: "sheet_1",
+                url: makeGoogleEmbeddedTableUrl("sheet_1", 42, "B2:D4"),
+              };
             }),
         });
         const captureLayer = screenshotCaptureOperationsLayer.pipe(
@@ -545,3 +563,38 @@ describe("screenshot capture workflow", () => {
     ),
   );
 });
+it.effect("replays only canonical legacy embeds through both version two action schemas", () =>
+  Effect.gen(function* () {
+    const url = makeGoogleEmbeddedTableUrl("sheet_1", 42, "B2:D4");
+    const source = ResolveScreenshotSourceAction.workflow.successSchema;
+    const capture = CaptureAndDeliverScreenshotAction.workflow.payloadSchema;
+    expect(ResolveScreenshotSourceAction.version).toBe("2");
+    expect(CaptureAndDeliverScreenshotAction.version).toBe("2");
+    const effects: string[] = [];
+    const operations = yield* captureOperations({ effects, authorize: () => Effect.void });
+    for (const target of [{ url }, { url, spreadsheetId: "sheet_1" }]) {
+      const replay = yield* Schema.decodeUnknownEffect(source)(target);
+      const payload = yield* Schema.decodeUnknownEffect(capture)({ ...execution, target: replay });
+      yield* operations.captureAndDeliver(payload);
+    }
+    expect(effects).toEqual(["capture", "deliver", "capture", "deliver"]);
+    for (const target of [
+      { spreadsheetId: "other", url },
+      { spreadsheetId: undefined, url },
+      { spreadsheetId: null, url },
+      { url: url + "#" },
+      { url: url + "&gid=2" },
+      { url: url.replace("sheet_1", "other/../sheet_1") },
+      { url: "https://docs.google.com/render" },
+    ]) {
+      expect(Schema.is(source)(target)).toBe(false);
+      expect(Schema.is(capture)({ ...execution, target })).toBe(false);
+    }
+    expect(
+      yield* Effect.isFailure(
+        operations.captureAndDeliver({ ...execution, target: { spreadsheetId: "other", url } }),
+      ),
+    ).toBe(true);
+    expect(effects).toHaveLength(4);
+  }),
+);

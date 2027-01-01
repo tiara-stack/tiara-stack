@@ -1,3 +1,4 @@
+import { embedUrl, spreadsheetId as SpreadsheetId } from "./target";
 import type { sheets_v4 } from "@googleapis/sheets";
 import { Context, Data, Effect, Layer, Predicate, Schedule, Schema } from "effect";
 import {
@@ -17,9 +18,6 @@ import {
   type WebConfigurationSheetTab,
 } from "../shared/webConfigurationSheets";
 
-const SpreadsheetId = Schema.Trimmed.check(Schema.isNonEmpty())
-  .check(Schema.isMaxLength(256))
-  .check(Schema.isPattern(/^[A-Za-z0-9_-]+$/u));
 const SheetTitle = Schema.Trimmed.check(Schema.isNonEmpty()).check(Schema.isMaxLength(256));
 const ScreenshotRange = Schema.Trimmed.check(Schema.isNonEmpty())
   .check(Schema.isMaxLength(256))
@@ -190,22 +188,7 @@ const tabsFromMetadata = (
     return Predicate.isNumber(sheetId) && Predicate.isString(title) ? [{ sheetId, title }] : [];
   });
 
-export const makeGoogleEmbeddedTableUrl = (
-  spreadsheetId: string,
-  gid: number,
-  range: string,
-): string => {
-  const url = new URL(
-    `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/htmlembed`,
-  );
-  url.searchParams.set("single", "true");
-  url.searchParams.set("gid", String(gid));
-  url.searchParams.set("range", range);
-  url.searchParams.set("widget", "false");
-  url.searchParams.set("chrome", "false");
-  url.searchParams.set("headers", "false");
-  return url.toString();
-};
+export const makeGoogleEmbeddedTableUrl = embedUrl;
 
 export const makeScreenshotSourceProvider = (
   client: sheets_v4.Sheets,
@@ -276,9 +259,10 @@ export const makeScreenshotSourceProvider = (
         ),
       );
       const url = makeGoogleEmbeddedTableUrl(spreadsheetId, gid, range);
-      return yield* Schema.decodeUnknownEffect(ScreenshotRenderTargetSchema)({ url }).pipe(
-        Effect.mapError(() => resolutionError("InvalidRenderTarget")),
-      );
+      return yield* Schema.decodeUnknownEffect(ScreenshotRenderTargetSchema)({
+        spreadsheetId,
+        url,
+      }).pipe(Effect.mapError(() => resolutionError("InvalidRenderTarget")));
     }),
 });
 
