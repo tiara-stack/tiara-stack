@@ -133,7 +133,7 @@ export const makeUpdateAnnouncements = (sheetWebBaseUrl: URL = defaultSheetWebBa
       id: "command-migration-2027-01-01",
       publishedAt: "2027-01-01T00:00:00.000Z",
       title: "Find your TiaraBot commands",
-      description: `Check your room privately with /context. Try /schedule day:2, /fillers or /order for your event. Inspect pending sheet changes privately with /sheet review before publishing. Find replacements in /help or open the migration guide: ${commandMigrationUrl(sheetWebBaseUrl)}`,
+      description: `Check your room privately with /context. Try /schedule day:2, /fillers or /order for your event. Review a saved revision privately with /sheet review revision_id:… before activation. Find replacements in /help or open the migration guide: ${commandMigrationUrl(sheetWebBaseUrl)}`,
       color: 0x33ccbb,
     },
   ] as const satisfies ReadonlyArray<UpdateAnnouncementSource>;

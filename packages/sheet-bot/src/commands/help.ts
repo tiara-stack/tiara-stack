@@ -17,10 +17,10 @@ export const helpHandler = Effect.fn("help")(function* (base: URL) {
       allowed_mentions: { parse: [] },
       content: [
         "**Find your target** · /context shows the current server, channel and room privately. Choose a server in DMs. Switching servers clears the room. Only one matching running channel selects a room automatically. A check-in destination alone never does.",
-        "**Look up an event** · /schedule list → /schedule day:2 (defaults to you), /fillers list → /fillers, /screenshot and /slot list are private by default. Share with visibility:public only in the selected server. Use /team for saved teams.",
+        "**Look up an event** · /schedule list → /schedule day:2 (defaults to you), /fillers list → /fillers and /screenshot are private. /slot list defaults to private. Only monitors can share slots here with /slot list day:2 visibility:public in the same server. Use /team for saved teams.",
         "**Run a room** · /checkin manual → /checkin send to the configured destination. Use /checkin edit for one hour, /checkin test for a local test, /room_order manual → /order and /kick for reviewed cleanup. /slot post puts a button here.",
         "**Manage settings** · /server status, /room status and /lockdown setup. Use /dm checkin or /dm monitor with status, enable or disable. Choose delivery with /dm client.",
-        "**Manage sheets privately** · /sheet status → /sheet connect or /sheet edit → /sheet check → /sheet review. Review before saving or activating. Use /sheet history to restore.",
+        "**Manage sheets privately** · /sheet status → /sheet connect or /sheet edit → /sheet check → /sheet save. Use /sheet review revision_id:… before activation. For another server, use server on status and server_id on review, export and import. Restore an earlier revision in Dashboard → Server settings → Sheet mappings → Roll back.",
         "**Resume work** · /requests finds your requests. /status checks bot readiness.",
         `[All command changes and dashboard links](${commandMigrationUrl(base)})`,
       ].join("\n\n"),

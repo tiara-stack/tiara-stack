@@ -43,6 +43,11 @@ it.effect("leads returning users from the opt-in update to private help and the 
       "channel",
     ])
       expect(replies[1]).toContain(example);
+    expect(replies[1]).toContain("/slot list day:2 visibility:public");
+    expect(replies[1]).toContain("/sheet review revision_id:");
+    expect(replies[1]).toContain("server_id");
+    expect(replies[1]).toContain("Roll back");
+    expect(replies[1]).not.toContain("/sheet history");
     expect(String(replies[1]).length).toBeLessThanOrEqual(2000);
   }),
 );

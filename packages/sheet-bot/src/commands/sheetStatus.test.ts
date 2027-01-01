@@ -2848,6 +2848,15 @@ it.effect("registers the shared approval alongside moves and removals within Dis
     expect(data.options.find((o) => o.name === "status")?.options).toEqual([
       expect.objectContaining({ name: "server" }),
     ]);
+    for (const name of ["export", "import", "review", "rollback"]) {
+      const options = data.options.find((o) => o.name === name)?.options;
+      expect(options).toContainEqual(expect.objectContaining({ name: "server_id" }));
+      if (name === "review" || name === "rollback") {
+        expect(options).toContainEqual(
+          expect.objectContaining({ name: "revision_id", required: true }),
+        );
+      }
+    }
     const edit = data.options.find((o) => o.name === "edit");
     expect(edit?.options.length).toBeLessThanOrEqual(25);
     expect(edit?.options).toContainEqual(
