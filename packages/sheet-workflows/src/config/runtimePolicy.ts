@@ -1,6 +1,6 @@
 import { Config, ConfigProvider, Effect, Option } from "effect";
 import type { ConfigError } from "effect/Config";
-import { config } from "./config";
+import { config, runtimeSourceRevision } from "./config";
 import {
   selectedSheetWorkflowActionVersions,
   selectedSheetWorkflowDurableFormatVersions,
@@ -31,6 +31,13 @@ export type SheetWorkflowsRuntimeRole =
  * but owns no autonomous triggers, smoke enqueue, runner, or reconciliation.
  */
 export type SheetWorkflowsRuntimePolicy = {
+  readonly sourceRevision: string;
+  readonly evidenceSourceDigest: string;
+  readonly previewSessionId: string;
+  readonly boundGeneration?: number;
+  readonly boundAttempt?: string;
+  readonly clusterPrefix?: string | undefined;
+  readonly preview: ProducerRuntimeValidationInput;
   readonly role: SheetWorkflowsRuntimeRole;
   readonly producer: boolean;
   readonly workflowApi: boolean;
@@ -142,14 +149,15 @@ export const sheetWorkflowsRuntimePolicy: Effect.Effect<SheetWorkflowsRuntimePol
     const role = yield* config.sheetWorkflowsRole;
     const statePlanePolicy = yield* config.statePlanePolicy;
     const previewSessionId = yield* config.workflowsPreviewSessionId;
-    const previewSourceRevision = yield* config.workflowsSourceRevision;
+    const revision = yield* runtimeSourceRevision(role, statePlanePolicy, previewSessionId);
+    const previewSourceRevision = revision.sourceRevision;
     const previewApiEndpoint = yield* config.workflowsPreviewApiEndpoint;
     const previewGroupTarget = yield* config.workflowsPreviewGroupTarget;
     const previewApiArtifactDigest = yield* config.workflowsPreviewApiArtifactDigest;
     const previewManifestDigest = yield* config.workflowsPreviewManifestDigest;
     const previewCatalogDigest = yield* config.workflowsPreviewCatalogDigest;
     const previewSchemaArtifactDigest = yield* config.workflowsPreviewSchemaArtifactDigest;
-    yield* validateProducerRuntime({
+    const preview = {
       role,
       statePlanePolicy,
       previewSessionId,
@@ -160,7 +168,8 @@ export const sheetWorkflowsRuntimePolicy: Effect.Effect<SheetWorkflowsRuntimePol
       previewManifestDigest,
       previewCatalogDigest,
       previewSchemaArtifactDigest,
-    });
+    };
+    yield* validateProducerRuntime(preview);
     const { autonomousTriggerNames, smokeEnqueueEnabled, triggerTargetOwner } =
       yield* configuredTriggerSettings(role, statePlanePolicy);
     const producer = role === "producer";
@@ -169,6 +178,12 @@ export const sheetWorkflowsRuntimePolicy: Effect.Effect<SheetWorkflowsRuntimePol
     const reconciliationConsumer = role === "runner" || role === "combined";
 
     return {
+      ...revision,
+      preview,
+      evidenceSourceDigest: previewSourceRevision.startsWith("sha256:")
+        ? previewSourceRevision
+        : "",
+      previewSessionId,
       role,
       producer,
       workflowApi,
