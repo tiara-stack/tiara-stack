@@ -1,3 +1,4 @@
+import { roomLabels } from "./roomLabels";
 import { literalDraftText } from "./sheetChanges";
 import {
   sheetScheduleFields as fields,
@@ -192,69 +193,6 @@ const findSchedules = (input: EditInput, source: WebSheetConfiguration, tabs: Ta
     matches,
     needsSelection: matches.length > 1 || (group.length > 1 && (!input.tab || !input.hours)),
   };
-};
-
-// Reserve space for five tab-qualified hours ranges, navigation and the resume hint.
-// Only abbreviate the display name. Matching always uses the complete room name.
-const roomLabel = (name: string) => {
-  if (name.length <= 56) return name;
-  // Keep distinguishing suffixes and avoid splitting UTF-16 surrogate pairs.
-  const prefix = name.slice(0, 28).replace(/[\uD800-\uDBFF]$/u, "");
-  const suffix = name.slice(-27).replace(/^[\uDC00-\uDFFF]/u, "");
-  return prefix + "…" + suffix;
-};
-
-// Sorted extremes share the common prefix of the group. Keep a little context
-// before the difference so a shorter name or a split surrogate remains readable.
-const distinctiveStart = (names: readonly string[]) => {
-  const first = names[0] ?? "";
-  const last = names.at(-1) ?? "";
-  let offset = 0;
-  while (offset < first.length && first[offset] === last[offset]) offset++;
-  return Math.max(0, offset - 8);
-};
-
-// Reserve literal labels too: a user-supplied room can look like a generated choice.
-const makeDistinctLabel = (reserved: Set<string>) => {
-  let position = 0;
-  return (name: string, offset: number) => {
-    const suffix = "…" + name.slice(-8).replace(/^[\uDC00-\uDFFF]/u, "");
-    let label: string;
-    do {
-      const marker = `${++position}. …`;
-      const fragment = name
-        .slice(offset, offset + 56 - marker.length - suffix.length)
-        .replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/gu, "");
-      label = marker + fragment + suffix;
-    } while (reserved.has(label));
-    reserved.add(label);
-    return label;
-  };
-};
-
-// Compare names across the whole configuration so labels remain stable across pages.
-const roomLabels = (rows: readonly SheetScheduleConfiguration[]) => {
-  const labels = new Map<string, string>();
-  const groups = new Map<string, string[]>();
-  for (const { channel } of rows) {
-    if (labels.has(channel)) continue;
-    const label = roomLabel(channel);
-    labels.set(channel, label);
-    const group = groups.get(label);
-    if (group) group.push(channel);
-    else groups.set(label, [channel]);
-  }
-  const distinctLabel = makeDistinctLabel(new Set(labels.values()));
-  for (const key of Array.from(groups.keys()).sort()) {
-    const names = groups.get(key) ?? [];
-    if (names.length < 2) continue;
-    names.sort();
-    const offset = distinctiveStart(names);
-    for (const name of names) {
-      if (name !== key) labels.set(name, distinctLabel(name, offset));
-    }
-  }
-  return (channel: string) => labels.get(channel) ?? roomLabel(channel);
 };
 
 const selectionPage = (
@@ -664,7 +602,11 @@ const schedulePreview = (
     return prompt(
       "No match. Correct the room, day, tab or hours in /sheet edit. Nothing was created. Use field:add to create a schedule.",
     );
-  const labelForRoom = roomLabels(source.schedules);
+  // Reserve space for five tab-qualified ranges, navigation and the resume hint.
+  const labelForRoom = roomLabels(
+    source.schedules.map((row) => row.channel),
+    56,
+  );
   const context = (r: SheetScheduleConfiguration) =>
     `${literalDraftText(labelForRoom(r.channel))} · Day ${r.day}`;
   const label = (r: SheetScheduleConfiguration) =>

@@ -1,3 +1,4 @@
+import { roomLabels } from "./roomLabels";
 import { Discord, Ix } from "dfx";
 import { ComponentType, MessageFlags, InteractionType } from "discord-api-types/v10";
 import { makeButton, makeMessageComponent, InteractionResponse } from "dfx-discord-utils/utils";
@@ -178,28 +179,45 @@ const settlePage =
     return Cache.set(pending, id, replacement);
   };
 
+// A room may literally be named "Next page". Keep its name intact and
+// distinguish the navigation control without changing the selection value.
+const pageControl = (
+  rooms: readonly Choice[],
+  label: string,
+  value: string,
+  page: number,
+): Choice => {
+  const taken = new Set(rooms.map((option) => option.label));
+  let unique = label;
+  for (let index = 1; taken.has(unique); index++) unique = label + " (" + index + ")";
+  return { label: unique, value, page };
+};
+
 const roomPage = (rows: readonly Room[], target: number, id: string) => {
   // Reserve two of Discord's 25 options for navigation on multi-page menus.
   const size = rows.length > 25 ? 23 : 25;
   const count = Math.ceil(rows.length / size);
   const page = Math.min(target, count - 1);
   const start = page * size;
+  const labelFor = roomLabels(
+    rows.map((row) => row.name?.trim() ?? ""),
+    100,
+  );
   const choices: Choice[] = rows.slice(start, start + size).map((room, i) => ({
     room,
-    label: (room.name ?? "")
-      .trim()
-      .slice(0, 100)
-      .replace(/[\uD800-\uDBFF]$/u, ""),
+    label: labelFor(room.name?.trim() ?? ""),
     value: id + ":" + i,
   }));
-  if (page > 0) choices.push({ label: "Previous page", value: id + ":previous", page: page - 1 });
-  if (page + 1 < count) choices.push({ label: "Next page", value: id + ":next", page: page + 1 });
+  if (page > 0) choices.push(pageControl(choices, "Previous page", id + ":previous", page - 1));
+  if (page + 1 < count) choices.push(pageControl(choices, "Next page", id + ":next", page + 1));
   return { page, count, choices };
 };
 
 const roomOption = (option: Choice) => {
   const { label, value } = option;
-  if ("room" in option && option.room.running && option.room.conversationId)
+  if ("page" in option)
+    return { label, value, description: "Go to room page " + (option.page + 1) };
+  if (option.room.running && option.room.conversationId)
     return { label, value, description: `Running channel ID ${option.room.conversationId}` };
   return { label, value };
 };
@@ -441,17 +459,19 @@ export const makeRoomAutocomplete = (
     const query = String(yield* Ix.focusedOptionValue)
       .trim()
       .toLowerCase();
-    return [
+    const names = [
       ...new Set(
         rows
           .filter((row) => row.workspaceId === server)
           .map((row) => row.name?.trim())
           .filter(Predicate.isString),
       ),
-    ]
-      .filter((room) => room.length <= 100 && room.toLowerCase().includes(query))
+    ];
+    const labelFor = roomLabels(names, 100);
+    return names
+      .filter((room) => room.length > 0 && room.toLowerCase().includes(query))
       .slice(0, 25)
-      .map((room) => ({ name: room, value: scheduledRoomValue(server, room) }));
+      .map((room) => ({ name: labelFor(room), value: scheduledRoomValue(server, room) }));
   }).pipe(
     Effect.timeout("2 seconds"),
     Effect.catchCause(() => Effect.succeed([])),
