@@ -10,7 +10,7 @@ For caller access and every slash-command parameter, see [Command permissions an
 Use `/help` for tasks. The table shows the planned final names. Rows marked **Planned** are still changing.
 Today, `/sheet status`, `/sheet check`, `/sheet connect` and `/sheet edit` use `server`.
 For `/sheet export`, `/sheet import`, `/sheet save`, `/sheet review`, `/sheet activate`,
-`/sheet discard` and `/sheet rollback`, use `server_id` until the switch to `server`.
+`/sheet discard`, `/sheet history` and `/sheet rollback`, use `server_id` until the switch to `server`.
 Replace `channel_name` with `room` and use `channel` for a Discord conversation.
 Keep `day`, `hour`, `user` and `start_hour` where applicable. For `/slot list`, replace
 `message_type:ephemeral` with `visibility:private` and `message_type:persistent` with `visibility:public`.
@@ -33,7 +33,7 @@ Keep `day`, `hour`, `user` and `start_hour` where applicable. For `/slot list`, 
 | `/sheet list`, `/server set sheet`, `/sheet set`                                 | `/sheet status` for inspection, `/sheet connect` for either setup path                                         |
 | `/sheet edit_scalar`, `/sheet edit_range`, `/sheet edit_entry`                   | `/sheet edit` with guided or direct inputs                                                                     |
 | `/sheet save`, `/sheet activate`, `/sheet discard`                               | **Planned** — consolidated actions in `/sheet review`. Today use separate commands below.                      |
-| `/sheet rollback`                                                                | **Planned** — `/sheet history`. Today use **Roll back** in Sheet mappings.                                     |
+| `/sheet rollback`                                                                | `/sheet history` for revisions. Keep `/sheet rollback revision_id:legacy` for legacy settings.                 |
 | `/sheet export`, `/sheet import`                                                 | Keep `/sheet export` and `/sheet import`. Replace the import `confirm` flag with exact-file preview approval   |
 
 ### Choose a destination
@@ -76,7 +76,23 @@ Both commands are available today. Consolidating actions under `/sheet review` i
 Use `/sheet save` to create a revision without changing live settings. Pass its ID to
 `/sheet review` as `revision_id`. Inspect the private preview before using `/sheet activate`
 with the revision ID and approval number. Use `/sheet discard` to review a draft before discarding it.
-To restore an earlier revision, open **Dashboard → Server settings → Sheet mappings** and choose
+
+Run `/sheet history` privately to list retained revisions. Supply `revision_id` to compare
+one with live and see pending draft changes separately. Use the same server, channel and
+revision with the approval number from your comparison within five minutes.
+
+- **Copy to draft** (`action:copy`) leaves live and saved revisions unchanged. If work is
+  pending, review what will be lost before choosing **Replace draft** (`action:replace`).
+  You can copy a revision to repair a deleted tab or invalid range.
+- **Restore live** (`action:restore`) rolls back live settings and resets the shared draft.
+  Only previously live revisions qualify. Resolve unrelated pending work first. Exporting
+  a backup with `/sheet export source:draft` leaves the draft in place. To remove it,
+  review and confirm `/sheet discard` separately. Compare again after any draft or live change.
+
+Use `/sheet activate` for a reviewed candidate that has never been live.
+Use `/sheet rollback revision_id:legacy` for the retained legacy source.
+
+To restore an earlier revision in SheetWeb, open **Dashboard → Server settings → Sheet mappings** and choose
 **Roll back** in activation history. **Restore legacy source** returns to the retained legacy settings.
 
 Export defaults to Live even with a draft.

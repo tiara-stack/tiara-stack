@@ -435,6 +435,7 @@ export const readConfigurationAttachment = Effect.fn("sheet.readConfigurationAtt
 );
 
 const saveConfigurationImport = (options: {
+  readonly operation?: string;
   readonly response: Pick<CommandInteractionResponseContext, "editReply">;
   readonly workflowClient: Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationSaveDraft">;
   readonly workspaceId: typeof WorkspaceId.Type;
@@ -461,7 +462,7 @@ const saveConfigurationImport = (options: {
     return yield* enqueueAndReport(
       options.response,
       options.workspaceId,
-      "Sheet Configuration import",
+      options.operation ?? "Sheet Configuration import",
       "sheetConfiguration.saveDraft",
       (dispatch) => options.workflowClient.enqueueSheetConfigurationSaveDraft(input, dispatch),
       `Saving ${summary} as the draft. The active source remains unchanged until activation.`,
@@ -2719,7 +2720,13 @@ const makeRollbackSubCommand = Effect.gen(function* () {
             command.optionValue("revision_id"),
             "revision_id",
           );
-          const revisionId = revisionText.toLowerCase() === "legacy" ? null : revisionText;
+          if (revisionText.toLowerCase() !== "legacy")
+            return yield* publicationError(
+              "Review the rollback first with /sheet history revision_id:" +
+                statusId(revisionText) +
+                " server_id:" +
+                workspaceId,
+            );
           return yield* enqueueAndReport(
             response,
             workspaceId,
@@ -2730,7 +2737,7 @@ const makeRollbackSubCommand = Effect.gen(function* () {
                 {
                   workspaceId,
                   expectedDraftVersion: state.draftVersion,
-                  revisionId,
+                  revisionId: null,
                 },
                 options,
               ),
@@ -2746,39 +2753,44 @@ type DiscardApproval = {
   live: string | null;
   baseline: string | null;
 };
-const makeDiscardApprovals = Effect.gen(function* () {
-  const cache = yield* Cache.make<string, DiscardApproval | symbol>({
-    capacity: 2048,
-    timeToLive: "5 minutes",
-    lookup: () => Effect.die("Unknown approval"),
+const makeReviewedCheckpoints = <A extends object>(expired: string) =>
+  Effect.gen(function* () {
+    const cache = yield* Cache.make<string, A | symbol>({
+      capacity: 2048,
+      timeToLive: "5 minutes",
+      lookup: () => Effect.die("Unknown approval"),
+    });
+    const locked = (yield* Semaphore.make(1)).withPermits(1);
+    return {
+      cancel: (key: string) => locked(Cache.invalidate(cache, key)),
+      reserve: (key: string, owner: symbol) => locked(Cache.set(cache, key, owner)),
+      publish: (key: string, owner: symbol, value: A) =>
+        locked(
+          Effect.gen(function* () {
+            const current = yield* Cache.getOption(cache, key);
+            if (Option.isNone(current) || current.value !== owner) return false;
+            yield* Cache.set(cache, key, value);
+            return true;
+          }),
+        ),
+      consume: (key: string, matches: (current: A) => boolean) =>
+        locked(
+          Effect.gen(function* () {
+            const current = yield* Cache.getOption(cache, key);
+            if (
+              Option.isNone(current) ||
+              typeof current.value === "symbol" ||
+              !matches(current.value)
+            )
+              return yield* publicationError(expired);
+            yield* Cache.invalidate(cache, key);
+          }),
+        ),
+    };
   });
-  const locked = (yield* Semaphore.make(1)).withPermits(1);
-  return {
-    cancel: (key: string) => locked(Cache.invalidate(cache, key)),
-    reserve: (key: string, owner: symbol) => locked(Cache.set(cache, key, owner)),
-    publish: (key: string, owner: symbol, value: DiscardApproval) =>
-      locked(
-        Effect.gen(function* () {
-          const current = yield* Cache.getOption(cache, key);
-          if (Option.isNone(current) || current.value !== owner) return false;
-          yield* Cache.set(cache, key, value);
-          return true;
-        }),
-      ),
-    consume: (key: string, value: DiscardApproval) =>
-      locked(
-        Effect.gen(function* () {
-          const current = yield* Cache.getOption(cache, key);
-          if (Option.isNone(current) || !Equal.equals(current.value, value))
-            return yield* publicationError("Review changed or expired. Run /sheet discard again.");
-          yield* Cache.invalidate(cache, key);
-        }),
-      ),
-  };
-});
 
 // Reauthorize before exposing either the state or a state-specific read error.
-const loadDiscardState = Effect.fn("sheet.loadDiscardState")(function* (
+const loadReviewedState = Effect.fn("sheet.loadReviewedState")(function* (
   client: StatusClient,
   workspaceId: typeof WorkspaceId.Type,
   checkAccess: ReturnType<typeof requireSheetConfigurationManageAccess>,
@@ -2805,11 +2817,279 @@ const discardChanges = Effect.fn("sheet.discardChanges")(function* (
   return draftChanges(live, state.configuration) || "No pending field changes.";
 });
 
+const historyActions = Schema.Literals(["compare", "copy", "replace", "restore"]);
+const staleHistory = "Review changed or expired. Run /sheet history again.";
+
+const historyReport = (
+  live: SheetConfigurationState["configuration"],
+  draft: SheetConfigurationState["configuration"],
+  revision: typeof WebSheetConfiguration.Type,
+) =>
+  [
+    "Live → revision:",
+    draftChanges(live, revision) || "No differences.",
+    "Live → pending draft:",
+    draft ? draftChanges(live, draft) : "No pending changes.",
+  ].join("\n");
+
+const historyBindings = (
+  revision: typeof WebSheetConfiguration.Type,
+  spreadsheetId: string,
+  metadata: Exclude<Effect.Success<ReturnType<typeof freshPublicationMetadata>>, "revoked">,
+) => {
+  if (!metadata || spreadsheetId !== revision.spreadsheetId)
+    return "Spreadsheet unverified. Compare or copy to draft for repair.";
+  if (hasConfigurationErrors(configurationBindingDiagnostics(revision, metadata.tabs)))
+    return "A tab or range is unavailable. Copy to draft for repair.";
+  return undefined;
+};
+
+const historyRestoreBlocker = (
+  live: SheetConfigurationState["configuration"],
+  draft: SheetConfigurationState["configuration"],
+  revision: typeof WebSheetConfiguration.Type,
+  state: OwnedSheetConfigurationState,
+  bindings: string | undefined,
+) => {
+  if (!live || state.activeRevisionId !== state.source.revisionId)
+    return "No verified live revision.";
+  if (
+    (draft && !Equal.equals(draft, revision)) ||
+    state.baselineDigest !== null ||
+    state.diagnostics.length
+  )
+    return "Resolve pending work first. Export with /sheet export source:draft for backup only. Review /sheet discard separately if needed, then refresh /sheet history.";
+  if (
+    hasConfigurationErrors(validateStoredSheetConfigurationRevision(revision)) ||
+    !scheduleTimeReferenceMetadataForEventFromSource(revision.event)
+  )
+    return "Check the revision and its schedule timing. Copy to draft for repair.";
+  return bindings;
+};
+
+const historyInstructions = (
+  workspaceId: string,
+  state: OwnedSheetConfigurationState,
+  revisionId: string,
+  id: string,
+  copyAction: "replace" | "copy",
+  blocker: string | undefined,
+) =>
+  [
+    "Workspace " +
+      workspaceId +
+      " · Live " +
+      statusId(state.source.revisionId ?? "none") +
+      " · Draft v" +
+      state.draftVersion,
+    "Within five minutes use /sheet history server_id:" +
+      workspaceId +
+      " revision_id:" +
+      statusId(revisionId) +
+      " approval:" +
+      id,
+    copyAction === "replace"
+      ? "Copy to draft replaces the entire shared draft (action:replace). Back up with /sheet export source:draft."
+      : "Copy to draft (action:copy).",
+    "Copy preserves live and history.",
+    blocker
+      ? "Restore disabled. " + blocker
+      : "Restore live (action:restore) rolls back live settings and resets the shared draft. Only previously live revisions qualify.",
+  ].join("\n");
+
+const makeHistorySubCommand = Effect.gen(function* () {
+  const client = yield* SheetZeroClient;
+  const workflow = yield* SheetWorkflowHttpClient;
+  type Revision = Effect.Success<ReturnType<typeof client.getSheetConfigurationRevisions>>[number];
+  const selectHistory = Effect.fn("sheet.selectHistory")(function* (
+    workspaceId: typeof WorkspaceId.Type,
+    state: OwnedSheetConfigurationState,
+    revisionId: string | undefined,
+    action: typeof historyActions.Type,
+  ) {
+    const revisions = yield* Effect.fromResult(
+      yield* readWithAccessCheck(
+        client,
+        workflow,
+        workspaceId,
+        client.getSheetConfigurationRevisions(workspaceId),
+      ),
+    );
+    const rows = revisions.filter((r) => r.workspaceId === workspaceId && r.deletedAt === null);
+    const retained = rows.filter((r) => r.revisionId !== state.source.revisionId);
+    if (!revisionId && action === "compare")
+      return {
+        listing:
+          retained.map((r) => literalDraftText(r.revisionId)).join("\n") ||
+          "No retained revisions.",
+      };
+    const row = retained.find((r) => r.revisionId === revisionId);
+    if (!row) return yield* publicationError("Choose a retained revision from /sheet history.");
+    const active = rows.find((r) => r.revisionId === state.source.revisionId);
+    return { row, active };
+  });
+  const compareHistory = Effect.fn("sheet.compareHistory")(function* (
+    workspaceId: typeof WorkspaceId.Type,
+    state: OwnedSheetConfigurationState,
+    row: Revision,
+    active: Revision | undefined,
+    access: ReturnType<typeof requireSheetConfigurationManageAccess>,
+  ) {
+    const revision = yield* decodeStored(
+      WebSheetConfiguration,
+      row.configuration,
+      "retained revision",
+    );
+
+    if (!active && state.source.revisionId !== null)
+      return yield* publicationError(missingLiveConfigurationMessage(state.source.revisionId));
+    const live = active
+      ? yield* decodeStored(WebSheetConfiguration, active.configuration, "active configuration")
+      : null;
+    const metadata = yield* freshPublicationMetadata(workflow, workspaceId, revision.spreadsheetId);
+    if (metadata === "revoked") return yield* publicationError("Access lost.");
+    const current = yield* loadReviewedState(client, workspaceId, access);
+    if (!Equal.equals(current, state)) return yield* publicationError(staleHistory);
+    const bindings = historyBindings(revision, row.spreadsheetId, metadata);
+    const draft = previewSource(live, state.configuration).draft;
+    const copyAction =
+      draft || state.baselineDigest !== null || state.diagnostics.length > 0
+        ? ("replace" as const)
+        : ("copy" as const);
+    const checkpoint = createHash("sha256")
+      .update(JSON.stringify([state, live, row.revisionId, revision]))
+      .digest("hex");
+    const blocker = historyRestoreBlocker(live, draft, revision, state, bindings);
+    return { live, revision, draft, copyAction, checkpoint, blocker };
+  });
+  const approvals = yield* makeReviewedCheckpoints<{
+    id: string;
+    checkpoint: string;
+    restore: boolean;
+  }>(staleHistory);
+  return yield* CommandHelper.makeSubCommand(
+    (builder) =>
+      builder
+        .setName("history")
+        .setDescription("Privately compare, copy or restore a retained revision")
+        .addStringOption((o) =>
+          o.setName("revision_id").setDescription("Omit to list retained revisions"),
+        )
+        .addStringOption((o) =>
+          o
+            .setName("action")
+            .setDescription("Choose an action from your comparison")
+            .addChoices(
+              { name: "Compare", value: "compare" },
+              { name: "Copy to draft", value: "copy" },
+              { name: "Replace draft", value: "replace" },
+              { name: "Restore live", value: "restore" },
+            ),
+        )
+        .addStringOption((o) =>
+          o.setName("approval").setDescription("Number from your private comparison"),
+        )
+        .addStringOption(serverIdOption("The server to inspect")),
+    (command) =>
+      runDeferredCommand(
+        command.optionValueOptional("server_id"),
+        Effect.fn("sheet.history")(function* (target, response) {
+          const workspaceId = yield* resolveWorkspace(target);
+          const key = (yield* promptKey) + workspaceId;
+          const action = yield* decodeCommandValue(
+            historyActions,
+            command.optionValueOrElse("action", () => "compare"),
+            "action",
+          );
+          const owner = Symbol();
+          if (action === "compare") yield* approvals.reserve(key, owner);
+          const access = requireSheetConfigurationManageAccess(
+            workflow,
+            client.observeAuthorizationLoadWorkspaceCapabilities,
+            workspaceId,
+          );
+          const state = yield* loadReviewedState(client, workspaceId, access);
+          const revisionId = Option.getOrUndefined(command.optionValueOptional("revision_id"));
+          const send = (content: string, report: string) => {
+            const payload = { content, allowed_mentions: { parse: [] } };
+            const full = content + "\n" + report;
+            return full.length <= 2000
+              ? response.editReply({ payload: { ...payload, content: full } })
+              : response.editReplyWithFiles(
+                  [new File([report], "history.txt", { type: "text/plain" })],
+                  { payload: { ...payload, content: content + "\nReview the attached report." } },
+                );
+          };
+          const selection = yield* selectHistory(workspaceId, state, revisionId, action);
+          if (selection.listing !== undefined)
+            return yield* send(
+              "Workspace " + workspaceId + " · Compare with /sheet history revision_id:<ID>",
+              selection.listing,
+            );
+          const { row, active } = selection;
+          const { live, revision, draft, copyAction, checkpoint, blocker } = yield* compareHistory(
+            workspaceId,
+            state,
+            row,
+            active,
+            access,
+          );
+          const approval = command.optionValueOrElse("approval", () => "");
+          const matchesReview = (review: { id: string; checkpoint: string }) =>
+            review.id === approval && review.checkpoint === checkpoint;
+          if (action === "copy" || action === "replace") {
+            if (action !== copyAction) return yield* publicationError(staleHistory);
+            yield* approvals.consume(key, matchesReview);
+            return yield* saveConfigurationImport({
+              response,
+              workflowClient: workflow,
+              workspaceId,
+              state,
+              configuration: revision,
+              diagnostics: validateDecodedWebSheetConfiguration(revision),
+              operation: "Sheet Configuration history copy",
+            });
+          }
+
+          if (action === "restore") {
+            if (blocker) return yield* publicationError("Restore disabled. " + blocker);
+            yield* approvals.consume(key, (review) => review.restore && matchesReview(review));
+            return yield* enqueueAndReport(
+              response,
+              workspaceId,
+              "Sheet Configuration rollback",
+              "sheetConfiguration.rollback",
+              (options) =>
+                workflow.enqueueSheetConfigurationRollback(
+                  {
+                    workspaceId,
+                    expectedDraftVersion: state.draftVersion,
+                    revisionId: row.revisionId,
+                  },
+                  options,
+                ),
+              "Check /sheet status after completion. Refresh /sheet history before further changes.",
+            );
+          }
+          const id = (yield* Ix.Interaction).id;
+          if (!(yield* approvals.publish(key, owner, { id, checkpoint, restore: !blocker })))
+            return yield* publicationError(staleHistory);
+          return yield* send(
+            historyInstructions(workspaceId, state, row.revisionId, id, copyAction, blocker),
+            historyReport(live, draft, revision),
+          );
+        }),
+      ),
+  );
+});
+
 const makeDiscardSubCommand = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
 
-  const approvals = yield* makeDiscardApprovals;
+  const approvals = yield* makeReviewedCheckpoints<DiscardApproval>(
+    "Review changed or expired. Run /sheet discard again.",
+  );
   return yield* CommandHelper.makeSubCommand(
     (builder) =>
       builder
@@ -2842,7 +3122,7 @@ const makeDiscardSubCommand = Effect.gen(function* () {
             zeroClient.observeAuthorizationLoadWorkspaceCapabilities,
             workspaceId,
           );
-          const state = yield* loadDiscardState(zeroClient, workspaceId, recheckAccess);
+          const state = yield* loadReviewedState(zeroClient, workspaceId, recheckAccess);
           const reply = (content: string) =>
             response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
           if (cancel) {
@@ -2877,7 +3157,7 @@ const makeDiscardSubCommand = Effect.gen(function* () {
           }
           const id = yield* requireString(confirmation, "confirm");
           yield* recheckAccess;
-          yield* approvals.consume(key, { id, ...checkpoint });
+          yield* approvals.consume(key, (current) => Equal.equals(current, { id, ...checkpoint }));
           return yield* enqueueAndReport(
             response,
             workspaceId,
@@ -4536,6 +4816,7 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
     const reviewSubCommand = yield* makeReviewSubCommand(approvals);
     const activateSubCommand = yield* makeActivateSubCommand(approvals);
     const rollbackSubCommand = yield* makeRollbackSubCommand;
+    const historySubCommand = yield* makeHistorySubCommand;
     const discardSubCommand = yield* makeDiscardSubCommand;
 
     return yield* CommandHelper.makeCommand(
@@ -4566,6 +4847,7 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
           .addSubcommand(() => reviewSubCommand.data)
           .addSubcommand(() => activateSubCommand.data)
           .addSubcommand(() => rollbackSubCommand.data)
+          .addSubcommand(() => historySubCommand.data)
           .addSubcommand(() => discardSubCommand.data)
           .addSubcommand(() => applyAll.data)
           .addSubcommand(() => applyNow.data)
@@ -4590,6 +4872,7 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
             review: reviewSubCommand.handler,
             activate: activateSubCommand.handler,
             rollback: rollbackSubCommand.handler,
+            history: historySubCommand.handler,
             discard: discardSubCommand.handler,
           })
           .pipe(Effect.provideService(Unstorage, storage)),

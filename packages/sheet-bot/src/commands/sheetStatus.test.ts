@@ -223,6 +223,7 @@ const makeHarness = (
   const removed = new Set<string>();
   const namedRunner = { entryId: "original", name: "Mika", hours: [{ start: 8, end: 10 }] };
   let currentVersion = 4;
+  let discarded = false;
   const staging = { mismatch: false, restoresLive: false, versions: Array<number>(), reads: 0 };
   const readDraftVersion = () => {
     if (currentVersion !== simulation.version || !simulation.saved) return currentVersion;
@@ -640,7 +641,7 @@ const makeHarness = (
                     users: { ...live.users, userIds: { ...range, endColumn: 1 } },
                   })),
                   Match.when("active", () => live),
-                  Match.orElse(() => ({ ...live, spreadsheetId: "next-sheet" })),
+                  Match.orElse(() => (discarded ? null : { ...live, spreadsheetId: "next-sheet" })),
                 ),
             }),
       );
@@ -672,12 +673,15 @@ const makeHarness = (
               },
             ]
           : []),
-        ...(mode === "pending"
+        ...(mode === "pending" || mode === "active" || mode === "historical-only"
           ? savedRevisionIds.map((revisionId) => ({
               ...row,
               revisionId,
               spreadsheetId: "next-sheet",
-              configuration: { ...candidate, spreadsheetId: "next-sheet" },
+              configuration: {
+                ...(mode === "historical-only" ? live : candidate),
+                spreadsheetId: "next-sheet",
+              },
               createdBy: "user",
             }))
           : []),
@@ -765,6 +769,10 @@ const makeHarness = (
     },
     revisionSaved: (id: string) => {
       published = id;
+    },
+    finishDiscard: () => {
+      discarded = true;
+      currentVersion++;
     },
     advanceDraft: () => {
       currentVersion++;
@@ -1589,7 +1597,17 @@ const simulatePublicationRead =
   };
 
 const sheetCommandHarness = Effect.fnUntraced(function* (
-  subcommand: "discard" | "import" | "export" | "edit" | "check" | "save" | "status" | "review",
+  subcommand:
+    | "history"
+    | "rollback"
+    | "discard"
+    | "import"
+    | "export"
+    | "edit"
+    | "check"
+    | "save"
+    | "status"
+    | "review",
   writes: Partial<
     Pick<
       SheetWorkflowHttpClientShape,
@@ -1676,6 +1694,14 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                 });
               return success({ draftVersion: 6, activeRevisionId: revisionId });
             }),
+          enqueueSheetConfigurationRollback: (input, options) => {
+            h.queued.push(input);
+            return Effect.succeed({
+              ...ref,
+              invocationId: options?.invocationId ?? ref.invocationId,
+              contractIdentity: "sheetConfiguration.rollback" as const,
+            });
+          },
           enqueueSheetConfigurationDiscardDraft: (input) => {
             h.queued.push(input);
             return Effect.succeed({
@@ -1816,7 +1842,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
   const resume = { type: Kind.Boolean as const, name: "resume", value: true };
   const files: File[] = [];
   const commandName = (options: ReadonlyArray<{ name: string }>, approvalCommand: string) => {
-    if (subcommand === "import") return subcommand;
+    if (subcommand === "import" || subcommand === "history") return subcommand;
     if (options.some((o) => o.name === "approval"))
       return options.some((o) => o.name === "revision_id") ? "activate" : approvalCommand;
     return approvalCommand === "review" ? "review" : subcommand;
@@ -2847,6 +2873,17 @@ it.effect("registers the shared approval alongside moves and removals within Dis
     );
     expect(data.options.find((o) => o.name === "status")?.options).toEqual([
       expect.objectContaining({ name: "server" }),
+    ]);
+    expect(data.options.find((o) => o.name === "history")?.options).toEqual([
+      expect.objectContaining({ name: "revision_id" }),
+      expect.objectContaining({
+        name: "action",
+        choices: ["compare", "copy", "replace", "restore"].map((value) =>
+          expect.objectContaining({ value }),
+        ),
+      }),
+      expect.objectContaining({ name: "approval" }),
+      expect.objectContaining({ name: "server_id" }),
     ]);
     for (const name of ["export", "import", "review", "rollback"]) {
       const options = data.options.find((o) => o.name === name)?.options;
@@ -6465,7 +6502,7 @@ it.effect("warns about an incomplete draft and stops private export after revoca
 
 it.effect("keeps legacy transfers private and read-only without downloading the attachment", () =>
   Effect.gen(function* () {
-    for (const name of ["export", "import"] as const) {
+    for (const name of ["export", "import", "history"] as const) {
       const { invoke, h, files } = yield* sheetCommandHarness(name);
       const reply = yield* invoke(
         "100",
@@ -6484,4 +6521,165 @@ it.effect("keeps legacy transfers private and read-only without downloading the 
       ),
     ),
   ),
+);
+
+const historyOptions = [transferServer, { ...transferServer, name: "revision_id", value: "saved" }];
+const historyAction = (action: string, approval: string) => [
+  ...historyOptions,
+  ...transferAction(action, approval).slice(1),
+];
+
+it.effect("compares a retained revision separately and requires reviewed draft replacement", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("history");
+    expect(yield* invoke("99", [transferServer])).toContain("saved");
+    const review = yield* invoke("100", historyOptions);
+    expect(review).toContain("Live → revision");
+    expect(review).toContain("Live → pending draft");
+    expect(review).toContain("action:replace");
+    expect(review).toContain("/sheet discard");
+    expect(review).not.toContain("action:restore");
+    expect(yield* invoke("101", historyAction("copy", "100"))).toContain("Review");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("102", historyAction("replace", "100"))).toContain("queued");
+    expect(h.queued).toEqual([
+      expect.objectContaining({
+        expectedDraftVersion: 4,
+        configuration: { ...candidate, spreadsheetId: "next-sheet" },
+      }),
+    ]);
+  }).pipe(Effect.provide(transferLayer)),
+);
+
+const historyLayer = Layer.merge(
+  Layer.sync(Harness, () => makeHarness("active", true, north)),
+  Unstorage.memoryLayer,
+);
+
+it.effect("restores a retained revision once after a private rollback and reset review", () =>
+  Effect.gen(function* () {
+    const { invoke, h, requests } = yield* sheetCommandHarness("history");
+    const review = yield* invoke("100", historyOptions);
+    expect(review).toContain("rolls back live settings and resets the shared draft");
+    expect(review).toContain("action:restore");
+    const confirm = historyAction("restore", "100");
+    for (const scope of ["caller", "channel"] as const)
+      expect(yield* invoke("101", confirm, scope)).toContain("expired");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("102", confirm)).toContain("rollback queued");
+    expect(yield* invoke("103", confirm)).toContain("expired");
+    expect(h.queued).toEqual([
+      { workspaceId: north, revisionId: "saved", expectedDraftVersion: 4 },
+    ]);
+    expect(requests.at(-1)).toMatchObject({
+      workspaceId: north,
+      spreadsheetId: "next-sheet",
+      readPolicy: "fresh",
+    });
+  }).pipe(Effect.provide(historyLayer)),
+);
+
+it.effect("keeps a retained revision available for repair after a tab is deleted", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("history");
+    h.tabId = 9;
+    const review = yield* invoke("100", historyOptions);
+    expect(review).toContain("Live → revision");
+    expect(review).toContain("Restore disabled");
+    expect(review).toContain("action:copy");
+    expect(review).not.toContain("action:restore");
+    expect(yield* invoke("101", historyAction("restore", "100"))).toContain("disabled");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("102", historyAction("copy", "100"))).toContain("queued");
+    expect(h.queued).toEqual([
+      expect.objectContaining({
+        expectedDraftVersion: 4,
+        configuration: { ...candidate, spreadsheetId: "next-sheet" },
+      }),
+    ]);
+  }).pipe(Effect.provide(historyLayer)),
+);
+
+for (const change of ["expiry", "draft", "grid", "file", "access"]) {
+  it.effect("rejects retained revision approval after " + change, () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("history");
+      expect(yield* invoke("100", historyOptions)).toContain("action:restore");
+      if (change === "expiry") yield* TestClock.adjust("6 minutes");
+      if (change === "draft") h.advanceDraft();
+      if (change === "grid") h.columnCount = 1;
+      if (change === "file") h.unverified = true;
+      if (change === "access") h.revoke();
+      const reply = yield* invoke("101", historyAction("restore", "100"));
+      expect(reply).toMatch(/expired|disabled|aren't allowed/);
+      expect(reply).not.toMatch(/next-sheet|live-sheet|r1|queued/);
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(historyLayer)),
+  );
+}
+
+it.effect(
+  "keeps retained revision restore blocked through export and refreshes after a separate discard",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("history");
+      const backup = yield* sheetCommandHarness("export");
+      const discard = yield* sheetCommandHarness("discard");
+      expect(yield* invoke("100", historyOptions)).toContain("Restore disabled");
+      yield* backup.invoke("101", [transferServer, namedOption("source", "draft")]);
+      expect(backup.files).toHaveLength(1);
+      expect(yield* invoke("102", historyAction("restore", "100"))).toContain(
+        "Resolve pending work",
+      );
+      expect(yield* discard.invoke("103", [transferServer])).toContain("confirm:103");
+      expect(h.queued).toEqual([]);
+      expect(
+        yield* discard.invoke("104", [transferServer, namedOption("confirm", "103")]),
+      ).toContain("discard queued");
+      h.finishDiscard();
+      expect(yield* invoke("105", historyAction("restore", "100"))).toContain("expired");
+      expect(yield* invoke("106", historyOptions)).toContain("action:restore");
+      expect(yield* invoke("107", historyAction("restore", "106"))).toContain("rollback queued");
+      expect(h.queued).toEqual([
+        expect.objectContaining({ expectedDraftVersion: 4 }),
+        { workspaceId: north, revisionId: "saved", expectedDraftVersion: 5 },
+      ]);
+    }).pipe(Effect.provide(transferLayer)),
+);
+
+it.effect("hides retained revision details when access ends during spreadsheet verification", () =>
+  Effect.gen(function* () {
+    const { invoke, h, started, release } = yield* sheetCommandHarness("history");
+    h.blockNextSubmission = true;
+    const comparing = yield* invoke("100", historyOptions).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    h.revoke();
+    yield* Deferred.succeed(release, undefined);
+    const denial = yield* Fiber.join(comparing);
+    expect(denial).toContain("aren't allowed");
+    expect(denial).not.toMatch(/next-sheet|live-sheet|r1|approval:|draft|saved/);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(historyLayer)),
+);
+
+it.effect("does not borrow live timing to restore a retained revision without an anchor", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("history");
+    const review = yield* invoke("100", historyOptions);
+    expect(review).toContain("schedule timing");
+    expect(review).toContain("action:copy");
+    expect(yield* invoke("101", historyAction("restore", "100"))).toContain("Restore disabled");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("historical-only", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect("routes direct retained revision rollback through history review", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("rollback");
+    expect(yield* invoke("100", historyOptions)).toContain("/sheet history revision_id:saved");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(historyLayer)),
 );
