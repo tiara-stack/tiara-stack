@@ -2703,8 +2703,16 @@ it.effect("keeps local findings on outage and blocks stale or invalid bindings",
     const denied = yield* checkSheet("invalid", "denied");
     expect(denied.reply).toContain("users.userIds");
     expect(denied.reply).toContain("sharing");
+    expect(denied.reply).not.toMatch(/private details|temporarily unavailable/);
     const { reply } = yield* checkSheet("invalid", "outage");
-    for (const part of ["users.userIds", "unverified", "retry", "sharing", "blocked"])
+    expect(reply).not.toMatch(/private details|sharing/);
+    for (const part of [
+      "users.userIds",
+      "unverified",
+      "retry",
+      "temporarily unavailable",
+      "blocked",
+    ])
       expect(reply).toContain(part);
     for (const [provider, finding] of [
       ["small", "SheetOutOfBounds"],
@@ -8098,7 +8106,9 @@ it.effect(
       expect(unavailable).toContain("Configuration: passed");
       expect(unavailable).toContain("Provider: unverified");
       expect(unavailable).toContain("Focused result: blocked");
-      expect(unavailable).not.toMatch(/private provider failure|Readiness: ready/);
+      expect(unavailable).toContain("temporarily unavailable");
+      expect(unavailable).toContain("retry /sheet check");
+      expect(unavailable).not.toMatch(/sharing|private provider failure|Readiness: ready/);
       expect(requests).toHaveLength(3);
       expect(h.queued).toEqual([]);
     }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
@@ -8145,8 +8155,12 @@ it.effect(
         "Focused result: blocked",
       ])
         expect(denied).toContain(detail);
-      expect(denied).not.toContain("private details");
-      expect(requests).toHaveLength(3);
+      expect(denied).not.toMatch(/private details|temporarily unavailable/);
+      h.metadataDenial = "workspace";
+      const revoked = yield* invoke("8233", focusedFill);
+      expect(revoked).toContain("Access lost");
+      expect(revoked).not.toMatch(/sharing|private details|users\.|Workspace |Focused check/);
+      expect(requests).toHaveLength(4);
       expect(h.queued).toEqual([]);
     }).pipe(
       Effect.provide(Layer.sync(Harness, () => makeHarness("invalid", true, north))),

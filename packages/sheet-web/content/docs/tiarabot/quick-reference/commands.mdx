@@ -40,9 +40,9 @@ Corrections apply once. The current server is selected even in an unmapped chann
 In DMs or when targeting another server, check how the command accepts `server`.
 For `/context` and `/room`, type a server name and select a suggestion from autocomplete.
 Pasting a Discord server ID alone won’t select it. For `/slot list`, enter the target server’s Discord ID.
-For `/schedule` and `/sheet`, select a server suggestion by name or use its ID. Follow the server ID included in private save and recovery instructions.
+For `/schedule`, `/screenshot`, `/fillers` and `/sheet`, select a server suggestion by name or use its ID. Follow the server ID included in private save and recovery instructions.
 Owner-only `/feature` commands always require an explicit server ID.
-An explicit server wins and switching clears the room.
+An explicit server wins. After switching servers, select the room again. A room suggestion from another server won’t work.
 Only a unique running-channel match supplies a room. In a check-in channel or an unmapped
 channel, choose a room when prompted. Selecting it completes a pending private lookup.
 
@@ -68,6 +68,8 @@ A private `/sheet edit` preview changes nothing. To stage your correction in the
 run `/sheet edit save_to_draft:…` with the latest private preview number in the same channel within five minutes.
 If the preview expires, request a new one. Wait for confirmation, then run `/sheet check` and
 review the full draft before using `/sheet review action:save server:…`. Without a draft, the check reads live settings.
+If Google Sheets denies access, check sharing and retry. If verification is temporarily unavailable, retry later with the same server and focus.
+
 Only a complete check establishes readiness. Use `/sheet check focus:fill room:Room A day:2` to check fill rows against hours, or `/sheet check focus:names` to check names against IDs. Add `action:live` to check the live revision. Omit the focus and its filters to check the whole workspace. [Check options and dependencies](/docs/tiarabot/command-reference#check-one-group-or-field).
 
 For direct publication instead of staging, use the approval command offered in the private preview

@@ -126,7 +126,7 @@ const release = {
   "room unset": "server~ room~ channel:boolean checkin_channel:boolean role:boolean",
   "feature enable": "flag_name! server!",
   "feature disable": "flag_name! server!",
-  fillers: "start_hour!:integer end_hour!:integer room~ server",
+  fillers: "start_hour!:integer end_hour!:integer room~ server~",
   kick: "server~ room~ retry hour:number",
   "dm checkin status": "platform=discord",
   "dm checkin enable": "platform=discord client_id",
@@ -136,7 +136,7 @@ const release = {
   "dm monitor disable": "platform=discord",
   "dm client": "client_id! platform=discord",
   order: "server~ room~ hour:number healers:number",
-  screenshot: "day!:number room~ server",
+  screenshot: "day!:number room~ server~",
   schedule: "day!:number user:user server~",
   "sheet check":
     "action=live focus=schedules,users,teams,runners,event,fill,hours,break,monitor,overfill,standby,screenshot,note,visible,ids,names,notes,monitor_ids,monitor_names,oshis room day:integer server~",

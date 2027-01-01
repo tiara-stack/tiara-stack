@@ -8,7 +8,8 @@ import { ScheduleRoomQuery } from "sheet-workflow-contracts";
 import { SheetWorkflowHttpRequestContext } from "../services";
 import { terminalRunFromSubscription } from "../utils/workflowObservation";
 import { SheetZeroClient, SheetWorkflowHttpClient } from "../services";
-import { resolveGuildId } from "../utils/commandHelpers";
+import { contextAutocompleteDefinition, makeReads, resolveServer, choiceValue } from "./context";
+import { isDiscordSnowflakeId } from "../utils/commandHelpers";
 import { loadInteractionWorkspaceCapabilities } from "./sheet";
 
 type Room = {
@@ -20,6 +21,7 @@ type Room = {
 type Target = { workspaceId: WorkspaceId; conversationName?: string };
 type Params = typeof ScheduleRoomQuery.Type;
 export type LookupDeps<P extends Params, R, A> = {
+  resolveChoice?: (value: string) => Effect.Effect<string | undefined, unknown, Ix.Interaction>;
   authorize: (server: string) => Effect.Effect<boolean, unknown, A>;
   conversations: (
     server: string,
@@ -89,6 +91,47 @@ export const lookupReads = Effect.gen(function* () {
       )(),
   };
 });
+const isRoomSuggestion = Schema.is(Schema.String.check(Schema.isPattern(/^room:[0-9a-f]{64}$/u)));
+type LookupCommand = "screenshot" | "fillers";
+export const scopedLookups = (
+  base: Parameters<typeof resolveServer>[0],
+  reads: Effect.Success<typeof lookupReads>,
+) => {
+  const directory = {
+    ...base,
+    requireAccess: (server: string) =>
+      reads.authorize(server).pipe(
+        Effect.filterOrFail(Boolean, () => new Error(denied)),
+        Effect.asVoid,
+      ),
+  };
+  return {
+    ...reads,
+    resolveChoice: (value: string) =>
+      resolveServer(directory, undefined, value).pipe(Effect.map((server) => server?.id)),
+    serverAutocomplete: (name: LookupCommand) =>
+      contextAutocompleteDefinition(directory, "server", name),
+  };
+};
+export const monitorLookups = Effect.gen(function* () {
+  return scopedLookups(yield* makeReads, yield* lookupReads);
+});
+
+const lookupWorkspace = Effect.fn("room.lookupWorkspace")(function* (
+  value: unknown,
+  resolve: LookupDeps<Params, never, never>["resolveChoice"],
+) {
+  if (!Predicate.isString(value)) return yield* Effect.fail(new Error(denied));
+  if (isDiscordSnowflakeId(value)) return yield* Schema.decodeUnknownEffect(WorkspaceId)(value);
+  if (!resolve) return yield* Effect.fail(new Error(denied));
+  const id = yield* resolve(value);
+  if (!id || !isDiscordSnowflakeId(id)) return yield* Effect.fail(new Error(denied));
+  return yield* Schema.decodeUnknownEffect(WorkspaceId)(id);
+});
+
+// A suggestion belongs to the server where it was offered. Typed room names
+// still resolve against the selected server's current schedule.
+const scheduledRoomValue = (id: string, name: string) => "room:" + choiceValue({ id, name });
 type Choice = { label: string; value: string } & ({ room: Room } | { page: number });
 type Pending<P> = {
   caller: string;
@@ -160,24 +203,33 @@ const lookupDescription = (params: Params) =>
     Match.orElse(({ startHour, finishHour }) => `fillers for hours ${startHour}–${finishHour}`),
   );
 
+const lookupChannel = (ix: Discord.APIInteraction, workspaceId: string) =>
+  ix.guild_id === workspaceId ? ix.channel?.id : undefined;
+
+const currentPickerRoom = (rows: readonly Room[], choice: Choice) => {
+  if ("page" in choice) return;
+  const selected = choice.room.name?.trim();
+  // Multiple running channels can map to the same scheduled room.
+  const current = rows.some(
+    (row) => row.conversationId === choice.room.conversationId && row.name?.trim() === selected,
+  );
+  return current ? selected : undefined;
+};
+
 const resolveRoom = (
   rows: readonly Room[],
   request: Target,
   channel: string | undefined,
   choice?: Choice,
 ) => {
-  if (choice && "page" in choice) return;
-  if (choice) {
-    // The schedule is keyed by name and day, but multiple channels can map to it.
-    const current = rows.find(
-      (row) =>
-        row.conversationId === choice.room.conversationId &&
-        row.name?.trim() === choice.room.name?.trim(),
-    );
-    const selected = choice.room.name?.trim();
-    return current?.name?.trim() === selected ? selected : undefined;
-  }
+  if (choice) return currentPickerRoom(rows, choice);
   const name = request.conversationName;
+  if (isRoomSuggestion(name))
+    return (
+      rows
+        .find((row) => scheduledRoomValue(request.workspaceId, row.name?.trim() ?? "") === name)
+        ?.name?.trim() ?? null
+    );
   const matches = rows.filter((r) =>
     name === undefined ? r.running && r.conversationId === channel : r.name?.trim() === name,
   );
@@ -280,13 +332,9 @@ export const makeRoomHandler = <P extends Params, K extends string, R, A>(
               "No active schedule is configured for this server. Ask a manager to configure the sheet.",
           },
         });
-      const name = resolveRoom(
-        rows,
-        request,
-        ix.guild_id === workspaceId ? ix.channel?.id : undefined,
-        choice,
-      );
+      const name = resolveRoom(rows, request, lookupChannel(ix, workspaceId), choice);
       if (name) return yield* deps.deliver({ ...request, conversationName: name });
+      if (name === null) return yield* reject();
       if (!rows.length)
         return yield* response.editReply({
           payload: {
@@ -322,12 +370,10 @@ export const makeRoomHandler = <P extends Params, K extends string, R, A>(
           yield* response.deferReply({ flags: MessageFlags.Ephemeral });
           const request = yield* Effect.gen(function* () {
             const ix = yield* Ix.Interaction;
-            const server = yield* resolveGuildId(
-              Option.orElse(command.optionValueOptional("server"), () =>
-                Option.fromNullishOr(ix.guild_id),
-              ),
+            const workspaceId = yield* lookupWorkspace(
+              Option.getOrElse(command.optionValueOptional("server"), () => ix.guild_id),
+              deps.resolveChoice,
             );
-            const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(server);
             const params = yield* parse((name) => command.optionValue(name));
             const conversationName = Option.getOrUndefined(
               command.optionValueOptional("room"),
@@ -355,45 +401,59 @@ export const makeRoomPicker = <R, E>(handler: {
     );
   });
 
-export const makeRoomAutocomplete = (name: "screenshot" | "fillers") =>
-  Effect.gen(function* () {
-    const reads = yield* lookupReads;
-    const choices = Effect.gen(function* () {
-      const ix = yield* Ix.Interaction;
-      if (ix.type !== InteractionType.ApplicationCommandAutocomplete) return [];
-      const option = (key: string) => {
-        const field = ix.data.options?.find((o) => o.name === key);
-        return field && "value" in field ? field.value : undefined;
-      };
-      const server = yield* Schema.decodeUnknownEffect(WorkspaceId)(
-        option("server") ?? ix.guild_id,
-      );
-      const params = yield* Schema.decodeUnknownEffect(ScheduleRoomQuery)(
-        {
-          screenshot: () => ({ day: option("day") }),
-          fillers: () => ({ startHour: option("start_hour"), finishHour: option("end_hour") }),
-        }[name](),
-      );
-      if (!(yield* reads.authorize(server))) return [];
-      const rows = yield* reads.conversations(server, params);
-      const query = String(yield* Ix.focusedOptionValue)
-        .trim()
-        .toLowerCase();
-      return [...new Set(rows.map((row) => row.name?.trim()).filter(Predicate.isString))]
-        .filter((room) => room.length <= 100 && room.toLowerCase().includes(query))
-        .slice(0, 25)
-        .map((room) => ({ name: room, value: room }));
-    }).pipe(
-      Effect.timeout("2 seconds"),
-      Effect.catchCause(() => Effect.succeed([])),
-    );
-    return Ix.autocomplete(
-      Ix.option(name, "room"),
-      Effect.map(choices, (choices) =>
-        Ix.response({
-          type: Discord.InteractionCallbackTypes.APPLICATION_COMMAND_AUTOCOMPLETE_RESULT,
-          data: { choices },
+// Discord can encode numeric options as text while a command is being composed.
+const autocompleteNumber = Schema.decodeUnknownOption(
+  Schema.Union([Schema.Finite, Schema.FiniteFromString]),
+);
+export const makeRoomAutocomplete = (
+  name: LookupCommand,
+  reads: ReturnType<typeof scopedLookups>,
+) => {
+  const choices = Effect.gen(function* () {
+    const ix = yield* Ix.Interaction;
+    if (ix.type !== InteractionType.ApplicationCommandAutocomplete) return [];
+    const option = (key: string) => {
+      const field = ix.data.options?.find((o) => o.name === key);
+      return field && "value" in field ? field.value : undefined;
+    };
+    const server = yield* lookupWorkspace(option("server") ?? ix.guild_id, reads.resolveChoice);
+    const numberOption = (key: string) => Option.getOrUndefined(autocompleteNumber(option(key)));
+    const params = yield* Schema.decodeUnknownEffect(ScheduleRoomQuery)(
+      {
+        screenshot: () => ({ day: numberOption("day") }),
+        fillers: () => ({
+          startHour: numberOption("start_hour"),
+          finishHour: numberOption("end_hour"),
         }),
-      ),
+      }[name](),
     );
-  });
+    if (!(yield* reads.authorize(server))) return [];
+    const rows = yield* reads.conversations(server, params);
+    const query = String(yield* Ix.focusedOptionValue)
+      .trim()
+      .toLowerCase();
+    return [
+      ...new Set(
+        rows
+          .filter((row) => row.workspaceId === server)
+          .map((row) => row.name?.trim())
+          .filter(Predicate.isString),
+      ),
+    ]
+      .filter((room) => room.length <= 100 && room.toLowerCase().includes(query))
+      .slice(0, 25)
+      .map((room) => ({ name: room, value: scheduledRoomValue(server, room) }));
+  }).pipe(
+    Effect.timeout("2 seconds"),
+    Effect.catchCause(() => Effect.succeed([])),
+  );
+  return Ix.autocomplete(
+    Ix.option(name, "room"),
+    Effect.map(choices, (choices) =>
+      Ix.response({
+        type: Discord.InteractionCallbackTypes.APPLICATION_COMMAND_AUTOCOMPLETE_RESULT,
+        data: { choices },
+      }),
+    ),
+  );
+};

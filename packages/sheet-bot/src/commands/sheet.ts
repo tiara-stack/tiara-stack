@@ -1692,7 +1692,8 @@ const describeForCheck = SheetWorkflowHttpRequestContext.asInteractionUser(
         ),
       );
       if (run.reference.invocationId !== reference.invocationId) return undefined;
-      if (metadataAccessDenied(run.result, mode)) return "revoked" as const;
+      const denial = metadataDenial(run.result, mode);
+      if (denial) return denial;
       if (run.result._tag !== "Success") return undefined;
       const result = run.result.value;
       return result.workspaceId === workspaceId &&
@@ -1815,13 +1816,25 @@ const focusedResult = (workspaceId: string, passed: boolean, liveOnly: boolean) 
       " without a focus.",
   ].join("\n");
 
+type CheckProvider = "verified" | "sharing" | "unavailable";
+const checkMetadata = (
+  metadata: Exclude<Effect.Success<ReturnType<typeof freshPublicationMetadata>>, "revoked">,
+): { provider: CheckProvider; tabs: Tabs | undefined } => {
+  if (metadata === "sharing") return { provider: "sharing", tabs: undefined };
+  return { provider: metadata ? "verified" : "unavailable", tabs: metadata?.tabs };
+};
 const checkProviderSummary = (
-  verified: boolean,
+  provider: CheckProvider,
   bindings: SheetConfigurationState["diagnostics"],
   retry: string,
 ) => {
-  if (!verified)
-    return `unverified · check Google Sheets sharing and retry ${retry}. Open-ended row counts are unverified.`;
+  if (provider !== "verified") {
+    const guidance =
+      provider === "sharing"
+        ? "access denied · check Google Sheets sharing and retry"
+        : "verification temporarily unavailable · retry";
+    return `unverified · ${guidance} ${retry}. Open-ended row counts are unverified.`;
+  }
   return (
     "verified fresh read access · " +
     (bindings.length ? checkFindings(bindings) : "tab IDs and grid bounds passed")
@@ -1836,7 +1849,7 @@ const formatCheckReport = ({
   state,
   local,
   bindings,
-  verified,
+  provider,
   freshChecksPassed,
   time,
   stale,
@@ -1848,7 +1861,7 @@ const formatCheckReport = ({
   readonly scope: CheckScope | undefined;
   readonly local: SheetConfigurationState["diagnostics"];
   readonly bindings: SheetConfigurationState["diagnostics"];
-  readonly verified: boolean;
+  readonly provider: CheckProvider;
   readonly freshChecksPassed: boolean;
   readonly time: number;
   readonly stale: boolean;
@@ -1865,7 +1878,7 @@ const formatCheckReport = ({
       new Date(time).toISOString() +
       " UTC",
     "Configuration: " + (local.length ? checkFindings(local) : "passed"),
-    "Provider: " + checkProviderSummary(verified, bindings, retry),
+    "Provider: " + checkProviderSummary(provider, bindings, retry),
     scope
       ? focusedResult(workspaceId, freshChecksPassed, !draft)
       : checkReadiness(workspaceId, freshChecksPassed, draft, state.diagnostics),
@@ -1907,7 +1920,7 @@ const collectCheckFindings = (
   );
   const freshChecksPassed =
     !stale && tabs !== undefined && !hasConfigurationErrors([...local, ...bindings]);
-  return { local, bindings, freshChecksPassed, verified: tabs !== undefined };
+  return { local, bindings, freshChecksPassed };
 };
 export const runSheetCheck = (
   server: Option.Option<string>,
@@ -1951,12 +1964,14 @@ export const runSheetCheck = (
       yield* access;
       const stale = checkInputsChanged(state, current, liveOnly);
       const time = yield* Clock.currentTimeMillis;
+      const { provider, tabs } = checkMetadata(metadata);
       const report = formatCheckReport({
         scope,
         workspaceId,
         file,
         state,
-        ...collectCheckFindings(configuration, diagnostics, metadata?.tabs, scope, stale),
+        provider,
+        ...collectCheckFindings(configuration, diagnostics, tabs, scope, stale),
         time,
         stale,
         draft,
@@ -2193,7 +2208,7 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
     "publication",
     phase === "standard" ? {} : { timeout: postWriteReadTimeout },
   );
-  if (metadata === "revoked") return yield* publicationError("Access lost.");
+  if (Predicate.isString(metadata)) return yield* publicationError("Access lost.");
   yield* requireSheetConfigurationManageAccess(
     workflow,
     client.observeAuthorizationLoadWorkspaceCapabilities,
@@ -2844,7 +2859,7 @@ const historyBindings = (
     `/sheet review revision_id:${historyRevisionArgument(row.revisionId)} server:${workspaceId}`,
   );
   const guidance = `Copy to draft for repair. If this saved revision matches the current draft, use ${command}`;
-  if (!metadata || row.spreadsheetId !== revision.spreadsheetId)
+  if (!metadata || metadata === "sharing" || row.spreadsheetId !== revision.spreadsheetId)
     return (
       "Could not verify the spreadsheet or confirm this revision was previously live. " + guidance
     );
@@ -4643,11 +4658,11 @@ const continueEdit =
       );
     });
 
-const metadataAccessDenied = (result: unknown, mode: "check" | "publication" = "publication") =>
+const metadataDenial = (result: unknown, mode: "check" | "publication" = "publication") =>
   Match.value(result).pipe(
     Match.when(
       { _tag: "Failure", failure: { _tag: "Declared", error: { _tag: "AuthorizationRevoked" } } },
-      () => true,
+      () => "revoked" as const,
     ),
     Match.when(
       {
@@ -4658,9 +4673,9 @@ const metadataAccessDenied = (result: unknown, mode: "check" | "publication" = "
         },
       },
       // Checks and history can still use stored configuration when Sheets denies access.
-      () => mode === "publication",
+      () => (mode === "publication" ? ("revoked" as const) : ("sharing" as const)),
     ),
-    Match.orElse(() => false),
+    Match.orElse(() => undefined),
   );
 
 const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
@@ -4684,7 +4699,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
               ),
             workflowObservationTimeout,
           );
-          if (metadataAccessDenied(result)) return yield* publicationError("Access lost.");
+          if (metadataDenial(result)) return yield* publicationError("Access lost.");
           if (
             result._tag !== "Success" ||
             reference.invocationId !== ref.invocationId ||
