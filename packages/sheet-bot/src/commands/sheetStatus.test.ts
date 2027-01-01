@@ -673,7 +673,10 @@ const makeHarness = (
               },
             ]
           : []),
-        ...(mode === "pending" || mode === "active" || mode === "historical-only"
+        ...(mode === "pending" ||
+        mode === "active" ||
+        mode === "historical-only" ||
+        mode === "overflow-teams"
           ? savedRevisionIds.map((revisionId) => ({
               ...row,
               revisionId,
@@ -1847,6 +1850,10 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
   ];
   const resume = { type: Kind.Boolean as const, name: "resume", value: true };
   const files: File[] = [];
+  const delivery: { next: Effect.Effect<void, unknown>; attempts: string[] } = {
+    next: Effect.void,
+    attempts: [],
+  };
   const commandName = (options: ReadonlyArray<{ name: string }>, approvalCommand: string) => {
     if (subcommand === "import" || subcommand === "history") return subcommand;
     if (options.some((o) => o.name === "approval"))
@@ -1894,21 +1901,44 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
         },
       };
       const destination = yield* Harness;
+      const deliver = (
+        reply: Parameters<CommandInteractionResponseContext["editReply"]>[0],
+        sent: ReadonlyArray<File> = [],
+      ) => {
+        const next = delivery.next;
+        delivery.next = Effect.void;
+        delivery.attempts.push(sent[0]?.name ?? "inline");
+        return next.pipe(
+          Effect.andThen(() => {
+            files.push(...sent);
+            return destination.response.editReply(reply);
+          }),
+        );
+      };
       yield* command.handler(new CommandHelper(interaction)).pipe(
         Effect.provideService(Ix.Interaction, interaction),
         Effect.provideService(InteractionResponse, {
           ...destination.response,
-          editReplyWithFiles: (sent, reply) => {
-            files.push(...sent);
-            return destination.response.editReply(reply);
-          },
+          editReply: deliver,
+          editReplyWithFiles: (sent, reply) => deliver(reply, sent),
         }),
       );
       yield* destination.response.awaitInitialResponse;
       expect(destination.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
       return JSON.stringify(destination.replies[1]);
     }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))));
-  return { files, invoke, resume, start, h, started, release, requests, data: command.data };
+  return {
+    delivery,
+    files,
+    invoke,
+    resume,
+    start,
+    h,
+    started,
+    release,
+    requests,
+    data: command.data,
+  };
 });
 
 const editCommandHarness = Effect.gen(function* () {
@@ -6560,6 +6590,57 @@ it.effect("compares a retained revision separately and requires reviewed draft r
 const historyLayer = Layer.merge(
   Layer.sync(Harness, () => makeHarness("active", true, north)),
   Unstorage.memoryLayer,
+);
+
+for (const attachment of [false, true]) {
+  it.effect(
+    "failed history delivery cannot authorize writes · " + (attachment ? "attachment" : "inline"),
+    () =>
+      Effect.gen(function* () {
+        const { invoke, h, delivery, files } = yield* sheetCommandHarness("history");
+        delivery.next = Effect.fail(new Error("Discord rejected response"));
+        const failed = yield* invoke("100", historyOptions);
+        expect(delivery.attempts[0]).toBe(attachment ? "history.txt" : "inline");
+        expect(failed).toContain("couldn't complete");
+        expect(failed).not.toContain("approval:");
+        expect(files).toHaveLength(0);
+        const action = attachment ? "replace" : "copy";
+        expect(yield* invoke("101", historyAction(action, "100"))).toContain("expired");
+        if (!attachment)
+          expect(yield* invoke("102", historyAction("restore", "100"))).toContain("expired");
+        expect(h.queued).toEqual([]);
+        expect(yield* invoke("103", historyOptions)).toContain("approval:103");
+        expect(files).toHaveLength(attachment ? 1 : 0);
+        expect(yield* invoke("104", historyAction(action, "103"))).toContain("queued");
+        expect(h.queued).toHaveLength(1);
+      }).pipe(
+        Effect.provide(
+          Layer.sync(Harness, () =>
+            makeHarness(attachment ? "overflow-teams" : "active", true, north, []),
+          ),
+        ),
+        Effect.provide(Unstorage.memoryLayer),
+      ),
+  );
+}
+
+it.effect("a delayed history comparison cannot authorize early or supersede a newer delivery", () =>
+  Effect.gen(function* () {
+    const { invoke, h, delivery, started, release } = yield* sheetCommandHarness("history");
+    delivery.next = Deferred.succeed(started, undefined).pipe(
+      Effect.andThen(Deferred.await(release)),
+    );
+    const first = yield* invoke("100", historyOptions).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    expect(yield* invoke("101", historyAction("restore", "100"))).toContain("expired");
+    expect(yield* invoke("102", historyOptions)).toContain("approval:102");
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(first);
+    expect(yield* invoke("103", historyAction("restore", "100"))).toContain("expired");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("104", historyAction("restore", "102"))).toContain("rollback queued");
+    expect(h.queued).toHaveLength(1);
+  }).pipe(Effect.provide(historyLayer)),
 );
 
 it.effect("restores a retained revision once after a private rollback and reset review", () =>

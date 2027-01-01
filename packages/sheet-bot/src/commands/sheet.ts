@@ -3082,12 +3082,14 @@ const makeHistorySubCommand = Effect.gen(function* () {
             );
           }
           const id = (yield* Ix.Interaction).id;
-          if (!(yield* approvals.publish(key, owner, { id, checkpoint, restore: !blocker })))
-            return yield* publicationError(staleHistory);
-          return yield* send(
+          // Keep the reservation non-actionable until Discord accepts the entire review.
+          const delivered = yield* send(
             historyInstructions(workspaceId, state, row.revisionId, id, copyAction, blocker),
             historyReport(live, draft, revision),
           );
+          if (!(yield* approvals.publish(key, owner, { id, checkpoint, restore: !blocker })))
+            return yield* publicationError(staleHistory);
+          return delivered;
         }),
       ),
   );
