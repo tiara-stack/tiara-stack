@@ -492,3 +492,47 @@ it.effect("keeps shared producers inert and preserves shared API selection", () 
     ).toBe(true);
   }),
 );
+
+const sessionId = "11111111-1111-4111-8111-111111111111";
+for (const role of ["api", "combined", "runner", "browser-runner"]) {
+  for (const plane of ["shared-admission", "deployment-default"]) {
+    it.effect("disables inherited schedules for session-bound " + role + " on " + plane, () =>
+      Effect.gen(function* () {
+        const base = { SHEET_WORKFLOWS_ROLE: role, WORKFLOWS_STATE_PLANE_POLICY: plane };
+        const unbound = yield* runtimeFor(base);
+        const explicit = yield* runtimeFor({
+          ...base,
+          ...inheritedTriggers,
+          WORKFLOWS_PREVIEW_SESSION_ID: "",
+        });
+        const expected = role === "browser-runner" ? [] : ["autoCheckin", "autoRoleCleanup"];
+        expect(unbound.autonomousTriggerNames).toEqual(expected);
+        expect(explicit.autonomousTriggerNames).toEqual(expected);
+        expect(explicit.smokeEnqueue).toBe(unbound.workflowApi);
+        expect(explicit.triggerTargetOwner).toEqual(Option.some("session:inherited"));
+        for (const settings of [
+          {},
+          inheritedTriggers,
+          { WORKFLOWS_AUTONOMOUS_TRIGGER_NAMES: "bad", WORKFLOWS_SMOKE_WORKFLOW_ENABLED: "bad" },
+        ]) {
+          const env = { ...base, ...settings, WORKFLOWS_PREVIEW_SESSION_ID: sessionId };
+          const policy = yield* runtimeFor(env);
+          expect(policy.autonomousTriggerNames).toEqual([]);
+          expect(policy.smokeEnqueue).toBe(false);
+          expect(policy.triggerTargetOwner).toEqual(Option.none());
+          expect(policy.workflowRunner).toBe(unbound.workflowRunner);
+          expect(policy.reconciliationConsumer).toBe(unbound.reconciliationConsumer);
+          expect(yield* runtimeFor(env)).toEqual(policy);
+        }
+        expect(
+          yield* Effect.isFailure(runtimeFor({ ...base, WORKFLOWS_PREVIEW_SESSION_ID: "bad" })),
+        ).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            runtimeFor({ ...base, WORKFLOWS_AUTONOMOUS_TRIGGER_NAMES: "bad" }),
+          ),
+        ).toBe(true);
+      }),
+    );
+  }
+}
