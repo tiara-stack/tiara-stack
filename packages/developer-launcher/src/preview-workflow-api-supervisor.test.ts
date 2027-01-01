@@ -3054,6 +3054,10 @@ it.effect(
           WORKFLOWS_STATE_PLANE_POLICY: "shared-admission",
           WORKFLOWS_AUTONOMOUS_TRIGGER_NAMES: "",
           WORKFLOWS_SMOKE_WORKFLOW_ENABLED: "false",
+          WORKFLOWS_TRIGGER_TARGET_OWNER: "",
+          WORKFLOWS_TRIGGER_TARGET_IDS: "",
+          WORKFLOWS_TRIGGER_CONTROLLER_URL: "",
+          WORKFLOWS_OWNED_PREVIEW_BINDINGS: "",
           WORKFLOWS_PREVIEW_SESSION_ID: created.session.id,
           WORKFLOWS_PREVIEW_GENERATION: "1",
           WORKFLOWS_PREVIEW_GROUP_TARGET: workflowTarget,
@@ -3285,6 +3289,28 @@ it.effect("rejects a producer database URL outside the resolved shared-group end
           },
         }),
       );
+      const triggerOverrides = yield* Effect.forEach(
+        [
+          "WORKFLOWS_AUTONOMOUS_TRIGGER_NAMES",
+          "WORKFLOWS_SMOKE_WORKFLOW_ENABLED",
+          "WORKFLOWS_TRIGGER_TARGET_OWNER",
+          "WORKFLOWS_TRIGGER_TARGET_IDS",
+          "WORKFLOWS_TRIGGER_CONTROLLER_URL",
+          "WORKFLOWS_OWNED_PREVIEW_BINDINGS",
+        ],
+        (key) =>
+          Effect.exit(
+            previewWorkflowApiProcessRequest({
+              ...input,
+              credentialEnvironment: {
+                ...input.credentialEnvironment,
+                POSTGRES_URL:
+                  "postgres://preview:secret@workflows.dev.tiara-stack.moe/tiara?sslmode=verify-full",
+                [key]: "override",
+              },
+            }),
+          ),
+      );
       const overriddenNodeConditions = yield* Effect.exit(
         previewWorkflowApiProcessRequest({
           ...input,
@@ -3304,6 +3330,7 @@ it.effect("rejects a producer database URL outside the resolved shared-group end
         mismatchedDeclaredSchema,
         ...endpointOverrides,
         overriddenNodeConditions,
+        ...triggerOverrides,
       ]) {
         expect(result._tag).toBe("Failure");
         if (result._tag === "Failure") {

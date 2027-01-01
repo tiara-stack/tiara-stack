@@ -1,4 +1,4 @@
-import { Config, ConfigProvider, Effect, Match, Option } from "effect";
+import { Config, ConfigProvider, Effect, Option } from "effect";
 import type { ConfigError } from "effect/Config";
 import { config } from "./config";
 import {
@@ -43,18 +43,23 @@ export type SheetWorkflowsRuntimePolicy = {
   readonly schemaArtifactDigest: string;
 };
 
-const configuredTriggerSettings = (role: SheetWorkflowsRuntimeRole) =>
-  Match.value(role).pipe(
-    Match.when("producer", () =>
-      Effect.succeed({ autonomousTriggerNames: [], smokeEnqueueEnabled: false }),
-    ),
-    Match.orElse(() =>
-      Effect.all({
+// Environment settings cannot establish exclusive target or producer authority.
+// Do not even parse inherited trigger inputs for these runtimes.
+const configuredTriggerSettings = (
+  role: SheetWorkflowsRuntimeRole,
+  policy: ProducerRuntimeValidationInput["statePlanePolicy"],
+) =>
+  role === "producer" || policy === "owned-admission"
+    ? Effect.succeed({
+        autonomousTriggerNames: [],
+        smokeEnqueueEnabled: false,
+        triggerTargetOwner: "",
+      })
+    : Effect.all({
         autonomousTriggerNames: config.workflowsAutonomousTriggerNames,
         smokeEnqueueEnabled: config.workflowsSmokeWorkflowEnabled,
-      }),
-    ),
-  );
+        triggerTargetOwner: config.workflowsTriggerTargetOwner,
+      });
 
 const producerRuntimeConfigError = (message: string) =>
   new Config.ConfigError(new ConfigProvider.SourceError({ message }));
@@ -156,8 +161,8 @@ export const sheetWorkflowsRuntimePolicy: Effect.Effect<SheetWorkflowsRuntimePol
       previewCatalogDigest,
       previewSchemaArtifactDigest,
     });
-    const { autonomousTriggerNames, smokeEnqueueEnabled } = yield* configuredTriggerSettings(role);
-    const triggerTargetOwner = yield* config.workflowsTriggerTargetOwner;
+    const { autonomousTriggerNames, smokeEnqueueEnabled, triggerTargetOwner } =
+      yield* configuredTriggerSettings(role, statePlanePolicy);
     const producer = role === "producer";
     const workflowApi = role === "api" || role === "producer" || role === "combined";
     const workflowRunner = role !== "api" && role !== "producer";
