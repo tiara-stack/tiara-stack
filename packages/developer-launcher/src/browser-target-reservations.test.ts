@@ -1,0 +1,377 @@
+import { expect, it } from "@effect/vitest";
+import { NodeServices } from "@effect/platform-node";
+import { SqliteClient } from "@effect/sql-sqlite-node";
+import { Effect, Layer, type Scope, FileSystem, Path } from "effect";
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
+import { SqlClient } from "effect/unstable/sql";
+import { makePreviewSessionController, previewSessionLeaseMs } from "./preview-sessions";
+import { makeDevelopmentTargetRegistry } from "./preview-targets";
+import { makeBrowserReservationRoutes, ReservationDenied } from "./browser-target-reservations";
+
+const account = "synthetic@example.test";
+const role = "sheet-workflows-runner";
+const sheet = {
+  target: "logical",
+  resourceId: "sheet_a",
+  kind: "spreadsheet" as const,
+  permissionChecks: { read: true, write: true },
+  verifiedAt: 1,
+  credentialIdentity: account,
+};
+const first = {
+  workId: "screenshot:27326d65-56cf-419e-8f8c-5e0802e8ec0c",
+  admissionAttemptId: "27326d65-56cf-419e-8f8c-5e0802e8ec0d",
+};
+const next = { ...first, admissionAttemptId: "27326d65-56cf-419e-8f8c-5e0802e8ec0e" };
+const read = (attempt: typeof first) => ({
+  ...attempt,
+  consumer: "browser-navigation",
+  mode: "read",
+  kind: "spreadsheet",
+  resourceId: sheet.resourceId,
+});
+const setup = (now: () => number) =>
+  Effect.gen(function* () {
+    const api = yield* makePreviewSessionController(now);
+    const registry = yield* makeDevelopmentTargetRegistry(account);
+    yield* registry.registerVerified(sheet);
+    yield* registry.registerVerified({ ...sheet, target: "foreign", resourceId: "sheet_b" });
+    const created = yield* api.create({
+      owner: "ordinary",
+      checkout: "/synthetic",
+      requestedRevision: "revision",
+      manifests: { [role]: "sha256:runner" },
+      targets: ["logical"],
+    });
+    const { id, generation } = created.session;
+    const issue = yield* api.authorizeCredentialIssue(id, generation, role);
+    yield* api.registerCredentialIdentity({
+      id,
+      generation,
+      role,
+      oauthClientId: "client",
+      reservationId: issue.reservationId,
+      credentialName: "ordinary",
+      serviceAccount: "local/runner",
+      credentialFile: "/synthetic/runner",
+    });
+    yield* api.activate(id, generation, created.supervisorIdentity, "revision");
+    return created;
+  });
+const open = (id: string, now: () => number) =>
+  Effect.gen(function* () {
+    const binding = { sessionId: id, generation: 1, role };
+    const token = {
+      previewSession: binding,
+      clientId: "client",
+      accountId: undefined,
+      actorClientId: undefined,
+      sub: undefined,
+      actorSub: undefined,
+      exp: undefined,
+      scopes: new Set<string>(),
+    };
+    const routes = yield* makeBrowserReservationRoutes(
+      {
+        requireAuthorizedHeaders: (h) =>
+          h.authorization === "Bearer synthetic" ? Effect.succeed(token) : Effect.fail("missing"),
+        requireAuthorizedHeadersForTargetWork: (h, w, a) =>
+          h.authorization === "Bearer synthetic" &&
+          w === first.workId &&
+          [first.admissionAttemptId, next.admissionAttemptId].includes(a)
+            ? Effect.succeed(token)
+            : Effect.fail("missing"),
+      },
+      account,
+      now,
+    );
+    const handler = yield* HttpRouter.toHttpEffect(routes.pipe(Layer.provide(HttpRouter.layer)));
+    const send = (op: string, body: unknown) =>
+      Effect.gen(function* () {
+        const request = new Request(
+          "https://controller.invalid/_internal/preview/v1/target/work/" + op,
+          {
+            method: "POST",
+            headers: { authorization: "Bearer synthetic", "content-type": "application/json" },
+            body: JSON.stringify(body),
+          },
+        );
+        const response = yield* handler.pipe(
+          Effect.provideService(
+            HttpServerRequest.HttpServerRequest,
+            HttpServerRequest.fromWeb(request),
+          ),
+        );
+        const text = yield* Effect.promise(() => HttpServerResponse.toWeb(response).text());
+        if (response.status === 202) expect(text).toBe('{"target":"logical"}');
+        return response.status;
+      });
+    const api = yield* makePreviewSessionController(now);
+    return { send, api, token, count: () => api.status(id).pipe(Effect.map((s) => s.unsettled)) };
+  });
+const connect = <A, E>(
+  filename: string,
+  effect: Effect.Effect<A, E, SqlClient.SqlClient | Scope.Scope>,
+) => Effect.scoped(effect.pipe(Effect.provide(SqliteClient.layer({ filename }))));
+it.effect(
+  "serializes duplicate admissions and drains only the exact ended reservation after reopen",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const filename = (yield* Path.Path).join(yield* fs.makeTempDirectoryScoped(), "test.sqlite");
+      const now = () => 1000;
+      const created = yield* connect(filename, setup(now));
+      const id = created.session.id;
+      yield* connect(
+        filename,
+        Effect.gen(function* () {
+          const f = yield* open(id, now);
+          for (const resourceId of ["logical", "sheet_b", "unknown"])
+            expect(yield* f.send("admit", { ...read(first), resourceId })).toBe(503);
+          f.token.clientId = "other";
+          expect(yield* f.send("admit", read(first))).toBe(503);
+          f.token.clientId = "client";
+          const sql = yield* SqlClient.SqlClient;
+          expect(yield* sql.withTransaction(f.send("admit", read(first)))).toBe(503);
+          expect(yield* f.count()).toBe(0);
+          const results = yield* Effect.all(
+            [f.send("admit", read(first)), f.send("admit", read(first))],
+            { concurrency: 2 },
+          );
+          expect(results.sort((a, b) => a - b)).toEqual([202, 503]);
+          expect(yield* f.count()).toBe(1);
+          expect(yield* Effect.isFailure(f.api.settle(id, 1))).toBe(true);
+          expect(yield* f.send("settle", first)).toBe(200);
+          expect(yield* f.send("settle", first)).toBe(200);
+          expect(yield* f.count()).toBe(0);
+          expect(yield* f.send("admit", read(first))).toBe(503);
+          expect(yield* f.send("admit", read(next))).toBe(202);
+          expect(yield* f.send("quarantine", first)).toBe(503);
+          yield* f.api.stop(id, created.ownerIdentity);
+        }),
+      );
+      yield* connect(
+        filename,
+        Effect.gen(function* () {
+          const f = yield* open(id, now);
+          expect(yield* f.count()).toBe(1);
+          expect(
+            yield* Effect.isFailure(
+              f.api.authorizeCredentialRemoval({
+                id,
+                generation: 1,
+                role,
+                oauthClientId: "client",
+                serviceAccount: "local/runner",
+              }),
+            ),
+          ).toBe(true);
+          expect(yield* f.send("settle", first)).toBe(503);
+          expect(yield* f.send("settle", next)).toBe(200);
+          expect(yield* f.count()).toBe(0);
+          expect(yield* f.send("admit", read(next))).toBe(503);
+        }),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("holds quarantine through expiry and refuses stale identities", () =>
+  connect(
+    ":memory:",
+    Effect.gen(function* () {
+      let time = 1000;
+      const now = () => time;
+      const {
+        session: { id },
+      } = yield* setup(now);
+      const f = yield* open(id, now);
+      f.token.previewSession.generation = 2;
+      expect(yield* f.send("admit", read(first))).toBe(503);
+      f.token.previewSession.generation = 1;
+      expect(yield* f.send("admit", read(first))).toBe(202);
+      f.token.clientId = "wrong";
+      expect(yield* f.send("settle", first)).toBe(503);
+      f.token.clientId = "client";
+      expect(yield* f.send("quarantine", first)).toBe(200);
+      expect(yield* f.send("admit", read(next))).toBe(503);
+      time += previewSessionLeaseMs;
+      expect(yield* f.send("settle", first)).toBe(503);
+      expect(yield* f.count()).toBe(1);
+    }),
+  ),
+);
+
+it.effect("allows independent reads but rejects new reservations at the deadline", () =>
+  connect(
+    ":memory:",
+    Effect.gen(function* () {
+      let time = 1000;
+      const now = () => time;
+      const {
+        session: { id },
+      } = yield* setup(now);
+      const f = yield* open(id, now);
+      expect(yield* f.send("admit", read(first))).toBe(202);
+      expect(
+        yield* f.send("admit", read({ ...next, workId: "screenshot:" + next.admissionAttemptId })),
+      ).toBe(202);
+      expect(yield* f.count()).toBe(2);
+      time += previewSessionLeaseMs;
+      expect(
+        yield* f.send(
+          "admit",
+          read({
+            ...first,
+            workId: "screenshot:" + first.admissionAttemptId,
+            admissionAttemptId: first.workId.slice(11),
+          }),
+        ),
+      ).toBe(503);
+      expect(yield* f.count()).toBe(2);
+    }),
+  ),
+);
+
+for (const legacy of ["isolated", "partial"])
+  it.effect("rejects unsupported store: " + legacy, () =>
+    connect(
+      ":memory:",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const now = () => 1000;
+        const {
+          session: { id },
+        } = yield* setup(now);
+        if (legacy === "isolated")
+          yield* sql`CREATE TABLE preview_isolated_domain(singleton INTEGER PRIMARY KEY)`;
+        else yield* sql`CREATE TABLE preview_target_reservations(work_id TEXT PRIMARY KEY)`;
+        expect(yield* Effect.flip(open(id, now))).toBeInstanceOf(ReservationDenied);
+      }),
+    ),
+  );
+
+it.effect("rolls back attempt history and the reservation if the final lease check fails", () =>
+  connect(
+    ":memory:",
+    Effect.gen(function* () {
+      const {
+        session: { id },
+      } = yield* setup(() => 1000);
+      let samples = 0;
+      const f = yield* open(id, () => (++samples >= 3 ? 1000 + previewSessionLeaseMs : 1000));
+      samples = 0;
+      expect(yield* f.send("admit", read(first))).toBe(503);
+      const sql = yield* SqlClient.SqlClient;
+      expect(yield* sql`SELECT work_id FROM preview_target_reservations`).toEqual([]);
+      expect(yield* sql`SELECT work_id FROM preview_target_reservation_attempts`).toEqual([]);
+      expect(yield* f.count()).toBe(0);
+    }),
+  ),
+);
+
+for (const fault of ["weak", "column", "predicate", "type", "history", "reservation"])
+  it.effect("rejects incompatible reservation schema: " + fault, () =>
+    connect(
+      ":memory:",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const now = () => 1000;
+        const {
+          session: { id },
+        } = yield* setup(now);
+        const f = yield* open(id, now);
+        yield* sql`DROP INDEX preview_browser_attempt_v1`;
+        if (fault === "history") {
+          yield* sql`ALTER TABLE preview_target_reservation_attempts RENAME TO previous_attempts`;
+          yield* sql`CREATE TABLE preview_target_reservation_attempts(work_id TEXT NOT NULL, admission_attempt_id TEXT NOT NULL)`;
+        }
+        if (fault === "reservation") {
+          yield* sql`ALTER TABLE preview_target_reservations RENAME TO previous_reservations`;
+          yield* sql`CREATE TABLE preview_target_reservations AS SELECT * FROM previous_reservations WHERE 0`;
+        }
+        switch (fault) {
+          case "weak":
+            yield* sql`CREATE INDEX preview_browser_attempt_v1 ON preview_target_reservation_attempts(admission_attempt_id) WHERE work_id LIKE 'preview-external-target:%'`;
+            break;
+          case "column":
+            yield* sql`CREATE UNIQUE INDEX preview_browser_attempt_v1 ON preview_target_reservation_attempts(work_id) WHERE work_id LIKE 'preview-external-target:%'`;
+            break;
+          case "predicate":
+            yield* sql`CREATE UNIQUE INDEX preview_browser_attempt_v1 ON preview_target_reservation_attempts(admission_attempt_id) WHERE work_id LIKE 'other:%'`;
+            break;
+          case "type":
+            yield* sql`CREATE TABLE preview_browser_attempt_v1(id TEXT)`;
+            break;
+          default:
+            yield* sql`CREATE UNIQUE INDEX preview_browser_attempt_v1 ON preview_target_reservation_attempts(admission_attempt_id) WHERE work_id LIKE 'preview-external-target:%'`;
+        }
+        const rejected = yield* Effect.isFailure(
+          makeBrowserReservationRoutes(
+            { requireAuthorizedHeaders: () => Effect.fail("unused") },
+            account,
+            now,
+          ),
+        );
+        const status = yield* f.send("admit", read(first));
+        expect({ rejected, status, count: yield* f.count() }).toEqual({
+          rejected: true,
+          status: 503,
+          count: 0,
+        });
+      }),
+    ),
+  );
+
+it.effect("checks current history before any cached transition", () =>
+  connect(
+    ":memory:",
+    Effect.gen(function* () {
+      const now = () => 1000;
+      const {
+        session: { id },
+      } = yield* setup(now);
+      const f = yield* open(id, now);
+      expect(yield* f.send("admit", read(first))).toBe(202);
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DROP INDEX preview_browser_attempt_v1`;
+      yield* sql`ALTER TABLE preview_target_reservation_attempts RENAME TO preserved_attempts`;
+      yield* sql`CREATE TABLE preview_target_reservation_attempts (
+ work_id TEXT NOT NULL, admission_attempt_id TEXT NOT NULL, PRIMARY KEY(work_id,admission_attempt_id))`;
+      yield* sql`CREATE UNIQUE INDEX preview_browser_attempt_v1 ON preview_target_reservation_attempts(admission_attempt_id) WHERE work_id LIKE 'preview-external-target:%'`;
+      expect(yield* f.send("settle", first)).toBe(503);
+      expect(yield* f.send("quarantine", first)).toBe(503);
+      expect(yield* f.count()).toBe(1);
+      expect(yield* sql`SELECT work_id FROM preserved_attempts`).toHaveLength(1);
+    }),
+  ),
+);
+
+it.effect("preserves the exact quarantine across same-file reopen", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const filename = (yield* Path.Path).join(yield* fs.makeTempDirectoryScoped(), "held.sqlite");
+    const now = () => 1000;
+    const {
+      session: { id },
+    } = yield* connect(filename, setup(now));
+    yield* connect(
+      filename,
+      Effect.gen(function* () {
+        const f = yield* open(id, now);
+        expect(yield* f.send("admit", read(first))).toBe(202);
+        expect(yield* f.send("quarantine", first)).toBe(200);
+      }),
+    );
+    yield* connect(
+      filename,
+      Effect.gen(function* () {
+        const f = yield* open(id, now);
+        expect(yield* f.send("quarantine", first)).toBe(200);
+        expect(yield* f.send("settle", first)).toBe(503);
+        expect(yield* f.send("admit", read(next))).toBe(503);
+        expect(yield* Effect.isFailure(f.api.settle(id, 1))).toBe(true);
+        expect(yield* f.count()).toBe(1);
+      }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
