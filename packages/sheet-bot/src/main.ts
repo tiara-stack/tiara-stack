@@ -4,6 +4,7 @@ import { dotEnvConfigProviderLayer } from "typhoon-core/config";
 import { channelCommandLayer } from "./commands/channel";
 import { checkinCommandLayer } from "./commands/checkin";
 import { contextCommandLayer } from "./commands/context";
+import { helpCommandLayer } from "./commands/help";
 import { roomCommandLayer } from "./commands/room";
 import { featureFlagCommandLayer } from "./commands/featureFlags";
 import { fillersCommandLayer } from "./commands/fillers";
@@ -34,6 +35,7 @@ const botLayer = Layer.mergeAll(
   channelCommandLayer,
   checkinCommandLayer,
   contextCommandLayer,
+  helpCommandLayer,
   roomCommandLayer,
   featureFlagCommandLayer,
   fillersCommandLayer,

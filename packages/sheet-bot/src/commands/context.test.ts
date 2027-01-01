@@ -283,7 +283,7 @@ it.effect("privately distinguishes the invocation from room action destinations"
   Effect.gen(function* () {
     expect(yield* invoke("200", [room])).toEqual([
       ...authorizedReads,
-      "Invocation server: North\nInvocation channel: <#200>\nInferred room: Room A\nRunning channel: <#200>\nCheck-in destination: <#300>",
+      "Invocation server: North\nInvocation channel: <#200>\nInferred room: Room A\nRunning channel: <#200>\nCheck-in destination: <#300>\nFind commands for this task with /help.",
     ]);
   }),
 );
@@ -334,7 +334,7 @@ it.effect("distinguishes an unnamed running room from an unresolved mapping", ()
   Effect.gen(function* () {
     for (const name of [null, "   "]) {
       expect((yield* invoke("200", [{ ...room, name }])).at(-1)).toBe(
-        "Invocation server: North\nInvocation channel: <#200>\nInferred room: Unnamed room\nRunning channel: <#200>\nCheck-in destination: <#300>",
+        "Invocation server: North\nInvocation channel: <#200>\nInferred room: Unnamed room\nRunning channel: <#200>\nCheck-in destination: <#300>\nFind commands for this task with /help.",
       );
     }
   }),
@@ -347,7 +347,7 @@ it.effect("uses the server ID privately after a failed name lookup and renewed a
       ["server", "100"],
       ...accessCheck,
       ["rooms", "100"],
-      "Invocation server: 100\nInvocation channel: <#200>\nInferred room: Room A\nRunning channel: <#200>\nCheck-in destination: <#300>",
+      "Invocation server: 100\nInvocation channel: <#200>\nInferred room: Room A\nRunning channel: <#200>\nCheck-in destination: <#300>\nFind commands for this task with /help.",
     ]);
   }),
 );
@@ -1002,7 +1002,7 @@ it.effect("accepts explicit rooms once and never falls back to an inferred room 
     const result = yield* invoke("200", rows, { selectedRoom });
     expect(result).toEqual([
       ...authorizedReads,
-      "Invocation server: North\nInvocation channel: <#200>\nSelected room: Room B\nRunning channel: <#222>\nCheck-in destination: <#222>",
+      "Invocation server: North\nInvocation channel: <#200>\nSelected room: Room B\nRunning channel: <#222>\nCheck-in destination: <#222>\nFind commands for this task with /help.",
     ]);
     const server = yield* southChoice;
     const remote = yield* invoke("200", rows, { names, server, mode: "rooms" });
@@ -1039,7 +1039,7 @@ it.effect("accepts a private room choice after the invocation server name lookup
     expect(result.slice(0, -1)).toEqual([...permissionCheck, ["rooms", "100"]]);
     expect(result.at(-1)).toContain("Selected server: North");
     expect(result.at(-1)).toContain(
-      "Selected room: Room A\nRunning channel: <#200>\nCheck-in destination: <#300>",
+      "Selected room: Room A\nRunning channel: <#200>\nCheck-in destination: <#300>\nFind commands for this task with /help.",
     );
   }),
 );

@@ -1,9 +1,9 @@
 ---
 title: Configure TiaraBot check-in DMs
-description: Use /preference for notification delivery. It does not set fill availability or team preferences.
+description: Use /dm for notification delivery. It does not set fill availability or team preferences.
 ---
 
-Use the `/preference checkin-dm` group to inspect, enable, or disable TiaraBot check-in DMs. Use the DM-client setting when your server operates more than one Tiara client and mana/moni tells you which one to select.
+Use the `/dm checkin` group to inspect, enable, or disable TiaraBot check-in DMs. Use `/dm checkin status`, `/dm checkin enable` or `/dm checkin disable`. Each accepts `platform` (Discord by default). Enable also accepts `client_id`. Use `/dm client` with a required `client_id` and optional `platform` when your server operates more than one Tiara client and mana/moni tells you which one to select.
 
 ## What this setting controls
 
@@ -12,4 +12,4 @@ Use the `/preference checkin-dm` group to inspect, enable, or disable TiaraBot c
 
 ## What it does not control
 
-`/preference` does not store your availability, Fill/Overfill/Standby hours, runner, room, fill team, EB, ISV, Encore role, or song/difficulty preferences. Schedule changes still go through your server’s mana/moni.
+`/dm` does not store your availability, Fill/Overfill/Standby hours, runner, room, fill team, EB, ISV, Encore role, or song/difficulty preferences. Schedule changes still go through your server’s mana/moni.

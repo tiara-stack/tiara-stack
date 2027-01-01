@@ -8,18 +8,18 @@ description: Open TiaraBot check-in at a server-chosen time and handle its resul
 The server-level `monitor_channel` feature applies only to automatic check-in. It does not change
 manual check-in destinations, summaries, buttons, DMs, or announcements.
 
-Use `/checkin manual` when a manual trigger is required. Inputs are optional:
+Use `/checkin send` when a manual trigger is required. Inputs are optional:
 
-- `channel_name`: Target a configured running room by logical name. Otherwise, use the current room context.
+- `room`: Target a configured running room by logical name. Otherwise, use the current room context.
 - `hour`: Resolve a specific schedule hour.
-- `server_id`: Target another installed event server.
+- `server`: Target another installed event server.
 - `template`: Select a supported check-in template.
 
 To change the message used for a future hour, use [Configure hourly check-in
 messages](/docs/tiarabot/monitors/check-in-messages). Saved messages are shared between this
-dashboard editor and `/checkin saved`.
+dashboard editor and `/checkin edit`.
 
-TiaraBot then:
+Review the selected room and check-in destination before confirming a remote send. TiaraBot then:
 
 1. reads expected fills from the sheet.
 2. posts the filler-facing **Check in** button in the running room’s configured check-in channel.
@@ -61,7 +61,7 @@ prepared...** before its controls appear. It is not part of the ephemeral comman
   monitor channel, its summary retains the legacy running-room destination.
 </Callout>
 
-Keep auto check-in disabled when the server uses `/checkin manual` for its own timing so the same hour is not opened by both paths.
+Keep auto check-in disabled when the server uses `/checkin send` for its own timing so the same hour is not opened by both paths.
 
 ## Direct-message notifications
 
@@ -88,8 +88,8 @@ Finally, a successful first check-in creates a new announcement in the running c
 
 <CheckinAnnouncementExample />
 
-Use the checked-in state plus `/schedule list` and `/slot list` to identify scheduled, overfill, or standby options.
+Use the checked-in state plus `/schedule` and `/slot list` to identify scheduled, overfill, or standby options.
 
 The next escalation is server-specific: standby-first and direct-to-emergency are both valid local procedures. TiaraBot does not send that ping or assign the replacement.
 
-Use `/preference monitor-dm status|enable|disable` to control your monitor notification. It does not change the schedule or check-in timing.
+Use `/dm monitor status`, `/dm monitor enable` or `/dm monitor disable` to control your monitor notification. It does not change the schedule or check-in timing.

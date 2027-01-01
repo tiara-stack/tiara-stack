@@ -1,0 +1,51 @@
+import { CommandHelper, InteractionResponse } from "dfx-discord-utils/utils";
+import {
+  ApplicationIntegrationType,
+  InteractionContextType,
+  MessageFlags,
+} from "discord-api-types/v10";
+import { Effect } from "effect";
+import { config } from "../config";
+import { commandMigrationUrl } from "../utils/documentation";
+import { registerGlobalCommandLayer } from "../utils/registerGlobalCommandLayer";
+
+export const helpHandler = Effect.fn("help")(function* (base: URL) {
+  const response = yield* InteractionResponse;
+  yield* response.deferReply({ flags: MessageFlags.Ephemeral });
+  yield* response.editReply({
+    payload: {
+      allowed_mentions: { parse: [] },
+      content: [
+        "**Find your target** · /context shows the current server, channel and room privately. Choose a server in DMs. Switching servers clears the room. Only one matching running channel selects a room automatically. A check-in destination alone never does.",
+        "**Look up an event** · /schedule list → /schedule day:2 (defaults to you), /fillers list → /fillers, /screenshot and /slot list are private by default. Share with visibility:public only in the selected server. Use /team for saved teams.",
+        "**Run a room** · /checkin manual → /checkin send to the configured destination. Use /checkin edit for one hour, /checkin test for a local test, /room_order manual → /order and /kick for reviewed cleanup. /slot post puts a button here.",
+        "**Manage settings** · /server status, /room status and /lockdown setup. Use /dm checkin or /dm monitor with status, enable or disable. Choose delivery with /dm client.",
+        "**Manage sheets privately** · /sheet status → /sheet connect or /sheet edit → /sheet check → /sheet review. Review before saving or activating. Use /sheet history to restore.",
+        "**Resume work** · /requests finds your requests. /status checks bot readiness.",
+        `[All command changes and dashboard links](${commandMigrationUrl(base)})`,
+      ].join("\n\n"),
+    },
+  });
+});
+
+export const helpCommandLayer = registerGlobalCommandLayer(
+  Effect.gen(function* () {
+    const base = yield* config.sheetWebBaseUrl;
+    return yield* CommandHelper.makeCommand(
+      (builder) =>
+        builder
+          .setName("help")
+          .setDescription("Find commands by task and see what replaced older commands")
+          .setIntegrationTypes(
+            ApplicationIntegrationType.GuildInstall,
+            ApplicationIntegrationType.UserInstall,
+          )
+          .setContexts(
+            InteractionContextType.Guild,
+            InteractionContextType.BotDM,
+            InteractionContextType.PrivateChannel,
+          ),
+      () => helpHandler(base),
+    );
+  }),
+);

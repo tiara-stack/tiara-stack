@@ -366,6 +366,7 @@ const resolvedContext = (
         ? [`Invocation server: ${server.name}`, origin]
         : [origin, `Selected server: ${serverLabel(server)}`]),
       ...roomDetails(room, override !== undefined),
+      "Find commands for this task with /help.",
     ].join("\n");
     if (room || !rows.length) return { content };
     const options = yield* roomChoices(reads, server, rows);
