@@ -474,3 +474,26 @@ describe("controller client response lifecycle", () => {
     }),
   );
 });
+
+it.effect("leaves browser target work unmounted on the default controller", () =>
+  Effect.gen(function* () {
+    const handler = yield* HttpRouter.toHttpEffect(
+      makeHandler(deadController(), () => Effect.die("unexpected authentication")),
+    );
+    for (const path of ["admit", "settle", "quarantine"]) {
+      const request = new Request(
+        "https://controller.invalid/_internal/preview/v1/target/work/" + path,
+        { method: "POST" },
+      );
+      const result = yield* handler.pipe(
+        Effect.provideService(
+          HttpServerRequest.HttpServerRequest,
+          HttpServerRequest.fromWeb(request),
+        ),
+        Effect.result,
+      );
+      expect(result._tag).toBe("Failure");
+      if (result._tag === "Failure") expect(result.failure.reason._tag).toBe("RouteNotFound");
+    }
+  }),
+);
