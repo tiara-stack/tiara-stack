@@ -64,11 +64,7 @@ const step = <R extends Response>(
   );
 // A single deadline covers all redirects. Native fetch is bounded and acquired
 // under the release mask so a late response still gets disposed on cancellation.
-export const routeScreenshotRequest = <R extends Response>(
-  route: Route<R>,
-  id: string,
-  deadline: number,
-) =>
+export const verifiedRoute = <R extends Response>(route: Route<R>, id: string, deadline: number) =>
   Effect.gen(function* () {
     const request = route.request();
     if (!request.isNavigationRequest() || request.frame().parentFrame() != null)
@@ -86,5 +82,10 @@ export const routeScreenshotRequest = <R extends Response>(
     Effect.onError(() =>
       attempt(() => route.abort()).pipe(Effect.timeout("5 seconds"), Effect.ignore),
     ),
-    Effect.ignoreCause,
   );
+
+export const routeScreenshotRequest = <R extends Response>(
+  route: Route<R>,
+  id: string,
+  deadline: number,
+) => verifiedRoute(route, id, deadline).pipe(Effect.ignoreCause);
