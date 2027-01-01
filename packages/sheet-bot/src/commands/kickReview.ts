@@ -44,8 +44,7 @@ type Dependencies<R> = Pick<Effect.Success<typeof checkinServices>, "resolve"> &
   send: (input: Omit<MembersKickInput, "responseReference">) => Effect.Effect<unknown, unknown, R>;
 };
 const prefix = "kick-review:";
-const retry =
-  "Check monitor access, the running room and the schedule, then review /kick manual again.";
+const retry = "Check monitor access, the running room and the schedule, then review /kick again.";
 const reviewTimeoutMs = 30_000;
 const resolveCleanup =
   <R>(deps: Dependencies<R>) =>
@@ -211,7 +210,7 @@ export const makeKickHandler = <R>(deps: Dependencies<R>) =>
     const resolve = resolveCleanup(deps);
     const { save, select } = yield* makeRoomConfirmation({
       prefix,
-      command: "/kick manual",
+      command: "/kick",
       cancelled: "Cancelled. No roles removed.",
       retry,
       resolve,

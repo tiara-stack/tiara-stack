@@ -778,7 +778,7 @@ const assertRouteBaselineState = (routeProof, lintResult, routeDiagnostics) => {
       .map((rule) => [rule, builtinRows.filter((entry) => entry.rule === rule).length]),
   );
   expect(builtinCounts).toEqual({
-    "typescript/no-unsafe-type-assertion": 695,
+    "typescript/no-unsafe-type-assertion": 688,
     "typescript/restrict-template-expressions": 51,
   });
   expect(baselineManifest.$provenance.builtinBaselineCounts).toEqual(builtinCounts);

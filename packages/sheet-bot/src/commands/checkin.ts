@@ -16,13 +16,12 @@ import {
   RetryClaim,
   queuedReceipt,
 } from "../utils/requestReceipt";
-import { MembersCache, Unstorage } from "dfx-discord-utils/discord/cache";
+import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { InteractionsRegistry } from "dfx/gateway";
 import { ApplicationIntegrationType, InteractionContextType } from "discord-api-types/v10";
 import { loadInteractionWorkspaceCapabilities } from "./sheet";
 import { makeTestHandler } from "./checkinTest";
 import { discordGatewayLayer } from "../discord/gateway";
-import { discordConfigLayer } from "../discord/config";
 import {
   CommandHelper,
   InteractionResponse,
@@ -42,7 +41,6 @@ import {
 import { discordApplicationLayer } from "../discord/application";
 import { makeResponseReferenceInput } from "../utils/commandHelpers";
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
-import { makeChannelNameAutocomplete } from "../utils/channelNameAutocomplete";
 import { registerGlobalAutocompleteLayer } from "../utils/registerGlobalCommandLayer";
 import {
   makeSavedMessageEditButtonDefinition,
@@ -362,7 +360,6 @@ export const checkinCommandLayer = Layer.mergeAll(
       yield* registry.register(savedMessageModalBuilder);
     }),
   ),
-  registerGlobalAutocompleteLayer(makeChannelNameAutocomplete("checkin")),
   ...(["server", "room"] as const).map((key) =>
     registerGlobalAutocompleteLayer(
       checkinServices.pipe(Effect.map((svc) => roomAutocompleteDefinition(svc, key, "checkin"))),
@@ -374,7 +371,6 @@ export const checkinCommandLayer = Layer.mergeAll(
       discordGatewayLayer,
       discordApplicationLayer,
       targetingLayer,
-      MembersCache.layer.pipe(Layer.provide([prefixedUnstorageLayer, discordConfigLayer])),
       prefixedUnstorageLayer,
       BotCapabilityStore.layer.pipe(Layer.provide(prefixedUnstorageLayer)),
     ),

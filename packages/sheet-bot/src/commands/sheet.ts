@@ -76,7 +76,6 @@ import {
 import {
   SheetConfigurationEditDraftInput,
   SheetConfigurationSaveDraftInput,
-  SheetConfigurationScalarEdit,
   SpreadsheetId,
   WorkspaceCapabilities,
   WorkspaceId,
@@ -89,10 +88,8 @@ import {
 } from "../services";
 import {
   decodeWorkflowWorkspaceId,
-  requireBoolean,
   requireString,
   resolveGuildId,
-  serverIdOption,
   serverOption,
 } from "../utils/commandHelpers";
 import { config } from "../config";
@@ -230,28 +227,6 @@ const loadActiveConfiguration = Effect.fn("sheet.loadActiveConfiguration")(funct
     : yield* decodeStored(WebSheetConfiguration, revision.configuration, "active configuration");
 });
 
-const starterRange = (startColumn: number, endColumn: number) => ({
-  sheetId: 0,
-  startRow: 7,
-  endRow: "sheet-end" as const,
-  startColumn,
-  endColumn,
-});
-
-const starterConfiguration = (spreadsheetId: typeof SpreadsheetId.Type) =>
-  ({
-    schemaVersion: 1,
-    spreadsheetId,
-    users: {
-      userIds: starterRange(1, 2),
-      userSheetNames: starterRange(2, 3),
-    },
-    teams: [],
-    event: { startTimeEpochMs: 0 },
-    schedules: [],
-    runners: [],
-  }) satisfies typeof WebSheetConfiguration.Type;
-
 const hasConfigurationErrors = (
   diagnostics: ReadonlyArray<typeof SheetConfigurationDiagnostic.Type>,
 ) => diagnostics.some(({ severity }) => severity === "error");
@@ -265,13 +240,6 @@ const isCommandHelperError = (error: unknown): error is { readonly message: stri
   Predicate.isTagged("SheetBotUtilsCommandHelpersError")(error) &&
   Predicate.hasProperty(error, "message") &&
   Predicate.isString(error.message);
-
-const sourceLabel = (source: typeof SheetConfigurationSource.Type) =>
-  source.kind === "legacy" // oxlint-disable-line no-nested-ternary -- inherited master site
-    ? `legacy (${source.binding.expectedTitle})`
-    : source.revisionId === null
-      ? "owned (unconfigured)"
-      : `owned (${source.revisionId})`;
 
 const configurationDiagnosticMessage = (
   diagnostics: ReadonlyArray<typeof SheetConfigurationDiagnostic.Type>,
@@ -483,12 +451,7 @@ const workflowErrorMessages = {
 type WorkflowErrorTag = keyof typeof workflowErrorMessages;
 
 const isWorkflowError = (error: unknown): error is { readonly _tag: WorkflowErrorTag } =>
-  (
-    Object.keys(
-      workflowErrorMessages,
-    ) /* oxlint-disable typescript/no-unsafe-type-assertion -- inherited master site */ as ReadonlyArray<WorkflowErrorTag>
-  ) /* oxlint-enable typescript/no-unsafe-type-assertion -- inherited master site */
-    .some((tag) => Predicate.isTagged(tag)(error));
+  Object.keys(workflowErrorMessages).some((tag) => Predicate.isTagged(tag)(error));
 
 const errorMessage = (error: unknown): string =>
   Match.value(error).pipe(
@@ -730,17 +693,6 @@ const resolveWorkspace = (serverId: Option.Option<string>) =>
 const decodeCommandValue = <A>(schema: Schema.Decoder<A, never>, value: unknown, label: string) =>
   decodeValue(schema, value, `${label} is invalid.`);
 
-const scalarEditField = Schema.Literals([
-  "spreadsheet",
-  "event_start_time",
-  "team_name",
-  "schedule_channel",
-  "schedule_day",
-  "schedule_encoding",
-  "runner_name",
-  "team_tags",
-]);
-
 const rangeEditPath = Schema.Literals([
   "users.userIds",
   "users.userSheetNames",
@@ -767,9 +719,6 @@ const rangeEditPath = Schema.Literals([
   "schedules.visibleCell",
 ]);
 
-const entryCollection = Schema.Literals(["teams", "schedules", "runners"]);
-const entryAction = Schema.Literals(["add", "remove", "reorder"]);
-
 const missingCommandOption = (label: string) =>
   Effect.fail(new SheetCommandError({ message: `${label} is required.` }));
 
@@ -777,15 +726,6 @@ const commandStringOption = (value: Option.Option<unknown>, label: string) =>
   Option.match(value, {
     onNone: () => missingCommandOption(label),
     onSome: (candidate) => requireString(candidate, label),
-  });
-
-const commandNumberOption = (value: Option.Option<unknown>, label: string) =>
-  Option.match(value, {
-    onNone: () => missingCommandOption(label),
-    onSome: (candidate) =>
-      Schema.decodeUnknownEffect(Schema.Int)(candidate).pipe(
-        Effect.mapError(() => new SheetCommandError({ message: `${label} must be an integer.` })),
-      ),
   });
 
 const statusId = (id: string) => id.replace(/[^a-zA-Z0-9_-]/gu, "�").slice(0, 160);
@@ -882,7 +822,9 @@ const pendingStatus = (context: StatusContext) => {
       lines.push("Finish configuring the user ranges in SheetWeb.");
     }
   } else if (!legacy) {
-    lines.push("Save revision with /sheet save. Review and activate with /sheet review.");
+    lines.push(
+      "Save revision with /sheet review action:save. Review and activate with /sheet review.",
+    );
   }
   return lines;
 };
@@ -962,38 +904,6 @@ const makeStatusSubCommand = Effect.gen(function* () {
   );
 });
 
-const makeListSubCommand = Effect.gen(function* () {
-  const zeroClient = yield* SheetZeroClient;
-  const workflowClient = yield* SheetWorkflowHttpClient;
-
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("list")
-        .setDescription("Show the active Sheet Configuration and drafts")
-        .addStringOption(serverIdOption("The server to inspect")),
-    (command) =>
-      runOwnedServerCommand(
-        command.optionValueOptional("server_id"),
-        zeroClient,
-        workflowClient,
-        Effect.fn("sheet.list")(function* ({ workspaceId, state }, response) {
-          const revisions = yield* zeroClient.getSheetConfigurationRevisions(workspaceId);
-          const draft = state.configuration === null ? "no draft" : `draft v${state.draftVersion}`;
-          return yield* response.editReply({
-            payload: {
-              content: [
-                `Sheet Configuration: ${sourceLabel(state.source)}`,
-                `State: ${draft}; ${revisions.length} immutable revision${revisions.length === 1 ? "" : "s"}.`,
-                `Active revision: ${state.activeRevisionId ?? "none"}.`,
-              ].join("\n"),
-            },
-          });
-        }),
-      ),
-  );
-});
-
 type TransferResponse = Pick<CommandInteractionResponseContext, "editReply" | "editReplyWithFiles">;
 const exportSources = Schema.Literals(["live", "draft", "previous"]);
 const exportLabels = { live: "Live", draft: "Draft", previous: "Previous revision" };
@@ -1059,10 +969,10 @@ const makeExportSubCommand = Effect.gen(function* () {
         .addStringOption((o) =>
           o.setName("revision_id").setDescription("Required for Previous revision"),
         )
-        .addStringOption(serverIdOption("The server to export")),
+        .addStringOption(serverOption),
     (command) =>
       runOwnedServerCommand(
-        command.optionValueOptional("server_id"),
+        command.optionValueOptional("server"),
         client,
         workflow,
         Effect.fn("sheet.export")(function* ({ workspaceId, state }, response) {
@@ -1268,7 +1178,7 @@ export const runSheetImport = (
       const instructions = [
         review ? "File, action or workspace state changed. Review again." : "",
         "Import preview · Workspace " + workspaceId + " · Draft v" + state.draftVersion,
-        "Within five minutes use /sheet import server_id:" + workspaceId + " approval:" + id,
+        "Within five minutes use /sheet import server:" + workspaceId + " approval:" + id,
         draft
           ? "Export existing draft (action:export) or Replace draft (action:replace)."
           : "Save to draft (action:save).",
@@ -1318,13 +1228,13 @@ const makeImportSubCommand = Effect.gen(function* () {
         .addStringOption((o) =>
           o.setName("approval").setDescription("Number from your private preview"),
         )
-        .addStringOption(serverIdOption("The server to import into")),
+        .addStringOption(serverOption),
     (command) => {
       const file: unknown = Option.getOrUndefined(command.optionValueOptional("file"));
       const resolved = "resolved" in command.data ? command.data.resolved : undefined;
       const attachments = resolved && "attachments" in resolved ? resolved.attachments : undefined;
       return runSheetImport(
-        command.optionValueOptional("server_id"),
+        command.optionValueOptional("server"),
         zeroClient,
         workflowClient,
         httpClient,
@@ -1740,233 +1650,6 @@ const makeConnectSubCommand = Effect.gen(function* () {
   );
 });
 
-const makeSetSubCommand = Effect.gen(function* () {
-  const zeroClient = yield* SheetZeroClient;
-  const workflowClient = yield* SheetWorkflowHttpClient;
-
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("set")
-        .setDescription("Start or update an owned draft for a spreadsheet")
-        .addStringOption((option) =>
-          option
-            .setName("spreadsheet_id")
-            .setDescription("The Google Spreadsheet ID")
-            .setRequired(true),
-        )
-        .addStringOption(serverIdOption("The server to configure")),
-    // Each sheet command shares this deferred interaction boundary before its command-specific decode.
-    // fallow-ignore-next-line code-duplication
-    Effect.fn("sheet.set")(function* (command) {
-      yield* runDeferredCommand(command, (command, response) =>
-        // The set command validates ownership and spreadsheet binding before saving a draft.
-        // fallow-ignore-next-line complexity
-        Effect.gen(function* () {
-          const { workspaceId, state } = yield* loadOwnedCommandState(
-            zeroClient,
-            workflowClient,
-            command.optionValueOptional("server_id"),
-          );
-          const spreadsheetId = yield* Schema.decodeUnknownEffect(SpreadsheetId)(
-            yield* requireString(command.optionValue("spreadsheet_id"), "spreadsheet_id"),
-          ).pipe(
-            Effect.mapError(
-              () =>
-                new SheetCommandError({
-                  message: "The spreadsheet ID is not a valid Google Spreadsheet ID.",
-                }),
-            ),
-          );
-          const activeConfiguration =
-            state.configuration ??
-            (yield* loadActiveConfiguration(
-              zeroClient,
-              workspaceId,
-              state.activeRevisionId ?? state.source.revisionId,
-            ));
-          const configuration = activeConfiguration
-            ? { ...activeConfiguration, spreadsheetId }
-            : starterConfiguration(spreadsheetId);
-          const source = state.source;
-          const editReply = yield* enqueueAndReport(
-            response,
-            workspaceId,
-            "Sheet Configuration draft update",
-            "sheetConfiguration.saveDraft",
-            (options) =>
-              workflowClient.enqueueSheetConfigurationSaveDraft(
-                {
-                  workspaceId,
-                  expectedDraftVersion: state.draftVersion,
-                  source,
-                  legacyBinding: null,
-                  baseRevisionId: state.baseRevisionId ?? state.activeRevisionId,
-                  baselineDigest: state.baselineDigest,
-                  configuration,
-                  diagnostics: [],
-                },
-                options,
-              ),
-          );
-          return editReply;
-        }),
-      );
-    }),
-  );
-});
-
-const makeScalarEditSubCommand = Effect.gen(function* () {
-  const zeroClient = yield* SheetZeroClient;
-  const workflowClient = yield* SheetWorkflowHttpClient;
-
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("edit_scalar")
-        .setDescription("Set a typed scalar Sheet Configuration field")
-        .addStringOption((option) =>
-          option
-            .setName("field")
-            .setDescription("The scalar field to change")
-            .setRequired(true)
-            .addChoices(
-              { name: "Spreadsheet ID", value: "spreadsheet" },
-              { name: "Event start time (UTC ms)", value: "event_start_time" },
-              { name: "Team name", value: "team_name" },
-              { name: "Schedule channel", value: "schedule_channel" },
-              { name: "Schedule day", value: "schedule_day" },
-              { name: "Schedule encoding", value: "schedule_encoding" },
-              { name: "Runner name", value: "runner_name" },
-              { name: "Team constant tags", value: "team_tags" },
-            ),
-        )
-        .addStringOption((option) =>
-          option.setName("entry_id").setDescription("Stable team, schedule, or runner entry ID"),
-        )
-        .addStringOption((option) =>
-          option.setName("text").setDescription("Text value, or comma-separated team tags"),
-        )
-        .addIntegerOption((option) =>
-          option.setName("number").setDescription("Integer value for time or day fields"),
-        )
-        .addStringOption(serverIdOption("The server to configure")),
-    // fallow-ignore-next-line code-duplication
-    Effect.fn("sheet.editScalar")(function* (command) {
-      yield* runDeferredCommand(command, (command, response) =>
-        Effect.gen(function* () {
-          const { workspaceId, state } = yield* loadOwnedCommandState(
-            zeroClient,
-            workflowClient,
-            command.optionValueOptional("server_id"),
-          );
-          yield* requireConfigurationDraft(state.configuration);
-          const field = yield* decodeCommandValue(
-            scalarEditField,
-            command.optionValue("field"),
-            "field",
-          );
-          const entryId = () =>
-            commandStringOption(command.optionValueOptional("entry_id"), "entry_id");
-          const text = () => commandStringOption(command.optionValueOptional("text"), "text");
-          const scalarEditBuilders: Record<
-            typeof scalarEditField.Type,
-            () => Effect.Effect<typeof SheetConfigurationScalarEdit.Type, unknown, never>
-          > = {
-            spreadsheet: () =>
-              Effect.gen(function* () {
-                return {
-                  kind: "setSpreadsheetId" as const,
-                  value: yield* decodeCommandValue(SpreadsheetId, yield* text(), "spreadsheet ID"),
-                };
-              }),
-            event_start_time: () =>
-              Effect.gen(function* () {
-                return {
-                  kind: "setEventStartTime" as const,
-                  value: yield* commandNumberOption(
-                    command.optionValueOptional("number"),
-                    "event start time",
-                  ),
-                };
-              }),
-            team_name: () =>
-              Effect.gen(function* () {
-                return {
-                  kind: "setTeamName" as const,
-                  entryId: yield* entryId(),
-                  value: yield* text(),
-                };
-              }),
-            schedule_channel: () =>
-              Effect.gen(function* () {
-                return {
-                  kind: "setScheduleChannel" as const,
-                  entryId: yield* entryId(),
-                  value: yield* text(),
-                };
-              }),
-            schedule_day: () =>
-              Effect.gen(function* () {
-                return {
-                  kind: "setScheduleDay" as const,
-                  entryId: yield* entryId(),
-                  value: yield* commandNumberOption(
-                    command.optionValueOptional("number"),
-                    "schedule day",
-                  ),
-                };
-              }),
-            schedule_encoding: () =>
-              Effect.gen(function* () {
-                return {
-                  kind: "setScheduleEncoding" as const,
-                  entryId: yield* entryId(),
-                  value: yield* decodeCommandValue(
-                    Schema.Literals(["none", "regex", "bold", "underline"]),
-                    yield* text(),
-                    "schedule encoding",
-                  ),
-                };
-              }),
-            runner_name: () =>
-              Effect.gen(function* () {
-                return {
-                  kind: "setRunnerName" as const,
-                  entryId: yield* entryId(),
-                  value: yield* text(),
-                };
-              }),
-            team_tags: () =>
-              Effect.gen(function* () {
-                return {
-                  kind: "setTeamTags" as const,
-                  entryId: yield* entryId(),
-                  values: (yield* text())
-                    .split(",")
-                    .map((value) => value.trim())
-                    .filter((value) => value.length > 0),
-                };
-              }),
-          };
-          const edit = yield* scalarEditBuilders[field]();
-          const input = yield* decodeCommandValue(
-            SheetConfigurationEditDraftInput,
-            { workspaceId, expectedDraftVersion: state.draftVersion, edit },
-            "edit",
-          );
-          return yield* enqueueDraftEdit(
-            response,
-            workflowClient,
-            input,
-            "Sheet Configuration scalar edit",
-          );
-        }),
-      );
-    }),
-  );
-});
-
 const gridHandoff = Effect.fn("sheet.gridHandoff")(function* (
   workspaceId: string,
   draft: typeof WebSheetConfiguration.Type,
@@ -1988,10 +1671,10 @@ const gridHandoff = Effect.fn("sheet.gridHandoff")(function* (
   // Combined rosters use .isv in the editor and .isv.range in persisted paths.
   const persisted = path === "teams.isv" ? `${selected}.range` : selected;
   if (!sheetConfigurationRanges(draft).some(([key]) => key === persisted)) {
-    return "This field has no selectable grid range. Nothing was saved. To enter a known A1 range, use /sheet edit_range with range.";
+    return "This field has no selectable grid range. Nothing was saved. To enter a known A1 range, use /sheet edit with range.";
   }
   const url = yield* editorUrl(workspaceId, section, selected, entryId);
-  return `[Select cells in SheetWeb](${url}). Nothing was saved. To enter a known A1 range here, use /sheet edit_range with range.`;
+  return `[Select cells in SheetWeb](${url}). Nothing was saved. To enter a known A1 range here, use /sheet edit with range.`;
 });
 
 export const runSheetRange = (
@@ -2036,209 +1719,6 @@ export const runSheetRange = (
       return yield* enqueueDraftEdit(response, workflow, input, "Sheet Configuration range edit");
     }),
   );
-
-const makeRangeEditSubCommand = Effect.gen(function* () {
-  const zeroClient = yield* SheetZeroClient;
-  const workflowClient = yield* SheetWorkflowHttpClient;
-
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("edit_range")
-        .setDescription("Enter a known A1 range or omit range to select cells in SheetWeb")
-        .addStringOption((option) =>
-          option
-            .setName("field")
-            .setDescription("The range field to change")
-            .setRequired(true)
-            .addChoices(...rangeEditPath.literals.map((value) => ({ name: value, value }))),
-        )
-        .addStringOption((option) =>
-          option.setName("range").setDescription("For example: 'Schedule Tab'!$D$3:$F$5"),
-        )
-        .addStringOption((option) =>
-          option.setName("entry_id").setDescription("Stable team or schedule entry ID"),
-        )
-        .addStringOption(serverIdOption("The server to configure")),
-    (command) =>
-      runSheetRange(
-        command.optionValueOptional("server_id"),
-        zeroClient,
-        workflowClient,
-        command.optionValue("field"),
-        command.optionValueOptional("entry_id"),
-        command.optionValueOptional("range"),
-      ),
-  );
-});
-
-const makeEntryEditSubCommand = Effect.gen(function* () {
-  const zeroClient = yield* SheetZeroClient;
-  const workflowClient = yield* SheetWorkflowHttpClient;
-
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("edit_entry")
-        .setDescription("Add, remove, or reorder a stable configuration entry")
-        .addStringOption((option) =>
-          option
-            .setName("collection")
-            .setDescription("The entry collection")
-            .setRequired(true)
-            .addChoices(
-              { name: "Teams", value: "teams" },
-              { name: "Schedules", value: "schedules" },
-              { name: "Runners", value: "runners" },
-            ),
-        )
-        .addStringOption((option) =>
-          option
-            .setName("action")
-            .setDescription("The collection operation")
-            .setRequired(true)
-            .addChoices(
-              { name: "Add", value: "add" },
-              { name: "Remove", value: "remove" },
-              { name: "Reorder", value: "reorder" },
-            ),
-        )
-        .addStringOption((option) =>
-          option.setName("entry_id").setDescription("Stable entry ID; generated for add"),
-        )
-        .addIntegerOption((option) =>
-          option.setName("position").setDescription("Zero-based position for add or reorder"),
-        )
-        .addBooleanOption((option) =>
-          option.setName("confirm").setDescription("Required and true when removing an entry"),
-        )
-        .addStringOption(serverIdOption("The server to configure")),
-    // fallow-ignore-next-line code-duplication
-    Effect.fn("sheet.editEntry")(function* (command) {
-      yield* runDeferredCommand(command, (command, response) =>
-        // Entry edits validate collection/action combinations before enqueueing one CAS operation.
-        // fallow-ignore-next-line complexity
-        Effect.gen(function* () {
-          const { workspaceId, state } = yield* loadOwnedCommandState(
-            zeroClient,
-            workflowClient,
-            command.optionValueOptional("server_id"),
-          );
-          const collection = yield* decodeCommandValue(
-            entryCollection,
-            command.optionValue("collection"),
-            "collection",
-          );
-          const action = yield* decodeCommandValue(
-            entryAction,
-            command.optionValue("action"),
-            "action",
-          );
-          const configuration = yield* requireConfigurationDraft(state.configuration);
-          const collectionLength = configuration[collection].length;
-          const rawEntryId = Option.getOrUndefined(command.optionValueOptional("entry_id"));
-          const entryId =
-            rawEntryId === undefined // oxlint-disable-line no-nested-ternary -- inherited master site
-              ? action === "add"
-                ? yield* Random.nextUUIDv4
-                : yield* Effect.fail(
-                    new SheetCommandError({
-                      message: `entry_id is required for ${action}.`,
-                    }),
-                  )
-              : yield* requireString(rawEntryId, "entry_id");
-          const confirm = yield* requireBoolean(
-            Option.getOrElse(command.optionValueOptional("confirm"), () => false),
-            "confirm",
-          );
-          if (action === "remove" && !confirm) {
-            return yield* Effect.fail(
-              new SheetCommandError({
-                message: "Removing an entry requires the confirm option to be true.",
-              }),
-            );
-          }
-          if (
-            action !== "add" &&
-            !configuration[collection].some(({ entryId: candidate }) => candidate === entryId)
-          ) {
-            return yield* Effect.fail(
-              new SheetCommandError({
-                message: `entry_id "${entryId}" was not found in ${collection}.`,
-              }),
-            );
-          }
-          const edit = yield* Match.value(action).pipe(
-            Match.when("add", () =>
-              Effect.gen(function* () {
-                const position = Option.isNone(command.optionValueOptional("position"))
-                  ? collectionLength
-                  : yield* commandNumberOption(command.optionValueOptional("position"), "position");
-                if (position < 0) {
-                  return yield* Effect.fail(
-                    new SheetCommandError({ message: "position must be zero or greater." }),
-                  );
-                }
-                if (position > collectionLength) {
-                  return yield* Effect.fail(
-                    new SheetCommandError({
-                      message: "The new entry position is outside the collection.",
-                    }),
-                  );
-                }
-                return { kind: "addEntry" as const, collection, entryId, position };
-              }),
-            ),
-            Match.when("reorder", () =>
-              Effect.gen(function* () {
-                const position = yield* commandNumberOption(
-                  command.optionValueOptional("position"),
-                  "position",
-                );
-                if (position < 0) {
-                  return yield* Effect.fail(
-                    new SheetCommandError({ message: "position must be zero or greater." }),
-                  );
-                }
-                if (position >= collectionLength) {
-                  return yield* Effect.fail(
-                    new SheetCommandError({
-                      message: "The entry position is outside the collection.",
-                    }),
-                  );
-                }
-                return { kind: "reorderEntry" as const, collection, entryId, position };
-              }),
-            ),
-            Match.when("remove", () =>
-              Effect.succeed({
-                kind: "removeEntry" as const,
-                collection,
-                entryId,
-                confirm: true as const,
-              }),
-            ),
-            Match.exhaustive,
-          );
-          const input = yield* decodeCommandValue(
-            SheetConfigurationEditDraftInput,
-            { workspaceId, expectedDraftVersion: state.draftVersion, edit },
-            "edit",
-          );
-          return yield* enqueueDraftEdit(
-            response,
-            workflowClient,
-            input,
-            `Sheet Configuration ${action} entry`,
-            rawEntryId === undefined && action === "add"
-              ? `Generated entry_id: ${entryId}.`
-              : undefined,
-          );
-        }),
-      );
-    }),
-  );
-});
 
 const publicationError = (message: string) => Effect.fail(new SheetCommandError({ message }));
 
@@ -2332,64 +1812,57 @@ const verifyPublication = (...args: Parameters<typeof checkPublication>) =>
     ),
   );
 
-const makeSaveSubCommand = Effect.gen(function* () {
+const makeSaveRevision = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
 
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("save")
-        .setDescription("Save the current owned draft as an immutable revision")
-        .addStringOption(serverIdOption("The server to configure")),
-    (command) =>
-      runOwnedServerCommand(
-        command.optionValueOptional("server_id"),
-        zeroClient,
-        workflowClient,
-        Effect.fn("sheet.save")(function* ({ workspaceId, state }, response) {
-          const { draft: configuration } = yield* pendingSnapshot(zeroClient, workspaceId, state);
-          const overlaps = sharedCells(configuration.teams);
-          if (!overlaps.complete) {
-            const review = yield* editorUrl(workspaceId, "teams").pipe(
-              Effect.map((url) => `[Review all team mappings in SheetWeb](${url})`),
-              Effect.catch(() => Effect.succeed("Review all team mappings in SheetWeb")),
-            );
-            return yield* response.editReply({
-              payload: {
-                content: `Too many shared cells to review here. Nothing was saved. ${review} and save there, or reduce the overlaps and retry /sheet save.`,
-                allowed_mentions: { parse: [] },
-              },
-            });
-          }
-          yield* verifyPublication(zeroClient, workflowClient, workspaceId, state, configuration);
-          const revisionId = yield* Random.nextUUIDv4;
-          return yield* enqueueAndReport(
-            response,
-            workspaceId,
-            "Sheet Configuration revision save",
-            "sheetConfiguration.saveRevision",
-            (options) =>
-              workflowClient.enqueueSheetConfigurationSaveRevision(
-                {
-                  workspaceId,
-                  expectedDraftVersion: state.draftVersion,
-                  revisionId,
-                  configuration,
-                },
-                options,
-              ),
-            [
-              overlaps.text,
-              "Live unchanged. Check status for the saved revision ID, then use /sheet review.",
-            ]
-              .filter(Boolean)
-              .join("\n"),
+  return (server: Option.Option<string>) =>
+    runOwnedServerCommand(
+      server,
+      zeroClient,
+      workflowClient,
+      Effect.fn("sheet.save")(function* ({ workspaceId, state }, response) {
+        const { draft: configuration } = yield* pendingSnapshot(zeroClient, workspaceId, state);
+        const overlaps = sharedCells(configuration.teams);
+        if (!overlaps.complete) {
+          const review = yield* editorUrl(workspaceId, "teams").pipe(
+            Effect.map((url) => `[Review all team mappings in SheetWeb](${url})`),
+            Effect.catch(() => Effect.succeed("Review all team mappings in SheetWeb")),
           );
-        }),
-        "publication",
-      ),
-  );
+          return yield* response.editReply({
+            payload: {
+              content: `Too many shared cells to review here. Nothing was saved. ${review} and save there, or reduce the overlaps and retry /sheet review action:save.`,
+              allowed_mentions: { parse: [] },
+            },
+          });
+        }
+        yield* verifyPublication(zeroClient, workflowClient, workspaceId, state, configuration);
+        const revisionId = yield* Random.nextUUIDv4;
+        return yield* enqueueAndReport(
+          response,
+          workspaceId,
+          "Sheet Configuration revision save",
+          "sheetConfiguration.saveRevision",
+          (options) =>
+            workflowClient.enqueueSheetConfigurationSaveRevision(
+              {
+                workspaceId,
+                expectedDraftVersion: state.draftVersion,
+                revisionId,
+                configuration,
+              },
+              options,
+            ),
+          [
+            overlaps.text,
+            "Live unchanged. Check status for the saved revision ID, then use /sheet review.",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+        );
+      }),
+      "publication",
+    );
 });
 
 type ReviewedSnapshot = Effect.Success<ReturnType<typeof pendingSnapshot>>["snapshot"];
@@ -2412,7 +1885,7 @@ const matchingRevision = Effect.fn("sheet.matchingRevision")(function* (
   const candidate = yield* loadActiveConfiguration(client, workspaceId, revisionId);
   if (!matchesSnapshot(candidate, snapshot))
     return yield* publicationError(
-      "Revision missing or stale. Save the current draft with /sheet save.",
+      "Revision missing or stale. Save the current draft with /sheet review action:save.",
     );
   return { candidate, live };
 });
@@ -2479,39 +1952,129 @@ const activationInstructions = (
   approval: string,
   workspaceId: string,
 ) => {
-  const options = `approval:${approval} server_id:${workspaceId}`;
+  const options = `approval:${approval} server:${workspaceId}`;
   // Keep the ID a single literal option without letting it escape the Discord code block.
   if (/^[^\s`\p{Cc}\p{Cf}\p{Cs}]+$/u.test(revisionId)) {
-    const command = `/sheet activate revision_id:${revisionId} ${options}`;
+    const command = `/sheet review action:activate revision_id:${revisionId} ${options}`;
     const content = [summary, "```", command, "```"].join("\n");
     if (content.length <= 2000) return content;
   }
-  return `${summary}\nThe command cannot be displayed safely here. Open /sheet activate and enter the exact revision_id from your review, then ${options}.`;
+  return `${summary}\nThe command cannot be displayed safely here. Open /sheet review action:activate and enter the exact revision_id from your review, then ${options}.`;
 };
 
-const makeReviewSubCommand = (approvals: Approvals) =>
+const invalidReview = () =>
+  runDeferredCommand(undefined, (_, response) =>
+    response.editReply({
+      payload: {
+        content:
+          "Choose a /sheet review action or supply revision_id to review a saved revision. Nothing changed.",
+      },
+    }),
+  );
+
+// A preview already binds the target. Never let a follow-up retarget it.
+const applyPreview = (
+  edit: ReturnType<typeof continueEdit>,
+  approvals: Approvals,
+  action: "apply_all" | "apply_now",
+  input: {
+    approval: string | undefined;
+    server: Option.Option<string>;
+    revisionId: string | undefined;
+  },
+) => {
+  if (!input.approval || input.revisionId !== undefined || Option.isSome(input.server))
+    return invalidReview();
+  return edit(
+    undefined,
+    {},
+    false,
+    input.approval,
+    action === "apply_all",
+    action === "apply_now" ? approvals : undefined,
+  );
+};
+
+const validReviewOptions = (
+  action: string,
+  options: {
+    confirm: string | undefined;
+    cancel: boolean;
+    approval: string | undefined;
+    revisionId: string | undefined;
+  },
+) => {
+  const hasDiscardInput = options.confirm !== undefined || options.cancel;
+  const hasRevisionInput = options.revisionId !== undefined || options.approval !== undefined;
+  if (action === "discard")
+    return !hasRevisionInput && !(options.confirm !== undefined && options.cancel);
+  if (hasDiscardInput) return false;
+  if (action === "review") return options.approval === undefined;
+  return action !== "save" || !hasRevisionInput;
+};
+
+const makeReviewSubCommand = (approvals: Approvals, edit: ReturnType<typeof continueEdit>) =>
   Effect.gen(function* () {
     const client = yield* SheetZeroClient;
     const workflow = yield* SheetWorkflowHttpClient;
+    const save = yield* makeSaveRevision;
+    const discard = yield* makeDiscard;
     return yield* CommandHelper.makeSubCommand(
       (builder) =>
         builder
           .setName("review")
-          .setDescription("Review a saved revision privately before activation")
+          .setDescription("Review a saved revision or act on a private preview")
           .addStringOption((o) =>
-            o.setName("revision_id").setDescription("Saved revision ID").setRequired(true),
+            o
+              .setName("action")
+              .setDescription("Omit to review a saved revision")
+              .addChoices(
+                { name: "Save revision", value: "save" },
+                { name: "Activate revision", value: "activate" },
+                { name: "Discard draft", value: "discard" },
+                { name: "Apply now", value: "apply_now" },
+                { name: "Apply all changes", value: "apply_all" },
+              ),
           )
-          .addStringOption(serverIdOption("The server to configure")),
-      (command) =>
-        runOwnedServerCommand(
-          command.optionValueOptional("server_id"),
+          .addStringOption((o) =>
+            o.setName("revision_id").setDescription("Saved revision to review or activate"),
+          )
+          .addStringOption((o) =>
+            o
+              .setName("approval")
+              .setDescription("Private approval number for activation or application"),
+          )
+          .addStringOption((o) =>
+            o.setName("confirm").setDescription("Discard confirmation number"),
+          )
+          .addBooleanOption((o) => o.setName("cancel").setDescription("Cancel discard review"))
+          .addStringOption(serverOption),
+      (command) => {
+        const action = command.optionValueOrElse("action", () => "review");
+        const server = command.optionValueOptional("server");
+        const revisionId = Option.getOrUndefined(command.optionValueOptional("revision_id"));
+        const approval = Option.getOrUndefined(command.optionValueOptional("approval"));
+        const confirm = Option.getOrUndefined(command.optionValueOptional("confirm"));
+        const cancel = command.optionValueOrElse("cancel", () => false);
+        if (!validReviewOptions(action, { confirm, cancel, approval, revisionId }))
+          return invalidReview();
+        if (action === "discard") return discard(server, cancel, confirm);
+        if (action === "save") return save(server);
+        if (action === "apply_all" || action === "apply_now")
+          return applyPreview(edit, approvals, action, { approval, server, revisionId });
+        if (!revisionId) return invalidReview();
+        if (action === "activate")
+          return runSheetActivation(server, client, workflow, revisionId, {
+            approvals,
+            id: command.optionValueOrElse("approval", () => ""),
+            workflow,
+          });
+        if (action !== "review") return invalidReview();
+        return runOwnedServerCommand(
+          server,
           client,
           workflow,
           Effect.fn("sheet.review")(function* ({ workspaceId, state }, response) {
-            const revisionId = yield* requireString(
-              command.optionValue("revision_id"),
-              "revision_id",
-            );
             const { candidate, live } = yield* matchingRevision(
               client,
               workspaceId,
@@ -2549,7 +2112,8 @@ const makeReviewSubCommand = (approvals: Approvals) =>
             });
           }),
           "publication",
-        ),
+        );
+      },
     );
   });
 
@@ -2667,40 +2231,6 @@ export const runSheetActivation = (
     }).pipe(Effect.onError(() => invalidateFailedRetry(target, revision, confirmation))),
   );
 
-const makeActivateSubCommand = (approvals: Approvals) =>
-  Effect.gen(function* () {
-    const zeroClient = yield* SheetZeroClient;
-    const workflowClient = yield* SheetWorkflowHttpClient;
-
-    return yield* CommandHelper.makeSubCommand(
-      (builder) =>
-        builder
-          .setName("activate")
-          .setDescription("Activate a saved Sheet Configuration revision")
-          .addStringOption((option) =>
-            option.setName("revision_id").setDescription("The revision ID").setRequired(true),
-          )
-          .addStringOption((o) =>
-            o
-              .setName("approval")
-              .setDescription("Number from your private /sheet review for owned configurations"),
-          )
-          .addStringOption(serverIdOption("The server to configure")),
-      (command) =>
-        runSheetActivation(
-          command.optionValueOptional("server_id"),
-          zeroClient,
-          workflowClient,
-          command.optionValue("revision_id"),
-          {
-            approvals,
-            id: Option.getOrElse(command.optionValueOptional("approval"), () => ""),
-            workflow: workflowClient,
-          },
-        ),
-    );
-  });
-
 // Never present a sanitized or truncated ID as a usable command argument.
 const historyRevisionArgument = (revisionId: string) =>
   /^[a-zA-Z0-9._-]{1,320}$/u.test(revisionId)
@@ -2755,63 +2285,6 @@ const historySelection = Effect.fn("sheet.historySelection")(function* (
     Schema.fromJsonString(Schema.NonEmptyString),
     encoded,
     "revision_json",
-  );
-});
-
-const makeRollbackSubCommand = Effect.gen(function* () {
-  const zeroClient = yield* SheetZeroClient;
-  const workflowClient = yield* SheetWorkflowHttpClient;
-
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("rollback")
-        .setDescription("Restore legacy settings. Review revisions in /sheet history.")
-        .addStringOption((option) =>
-          option
-            .setName("revision_id")
-            .setDescription('Enter "legacy" here. Use /sheet history for revision IDs.')
-            .setRequired(true),
-        )
-        .addStringOption(serverIdOption("The server to configure")),
-    (command) =>
-      runOwnedServerCommand(
-        command.optionValueOptional("server_id"),
-        zeroClient,
-        workflowClient,
-        Effect.fn("sheet.rollback")(function* ({ workspaceId, state }, response) {
-          const revisionText = yield* requireString(
-            command.optionValue("revision_id"),
-            "revision_id",
-          );
-          if (revisionText.toLowerCase() !== "legacy")
-            return yield* response.editReply({
-              payload: {
-                content:
-                  "Review the rollback first with " +
-                  inlineCode(
-                    `/sheet history ${historySelector(revisionText)} server_id:${workspaceId}`,
-                  ),
-                allowed_mentions: { parse: [] },
-              },
-            });
-          return yield* enqueueAndReport(
-            response,
-            workspaceId,
-            "Sheet Configuration rollback",
-            "sheetConfiguration.rollback",
-            (options) =>
-              workflowClient.enqueueSheetConfigurationRollback(
-                {
-                  workspaceId,
-                  expectedDraftVersion: state.draftVersion,
-                  revisionId: null,
-                },
-                options,
-              ),
-          );
-        }),
-      ),
   );
 });
 
@@ -2892,7 +2365,7 @@ const discardChanges = Effect.fn("sheet.discardChanges")(function* (
 
 const historyActions = Schema.Literals(["compare", "copy", "replace", "restore"]);
 const staleHistory = (workspaceId: string) =>
-  `Review changed or expired. Run /sheet history server_id:${workspaceId} again.`;
+  `Review changed or expired. Run /sheet history server:${workspaceId} again.`;
 
 const historyReport = (
   state: OwnedSheetConfigurationState,
@@ -2919,7 +2392,7 @@ const historyBindings = (
   metadata: Exclude<Effect.Success<ReturnType<typeof freshPublicationMetadata>>, "revoked">,
 ) => {
   const command = inlineCode(
-    `/sheet review revision_id:${historyRevisionArgument(row.revisionId)} server_id:${workspaceId}`,
+    `/sheet review revision_id:${historyRevisionArgument(row.revisionId)} server:${workspaceId}`,
   );
   const guidance = `Copy to draft for repair. If this saved revision matches the current draft, use ${command}`;
   if (!metadata || row.spreadsheetId !== revision.spreadsheetId)
@@ -2948,7 +2421,7 @@ const historyRestoreBlocker = (
     state.baselineDigest !== null ||
     state.diagnostics.length
   )
-    return `Resolve pending work first. Review /sheet discard server_id:${workspaceId} separately if needed, then refresh /sheet history server_id:${workspaceId}.`;
+    return `Resolve pending work first. Review /sheet review action:discard server:${workspaceId} separately if needed, then refresh /sheet history server:${workspaceId}.`;
   if (
     hasConfigurationErrors(validateStoredSheetConfigurationRevision(revision)) ||
     !scheduleTimeReferenceMetadataForEventFromSource(revision.event)
@@ -2974,14 +2447,14 @@ const historyInstructions = (
       state.draftVersion,
     "Within five minutes use " +
       inlineCode(
-        `/sheet history server_id:${workspaceId} ${historySelector(revisionId)} approval:${id}`,
+        `/sheet history server:${workspaceId} ${historySelector(revisionId)} approval:${id}`,
       ),
     copyAction === "replace"
       ? "Copy to draft replaces the entire shared draft (action:replace)."
       : "Copy to draft (action:copy).",
     ...(copyAction === "replace" && state.configuration
       ? [
-          `Back up with /sheet export source:draft server_id:${workspaceId}. Export leaves pending work in place.`,
+          `Back up with /sheet export source:draft server:${workspaceId}. Export leaves pending work in place.`,
         ]
       : []),
     `Copy preserves live and history. For a different file, use /sheet connect server:${workspaceId} spreadsheet:<ID> before editing or publishing.`,
@@ -3016,7 +2489,7 @@ const makeHistorySubCommand = Effect.gen(function* () {
     const row = retained.find((r) => r.revisionId === revisionId);
     if (!row)
       return yield* publicationError(
-        `Choose a retained revision from /sheet history server_id:${workspaceId}.`,
+        `Choose a retained revision from /sheet history server:${workspaceId}.`,
       );
     const active = rows.find((r) => r.revisionId === state.source.revisionId);
     return { row, active };
@@ -3097,10 +2570,10 @@ const makeHistorySubCommand = Effect.gen(function* () {
         .addStringOption((o) =>
           o.setName("approval").setDescription("Number from your private comparison"),
         )
-        .addStringOption(serverIdOption("The server to inspect")),
+        .addStringOption(serverOption),
     (command) =>
       runDeferredCommand(
-        command.optionValueOptional("server_id"),
+        command.optionValueOptional("server"),
         Effect.fn("sheet.history")(function* (target, response) {
           const workspaceId = yield* resolveWorkspace(target);
           const key = (yield* promptKey) + workspaceId;
@@ -3135,7 +2608,7 @@ const makeHistorySubCommand = Effect.gen(function* () {
           if (selection.listing !== undefined)
             return yield* send(
               `Workspace ${workspaceId} · Compare with ` +
-                inlineCode(`/sheet history revision_id:<ID> server_id:${workspaceId}`),
+                inlineCode(`/sheet history revision_id:<ID> server:${workspaceId}`),
               selection.listing.inline,
               selection.listing.plain,
             );
@@ -3197,7 +2670,7 @@ const makeHistorySubCommand = Effect.gen(function* () {
                   },
                   options,
                 ),
-              `Check /sheet status server:${workspaceId} after completion. Refresh /sheet history server_id:${workspaceId} before further changes.`,
+              `Check /sheet status server:${workspaceId} after completion. Refresh /sheet history server:${workspaceId} before further changes.`,
             );
           }
           const id = (yield* Ix.Interaction).id;
@@ -3214,106 +2687,89 @@ const makeHistorySubCommand = Effect.gen(function* () {
   );
 });
 
-const makeDiscardSubCommand = Effect.gen(function* () {
+const makeDiscard = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
 
   const approvals = yield* makeReviewedCheckpoints<DiscardApproval>();
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("discard")
-        .setDescription("Review all pending changes before discarding the shared draft")
-        .addStringOption((o) =>
-          o
-            .setName("confirm")
-            .setDescription("Discard draft using the ID from your private review"),
-        )
-        .addBooleanOption((o) =>
-          o.setName("cancel").setDescription("Cancel your review and keep the shared draft"),
-        )
-        .addStringOption(serverIdOption("The server to configure")),
-    (command) =>
-      runDeferredCommand(
-        command.optionValueOptional("server_id"),
-        Effect.fn("sheet.discard")(function* (target, response) {
-          const workspaceId = yield* resolveWorkspace(target);
-          const key = (yield* promptKey) + workspaceId;
-          const cancel = Option.getOrElse(command.optionValueOptional("cancel"), () => false);
-          const confirmation = Option.getOrUndefined(command.optionValueOptional("confirm"));
-          // Claim the slot before authorization and replica reads. A pending owner
-          // can be replaced or cancelled, but can never serve as an approval.
-          const owner = Symbol();
-          if (cancel) yield* approvals.cancel(key);
-          else if (confirmation === undefined) yield* approvals.reserve(key, owner);
-          const recheckAccess = requireSheetConfigurationManageAccess(
-            workflowClient,
-            zeroClient.observeAuthorizationLoadWorkspaceCapabilities,
-            workspaceId,
-          );
-          const state = yield* loadReviewedState(zeroClient, workspaceId, recheckAccess);
-          const reply = (content: string) =>
-            response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
-          if (cancel) {
-            return yield* reply("Cancelled. The shared draft was left unchanged.");
-          }
-          const checkpoint = {
-            version: state.draftVersion,
-            live: state.source.revisionId,
-            baseline: state.baselineDigest,
-          };
-          if (confirmation === undefined) {
-            const result = yield* Effect.result(discardChanges(zeroClient, workspaceId, state));
-            yield* recheckAccess;
-            const changes = yield* Effect.fromResult(result);
-            if (changes === undefined)
-              return yield* reply("There is no Sheet Configuration draft to discard.");
-            const id = (yield* Ix.Interaction).id;
-            const content = [
-              `Server ${workspaceId} · Shared draft v${state.draftVersion} · Live → draft`,
-              changes,
-              "Discard draft removes all pending changes for everyone and invalidates draft candidates. Live settings and saved revisions stay unchanged.",
-              `Cancel and keep the draft: /sheet discard cancel:true server_id:${workspaceId}`,
-              `Discard draft here within five minutes: /sheet discard confirm:${id} server_id:${workspaceId}`,
-            ].join("\n");
-            if (content.length > 2000)
-              return yield* reply(
-                "The full diff is too long for Discord. Review and discard in SheetWeb. Nothing was discarded.",
-              );
-            const stale = "Review cancelled, replaced or expired. Nothing was discarded.";
-            if (!(yield* approvals.isReserved(key, owner))) return yield* reply(stale);
-            // Keep the reservation non-actionable while Discord delivers the review.
-            // Cancellation or a newer review can still take ownership during this wait.
-            const delivered = yield* reply(content);
-            if (!(yield* approvals.publish(key, owner, { id, ...checkpoint })))
-              return yield* reply(stale);
-            return delivered;
-          }
-          const id = yield* requireString(confirmation, "confirm");
+  return (server: Option.Option<string>, cancel: boolean, confirmation: string | undefined) =>
+    runDeferredCommand(
+      server,
+      Effect.fn("sheet.discard")(function* (target, response) {
+        const workspaceId = yield* resolveWorkspace(target);
+        const key = (yield* promptKey) + workspaceId;
+        // Claim the slot before authorization and replica reads. A pending owner
+        // can be replaced or cancelled, but can never serve as an approval.
+        const owner = Symbol();
+        if (cancel) yield* approvals.cancel(key);
+        else if (confirmation === undefined) yield* approvals.reserve(key, owner);
+        const recheckAccess = requireSheetConfigurationManageAccess(
+          workflowClient,
+          zeroClient.observeAuthorizationLoadWorkspaceCapabilities,
+          workspaceId,
+        );
+        const state = yield* loadReviewedState(zeroClient, workspaceId, recheckAccess);
+        const reply = (content: string) =>
+          response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
+        if (cancel) {
+          return yield* reply("Cancelled. The shared draft was left unchanged.");
+        }
+        const checkpoint = {
+          version: state.draftVersion,
+          live: state.source.revisionId,
+          baseline: state.baselineDigest,
+        };
+        if (confirmation === undefined) {
+          const result = yield* Effect.result(discardChanges(zeroClient, workspaceId, state));
           yield* recheckAccess;
-          yield* approvals.consume(
-            key,
-            (current) => Equal.equals(current, { id, ...checkpoint }),
-            `Review changed or expired. Run /sheet discard server_id:${workspaceId} again.`,
-          );
-          return yield* enqueueAndReport(
-            response,
-            workspaceId,
-            "Sheet Configuration draft discard",
-            "sheetConfiguration.discardDraft",
-            (options) =>
-              workflowClient.enqueueSheetConfigurationDiscardDraft(
-                {
-                  workspaceId,
-                  expectedDraftVersion: state.draftVersion,
-                  expectedBaselineDigest: state.baselineDigest,
-                },
-                options,
-              ),
-          );
-        }),
-      ),
-  );
+          const changes = yield* Effect.fromResult(result);
+          if (changes === undefined)
+            return yield* reply("There is no Sheet Configuration draft to discard.");
+          const id = (yield* Ix.Interaction).id;
+          const content = [
+            `Server ${workspaceId} · Shared draft v${state.draftVersion} · Live → draft`,
+            changes,
+            "Discard draft removes all pending changes for everyone and invalidates draft candidates. Live settings and saved revisions stay unchanged.",
+            `Cancel and keep the draft: /sheet review action:discard cancel:true server:${workspaceId}`,
+            `Discard draft here within five minutes: /sheet review action:discard confirm:${id} server:${workspaceId}`,
+          ].join("\n");
+          if (content.length > 2000)
+            return yield* reply(
+              "The full diff is too long for Discord. Review and discard in SheetWeb. Nothing was discarded.",
+            );
+          const stale = "Review cancelled, replaced or expired. Nothing was discarded.";
+          if (!(yield* approvals.isReserved(key, owner))) return yield* reply(stale);
+          // Keep the reservation non-actionable while Discord delivers the review.
+          // Cancellation or a newer review can still take ownership during this wait.
+          const delivered = yield* reply(content);
+          if (!(yield* approvals.publish(key, owner, { id, ...checkpoint })))
+            return yield* reply(stale);
+          return delivered;
+        }
+        const id = yield* requireString(confirmation, "confirm");
+        yield* recheckAccess;
+        yield* approvals.consume(
+          key,
+          (current) => Equal.equals(current, { id, ...checkpoint }),
+          `Review changed or expired. Run /sheet review action:discard server:${workspaceId} again.`,
+        );
+        return yield* enqueueAndReport(
+          response,
+          workspaceId,
+          "Sheet Configuration draft discard",
+          "sheetConfiguration.discardDraft",
+          (options) =>
+            workflowClient.enqueueSheetConfigurationDiscardDraft(
+              {
+                workspaceId,
+                expectedDraftVersion: state.draftVersion,
+                expectedBaselineDigest: state.baselineDigest,
+              },
+              options,
+            ),
+        );
+      }),
+    );
 });
 
 type EditServer = { id: string; name: string };
@@ -3515,7 +2971,7 @@ const formatPrivatePreview = (
   const save = review ? `Save to draft with /sheet edit save_to_draft:${review.id}.\n` : "";
   const actions =
     (review?.correction
-      ? `Checks passed for configuration and sheet bindings. Apply now with /sheet apply_now approval:${review.id} within five minutes.\n`
+      ? `Checks passed for configuration and sheet bindings. Apply now with /sheet review action:apply_now approval:${review.id} within five minutes.\n`
       : "") +
     save +
     resumeInstructions;
@@ -3551,7 +3007,9 @@ const sharedReview = (
     draftChanges(live, draft),
     warnings?.text,
     "Your proposal will replace the pending value. Save to draft stages only your correction.",
-    "Apply all changes with /sheet apply_all approval:" + review.id + " here within five minutes.",
+    "Apply all changes with /sheet review action:apply_all approval:" +
+      review.id +
+      " here within five minutes.",
   ]
     .filter(Boolean)
     .join("\n");
@@ -4720,7 +4178,7 @@ const metadataAccessDenied = (result: unknown, mode: "check" | "publication" = "
     Match.orElse(() => false),
   );
 
-const makeEditSubCommand = (resolve: (value: string | undefined) => Target, approvals: Approvals) =>
+const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
   Effect.gen(function* () {
     const client = yield* SheetZeroClient;
     const workflow = yield* SheetWorkflowHttpClient;
@@ -4763,16 +4221,6 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target, appr
       resolve,
       (target, input, session, previous, save) =>
         runSheetEdit(target, client, workflow, describe, input, session, previous, save, workflow),
-    );
-    const applyAll = yield* CommandHelper.makeSubCommand(
-      (b) =>
-        b
-          .setName("apply_all")
-          .setDescription("Publish all reviewed changes")
-          .addStringOption((o) =>
-            o.setName("approval").setDescription("Private review number").setRequired(true),
-          ),
-      (c) => edit(undefined, {}, false, c.optionValue("approval"), true),
     );
     const command = yield* CommandHelper.makeSubCommand(
       (b) =>
@@ -4921,17 +4369,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target, appr
           Option.getOrUndefined(c.optionValueOptional("save_to_draft")),
         ),
     );
-    const applyNow = yield* CommandHelper.makeSubCommand(
-      (b) =>
-        b
-          .setName("apply_now")
-          .setDescription("Apply one correction")
-          .addStringOption((o) =>
-            o.setName("approval").setDescription("Preview number").setRequired(true),
-          ),
-      (c) => edit(undefined, {}, false, c.optionValue("approval"), false, approvals),
-    );
-    return { command, applyAll, applyNow };
+    return { command, edit };
   });
 
 export const makeSheetCommand = (resolve: (value: string | undefined) => Target) =>
@@ -4939,23 +4377,14 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
     const checkSubCommand = yield* makeCheckSubCommand;
     const connectSubCommand = yield* makeConnectSubCommand;
     const approvals = yield* makeApprovals;
-    const { command: edit, applyAll, applyNow } = yield* makeEditSubCommand(resolve, approvals);
+    const { command: edit, edit: continuePreview } = yield* makeEditSubCommand(resolve);
     const storage = yield* Unstorage;
     const statusSubCommand = yield* makeStatusSubCommand;
-    const listSubCommand = yield* makeListSubCommand;
     const exportSubCommand = yield* makeExportSubCommand;
     const importSubCommand = yield* makeImportSubCommand;
-    const setSubCommand = yield* makeSetSubCommand;
-    const scalarEditSubCommand = yield* makeScalarEditSubCommand;
-    const rangeEditSubCommand = yield* makeRangeEditSubCommand;
-    const entryEditSubCommand = yield* makeEntryEditSubCommand;
-    const saveSubCommand = yield* makeSaveSubCommand;
 
-    const reviewSubCommand = yield* makeReviewSubCommand(approvals);
-    const activateSubCommand = yield* makeActivateSubCommand(approvals);
-    const rollbackSubCommand = yield* makeRollbackSubCommand;
+    const reviewSubCommand = yield* makeReviewSubCommand(approvals, continuePreview);
     const historySubCommand = yield* makeHistorySubCommand;
-    const discardSubCommand = yield* makeDiscardSubCommand;
 
     return yield* CommandHelper.makeCommand(
       (builder) =>
@@ -4974,21 +4403,10 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
           .addSubcommand(() => checkSubCommand.data)
           .addSubcommand(() => connectSubCommand.data)
           .addSubcommand(() => statusSubCommand.data)
-          .addSubcommand(() => listSubCommand.data)
           .addSubcommand(() => exportSubCommand.data)
           .addSubcommand(() => importSubCommand.data)
-          .addSubcommand(() => setSubCommand.data)
-          .addSubcommand(() => scalarEditSubCommand.data)
-          .addSubcommand(() => rangeEditSubCommand.data)
-          .addSubcommand(() => entryEditSubCommand.data)
-          .addSubcommand(() => saveSubCommand.data)
           .addSubcommand(() => reviewSubCommand.data)
-          .addSubcommand(() => activateSubCommand.data)
-          .addSubcommand(() => rollbackSubCommand.data)
           .addSubcommand(() => historySubCommand.data)
-          .addSubcommand(() => discardSubCommand.data)
-          .addSubcommand(() => applyAll.data)
-          .addSubcommand(() => applyNow.data)
           .addSubcommand(() => edit.data),
       (command) =>
         command
@@ -4996,22 +4414,11 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
             check: checkSubCommand.handler,
             connect: connectSubCommand.handler,
             edit: edit.handler,
-            apply_all: applyAll.handler,
-            apply_now: applyNow.handler,
             status: statusSubCommand.handler,
-            list: listSubCommand.handler,
             export: exportSubCommand.handler,
             import: importSubCommand.handler,
-            set: setSubCommand.handler,
-            edit_scalar: scalarEditSubCommand.handler,
-            edit_range: rangeEditSubCommand.handler,
-            edit_entry: entryEditSubCommand.handler,
-            save: saveSubCommand.handler,
             review: reviewSubCommand.handler,
-            activate: activateSubCommand.handler,
-            rollback: rollbackSubCommand.handler,
             history: historySubCommand.handler,
-            discard: discardSubCommand.handler,
           })
           .pipe(Effect.provideService(Unstorage, storage)),
     );

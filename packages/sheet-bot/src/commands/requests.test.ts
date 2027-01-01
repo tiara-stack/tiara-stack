@@ -39,7 +39,7 @@ import { BotDependencyUnavailable, ResponseReference, DeliveryKey } from "sheet-
 import { makeKickProgress, recordKickAttempt } from "../utils/kickAttempts";
 import type { Outcome } from "../utils/requestObservation";
 import { enqueueKick, loadKickRecovery } from "./kick";
-import { makeSheetCommand } from "./sheet";
+
 import { requestHandlers, makeRequests } from "./requests";
 
 const recordReplies = (events: unknown[], done?: Deferred.Deferred<void>) =>
@@ -146,7 +146,7 @@ it.effect("returns the saved revision and original server privately for separate
         { flags: MessageFlags.Ephemeral },
         expect.objectContaining({
           content: expect.stringContaining(
-            "Live unchanged. Use /sheet review revision_id:saved server_id:100",
+            "Live unchanged. Use /sheet review revision_id:saved server:100",
           ),
         }),
       ]);
@@ -526,123 +526,6 @@ it.effect("keeps an accepted request private when the index cannot save or read 
       observe: () => Effect.die("Unexpected workflow observation"),
     }).pipe(Effect.provide(index));
     yield* expectUnavailable(handlers, original.id);
-  }).pipe(Effect.provide(Unstorage.memoryLayer)),
-);
-
-it.effect("recovers /sheet set after a lost acknowledgement without submitting another draft", () =>
-  Effect.gen(function* () {
-    const workspaceId = Schema.decodeUnknownSync(WorkspaceId)("123456789012345680");
-    const original = interaction("200", "400", "sheet");
-    const ix = {
-      ...original,
-      guild_id: workspaceId,
-      data: {
-        ...original.data,
-        options: [
-          {
-            type: ApplicationCommandOptionType.Subcommand as const,
-            name: "set",
-            options: [
-              {
-                type: ApplicationCommandOptionType.String as const,
-                name: "spreadsheet_id",
-                value: "sheet-123",
-              },
-              {
-                type: ApplicationCommandOptionType.String as const,
-                name: "server_id",
-                value: workspaceId,
-              },
-            ],
-          },
-        ],
-      },
-    };
-    const submissions: unknown[] = [];
-    const unused = {
-      enqueue: () => Effect.die("unexpected enqueue"),
-      get: () => Stream.never,
-      list: () => Stream.never,
-    };
-    const command = yield* makeSheetCommand(() => Effect.succeed(undefined)).pipe(
-      Effect.provideService(
-        HttpClient.HttpClient,
-        HttpClient.make(() => Effect.die("Unexpected HTTP request")),
-      ),
-      Effect.provide(
-        Layer.merge(
-          Layer.mock(SheetWorkflowHttpClient, {
-            sheetsVerifyMetadata: unused,
-            checkinMessagesLoad: unused,
-            checkinMessagesSave: unused,
-            authorizationLoadWorkspaceCapabilities: {
-              ...unused,
-              enqueue: () => Effect.succeed(accessRef),
-            },
-            enqueueSheetConfigurationSaveDraft: (input, options) => {
-              submissions.push({
-                workspaceId: input.workspaceId,
-                invocationId: options?.invocationId,
-              });
-              return Effect.fail(
-                new WorkflowTransportUnavailable({
-                  operation: "Enqueue",
-                  retryable: true,
-                  message: "acknowledgement lost",
-                }),
-              );
-            },
-          }),
-          Layer.mock(SheetZeroClient, {
-            getSheetConfiguration: () => Effect.succeed(Option.none()),
-            getWorkspaceConfig: () => Effect.succeed(Option.none()),
-            observeAuthorizationLoadWorkspaceCapabilities: () =>
-              capabilityRun(workspaceId, "manage"),
-          }),
-        ),
-      ),
-    );
-    const done = yield* Deferred.make<void>();
-    const replies: unknown[] = [];
-    yield* command
-      .handler(new CommandHelper(ix))
-      .pipe(
-        Effect.provideService(Ix.Interaction, ix),
-        Effect.provide(recordReplies(replies, done)),
-      );
-    yield* Deferred.await(done);
-    expect(submissions).toEqual([{ workspaceId, invocationId: expect.any(String) }]);
-    const observed: unknown[] = [];
-    const handlers = yield* requestHandlers({
-      access: () => Effect.succeed({ workspaceId, capabilities: ["manage"] }),
-      observe: (reference) =>
-        Effect.sync(() => {
-          expect(reference.contractIdentity).toBe("sheetConfiguration.saveDraft");
-          observed.push({ workspaceId, invocationId: reference.invocationId });
-          return Option.some({ _tag: "Success" as const, value: { workspaceId, draftVersion: 4 } });
-        }),
-    });
-    yield* handlers.byNumber("#" + ix.id).pipe(
-      Effect.provideService(Ix.Interaction, {
-        ...interaction("300", "400", "requests"),
-        id: "999999999999999999",
-        token: "fresh",
-      }),
-      Effect.provide(recordReplies(replies)),
-    );
-    expect(observed).toEqual(submissions);
-    expect(submissions).toHaveLength(1);
-    const ephemeral = { flags: MessageFlags.Ephemeral };
-    expect(replies).toEqual([
-      ephemeral,
-      expect.objectContaining({
-        content: expect.stringContaining(
-          "couldn't confirm whether Sheet Configuration draft update was queued",
-        ),
-      }),
-      ephemeral,
-      { content: expect.stringContaining("Draft version 4.") },
-    ]);
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
 

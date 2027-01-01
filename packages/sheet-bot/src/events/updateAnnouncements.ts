@@ -75,7 +75,7 @@ export const makeUpdateAnnouncements = (sheetWebBaseUrl: URL = defaultSheetWebBa
       id: "sticky-slot-buttons-2026-09-05",
       publishedAt: "2026-09-05T00:00:00.000Z",
       title: "Sticky slot buttons",
-      description: `The /slot button now stays easy to reach in its configured channel. TiaraBot reposts it after each new human message to keep it at or near the bottom, while each press still refreshes the current open slots. Read the TiaraDocs guide: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/monitors/post-schedule")}`,
+      description: `The Open slots button now stays easy to reach in its configured channel. TiaraBot reposts it after each new human message to keep it at or near the bottom, while each press still refreshes the current open slots. Read the TiaraDocs guide: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/monitors/post-schedule")}`,
       color: 0x33ccbb,
     },
     {
@@ -91,7 +91,7 @@ export const makeUpdateAnnouncements = (sheetWebBaseUrl: URL = defaultSheetWebBa
       publishedAt: "2026-09-05T04:00:00.000Z",
       title: "Remove sticky slot buttons",
       description:
-        "Monitors can now run /slot remove in a channel to delete its Open slots button and stop it from reposting. Run /slot button again when the channel needs the button back.",
+        "Monitors can now run /slot remove in a channel to delete its Open slots button and stop it from reposting. Run /slot post again when the channel needs the button back.",
       color: 0x33ccbb,
     },
     {
@@ -112,14 +112,14 @@ export const makeUpdateAnnouncements = (sheetWebBaseUrl: URL = defaultSheetWebBa
       id: "hourly-checkin-messages-2026-09-07",
       publishedAt: "2026-09-07T08:00:00.000Z",
       title: "Hourly check-in messages",
-      description: `Mana/moni can now save a message for each running channel and event-relative schedule hour from SheetWeb or /checkin saved. Supported placeholders can mention fillers, name the running channel, show the hour, and show its time window. Leave a value blank to restore TiaraBot's randomized default. Read the TiaraDocs guide: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/monitors/check-in-messages")}`,
+      description: `Mana/moni can now save a message for each running channel and event-relative schedule hour from SheetWeb or /checkin edit. Supported placeholders can mention fillers, name the running channel, show the hour, and show its time window. Leave a value blank to restore TiaraBot's randomized default. Read the TiaraDocs guide: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/monitors/check-in-messages")}`,
       color: 0x33ccbb,
     },
     {
       id: "unique-channel-fillers-2026-09-09",
       publishedAt: "2026-09-09T00:00:00.000Z",
       title: "Unique filler lookup",
-      description: `Mana/moni can now use /fillers list to get each unique filler scheduled in a running channel between two inclusive schedule hours. The response puts raw Discord mention tokens in a code block, so copy the lines and paste them into another message to mention the fillers. Choose the configured channel, then provide start_hour and finish_hour. TiaraBot skips blanks and break rows, collapses repeated assignments, and leaves unresolved names as plain text. Large results or unresolved names containing code fences use a fillers.txt attachment. Read the TiaraDocs command reference: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/command-reference")}`,
+      description: `Mana/moni can now use /fillers to get each unique filler scheduled in a running channel between two inclusive schedule hours. The response puts raw Discord mention tokens in a code block, so copy the lines and paste them into another message to mention the fillers. Choose the configured channel, then provide start_hour and finish_hour. TiaraBot skips blanks and break rows, collapses repeated assignments, and leaves unresolved names as plain text. Large results or unresolved names containing code fences use a fillers.txt attachment. Read the TiaraDocs command reference: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/command-reference")}`,
       color: 0x33ccbb,
     },
     {

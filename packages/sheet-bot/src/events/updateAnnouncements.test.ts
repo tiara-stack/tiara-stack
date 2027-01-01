@@ -40,11 +40,11 @@ describe("makeUpdateAnnouncementWorkflowRequests", () => {
     expect(pathPrefixedAnnouncements[9]?.description).toContain(
       "https://host/sheetweb/docs/sheetweb/sheet-configuration",
     );
-    expect(pathPrefixedAnnouncements[10]?.description).toContain("/checkin saved");
+    expect(pathPrefixedAnnouncements[10]?.description).toContain("/checkin edit");
     expect(pathPrefixedAnnouncements[10]?.description).toContain(
       "https://host/sheetweb/docs/tiarabot/monitors/check-in-messages",
     );
-    expect(pathPrefixedAnnouncements[11]?.description).toContain("/fillers list");
+    expect(pathPrefixedAnnouncements[11]?.description).toContain("/fillers");
     expect(pathPrefixedAnnouncements[11]?.description).toContain(
       "raw Discord mention tokens in a code block",
     );

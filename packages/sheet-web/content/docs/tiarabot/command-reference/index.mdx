@@ -7,10 +7,7 @@ This page lists the authorization TiaraBot checks for the person running each co
 
 ## Command migration
 
-Use `/help` for tasks. The table shows the planned final names. Rows marked **Planned** are still changing.
-Today, `/sheet status`, `/sheet check`, `/sheet connect` and `/sheet edit` use `server`.
-For `/sheet export`, `/sheet import`, `/sheet save`, `/sheet review`, `/sheet activate`,
-`/sheet discard`, `/sheet history` and `/sheet rollback`, use `server_id` until the switch to `server`.
+Use `/help` for tasks. The old paths are retired. Replace `server_id` with `server`.
 Replace `channel_name` with `room` and use `channel` for a Discord conversation.
 Keep `day`, `hour`, `user` and `start_hour` where applicable. For `/slot list`, replace
 `message_type:ephemeral` with `visibility:private` and `message_type:persistent` with `visibility:public`.
@@ -20,7 +17,7 @@ Keep `day`, `hour`, `user` and `start_hour` where applicable. For `/slot list`, 
 | `/schedule list`, `/fillers list`, `/team list`                                  | `/schedule`, `/fillers`, `/team`. Rename `finish_hour` to `end_hour`                                           |
 | `/screenshot`, `/status`                                                         | Keep both. Status reports bot readiness                                                                        |
 | `/room_order manual`                                                             | `/order` with `healers` replacing `heal`                                                                       |
-| `/kick manual`                                                                   | **Planned** — `/kick`. Keep using `/kick manual` until cutover.                                                |
+| `/kick manual`                                                                   | `/kick` for private review and confirmation                                                                    |
 | `/checkin manual`, `/checkin saved`, `/checkin test_auto`                        | `/checkin send`, `/checkin edit`, `/checkin test`. Edit the saved message for one hour                         |
 | `/slot button`, `/slot list`, `/slot remove`                                     | `/slot post`, `/slot list`, `/slot remove`                                                                     |
 | `/channel list_config`, `/channel set`, `/channel unset`                         | `/room status`, `/room set`, `/room unset`. Select `room`, `channel` and `checkin_channel` separately          |
@@ -32,8 +29,8 @@ Keep `day`, `hour`, `user` and `start_hour` where applicable. For `/slot list`, 
 | `/preference checkin-dm`, `/preference monitor-dm`, `/preference dm client`      | `/dm checkin`, `/dm monitor` with status, enable and disable, plus `/dm client`                                |
 | `/sheet list`, `/server set sheet`, `/sheet set`                                 | `/sheet status` for inspection, `/sheet connect` for either setup path                                         |
 | `/sheet edit_scalar`, `/sheet edit_range`, `/sheet edit_entry`                   | `/sheet edit` with guided or direct inputs                                                                     |
-| `/sheet save`, `/sheet activate`, `/sheet discard`                               | **Planned** — consolidated actions in `/sheet review`. Today use separate commands below.                      |
-| `/sheet rollback`                                                                | `/sheet history` for revisions. Keep `/sheet rollback revision_id:legacy` for legacy settings.                 |
+| `/sheet save`, `/sheet activate`, `/sheet discard`                               | `/sheet review` with `action:save`, `action:activate` or `action:discard`                                      |
+| `/sheet rollback`                                                                | `/sheet history` for revisions. Restore legacy settings in SheetWeb.                                           |
 | `/sheet export`, `/sheet import`                                                 | Keep `/sheet export` and `/sheet import`. Replace the import `confirm` flag with exact-file preview approval   |
 
 ### Choose a destination
@@ -52,7 +49,7 @@ Try `/schedule day:2` for your own server-wide schedule or `/screenshot day:2` i
 Schedule, fillers and screenshot results are private. Only `/slot list` accepts `visibility`.
 It defaults to private. Monitors can share slots with `/slot list day:2 visibility:public` in the same server. Slot posts stay in the invoking channel and tests stay in this server.
 Review the destination before sending a remote check-in. Only the selected room’s check-in
-channel receives the post. Use `/kick manual` to review affected members before confirming lockdown role removal. Kick results and action receipts stay private.
+channel receives the post. Use `/kick` to review affected members before confirming lockdown role removal. Kick results and action receipts stay private.
 Use `/requests` or `/requests number:123` to recover your own interrupted work.
 
 ### Review sheet changes privately
@@ -61,21 +58,21 @@ Use `/sheet status` to compare live and pending work. Connect a file with `/shee
 A private `/sheet edit` preview changes nothing. To stage your correction in the shared draft,
 run `/sheet edit save_to_draft:…` with the latest private preview number in the same channel within five minutes.
 If the preview expires, request a new one. Wait for confirmation, then run `/sheet check` and
-review the full draft before using `/sheet save`. Without a draft, the check reads live settings.
+review the full draft before using `/sheet review action:save`. Without a draft, the check reads live settings.
 Only a complete check establishes readiness.
 
 For direct publication instead of staging, use the approval command offered in the private preview
 in the same channel within five minutes.
 
-- `/sheet apply_now approval:…` saves and activates one eligible, isolated correction.
-- `/sheet apply_all approval:…` publishes **all reviewed pending changes**, including your proposal.
+- `/sheet review action:apply_now approval:…` saves and activates one eligible, isolated correction.
+- `/sheet review action:apply_all approval:…` publishes **all reviewed pending changes**, including your proposal.
   Review the full draft first. Choose **Save to draft** instead to stage only your correction.
 
-Both commands are available today. Consolidating actions under `/sheet review` is planned.
+Use the preview number as `approval`. The preview fixes the target, so omit `server` for these two actions.
 
-Use `/sheet save` to create a revision without changing live settings. Pass its ID to
-`/sheet review` as `revision_id`. Inspect the private preview before using `/sheet activate`
-with the revision ID and approval number. Use `/sheet discard` to review a draft before discarding it.
+Use `/sheet review action:save` to create a revision without changing live settings. Pass its ID to
+`/sheet review` as `revision_id`. Inspect the private preview before using `/sheet review action:activate`
+with the revision ID and approval number. Use `/sheet review action:discard` to review a draft before discarding it.
 
 Run `/sheet history` privately to list retained revisions. Supply `revision_id` to compare
 one with live and see pending draft changes separately. For rows marked `revision_json:`,
@@ -90,10 +87,9 @@ revision with the approval number from your comparison within five minutes.
 - **Restore live** (`action:restore`) rolls back live settings and resets the shared draft.
   Only previously live revisions qualify. Resolve unrelated pending work first. Exporting
   a backup with `/sheet export source:draft` leaves the draft in place. To remove it,
-  review and confirm `/sheet discard` separately. Compare again after any draft or live change.
+  review and confirm `/sheet review action:discard` separately. Compare again after any draft or live change.
 
-Use `/sheet activate` for a reviewed candidate that has never been live.
-Use `/sheet rollback revision_id:legacy` for the retained legacy source.
+Use `/sheet review action:activate` for a reviewed candidate that has never been live.
 
 To restore an earlier revision in SheetWeb, open **Dashboard → Server settings → Sheet mappings** and choose
 **Roll back** in activation history. **Restore legacy source** returns to the retained legacy settings.
@@ -161,22 +157,16 @@ change the schedule.
 All `/sheet` commands require Manage server or Administrator access. The `export` and `import`
 commands work with the portable `tiarastack.sheet-configuration` JSON format used by SheetWeb.
 
-| Command            | Caller access | Required parameters | Optional parameters                                                                            |
-| ------------------ | ------------- | ------------------- | ---------------------------------------------------------------------------------------------- |
-| `/sheet check`     | Manage server | None                | `server`, `action`                                                                             |
-| `/sheet connect`   | Manage server | `spreadsheet`       | `server`, `action`                                                                             |
-| `/sheet export`    | Manage server | None                | `server_id`, `source`, `revision_id`                                                           |
-| `/sheet import`    | Manage server | None                | `server_id`, `file`, `action`, `approval`                                                      |
-| `/sheet status`    | Manage server | None                | `server`                                                                                       |
-| `/sheet edit`      | Manage server | None                | `server`, `save_to_draft`, guided or direct group inputs such as `room`, `day`, `tab`, `range` |
-| `/sheet apply_now` | Manage server | `approval`          | None                                                                                           |
-| `/sheet apply_all` | Manage server | `approval`          | None                                                                                           |
-| `/sheet save`      | Manage server | None                | `server_id`                                                                                    |
-| `/sheet review`    | Manage server | `revision_id`       | `server_id`                                                                                    |
-| `/sheet activate`  | Manage server | `revision_id`       | `server_id`, `approval`                                                                        |
-| `/sheet discard`   | Manage server | None                | `server_id`, `confirm`, `cancel`                                                               |
-| `/sheet history`   | Manage server | None                | `server_id`, `revision_id`, `revision_json`, `action`, `approval`                              |
-| `/sheet rollback`  | Manage server | `revision_id`       | `server_id`                                                                                    |
+| Command          | Caller access | Required parameters | Optional parameters                                                                            |
+| ---------------- | ------------- | ------------------- | ---------------------------------------------------------------------------------------------- |
+| `/sheet check`   | Manage server | None                | `server`, `action`                                                                             |
+| `/sheet connect` | Manage server | `spreadsheet`       | `server`, `action`                                                                             |
+| `/sheet export`  | Manage server | None                | `server`, `source`, `revision_id`                                                              |
+| `/sheet import`  | Manage server | None                | `server`, `file`, `action`, `approval`                                                         |
+| `/sheet status`  | Manage server | None                | `server`                                                                                       |
+| `/sheet edit`    | Manage server | None                | `server`, `save_to_draft`, guided or direct group inputs such as `room`, `day`, `tab`, `range` |
+| `/sheet review`  | Manage server | None                | `server`, `action`, `revision_id`, `approval`, `confirm`, `cancel`                             |
+| `/sheet history` | Manage server | None                | `server`, `revision_id`, `revision_json`, `action`, `approval`                                 |
 
 Use `/sheet export` for Live, `source:draft` for the shared draft, or `source:previous` with
 `revision_id` for a specific non-live revision. Check the workspace and source in the private receipt.
@@ -201,7 +191,7 @@ preview.
 | `/checkin edit` | Monitor or Manage Server. | `hour`              | `room`, `server`                     |
 | `/checkin test` | Manage Server.            | None                | `hour`                               |
 | `/order`        | Monitor.                  | None                | `room`, `hour`, `healers`, `server`  |
-| `/kick manual`  | Monitor.                  | None                | `hour`, `room`, `server`, `retry`    |
+| `/kick`         | Monitor.                  | None                | `hour`, `room`, `server`, `retry`    |
 
 When `room` is omitted, the manual check-in, room-order, and kick commands use the current Discord channel to resolve the running room. The optional `template` on `/checkin send` is an advanced Handlebars message template. The optional `healers` value tells room order how many healer positions are needed.
 
@@ -210,7 +200,7 @@ When `room` is omitted, the manual check-in, room-order, and kick commands use t
 See [Configure hourly check-in messages](/docs/tiarabot/monitors/check-in-messages) for the
 cross-client workflow and message selection rules.
 
-For automatic-check-in servers, TiaraBot cleans each configured running channel’s lockdown role at minute 15. `/kick manual` is the fallback for ad-hoc cleanup and is useful only when the running channel has a configured lockdown role. TiaraBot rejects the command from minute 40 through minute 59 so fillers scheduled through minute 00 of the next hour are not removed early.
+For automatic-check-in servers, TiaraBot cleans each configured running channel’s lockdown role at minute 15. `/kick` is the fallback for ad-hoc cleanup and is useful only when the running channel has a configured lockdown role. TiaraBot rejects the command from minute 40 through minute 59 so fillers scheduled through minute 00 of the next hour are not removed early.
 
 ## Personal DM preferences
 

@@ -7,10 +7,7 @@ For caller access and every slash-command parameter, see [Command permissions an
 
 ## Command migration
 
-Use `/help` for tasks. The table shows the planned final names. Rows marked **Planned** are still changing.
-Today, `/sheet status`, `/sheet check`, `/sheet connect` and `/sheet edit` use `server`.
-For `/sheet export`, `/sheet import`, `/sheet save`, `/sheet review`, `/sheet activate`,
-`/sheet discard`, `/sheet history` and `/sheet rollback`, use `server_id` until the switch to `server`.
+Use `/help` for tasks. The old paths are retired. Replace `server_id` with `server`.
 Replace `channel_name` with `room` and use `channel` for a Discord conversation.
 Keep `day`, `hour`, `user` and `start_hour` where applicable. For `/slot list`, replace
 `message_type:ephemeral` with `visibility:private` and `message_type:persistent` with `visibility:public`.
@@ -20,7 +17,7 @@ Keep `day`, `hour`, `user` and `start_hour` where applicable. For `/slot list`, 
 | `/schedule list`, `/fillers list`, `/team list`                                  | `/schedule`, `/fillers`, `/team`. Rename `finish_hour` to `end_hour`                                           |
 | `/screenshot`, `/status`                                                         | Keep both. Status reports bot readiness                                                                        |
 | `/room_order manual`                                                             | `/order` with `healers` replacing `heal`                                                                       |
-| `/kick manual`                                                                   | **Planned** — `/kick`. Keep using `/kick manual` until cutover.                                                |
+| `/kick manual`                                                                   | `/kick` for private review and confirmation                                                                    |
 | `/checkin manual`, `/checkin saved`, `/checkin test_auto`                        | `/checkin send`, `/checkin edit`, `/checkin test`. Edit the saved message for one hour                         |
 | `/slot button`, `/slot list`, `/slot remove`                                     | `/slot post`, `/slot list`, `/slot remove`                                                                     |
 | `/channel list_config`, `/channel set`, `/channel unset`                         | `/room status`, `/room set`, `/room unset`. Select `room`, `channel` and `checkin_channel` separately          |
@@ -32,8 +29,8 @@ Keep `day`, `hour`, `user` and `start_hour` where applicable. For `/slot list`, 
 | `/preference checkin-dm`, `/preference monitor-dm`, `/preference dm client`      | `/dm checkin`, `/dm monitor` with status, enable and disable, plus `/dm client`                                |
 | `/sheet list`, `/server set sheet`, `/sheet set`                                 | `/sheet status` for inspection, `/sheet connect` for either setup path                                         |
 | `/sheet edit_scalar`, `/sheet edit_range`, `/sheet edit_entry`                   | `/sheet edit` with guided or direct inputs                                                                     |
-| `/sheet save`, `/sheet activate`, `/sheet discard`                               | **Planned** — consolidated actions in `/sheet review`. Today use separate commands below.                      |
-| `/sheet rollback`                                                                | `/sheet history` for revisions. Keep `/sheet rollback revision_id:legacy` for legacy settings.                 |
+| `/sheet save`, `/sheet activate`, `/sheet discard`                               | `/sheet review` with `action:save`, `action:activate` or `action:discard`                                      |
+| `/sheet rollback`                                                                | `/sheet history` for revisions. Restore legacy settings in SheetWeb.                                           |
 | `/sheet export`, `/sheet import`                                                 | Keep `/sheet export` and `/sheet import`. Replace the import `confirm` flag with exact-file preview approval   |
 
 ### Choose a destination
@@ -52,7 +49,7 @@ Try `/schedule day:2` for your own server-wide schedule or `/screenshot day:2` i
 Schedule, fillers and screenshot results are private. Only `/slot list` accepts `visibility`.
 It defaults to private. Monitors can share slots with `/slot list day:2 visibility:public` in the same server. Slot posts stay in the invoking channel and tests stay in this server.
 Review the destination before sending a remote check-in. Only the selected room’s check-in
-channel receives the post. Use `/kick manual` to review affected members before confirming lockdown role removal. Kick results and action receipts stay private.
+channel receives the post. Use `/kick` to review affected members before confirming lockdown role removal. Kick results and action receipts stay private.
 Use `/requests` or `/requests number:123` to recover your own interrupted work.
 
 ### Review sheet changes privately
@@ -61,21 +58,21 @@ Use `/sheet status` to compare live and pending work. Connect a file with `/shee
 A private `/sheet edit` preview changes nothing. To stage your correction in the shared draft,
 run `/sheet edit save_to_draft:…` with the latest private preview number in the same channel within five minutes.
 If the preview expires, request a new one. Wait for confirmation, then run `/sheet check` and
-review the full draft before using `/sheet save`. Without a draft, the check reads live settings.
+review the full draft before using `/sheet review action:save`. Without a draft, the check reads live settings.
 Only a complete check establishes readiness.
 
 For direct publication instead of staging, use the approval command offered in the private preview
 in the same channel within five minutes.
 
-- `/sheet apply_now approval:…` saves and activates one eligible, isolated correction.
-- `/sheet apply_all approval:…` publishes **all reviewed pending changes**, including your proposal.
+- `/sheet review action:apply_now approval:…` saves and activates one eligible, isolated correction.
+- `/sheet review action:apply_all approval:…` publishes **all reviewed pending changes**, including your proposal.
   Review the full draft first. Choose **Save to draft** instead to stage only your correction.
 
-Both commands are available today. Consolidating actions under `/sheet review` is planned.
+Use the preview number as `approval`. The preview fixes the target, so omit `server` for these two actions.
 
-Use `/sheet save` to create a revision without changing live settings. Pass its ID to
-`/sheet review` as `revision_id`. Inspect the private preview before using `/sheet activate`
-with the revision ID and approval number. Use `/sheet discard` to review a draft before discarding it.
+Use `/sheet review action:save` to create a revision without changing live settings. Pass its ID to
+`/sheet review` as `revision_id`. Inspect the private preview before using `/sheet review action:activate`
+with the revision ID and approval number. Use `/sheet review action:discard` to review a draft before discarding it.
 
 Run `/sheet history` privately to list retained revisions. Supply `revision_id` to compare
 one with live and see pending draft changes separately. For rows marked `revision_json:`,
@@ -90,10 +87,9 @@ revision with the approval number from your comparison within five minutes.
 - **Restore live** (`action:restore`) rolls back live settings and resets the shared draft.
   Only previously live revisions qualify. Resolve unrelated pending work first. Exporting
   a backup with `/sheet export source:draft` leaves the draft in place. To remove it,
-  review and confirm `/sheet discard` separately. Compare again after any draft or live change.
+  review and confirm `/sheet review action:discard` separately. Compare again after any draft or live change.
 
-Use `/sheet activate` for a reviewed candidate that has never been live.
-Use `/sheet rollback revision_id:legacy` for the retained legacy source.
+Use `/sheet review action:activate` for a reviewed candidate that has never been live.
 
 To restore an earlier revision in SheetWeb, open **Dashboard → Server settings → Sheet mappings** and choose
 **Roll back** in activation history. **Restore legacy source** returns to the retained legacy settings.
@@ -125,7 +121,7 @@ sheet status. Opening the dashboard leaves your proposal unsaved.
 | `/slot post`                           | Mana/moni                         | Persistent button for refreshed open-slot results.                                                                                                                                | Write a schedule-sign-up post.                                            |
 | `/slot remove`                         | Mana/moni                         | Deletes the persistent button and stops it from reposting in the current channel.                                                                                                 | Keep the sticky button active.                                            |
 | `/order`                               | Mana/moni                         | Sheet-backed interactive room-order draft.                                                                                                                                        | Let fillers claim positions.                                              |
-| `/kick manual`                         | Monitor                           | Ad-hoc fallback that removes the lockdown role from members not scheduled for the hour; on automatic-check-in servers, automatic cleanup runs separately at :15.                  | Edit the schedule or replace a filler.                                    |
+| `/kick`                                | Monitor                           | Ad-hoc fallback that removes the lockdown role from members not scheduled for the hour; on automatic-check-in servers, automatic cleanup runs separately at :15.                  | Edit the schedule or replace a filler.                                    |
 | `/team`                                | Shared                            | Read-only saved team tags/ISV/talent/effect lookup.                                                                                                                               | Submit or edit a team.                                                    |
 | `/sheet`                               | Manage Server or Administrator    | Manage the web-native Sheet Configuration draft, revisions, activation, rollback, and JSON export/import.                                                                         | Edit the legacy Settings tab directly.                                    |
 | Team-submission channel                | Shared, gated                     | With both a channel mapping and server feature flag, parses team-shaped messages, shows the planned write, and asks the submitter to Confirm or Reject. Confirm writes the teams. | React, reply, persist, or write when the flag is disabled.                |

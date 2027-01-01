@@ -63,7 +63,7 @@ or a range no longer fits, repair the draft from `/sheet status` and reopen
 Draft edits restart review. A changed tab ID, title or grid size requires a
 fresh review. Stopping after staging leaves the draft pending. Live changes
 only after a separate revision save and activation. Run `/sheet check` first.
-Use `/sheet rollback` only for revisions previously live in this workspace.
+Use `/sheet history action:restore` only for revisions previously live in this workspace.
 A saved revision must pass activation before it becomes a rollback target.
 
 ### Recovering preview for a draft created before migration 0027

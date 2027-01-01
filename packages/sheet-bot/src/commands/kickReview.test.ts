@@ -10,7 +10,7 @@ import { interaction } from "./commandFixture";
 import { roomValue } from "./context";
 import { ResponseReference } from "sheet-bot-api";
 import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
-import { enqueueKick } from "./kick";
+import { buildKickCommand, enqueueKick } from "./kick";
 import { makeKickHandler } from "./kickReview";
 
 const server = { id: "123456789012345680", name: "North" };
@@ -174,6 +174,14 @@ const fixture = Effect.gen(function* () {
     )(events[1]).components[0]!.components.map((b) => b.custom_id);
   return { state, events, sends, references, run, buttons };
 });
+it.effect("registers bare /kick with optional targeting, hour and recovery", () =>
+  Effect.gen(function* () {
+    const { data } = yield* buildKickCommand(() => Effect.void);
+    expect(data.name).toBe("kick");
+    expect(data.options.map((o) => o.name).sort()).toEqual(["hour", "retry", "room", "server"]);
+    for (const option of data.options) expect(option).not.toMatchObject({ required: true });
+  }),
+);
 const ephemeral = { flags: MessageFlags.Ephemeral };
 it.effect("privately reviews North from South, then submits once for the reviewed members", () =>
   Effect.gen(function* () {
@@ -275,7 +283,7 @@ for (const [reason, change] of Object.entries(changes)) {
       yield* change(review);
       yield* run(confirm);
       expect(events.at(-2)).toEqual(ephemeral);
-      expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("/kick manual") });
+      expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("/kick") });
       expect(sends).toEqual([]);
     }),
   );
@@ -357,7 +365,7 @@ for (const reason of ["access", "role", "hour", "roster", "members"] as const) {
       yield* review.run(confirm);
       expect(review.events.slice(-2)).toEqual([
         ephemeral,
-        { content: expect.stringContaining("/kick manual") },
+        { content: expect.stringContaining("/kick") },
       ]);
       expect(review.sends).toEqual([]);
       expect(review.references).toEqual([]);
@@ -386,7 +394,7 @@ it.effect("rejects a retry hour different from the original review before discov
     state.retry = "123";
     state.requestedHour = 4;
     yield* run();
-    expect(events).toEqual([ephemeral, { content: expect.stringContaining("/kick manual") }]);
+    expect(events).toEqual([ephemeral, { content: expect.stringContaining("/kick") }]);
     expect(state.deadlines).toEqual([]);
     expect(sends).toEqual([]);
   }),
@@ -398,7 +406,7 @@ it.effect("rejects a different running room before recovering a retry", () =>
     state.retry = "123";
     state.room.conversationId = "201";
     yield* run();
-    expect(events).toEqual([ephemeral, { content: expect.stringContaining("/kick manual") }]);
+    expect(events).toEqual([ephemeral, { content: expect.stringContaining("/kick") }]);
     expect(state.deadlines).toEqual([]);
     expect(sends).toEqual([]);
   }),

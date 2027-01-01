@@ -5,7 +5,7 @@ description: Inspect slots and manage optional running-room lockdown-role access
 
 ## Find the replacement pool
 
-Use `/slot list` and the **Open slots** button to see Open/Filled Slots. Use targeted `/schedule list` lookups to see one person's Fill/Overfill/Standby ranges. These commands do not claim a slot, select a stand-in, or modify the sheet.
+Use `/slot list` and the **Open slots** button to see Open/Filled Slots. Use targeted `/schedule` lookups to see one person's Fill/Overfill/Standby ranges. These commands do not claim a slot, select a stand-in, or modify the sheet.
 
 Apply your server’s established flow after the TiaraBot check-in. Some servers ping standby well in advance and escalate if the slot stays empty. Others go directly to emergency.
 
@@ -13,7 +13,7 @@ Apply your server’s established flow after the TiaraBot check-in. Some servers
 
 For servers with automatic check-in enabled, TiaraBot performs this cleanup automatically at minute 15: it removes each running channel’s lockdown role from members who are **not** scheduled as fills for the current hour.
 
-Use `/kick manual` as a fallback for ad-hoc cleanup when the running channel has a configured lockdown role. With optional `channel_name`, `hour`, and `server_id` inputs, TiaraBot reads the sheet and removes that role from members who are **not** scheduled as fills for the resolved hour.
+Use `/kick` as a fallback for ad-hoc cleanup when the running channel has a configured lockdown role. With optional `room`, `hour`, and `server` inputs, TiaraBot reads the sheet and removes that role from members who are **not** scheduled as fills for the resolved hour.
 
 If no lockdown role is configured in TiaraBot, it does not manage role-gated room access and no kick is needed. Automatic cleanup skips the channel; the manual command makes no changes and reports that the conversation has no configured role.
 

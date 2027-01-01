@@ -55,7 +55,7 @@ const revisionDetails = (value: {
   activeRevisionId?: string | null;
 }) => {
   if (value.revision)
-    return ` Saved revision ${value.revision.revisionId}. Live unchanged. Use /sheet review revision_id:${value.revision.revisionId} server_id:${value.workspaceId}`;
+    return ` Saved revision ${value.revision.revisionId}. Live unchanged. Use /sheet review revision_id:${value.revision.revisionId} server:${value.workspaceId}`;
   if (value.activeRevisionId !== undefined)
     return ` Active revision: ${value.activeRevisionId ?? "none"}.`;
   return "";

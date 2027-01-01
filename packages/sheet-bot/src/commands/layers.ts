@@ -1,4 +1,3 @@
-import { channelCommandLayer } from "./channel";
 import { checkinCommandLayer } from "./checkin";
 import { contextCommandLayer } from "./context";
 import { helpCommandLayer } from "./help";
@@ -18,7 +17,6 @@ import { statusCommandLayer } from "./status";
 import { teamCommandLayer } from "./team";
 
 export const commandLayers = [
-  channelCommandLayer,
   checkinCommandLayer,
   contextCommandLayer,
   helpCommandLayer,

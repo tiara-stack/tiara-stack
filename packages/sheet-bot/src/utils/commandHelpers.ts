@@ -56,11 +56,6 @@ export const requireString = (value: unknown, label: string): Effect.Effect<stri
     ? Effect.succeed(value)
     : Effect.fail(new SheetBotUtilsCommandHelpersError({ message: `${label} must be a string` }));
 
-export const requireBoolean = (value: unknown, label: string): Effect.Effect<boolean, Error> =>
-  Predicate.isBoolean(value)
-    ? Effect.succeed(value)
-    : Effect.fail(new SheetBotUtilsCommandHelpersError({ message: `${label} must be a boolean` }));
-
 export const requireNumber = (value: unknown, label: string): Effect.Effect<number, Error> =>
   Predicate.isNumber(value)
     ? Effect.succeed(value)
@@ -69,29 +64,8 @@ export const requireNumber = (value: unknown, label: string): Effect.Effect<numb
 export const serverOption = (option: StringOptionBuilder) =>
   option.setName("server").setDescription("Target server ID (defaults to this server)");
 
-export const serverIdOption = (description: string) => (option: StringOptionBuilder) =>
-  option.setName("server_id").setDescription(description);
-
 export const requiredDayOption = (description: string) => (option: NumberOptionBuilder) =>
   option.setName("day").setDescription(description).setRequired(true);
-
-export const optionalPayloadField = <const Key extends string, Value>(
-  key: Key,
-  value: Option.Option<Value>,
-): Partial<Record<Key, Value>> =>
-  pipe(
-    value,
-    Option.match({
-      onSome: (resolved) =>
-        ({
-          [key]: resolved,
-        }) /* oxlint-disable typescript/no-unsafe-type-assertion -- inherited master site */ as Record<
-          Key,
-          Value
-        > /* oxlint-enable typescript/no-unsafe-type-assertion -- inherited master site */,
-      onNone: () => ({}),
-    }),
-  );
 
 const toDiscordUserIdentity = (value: unknown): Option.Option<DiscordUserIdentity> =>
   Option.all({

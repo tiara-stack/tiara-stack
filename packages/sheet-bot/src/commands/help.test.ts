@@ -44,7 +44,7 @@ it.effect("leads returning users from the opt-in update to private help and the 
       "/schedule list",
       "/checkin send",
       "/order",
-      "/kick manual",
+      "/kick",
       "/sheet review",
       "/requests",
       "/dm monitor",
@@ -54,14 +54,13 @@ it.effect("leads returning users from the opt-in update to private help and the 
       expect(replies[1]).toContain(example);
     expect(replies[1]).toContain("/slot list day:2 visibility:public");
     expect(replies[1]).toMatch(
-      /\/sheet edit .*?\/sheet edit save_to_draft:… .*?latest private preview number in the same channel within five minutes.*?\/sheet check.*?\/sheet save.*?\/sheet review revision_id:…/,
+      /\/sheet edit .*?\/sheet edit save_to_draft:… .*?latest private preview number in the same channel within five minutes.*?\/sheet check.*?\/sheet review action:save.*?\/sheet review revision_id:…/,
     );
-    expect(replies[1]).toContain("/sheet apply_now publishes one correction");
-    expect(replies[1]).toContain("/sheet apply_all publishes all reviewed changes");
-    expect(replies[1]).toContain("server_id");
-    expect(replies[1]).toContain("Roll back");
+    expect(replies[1]).toContain("/sheet review action:apply_now publishes one correction");
+    expect(replies[1]).toContain("/sheet review action:apply_all publishes all reviewed changes");
+    expect(replies[1]).toContain("server");
     expect(replies[1]).toContain("/sheet history to compare, copy or restore");
-    expect(replies[1]).toContain("/sheet rollback revision_id:legacy");
+    expect(replies[1]).not.toMatch(/server_id|\/sheet rollback|\/kick manual/);
     expect(String(replies[1]).length).toBeLessThanOrEqual(2000);
   }).pipe(Effect.provide(Layer.sync(HelpReplies, () => []))),
 );
@@ -119,5 +118,27 @@ it.live("links the opt-in announcement to the migration heading in TiaraDocs", (
       ([, title]) => "#" + title?.trim().toLowerCase().replaceAll(" ", "-"),
     );
     expect(headings).toContain(link.hash);
+    const quick = yield* fs.readFileString(
+      fileURLToPath(
+        new URL(
+          "../../../sheet-web/content/docs/tiarabot/quick-reference/commands.mdx",
+          import.meta.url,
+        ),
+      ),
+    );
+    const migration = (guide: string) =>
+      guide.split("## Command migration")[1]?.split("### Choose a destination")[0];
+    expect(migration(quick)).toEqual(migration(source));
+    for (const guide of [source, quick]) {
+      expect(guide).not.toContain("**Planned**");
+      const instructions = guide.split("### Choose a destination")[1];
+      expect(instructions).toContain("/kick`");
+      expect(instructions).toContain("/sheet history");
+      expect(instructions).not.toMatch(
+        /server_id|channel_name|\/kick manual|\/sheet (?:rollback|save|discard|activate|apply_)/,
+      );
+      for (const action of ["save", "activate", "discard", "apply_now", "apply_all"])
+        expect(instructions).toContain("/sheet review action:" + action);
+    }
   }).pipe(Effect.provide(NodeFileSystem.layer)),
 );

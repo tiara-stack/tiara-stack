@@ -1024,7 +1024,7 @@ export const formatKickReport = (
       return `Check /requests number:${number} for all removals, including any skipped by this retry.`;
     return report.failedMemberIds.length + report.uncertainMemberIds.length === 0
       ? "All removals confirmed."
-      : `Use /kick manual retry:${number} in the same room to check outstanding removals before confirming again.`;
+      : `Use /kick retry:${number} in the same room to check outstanding removals before confirming again.`;
   };
   const summary = (details: boolean) =>
     [

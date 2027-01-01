@@ -5,9 +5,9 @@
     "scope": ["packages/**/*", "deploy/**/*", ".github/**/*", "root vite.config.ts"],
     "siteCount": 199,
     "customPolicySiteCount": 0,
-    "builtinBaselineLines": 746,
+    "builtinBaselineLines": 739,
     "builtinBaselineCounts": {
-      "typescript/no-unsafe-type-assertion": 695,
+      "typescript/no-unsafe-type-assertion": 688,
       "typescript/restrict-template-expressions": 51
     },
     "builtinSiteIdentity": "SHA-256 of rule, enclosing named AST anchors, anonymous callback labels when present, structural AST path, and parser AST shape. Callback identity does not depend on the top-level statement ordinal, so unrelated module declarations do not relocate a site.",
@@ -531,10 +531,6 @@
     "Program.body/ExportNamedDeclaration.declaration/VariableDeclaration.declarations[0]/VariableDeclarator.init/ArrowFunctionExpression.body/BlockStatement.body[11]/TryStatement.block/BlockStatement.body[0]/VariableDeclaration.declarations[0]/VariableDeclarator.init::[\"variable:executeDevelopmentPlan\",\"variable:executionOutput\"]::requestedOutput === \"capture\" ? \"capture\" : json || jsonStream ? \"stderr\" : requestedOutput",
     "Program.body/ExportNamedDeclaration.declaration/VariableDeclaration.declarations[0]/VariableDeclarator.init/ArrowFunctionExpression.body/BlockStatement.body[11]/TryStatement.handler/CatchClause.body/BlockStatement.body[1]/VariableDeclaration.declarations[0]/VariableDeclarator.init::[\"variable:executeDevelopmentPlan\",\"variable:reason\"]::cause instanceof Error ? redactExecutionText(cause.message) : typeof cause === \"string\" ? redactExecutionText(cause) : \"\"",
     "Program.body/VariableDeclaration.declarations[0]/VariableDeclarator.init/ArrowFunctionExpression.body/CallExpression.arguments[0]/FunctionExpression.body/BlockStatement.body[0]/VariableDeclaration.declarations[0]/VariableDeclarator.init/YieldExpression.argument/CallExpression.arguments[0]/CallExpression.arguments[1]/ArrowFunctionExpression.body/CallExpression.arguments[0]/ObjectExpression.properties[1]/Property.value::[\"variable:runParsedCommand\",\"variable:outcome\",\"member:help\"]::helpCommand.mode === null ? helpText : helpCommand.mode === \"preview\" ? previewHelpText : modeHelpText(helpCommand.mode)"
-  ],
-  "packages/sheet-bot/src/commands/sheet.ts": [
-    "Program.body/VariableDeclaration.declarations[0]/VariableDeclarator.init/ArrowFunctionExpression.body::[\"variable:sourceLabel\"]::source.kind === \"legacy\" ? `legacy (${source.binding.expectedTitle})` : source.revisionId === null ? \"owned (unconfigured)\" : `owned (${source.revisionId})`",
-    "Program.body/VariableDeclaration.declarations[0]/VariableDeclarator.init/CallExpression.arguments[0]/FunctionExpression.body/BlockStatement.body[2]/ReturnStatement.argument/YieldExpression.argument/CallExpression.arguments[1]/CallExpression.arguments[0]/FunctionExpression.body/BlockStatement.body[0]/ExpressionStatement.expression/YieldExpression.argument/CallExpression.arguments[1]/ArrowFunctionExpression.body/CallExpression.arguments[0]/FunctionExpression.body/BlockStatement.body[6]/VariableDeclaration.declarations[0]/VariableDeclarator.init::[\"variable:makeEntryEditSubCommand\",\"variable:entryId\"]::rawEntryId === undefined ? action === \"add\" ? yield* Random.nextUUIDv4 : yield* Effect.fail( new SheetCommandError({ message: `entry_id is required for ${action}.`, }), ) : yield* requireString(rawEntryId, \"entry_id\")"
   ],
   "packages/developer-launcher/src/owned-application-plane.ts": [
     "Program.body/ExportNamedDeclaration.declaration/VariableDeclaration.declarations[0]/VariableDeclarator.init/ArrowFunctionExpression.body/CallExpression.arguments[0]/FunctionExpression.body/BlockStatement.body[20]/VariableDeclaration.declarations[0]/VariableDeclarator.init/ObjectExpression.properties[1]/Property.value/ArrowFunctionExpression.body::[\"variable:makeOwnedApplicationResourceAdapter\",\"variable:adapter\",\"member:planProfile\"]::input.ownedGroups.includes(ownedApplicationResource) ? input.profile === options.profile && input.ownedGroups.length === 1 && input.selectedRoles.includes(\"sheet-db-server\") && input.selectedRoles.includes(\"sheet-web\") && input.selectedRoles.every((role) => [\"sheet-db-server\", \"sheet-web\"].includes(role)) ? Effect.succeed({ demands: provider.demands, resources: [ownedApplicationResource] }) : fail(\"unsupported-application-profile\") : base.planProfile(input)"
@@ -4444,13 +4440,6 @@
         "source": "    Schema.Union(["
       }
     ],
-    "packages/sheet-bot/src/utils/commandHelpers.ts": [
-      {
-        "rule": "typescript/no-unsafe-type-assertion",
-        "site": "848902ba8acf374962e625c58d24756b7c8103ef2c5d9ac94c8a246bab129c6f",
-        "source": "      onSome: (resolved) => ({ [key]: resolved }) as Record<Key, Value>,"
-      }
-    ],
     "packages/sheet-workflow-http-client/src/index.ts": [
       {
         "rule": "typescript/no-unsafe-type-assertion",
@@ -4472,13 +4461,6 @@
         "source": "  ({"
       }
     ],
-    "packages/sheet-bot/src/utils/channelNameAutocomplete.ts": [
-      {
-        "rule": "typescript/no-unsafe-type-assertion",
-        "site": "4870eb5f6a5bbbfeabbc6e1de7cdabd8c394bed0d4d3546e58b3fff5708bef50",
-        "source": "      data as Discord.APIChatInputApplicationCommandInteractionData,"
-      }
-    ],
     "packages/effect-platform-apps-script/src/AppsScriptHttpIncomingMessage.ts": [
       {
         "rule": "typescript/no-unsafe-type-assertion",
@@ -4487,21 +4469,6 @@
       }
     ],
     "packages/sheet-bot/src/utils/registerGlobalCommandLayer.ts": [
-      {
-        "rule": "typescript/no-unsafe-type-assertion",
-        "site": "b7790ab286063a7f3356d558aa58fb173cfbcdf16c6d2fd0ec9a26b86e4871de",
-        "source": "        builder"
-      },
-      {
-        "rule": "typescript/no-unsafe-type-assertion",
-        "site": "2c8dcedd3cc1bb72fe4cd2fa2a1bdec3fc4b0ccb45b6eb794551d605f1478cc2",
-        "source": "          .addSubcommand(() => subCommand.data as never) as never,"
-      },
-      {
-        "rule": "typescript/no-unsafe-type-assertion",
-        "site": "c841745cda1beb51aae87dcce21fd9c493d2f1e1fea368798b6a3247288bed2b",
-        "source": "        command.subCommands({"
-      },
       {
         "rule": "typescript/no-unsafe-type-assertion",
         "site": "d98b056e4e35044f4429d2b33a098883a55d401948213cc3abe372f569fdccf9",
@@ -4578,13 +4545,6 @@
         "rule": "typescript/no-unsafe-type-assertion",
         "site": "bd222fd5e67141aa232e0d12f3e43b5082332b20fa24c9e823b008e3c4a3670f",
         "source": "const SchemaIssueUnionAst = Schema.Unknown as Schema.Codec<SchemaAST.Union, SchemaAST.Union>;"
-      }
-    ],
-    "packages/sheet-bot/src/commands/sheet.ts": [
-      {
-        "rule": "typescript/no-unsafe-type-assertion",
-        "site": "e034124a38512fbc1ea7888a4e6b585f39a38909aaf843b6137a7bbcb745c4ce",
-        "source": "  (Object.keys(workflowErrorMessages) as ReadonlyArray<WorkflowErrorTag>).some((tag) =>"
       }
     ],
     "packages/typhoon-core/src/schema/defaultTaggedClass.ts": [
@@ -4825,13 +4785,6 @@
         "rule": "typescript/no-unsafe-type-assertion",
         "site": "90dc892641e8f0f8b9834c20006e6253691781bd8bfbb03800a810bca7c8e7d6",
         "source": "const interaction = { user: { id: \"123456789012345679\" } } as unknown as APIInteraction;"
-      }
-    ],
-    "packages/sheet-bot/src/commands/channel.ts": [
-      {
-        "rule": "typescript/no-unsafe-type-assertion",
-        "site": "c14d3c5ceaf6706d0afb56e7bde9902e159c5bebe18d49933f79df9e7fe46e93",
-        "source": "  Option.match(value, {"
       }
     ],
     "packages/typhoon-core/src/utils/coerce.ts": [
