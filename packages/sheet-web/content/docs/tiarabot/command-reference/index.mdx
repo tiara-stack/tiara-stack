@@ -58,8 +58,8 @@ commands work with the portable `tiarastack.sheet-configuration` JSON format use
 | -------------------- | ------------- | ---------------------- | ---------------------------------------------- |
 | `/sheet check`       | Manage server | None                   | `server`, `action`                             |
 | `/sheet connect`     | Manage server | `spreadsheet`          | `server`, `action`                             |
-| `/sheet export`      | Manage server | None                   | `server_id`                                    |
-| `/sheet import`      | Manage server | `file`, `confirm`      | `server_id`                                    |
+| `/sheet export`      | Manage server | None                   | `server_id`, `source`, `revision_id`           |
+| `/sheet import`      | Manage server | None                   | `server_id`, `file`, `action`, `approval`      |
 | `/sheet list`        | Manage server | None                   | `server_id`                                    |
 | `/sheet set`         | Manage server | `spreadsheet_id`       | `server_id`                                    |
 | `/sheet edit_scalar` | Manage server | `field`                | `entry_id`, `text`, `number`, `server_id`      |
@@ -86,11 +86,15 @@ tab IDs, and grid bounds. It cannot confirm assignment contents, write access, o
 If verification fails, check sharing and retry. You can keep editing a trusted draft, but publication
 requires fresh verification. Use SheetWeb for legacy settings.
 
-Run `/sheet import` with `confirm:false` first. TiaraBot checks the attachment and shows a preview
-without writing. Run it again with `confirm:true` to replace the saved draft. The active source
-remains unchanged until a separate save and activation step. TiaraBot accepts JSON files up to 1 MiB
-from Discord's attachment CDN. It rejects malformed files and configuration validation errors before
-the draft workflow starts.
+Use `/sheet export` for Live, `source:draft` for the shared draft, or `source:previous` with
+`revision_id` for a specific non-live revision. Check the workspace and source in the private receipt.
+
+Attach a JSON file up to 1 MiB to `/sheet import`. Review its findings, changes from Live and
+any pending work. Within five minutes, repeat the command in the same channel with the same
+server, the displayed `approval` number and **Save to draft** or **Cancel**. With pending changes,
+**Export existing draft** downloads a backup. **Replace draft** requires a separate confirmation.
+A changed upload or workspace requires a fresh preview. Re-upload if the file is unavailable.
+Incomplete drafts can be saved with findings. Imports leave Live unchanged.
 
 The bot cannot export or import while the legacy source is active. Use the SheetWeb editor to import
 the legacy Settings tab, then use an owned web configuration for bot-side file transfers. See the

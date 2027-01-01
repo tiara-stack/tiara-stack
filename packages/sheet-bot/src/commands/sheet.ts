@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { combinedDraft, draftChanges, literalDraftText } from "./sheetChanges";
 import { entryPreview, namedActions, sharedCells } from "./sheetEntries";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
@@ -57,7 +58,6 @@ import {
   scheduleTimeReferenceMetadataForEventFromSource,
   scheduleTimeReferenceMetadataForSource,
   inspectSheetConfigurationFileText,
-  isSheetConfigurationFileInspectionValid,
   maximumSheetConfigurationFileBytes,
   formatSheetConfigurationSummary,
   serializeSheetConfigurationFile,
@@ -275,12 +275,7 @@ const sourceLabel = (source: typeof SheetConfigurationSource.Type) =>
 const configurationDiagnosticMessage = (
   diagnostics: ReadonlyArray<typeof SheetConfigurationDiagnostic.Type>,
 ): string => {
-  const displayed = diagnostics.slice(0, 5).map(({ path, message }) => `${path}: ${message}`);
-  const remaining = diagnostics.length - displayed.length;
-  return [
-    ...displayed,
-    ...(remaining > 0 ? [`${remaining} more issue${remaining === 1 ? "" : "s"}.`] : []),
-  ].join("\n");
+  return diagnostics.map(({ path, message }) => literalDraftText(path + ": " + message)).join("\n");
 };
 
 const ConfigurationAttachment = Schema.Struct({
@@ -354,7 +349,13 @@ const readConfigurationResponseBody = Effect.fn("sheet.readConfigurationResponse
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(bytes);
+  return yield* Effect.try({
+    try: () => ({
+      text: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+      digest: createHash("sha256").update(bytes).digest("hex"),
+    }),
+    catch: () => configurationDownloadError("The file is not valid UTF-8."),
+  });
 });
 
 const rejectConfigurationResponse = (
@@ -429,40 +430,20 @@ export const readConfigurationAttachment = Effect.fn("sheet.readConfigurationAtt
           ),
       }),
     );
-    return yield* inspectSheetConfigurationFileText(content);
+    return { ...(yield* inspectSheetConfigurationFileText(content.text)), digest: content.digest };
   },
 );
 
-const respondToConfigurationImport = (options: {
+const saveConfigurationImport = (options: {
   readonly response: Pick<CommandInteractionResponseContext, "editReply">;
   readonly workflowClient: Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationSaveDraft">;
   readonly workspaceId: typeof WorkspaceId.Type;
   readonly state: SheetConfigurationState;
   readonly configuration: typeof WebSheetConfiguration.Type;
   readonly diagnostics: ReadonlyArray<typeof SheetConfigurationDiagnostic.Type>;
-  readonly confirm: boolean;
 }) =>
-  // fallow-ignore-next-line complexity
   Effect.gen(function* () {
     const summary = formatSheetConfigurationSummary(options.configuration);
-    if (!options.confirm) {
-      return yield* options.response.editReply({
-        payload: {
-          content: [
-            "Sheet Configuration import preview",
-            `Contents: ${summary}.`,
-            ...(options.diagnostics.length > 0
-              ? [configurationDiagnosticMessage(options.diagnostics)]
-              : []),
-            options.state.configuration === null
-              ? "No saved draft exists yet."
-              : "The saved draft will be replaced.",
-            "The active source will remain unchanged.",
-            "Run this command again with confirm:true to save the file as the draft.",
-          ].join("\n"),
-        },
-      });
-    }
     const input = yield* decodeCommandValue(
       SheetConfigurationSaveDraftInput,
       {
@@ -690,7 +671,7 @@ const runOwnedServerCommand = <A, E, R>(
   workflow: SheetConfigurationAuthorizationClient,
   action: (
     context: { workspaceId: typeof WorkspaceId.Type; state: OwnedSheetConfigurationState },
-    response: Pick<CommandInteractionResponseContext, "editReply">,
+    response: TransferResponse,
   ) => Effect.Effect<A, E, R>,
   mode: "command" | "publication" = "command",
 ) =>
@@ -1007,97 +988,301 @@ const makeListSubCommand = Effect.gen(function* () {
   );
 });
 
-const makeExportSubCommand = Effect.gen(function* () {
-  const zeroClient = yield* SheetZeroClient;
-  const workflowClient = yield* SheetWorkflowHttpClient;
+type TransferResponse = Pick<CommandInteractionResponseContext, "editReply" | "editReplyWithFiles">;
+const exportSources = Schema.Literals(["live", "draft", "previous"]);
+const exportLabels = { live: "Live", draft: "Draft", previous: "Previous revision" };
 
+const sendExport = Effect.fn("sheet.sendExport")(function* (
+  response: TransferResponse,
+  workspaceId: string,
+  state: OwnedSheetConfigurationState,
+  source: typeof exportSources.Type,
+  configuration: SheetConfigurationState["configuration"],
+  revision?: string | null,
+) {
+  const label = exportLabels[source];
+  if (!configuration) return yield* publicationError(label + " unavailable. No file was exported.");
+  const incomplete =
+    source === "draft" &&
+    (hasConfigurationErrors(state.diagnostics) ||
+      hasConfigurationErrors(validateDecodedWebSheetConfiguration(configuration)));
+  const checkpoint = source === "draft" ? "v" + state.draftVersion : (revision ?? "");
+  const file = new File(
+    [serializeSheetConfigurationFile(configuration)],
+    "sheet-" +
+      workspaceId +
+      "-" +
+      source +
+      "-" +
+      checkpoint.replaceAll(/[^a-zA-Z0-9_-]/gu, "_") +
+      ".json",
+    { type: "application/json" },
+  );
+  return yield* response.editReplyWithFiles([file], {
+    payload: {
+      content: [
+        label + " " + literalDraftText(checkpoint) + " · Workspace " + workspaceId,
+        formatSheetConfigurationSummary(configuration),
+        incomplete ? "Warning: incomplete draft. Resolve its findings before publication." : "",
+        "No changes made. Export does not approve an import.",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    },
+  });
+});
+
+const makeExportSubCommand = Effect.gen(function* () {
+  const client = yield* SheetZeroClient;
+  const workflow = yield* SheetWorkflowHttpClient;
   return yield* CommandHelper.makeSubCommand(
     (builder) =>
       builder
         .setName("export")
-        .setDescription("Download the current Sheet Configuration as JSON")
+        .setDescription("Privately download configuration JSON (defaults to Live)")
+        .addStringOption((o) =>
+          o
+            .setName("source")
+            .setDescription("Configuration to export")
+            .addChoices(
+              { name: "Live", value: "live" },
+              { name: "Draft", value: "draft" },
+              { name: "Previous revision", value: "previous" },
+            ),
+        )
+        .addStringOption((o) =>
+          o.setName("revision_id").setDescription("Required for Previous revision"),
+        )
         .addStringOption(serverIdOption("The server to export")),
-    // fallow-ignore-next-line code-duplication
-    Effect.fn("sheet.export")(function* (command) {
-      yield* runDeferredCommand(command, (command, response) =>
-        Effect.gen(function* () {
-          const { workspaceId, state } = yield* loadOwnedCommandState(
-            zeroClient,
-            workflowClient,
-            command.optionValueOptional("server_id"),
+    (command) =>
+      runOwnedServerCommand(
+        command.optionValueOptional("server_id"),
+        client,
+        workflow,
+        Effect.fn("sheet.export")(function* ({ workspaceId, state }, response) {
+          const source = yield* decodeCommandValue(
+            exportSources,
+            command.optionValueOrElse("source", () => "live"),
+            "source",
           );
+          const selected = Option.getOrUndefined(command.optionValueOptional("revision_id"));
+          if ((source === "previous") !== !!selected || selected === state.source.revisionId)
+            return yield* publicationError("Choose Previous revision with a non-live revision_id.");
+          const revision = selected ?? state.source.revisionId;
           const configuration =
-            state.configuration ??
-            (yield* loadActiveConfiguration(
-              zeroClient,
-              workspaceId,
-              state.activeRevisionId ?? state.source.revisionId,
-            ));
-          if (configuration === null) {
-            return yield* Effect.fail(
-              new SheetCommandError({
-                message: "There is no owned Sheet Configuration to export yet.",
-              }),
-            );
-          }
-          const file = new File(
-            [serializeSheetConfigurationFile(configuration)],
-            "sheet-configuration.json",
-            { type: "application/json" },
+            source === "draft"
+              ? state.configuration
+              : yield* loadActiveConfiguration(client, workspaceId, revision);
+          yield* requireSheetConfigurationManageAccess(
+            workflow,
+            client.observeAuthorizationLoadWorkspaceCapabilities,
+            workspaceId,
           );
-          return yield* response.editReplyWithFiles([file], {
-            payload: {
-              content: [
-                "Sheet Configuration export",
-                `Contents: ${formatSheetConfigurationSummary(configuration)}.`,
-                "This file contains configuration values only. The active source was not changed.",
-              ].join("\n"),
-            },
-          });
+          return yield* sendExport(response, workspaceId, state, source, configuration, revision);
         }),
-      );
-    }),
+      ),
   );
 });
 
+type ImportReview = {
+  id: string;
+  attachment: ConfigurationAttachment;
+  digest: string;
+  checkpoint: string;
+  expires: number;
+};
+export const makeImportReviews = Effect.gen(function* () {
+  const cache = yield* Cache.make<string, ImportReview>({
+    capacity: 2048,
+    timeToLive: "5 minutes",
+    lookup: () => Effect.die("Unknown import"),
+  });
+  const locked = (yield* Semaphore.make(1)).withPermits(1);
+  return {
+    remember: (key: string, review: ImportReview) => locked(Cache.set(cache, key, review)),
+    read: (key: string, id: string | undefined, keep: boolean) =>
+      locked(
+        Effect.gen(function* () {
+          const review = Option.getOrUndefined(yield* Cache.getOption(cache, key));
+          if (!review || review.id !== id || review.expires <= (yield* Clock.currentTimeMillis))
+            return;
+          if (!keep) yield* Cache.invalidate(cache, key);
+          return review;
+        }),
+      ),
+    clear: (key: string) => locked(Cache.invalidate(cache, key)),
+  };
+});
+
+const importActions = Schema.Literals(["preview", "save", "replace", "cancel", "export"]);
+const reupload =
+  "Preview unavailable or expired. Re-upload the JSON file with /sheet import. Nothing was saved.";
+const previewReport = (
+  live: SheetConfigurationState["configuration"],
+  draft: SheetConfigurationState["configuration"],
+  configuration: typeof WebSheetConfiguration.Type,
+  diagnostics: SheetConfigurationState["diagnostics"],
+) =>
+  [
+    "Contents: " + formatSheetConfigurationSummary(configuration),
+    diagnostics.length
+      ? "Findings (incomplete drafts can be saved):\n" + configurationDiagnosticMessage(diagnostics)
+      : "No configuration findings.",
+    "Live → upload:\n" + (draftChanges(live, configuration) || "No differences."),
+    draft
+      ? "Pending work displaced (Live → draft):\n" + draftChanges(live, draft)
+      : "No pending changes.",
+  ].join("\n");
+
+const inspectImport = Effect.fn("sheet.inspectImport")(function* (
+  httpClient: HttpClient.HttpClient,
+  supplied: unknown,
+  action: typeof importActions.Type,
+  review: ImportReview | undefined,
+) {
+  if (action === "export") return;
+  const file = supplied === undefined ? review?.attachment : supplied;
+  if (!file) return yield* publicationError(reupload);
+  const attachment = yield* decodeCommandValue(ConfigurationAttachment, file, "file");
+  const inspection = yield* readConfigurationAttachment(httpClient, attachment).pipe(
+    Effect.mapError((error) =>
+      configurationDownloadError(error.message + " Re-upload the JSON file."),
+    ),
+  );
+  return { ...inspection, attachment };
+});
+
+type ImportRequest = { file: unknown; action: string; approval: string | undefined };
+type ImportReviews = Effect.Success<typeof makeImportReviews>;
+const openImportReview = Effect.fn("sheet.openImportReview")(function* (
+  reviews: ImportReviews,
+  key: string,
+  action: typeof importActions.Type,
+  approval: string | undefined,
+) {
+  if (action === "preview") {
+    yield* reviews.clear(key);
+    return undefined;
+  }
+  const review = yield* reviews.read(key, approval, action === "export");
+  if (!review) return yield* publicationError(reupload);
+  return review;
+});
+
+const readImportCheckpoint = Effect.fn("sheet.readImportCheckpoint")(function* (
+  client: StatusClient,
+  workflowClient: SheetConfigurationAuthorizationClient,
+  workspaceId: typeof WorkspaceId.Type,
+  initial: OwnedSheetConfigurationState,
+  review: ImportReview | undefined,
+  downloaded: boolean,
+) {
+  // An attachment download may outlast a concurrent edit or access change.
+  const state = downloaded
+    ? (yield* loadOwnedCommandState(client, workflowClient, Option.some(workspaceId))).state
+    : initial;
+  const { live } = yield* loadLiveStatus(client, workspaceId, state);
+  yield* requireSheetConfigurationManageAccess(
+    workflowClient,
+    client.observeAuthorizationLoadWorkspaceCapabilities,
+    workspaceId,
+  );
+  const draft = previewSource(live, state.configuration).draft;
+  const checkpoint = createHash("sha256")
+    .update(JSON.stringify([state, live]))
+    .digest("hex");
+
+  if (review && review.expires <= (yield* Clock.currentTimeMillis))
+    return yield* publicationError(reupload);
+  if (!downloaded && (!draft || review?.checkpoint !== checkpoint))
+    return yield* publicationError(reupload);
+  return { state, live, draft, checkpoint };
+});
+
+const approvedImport = (
+  review: ImportReview | undefined,
+  digest: string,
+  checkpoint: string,
+  action: typeof importActions.Type,
+  pending: boolean,
+) =>
+  review !== undefined &&
+  review.digest === digest &&
+  review.checkpoint === checkpoint &&
+  action === (pending ? "replace" : "save");
+
 export const runSheetImport = (
   server: Option.Option<string>,
-  client: SheetConfigurationZeroClient,
+  client: StatusClient,
   workflowClient: SheetConfigurationAuthorizationClient &
     Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationSaveDraft">,
   httpClient: HttpClient.HttpClient,
-  file: unknown,
-  confirmation: unknown,
+  reviews: ImportReviews,
+  request: ImportRequest,
 ) =>
   runOwnedServerCommand(
     server,
     client,
     workflowClient,
-    Effect.fn("sheet.import")(function* ({ workspaceId, state }, response) {
-      const attachment = yield* decodeCommandValue(ConfigurationAttachment, file, "file");
-      const inspection = yield* readConfigurationAttachment(httpClient, attachment);
-      if (!isSheetConfigurationFileInspectionValid(inspection)) {
-        return yield* response.editReply({
-          payload: {
-            content: [
-              "Sheet Configuration import rejected.",
-              configurationDiagnosticMessage(inspection.diagnostics),
-              "Nothing was written to this server.",
-            ].join("\n"),
-          },
-        });
-      }
-      const configuration = inspection.configuration;
-      const confirm = yield* requireBoolean(confirmation, "confirm");
-      return yield* respondToConfigurationImport({
-        response,
+    Effect.fn("sheet.import")(function* ({ workspaceId, state: initial }, response) {
+      const reply = (content: string) => response.editReply({ payload: { content } });
+      const key = (yield* promptKey) + workspaceId;
+      const action = yield* decodeCommandValue(importActions, request.action, "action");
+      const review = yield* openImportReview(reviews, key, action, request.approval);
+      if (action === "cancel") return yield* reply("Import cancelled. Nothing was saved.");
+      const inspection = yield* inspectImport(httpClient, request.file, action, review);
+      const { state, live, draft, checkpoint } = yield* readImportCheckpoint(
+        client,
         workflowClient,
         workspaceId,
-        state,
-        configuration,
-        diagnostics: inspection.diagnostics,
-        confirm,
+        initial,
+        review,
+        !!inspection,
+      );
+      if (!inspection) {
+        return yield* sendExport(response, workspaceId, state, "draft", draft);
+      }
+      const { configuration, diagnostics, digest, attachment } = inspection;
+      if (!configuration)
+        return yield* reply(
+          "Import rejected. Use valid UTF-8 Sheet Configuration JSON (version 1). Nothing was saved.",
+        );
+      if (approvedImport(review, digest, checkpoint, action, !!draft)) {
+        return yield* saveConfigurationImport({
+          response,
+          workflowClient,
+          workspaceId,
+          state,
+          configuration,
+          diagnostics,
+        });
+      }
+      const id = (yield* Ix.Interaction).id;
+      const report = previewReport(live, draft, configuration, diagnostics);
+      const instructions = [
+        review ? "File, action or workspace state changed. Review again." : "",
+        "Import preview · Workspace " + workspaceId + " · Draft v" + state.draftVersion,
+        "Within five minutes use /sheet import server_id:" + workspaceId + " approval:" + id,
+        draft
+          ? "Export existing draft (action:export) or Replace draft (action:replace)."
+          : "Save to draft (action:save).",
+        "Cancel (action:cancel). Only the whole draft will be replaced. Live stays unchanged.",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      yield* reviews.remember(key, {
+        id,
+        attachment,
+        digest,
+        checkpoint,
+        expires: (yield* Clock.currentTimeMillis) + 300000,
       });
+      const content = instructions + "\n" + report;
+      if (content.length <= 2000) return yield* reply(content);
+      return yield* response.editReplyWithFiles(
+        [new File([report], "import-preview.txt", { type: "text/plain" })],
+        { payload: { content: instructions + "\nReview the attached findings and changes." } },
+      );
     }),
   );
 
@@ -1105,34 +1290,46 @@ const makeImportSubCommand = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
   const httpClient = yield* HttpClient.HttpClient;
-
+  const reviews = yield* makeImportReviews;
   return yield* CommandHelper.makeSubCommand(
     (builder) =>
       builder
         .setName("import")
-        .setDescription("Preview or save a Sheet Configuration JSON file")
-        .addAttachmentOption((option) =>
-          option
-            .setName("file")
-            .setDescription("A JSON file exported from SheetWeb or TiaraBot")
-            .setRequired(true),
+        .setDescription("Privately preview or save configuration JSON")
+        .addAttachmentOption((o) => o.setName("file").setDescription("JSON file to preview"))
+        .addStringOption((o) =>
+          o
+            .setName("action")
+            .setDescription("Choose an action from your preview")
+            .addChoices(
+              { name: "Preview", value: "preview" },
+              { name: "Save to draft", value: "save" },
+              { name: "Cancel", value: "cancel" },
+              { name: "Export existing draft", value: "export" },
+              { name: "Replace draft", value: "replace" },
+            ),
         )
-        .addBooleanOption((option) =>
-          option
-            .setName("confirm")
-            .setDescription("Save the file as the server's draft")
-            .setRequired(true),
+        .addStringOption((o) =>
+          o.setName("approval").setDescription("Number from your private preview"),
         )
         .addStringOption(serverIdOption("The server to import into")),
-    (command) =>
-      runSheetImport(
+    (command) => {
+      const file: unknown = Option.getOrUndefined(command.optionValueOptional("file"));
+      const resolved = "resolved" in command.data ? command.data.resolved : undefined;
+      const attachments = resolved && "attachments" in resolved ? resolved.attachments : undefined;
+      return runSheetImport(
         command.optionValueOptional("server_id"),
         zeroClient,
         workflowClient,
         httpClient,
-        command.optionValue("file"),
-        command.optionValue("confirm"),
-      ),
+        reviews,
+        {
+          file: Predicate.isString(file) ? (attachments?.[file] ?? null) : file,
+          action: command.optionValueOrElse("action", () => "preview"),
+          approval: Option.getOrUndefined(command.optionValueOptional("approval")),
+        },
+      );
+    },
   );
 });
 
