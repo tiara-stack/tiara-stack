@@ -1840,17 +1840,34 @@ const checkProviderSummary = (
       provider === "sharing"
         ? "access denied · check Google Sheets sharing and retry"
         : "verification temporarily unavailable · retry";
-    return `unverified · ${guidance} ${retry}. Open-ended row counts are unverified.`;
+    return `unverified · ${guidance} ${retry}\nOpen-ended row counts are unverified.`;
   }
   return (
     "verified fresh read access · " +
     (bindings.length ? checkFindings(bindings) : "tab IDs and grid bounds passed")
   );
 };
-const checkCommand = (workspaceId: string, live: boolean) =>
-  "/sheet check " + (live ? "action:live " : "") + "server:" + workspaceId;
+// Keep the free-text room last so spaces in a name are part of the value.
+// Only render selections after resolveCheckScope has validated the focus.
+const checkCommand = (workspaceId: string, live: boolean, selection: CheckSelection = {}) =>
+  [
+    "/sheet check",
+    live ? "action:live" : "",
+    "server:" + workspaceId,
+    selection.focus ? "focus:" + selection.focus : "",
+    selection.day === undefined ? "" : "day:" + selection.day,
+    selection.room === undefined ? "" : "room:" + literalDraftText(selection.room),
+  ]
+    .filter(Boolean)
+    .join(" ");
+// Provider failures already include the retry command. Keep the command on
+// its own line so punctuation never becomes part of a trailing room value.
+const checkRetry = (provider: CheckProvider, passed: boolean, command: string) =>
+  provider === "verified" && !passed ? "Run again: " + command : "";
+
 const formatCheckReport = ({
   scope,
+  selection,
   workspaceId,
   file,
   state,
@@ -1865,6 +1882,7 @@ const formatCheckReport = ({
   readonly workspaceId: string;
   readonly file: string;
   readonly state: OwnedSheetConfigurationState;
+  readonly selection: CheckSelection;
   readonly scope: CheckScope | undefined;
   readonly local: SheetConfigurationState["diagnostics"];
   readonly bindings: SheetConfigurationState["diagnostics"];
@@ -1874,7 +1892,7 @@ const formatCheckReport = ({
   readonly stale: boolean;
   readonly draft: boolean;
 }) => {
-  const retry = checkCommand(workspaceId, !draft);
+  const retry = checkCommand(workspaceId, !draft, selection);
   const label = draft
     ? "Draft v" + state.draftVersion
     : "Live revision " + statusId(state.source.revisionId ?? "");
@@ -1889,13 +1907,29 @@ const formatCheckReport = ({
     scope
       ? focusedResult(workspaceId, freshChecksPassed, !draft)
       : checkReadiness(workspaceId, freshChecksPassed, draft, state.diagnostics),
-    stale ? `Inputs changed. Results are stale. Run ${retry} again.` : "",
+    stale ? "Inputs changed. Results are stale." : "",
+    checkRetry(provider, freshChecksPassed, retry),
     "Does not verify assignment contents, write access or future availability.",
-    draft ? `Check live with /sheet check action:live server:${workspaceId}.` : "",
-    scope ? "Keep the same focus and filters when retrying or switching sources." : "",
   ]
     .filter(Boolean)
     .join("\n");
+};
+
+const fitCheckReport = (
+  report: string,
+  notice: string,
+  warning: string,
+  workspaceId: string,
+  liveCommand: string,
+) => {
+  const main = [report, notice].filter(Boolean).join("\n");
+  const withLive = liveCommand ? main + "\nCheck live with " + liveCommand : main;
+  const content = [withLive, warning].filter(Boolean).join("\n");
+  if (content.length <= 2000) return content;
+  const fallback = warning
+    ? "\nReview shared team mappings in /sheet status server:" + workspaceId + "."
+    : "";
+  return (withLive.length + fallback.length <= 2000 ? withLive : main) + fallback;
 };
 
 const checkWarnings = (
@@ -1974,6 +2008,7 @@ export const runSheetCheck = (
       const { provider, tabs } = checkMetadata(metadata);
       const report = formatCheckReport({
         scope,
+        selection,
         workspaceId,
         file,
         state,
@@ -1991,12 +2026,8 @@ export const runSheetCheck = (
         stale ? undefined : metadata,
       );
       yield* access;
-      const content = [report, notice, warning].filter(Boolean).join("\n");
-      return yield* reply(
-        content.length <= 2000
-          ? content
-          : report + "\nReview shared team mappings in /sheet status server:" + workspaceId + ".",
-      );
+      const liveCommand = draft ? checkCommand(workspaceId, true, selection) : "";
+      return yield* reply(fitCheckReport(report, notice, warning, workspaceId, liveCommand));
     }),
   );
 

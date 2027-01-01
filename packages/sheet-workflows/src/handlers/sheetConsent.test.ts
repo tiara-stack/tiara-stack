@@ -1,4 +1,4 @@
-import { ConfigProvider, Layer } from "effect";
+import { ConfigProvider, Context, Layer } from "effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
 import { ReadOnlyWorkflowAuthorization } from "../workflows/readOnly/authorization";
 import { WorkflowInvocationUnauthorized } from "effect-zero-workflow/contract/transport";
@@ -304,19 +304,23 @@ const origin = "https://dashboard.example.org";
 const privateInfo = { title: "Private event", tabNames: ["Roster", "Times"] };
 const denials = ["personal", "runner", "revoked"] as const;
 type Denial = (typeof denials)[number];
+const ProbeState = Context.Service<{
+  calls: string[];
+  firstTab: number;
+  duringProbe: Effect.Effect<void>;
+  denied: Denial | undefined;
+  revoked: boolean;
+}>("test/sheetConsentProbe");
 const routeFixture = Effect.gen(function* () {
   const { sql, stage } = yield* stagingFixture(false);
   const ticket = crypto.randomUUID();
   yield* sql`UPDATE sheet_connect_consent SET ticket=${ticket},probe_id=NULL,verified=false`;
-  const calls: string[] = [];
-  let firstTab = 7;
-  let duringProbe = Effect.void;
-  let denied: Denial | undefined;
-  let revoked = false;
+  const probeState = yield* ProbeState;
+  const { calls } = probeState;
   const auth = Layer.mock(ReadOnlyWorkflowAuthorization)({
     authorize: () =>
       Effect.suspend(() =>
-        revoked
+        probeState.revoked
           ? Effect.fail(new WorkflowInvocationUnauthorized({ message: "revoked" }))
           : Effect.void,
       ),
@@ -326,14 +330,14 @@ const routeFixture = Effect.gen(function* () {
     (id) =>
       verifyGoogleFile(id, async () => {
         calls.push("personal:" + id);
-        if (denied === "personal") throw new Error("private error");
+        if (probeState.denied === "personal") throw new Error("private error");
         return {
           spreadsheetId: id,
           properties: { title: privateInfo.title },
           sheets: privateInfo.tabNames.map((title, i) => ({
             properties: {
               title,
-              sheetId: firstTab + i,
+              sheetId: probeState.firstTab + i,
               gridProperties: { rowCount: 20, columnCount: 10 },
             },
           })),
@@ -342,9 +346,9 @@ const routeFixture = Effect.gen(function* () {
     (_, input, probe) =>
       Effect.gen(function* () {
         calls.push("runner:" + input.spreadsheetId);
-        yield* duringProbe;
-        if (denied === "runner") return yield* Effect.fail("private error");
-        if (denied === "revoked") revoked = true;
+        yield* probeState.duringProbe;
+        if (probeState.denied === "runner") return yield* Effect.fail("private error");
+        if (probeState.denied === "revoked") probeState.revoked = true;
         expect(probe).toBeTruthy();
       }),
   );
@@ -382,17 +386,24 @@ const routeFixture = Effect.gen(function* () {
     sql,
     calls,
     onProbe: (effect: Effect.Effect<void>) => {
-      duringProbe = effect;
+      probeState.duringProbe = effect;
     },
     changeTab: (id: number) => {
-      firstTab = id;
+      probeState.firstTab = id;
     },
     deny: (value: Denial) => {
-      denied = value;
+      probeState.denied = value;
     },
   };
 });
 const routeLayers = Layer.mergeAll(
+  Layer.sync(ProbeState, () => ({
+    calls: [],
+    firstTab: 7,
+    duringProbe: Effect.void,
+    denied: undefined,
+    revoked: false,
+  })),
   SqliteClient.layer({ filename: ":memory:" }),
   ConfigProvider.layer(
     ConfigProvider.fromUnknown({

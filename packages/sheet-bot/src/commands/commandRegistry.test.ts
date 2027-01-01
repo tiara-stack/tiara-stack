@@ -2,7 +2,7 @@ import { expect, it } from "@effect/vitest";
 import { type Discord, DiscordREST } from "dfx";
 import { InteractionsRegistry } from "dfx/gateway";
 import { HttpClient } from "effect/unstable/http";
-import { ConfigProvider, Effect, Layer } from "effect";
+import { ConfigProvider, Context, Effect, Layer } from "effect";
 import { vi } from "vitest";
 import { commandLayers } from "./layers";
 
@@ -65,9 +65,11 @@ vi.mock("../services", async (importOriginal) => {
   };
 });
 
+const RegisteredCommands =
+  Context.Service<Discord.ApplicationCommandCreateRequest[]>("test/registeredCommands");
 it.effect("registers the complete release vocabulary", () =>
   Effect.gen(function* () {
-    const commands: Discord.ApplicationCommandCreateRequest[] = [];
+    const commands = yield* RegisteredCommands;
     const unexpected = () => Effect.die("Registration must be offline");
     const httpClient = HttpClient.make(unexpected);
     yield* Layer.build(Layer.mergeAll(...commandLayers)).pipe(
@@ -107,7 +109,7 @@ it.effect("registers the complete release vocabulary", () =>
       collect(actual, command.name, command.options ?? []);
     }
     expect(actual).toEqual(release);
-  }),
+  }).pipe(Effect.provide(Layer.sync(RegisteredCommands, () => []))),
 );
 
 // Discord exposes all paths in guilds and private conversations. The interaction

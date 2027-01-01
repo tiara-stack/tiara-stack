@@ -67,12 +67,14 @@ class Unauthorized extends Data.TaggedError("WorkflowInvocationUnauthorized")<{
 class LookupFixture extends Context.Service<
   LookupFixture,
   {
+    requestedGuild: string;
     calls: unknown[];
     replies: unknown[];
     done: Deferred.Deferred<void>;
   }
 >()("test/lookup/fixture") {}
 const fixtureLayer = Layer.sync(LookupFixture, () => ({
+  requestedGuild: guildId,
   calls: [],
   replies: [],
   done: Deferred.makeUnsafe<void>(),
@@ -194,7 +196,8 @@ const run = (
       attachment_size_limit: 8000000,
       ...(dm ? {} : { guild: { id: guildId, features: [], locale: Locale.EnglishUS } }),
     };
-    const { calls, replies, done } = yield* LookupFixture;
+    const fixture = yield* LookupFixture;
+    const { calls, replies, done } = fixture;
     const capture = <const I extends string, const W extends string>(
       { identity, wireVersion }: { identity: I; wireVersion: W },
       input: unknown,
@@ -211,7 +214,6 @@ const run = (
       contractIdentity: AuthorizationLoadWorkspaceCapabilities.identity,
       wireVersion: AuthorizationLoadWorkspaceCapabilities.wireVersion,
     };
-    let requestedGuild = guildId;
     const services = Layer.mergeAll(
       Layer.mock(GuildsCache, {}),
       Layer.mock(BotCapabilityStore, {
@@ -233,7 +235,7 @@ const run = (
         enqueueSlotsRemoveButton: (input) => capture(SlotsRemoveButton, input),
         authorizationLoadWorkspaceCapabilities: {
           enqueue: ({ workspaceId }) => {
-            requestedGuild = workspaceId;
+            fixture.requestedGuild = workspaceId;
             if (name === "slot" && options[0]?.name === "post") {
               return Effect.die("Slot posts must not load workspace capabilities");
             }
@@ -248,7 +250,7 @@ const run = (
           if (access === "stalled") return Stream.never;
           const now = new Date(0);
           const value = Schema.decodeUnknownSync(AuthorizationLoadWorkspaceCapabilities.success)({
-            workspaceId: requestedGuild,
+            workspaceId: fixture.requestedGuild,
             capabilities: capabilities[access],
           });
           return Stream.succeed(

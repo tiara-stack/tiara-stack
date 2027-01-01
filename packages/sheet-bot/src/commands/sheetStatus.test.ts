@@ -1,3 +1,4 @@
+import { literalDraftText } from "./sheetChanges";
 import { choiceValue } from "./context";
 import {
   WebSheetConfiguration,
@@ -165,7 +166,9 @@ const selectableRooms = [
 ];
 const longEntry = "界".repeat(96);
 const beyondGrid = { ...localRange, endRow: 101 };
+const retryRoom = "**Room** <@123456789012345678>\n/other";
 type Mode =
+  | "check-room"
   | "long-preview"
   | "rectangles"
   | "grid-rooms"
@@ -449,6 +452,10 @@ const makeHarness = (
                       { ...team, entryId: "private-same-tab" },
                       { ...team, entryId: "private-other-tab", sheetId: 1 },
                     ],
+                  })),
+                  Match.when("check-room", () => ({
+                    ...live,
+                    schedules: [{ ...schedule, channel: retryRoom }],
                   })),
                   Match.when("literal-draft", () => ({
                     ...dayTwo,
@@ -1633,6 +1640,16 @@ const simulatePublicationRead =
     return Effect.fail(new ZeroClientExecutorError({ operation, message: "private read error" }));
   };
 
+const CommandTranscript = Context.Service<{
+  requests: SheetsDescribeInput[];
+  files: File[];
+  delivery: { next: Effect.Effect<void, unknown>; attempts: string[] };
+}>("test/sheetCommandTranscript");
+const commandTranscriptLayer = Layer.sync(CommandTranscript, () => ({
+  requests: [],
+  files: [],
+  delivery: { next: Effect.void, attempts: [] },
+}));
 const sheetCommandHarness = Effect.fnUntraced(function* (
   subcommand:
     | "history"
@@ -1656,7 +1673,10 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
   > = {},
   upload?: { text: string; size: number; status: number; onDownload?: () => void },
 ) {
-  const requests: SheetsDescribeInput[] = [];
+  const { requests, files, delivery } = yield* Effect.provide(
+    CommandTranscript,
+    commandTranscriptLayer,
+  );
   const h = yield* Harness;
   const historyEvidence = () =>
     requests.at(-1)?.historyRevisionId
@@ -1886,11 +1906,6 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
     { type: Kind.String as const, name: "group", value: "schedules" },
   ];
   const resume = { type: Kind.Boolean as const, name: "resume", value: true };
-  const files: File[] = [];
-  const delivery: { next: Effect.Effect<void, unknown>; attempts: string[] } = {
-    next: Effect.void,
-    attempts: [],
-  };
   const commandName = (options: ReadonlyArray<{ name: string }>, approvalCommand: string) => {
     if (subcommand === "import" || subcommand === "history" || subcommand === "connect")
       return subcommand;
@@ -6496,11 +6511,12 @@ const transferLayer = Layer.merge(
 );
 const portable = { format: "tiarastack.sheet-configuration", version: 1, configuration: live };
 
+const ImportSubmissions = Context.Service<unknown[]>("test/importSubmissions");
 it.effect(
   "recovers an approved import by request number after a lost acknowledgement without a second write",
   () =>
     Effect.gen(function* () {
-      const submissions: unknown[] = [];
+      const submissions = yield* ImportSubmissions;
       const upload = { text: JSON.stringify(portable), size: 100, status: 200 };
       const { invoke, h } = yield* sheetCommandHarness(
         "import",
@@ -6559,7 +6575,7 @@ it.effect(
         expect.objectContaining({ content: expect.stringContaining("Draft version 4.") }),
       ]);
       expect(submissions).toHaveLength(1);
-    }).pipe(Effect.provide(transferLayer)),
+    }).pipe(Effect.provide(Layer.sync(ImportSubmissions, () => [])), Effect.provide(transferLayer)),
 );
 
 it.effect("keeps import approval private to the previewed workspace for a manager of both", () =>
@@ -8220,6 +8236,7 @@ for (const change of ["checkpoint", "revocation"] as const) {
       if (change === "checkpoint") {
         expect(result).toContain("Results are stale");
         expect(result).toContain("Focused result: blocked");
+        expect(result).toContain("/sheet check server:" + north + " focus:fill day:2 room:Room A");
       } else {
         expect(result).toContain("aren't allowed");
         expect(result).not.toMatch(/Room A|next-sheet|Draft v|Focused result|Workspace/);
@@ -8524,4 +8541,85 @@ it.effect("isolates Google consent and draft state across layer builds", () =>
     expect(second.draft.spreadsheetId).toBe("live-sheet");
     expect(second.staged()).toBe(false);
   }),
+);
+
+// Replay the options from the actual private instruction, including spaces in the final room value.
+const retryOptions = (content: string) => {
+  const parsed =
+    /retry \/sheet check (action:live )?server:(\d+) focus:(\w+) day:(\d+) room:([^\n]+)$/mu.exec(
+      content,
+    );
+  if (!parsed) throw new Error("Missing focused retry command");
+  const [, liveAction, server, focus, day, room] = parsed;
+  if (!server || !focus || !day || !room) throw new Error("Incomplete focused retry command");
+  return [
+    ...(liveAction ? [namedOption("action", "live")] : []),
+    namedOption("server", server),
+    namedOption("focus", focus),
+    dayOption(Number(day)),
+    roomOption(room),
+  ];
+};
+for (const liveOnly of [false, true]) {
+  it.effect(
+    "replays the exact focused check from a " + (liveOnly ? "live denial" : "draft outage"),
+    () =>
+      Effect.gen(function* () {
+        const { invoke, h, requests } = yield* sheetCommandHarness("check");
+        h.metadataFailure = !liveOnly;
+        h.metadataDenial = liveOnly ? "spreadsheet" : "";
+        const options = liveOnly ? [...focusedFill, namedOption("action", "live")] : focusedFill;
+        const original = replyContent(yield* invoke("8840", options));
+        expect(original).toContain("Focused result: blocked");
+        expect(original).toContain(liveOnly ? "sharing" : "temporarily unavailable");
+        expect(original).toContain(
+          "/sheet check " +
+            (liveOnly ? "action:live " : "") +
+            "server:" +
+            north +
+            " without a focus.",
+        );
+        if (!liveOnly)
+          expect(original).toContain(
+            "Check live with /sheet check action:live server:" +
+              north +
+              " focus:fill day:2 room:Room A",
+          );
+        h.metadataFailure = false;
+        h.metadataDenial = "";
+        const replay = replyContent(yield* invoke("8841", retryOptions(original)));
+        expect(replay).toContain("Focused result: passed");
+        expect(replay).toContain("fill + hours · Room A · Day 2 · 1 matched");
+        expect(replay).toContain(liveOnly ? "Live revision r1" : "Draft v4");
+        expect(requests.map((request) => request.spreadsheetId)).toEqual(
+          Array(2).fill(liveOnly ? "live-sheet" : "next-sheet"),
+        );
+        expect(h.queued).toEqual([]);
+      }).pipe(Effect.provide(transferLayer)),
+  );
+}
+it.effect("keeps a room value literal in private retry instructions", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("check");
+    h.metadataFailure = true;
+    const reply = yield* invoke("8850", [
+      transferServer,
+      namedOption("focus", "fill"),
+      dayOption(2),
+      roomOption(retryRoom),
+    ]);
+    const content = replyContent(reply);
+    expect(content).toContain(
+      "retry /sheet check server:" +
+        north +
+        " focus:fill day:2 room:" +
+        literalDraftText(retryRoom),
+    );
+    expect(content).not.toMatch(/\n\/other|\*\*Room\*\*/);
+    expect(reply).toContain('"allowed_mentions":{"parse":[]}');
+    expect(content.length).toBeLessThanOrEqual(2000);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("check-room", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
 );

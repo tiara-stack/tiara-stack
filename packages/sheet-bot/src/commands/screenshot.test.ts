@@ -54,11 +54,9 @@ const room = { workspaceId, conversationId: "200", name: "Room A", running: true
 const deniedReply = {
   content: "I couldn’t access that selection. Check your selection or permissions.",
 };
-const fixture = Effect.gen(function* () {
+const makeCaptureState = () => {
   // Share the transcript across a command and its follow-ups, never across tests.
   const captures: (typeof request & { conversationName: string })[] = [];
-  const readStarted = yield* Deferred.make<void>();
-  const resumeRead = yield* Deferred.make<void>();
   const events: unknown[] = [];
   let publication: Effect.Effect<void, unknown> = Effect.void;
   const publishWith = (effect: Effect.Effect<void, unknown>) => {
@@ -74,6 +72,15 @@ const fixture = Effect.gen(function* () {
     server: Option.none<string>(),
     explicit: Option.none<string>(),
   };
+  return { captures, events, publishWith, state, publication: () => publication };
+};
+const CaptureState = Context.Service<ReturnType<typeof makeCaptureState>>(
+  "test/screenshotCaptureState",
+);
+const fixture = Effect.gen(function* () {
+  const { captures, events, publishWith, state, publication } = yield* CaptureState;
+  const readStarted = yield* Deferred.make<void>();
+  const resumeRead = yield* Deferred.make<void>();
   const handler = yield* makeScreenshotHandler({
     authorize: (server) =>
       Effect.sync(() => {
@@ -109,7 +116,7 @@ const fixture = Effect.gen(function* () {
     editReply: ({ payload }) =>
       Effect.gen(function* () {
         events.push(payload);
-        if (payload.components) yield* publication;
+        if (payload.components) yield* publication();
       }),
   });
   const run = (channel: string, pick?: { custom_id: string; value: string }, user = "400") =>
@@ -134,7 +141,7 @@ const fixture = Effect.gen(function* () {
       Effect.provide(response),
     );
   return { events, state, run, captures, readStarted, resumeRead, publishWith };
-});
+}).pipe(Effect.provide(Layer.sync(CaptureState, makeCaptureState)));
 const privateReply = { flags: MessageFlags.Ephemeral };
 const page = (payload: unknown) => {
   const data = Schema.decodeUnknownSync(
@@ -876,6 +883,21 @@ it.effect(
     }).pipe(Effect.provide(transcriptLayer)),
 );
 
+const AutocompleteReplies = Context.Service<unknown[]>("test/lookupAutocompleteReplies");
+const autocompleteRepliesLayer = Layer.sync(AutocompleteReplies, () => []);
+const LookupState = Context.Service<{
+  state: { allowed: boolean; name: string; running: boolean };
+  loaded: string[];
+  events: unknown[];
+  delivered: unknown[];
+}>("test/lookupState");
+const lookupStateLayer = Layer.sync(LookupState, () => ({
+  state: { allowed: true, name: "North", running: false },
+  loaded: [],
+  events: [],
+  delivered: [],
+}));
+
 const lookupAutocomplete = (
   reads: ReturnType<typeof scopedLookups>,
   command: "screenshot" | "fillers",
@@ -910,7 +932,7 @@ const lookupAutocomplete = (
     const definitions = Ix.builder
       .add(reads.serverAutocomplete(command))
       .add(makeRoomAutocomplete(command, reads));
-    const replies: unknown[] = [];
+    const replies = yield* Effect.provide(AutocompleteReplies, autocompleteRepliesLayer);
     const dispatch = handlers(definitions.definitions, (_, reply) =>
       Effect.sync(() => {
         replies.push(reply);
@@ -933,8 +955,7 @@ const lookupDirectory = Effect.gen(function* () {
   const remote = { id: "100000000000000002", name: "North" };
   const local = { id: workspaceId, name: "North" };
   const hidden = { id: "100000000000000003", name: "Secret" };
-  const state = { allowed: true, name: remote.name, running: false };
-  const loaded: string[] = [];
+  const { state, loaded } = yield* LookupState;
   const reads = scopedLookups(
     {
       retries: yield* makeSearchRetries,
@@ -971,8 +992,7 @@ const lookupSession = (command: "screenshot" | "fillers") =>
   Effect.gen(function* () {
     const directory = yield* lookupDirectory;
     const { reads } = directory;
-    const events: unknown[] = [];
-    const delivered: unknown[] = [];
+    const { events, delivered } = yield* LookupState;
     const deps = {
       ...reads,
       deliver: (input: unknown) =>
@@ -1031,7 +1051,7 @@ for (const command of ["screenshot", "fillers"] as const) {
       expect(events.slice(-2)).toEqual([privateReply, deniedReply]);
       expect(loaded).toEqual([local.id, local.id, remote.id, remote.id, remote.id, remote.id]);
       expect(delivered).toHaveLength(2);
-    }),
+    }).pipe(Effect.provide(lookupStateLayer)),
   );
 
   it.effect(command + " scopes DM and remote choices and refuses stale or revoked selections", () =>
@@ -1087,6 +1107,6 @@ for (const command of ["screenshot", "fillers"] as const) {
       ]);
       expect(loaded).toHaveLength(4);
       expect(delivered).toHaveLength(2);
-    }),
+    }).pipe(Effect.provide(lookupStateLayer)),
   );
 }

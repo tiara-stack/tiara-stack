@@ -8,7 +8,13 @@ import { ScheduleRoomQuery } from "sheet-workflow-contracts";
 import { SheetWorkflowHttpRequestContext } from "../services";
 import { terminalRunFromSubscription } from "../utils/workflowObservation";
 import { SheetZeroClient, SheetWorkflowHttpClient } from "../services";
-import { contextAutocompleteDefinition, makeReads, resolveServer, choiceValue } from "./context";
+import {
+  invocationGuildId,
+  contextAutocompleteDefinition,
+  makeReads,
+  resolveServer,
+  choiceValue,
+} from "./context";
 import { isDiscordSnowflakeId } from "../utils/commandHelpers";
 import { loadInteractionWorkspaceCapabilities } from "./sheet";
 
@@ -202,8 +208,6 @@ const lookupDescription = (params: Params) =>
     Match.when({ day: Match.number }, ({ day }) => `Day ${day} screenshot`),
     Match.orElse(({ startHour, finishHour }) => `fillers for hours ${startHour}–${finishHour}`),
   );
-
-const invocationGuildId = (ix: Discord.APIInteraction) => ix.guild_id ?? ix.guild?.id;
 
 const lookupChannel = (ix: Discord.APIInteraction, workspaceId: string) =>
   invocationGuildId(ix) === workspaceId ? ix.channel?.id : undefined;

@@ -54,9 +54,10 @@ const reference = {
 
 type Reads = Parameters<typeof contextHandler>[0];
 type Rooms = Effect.Success<ReturnType<Reads["conversations"]>>;
-class Fixture extends Context.Service<Fixture, { events: unknown[]; canManage: boolean }>()(
-  "test/context/fixture",
-) {}
+class Fixture extends Context.Service<
+  Fixture,
+  { events: unknown[]; canManage: boolean; targets: Map<unknown, string>; replies: unknown[] }
+>()("test/context/fixture") {}
 
 const commandInteraction = (
   channelId: string,
@@ -131,7 +132,7 @@ const dispatchRoomAutocomplete = (
     const definitions = Ix.builder
       .add(contextAutocompleteDefinition(reads, "server"))
       .add(contextAutocompleteDefinition(reads, "room"));
-    const replies: unknown[] = [];
+    const { replies } = yield* Fixture;
     const dispatch = handlers(definitions.definitions, (_, response) =>
       Effect.sync(() => {
         replies.push(response);
@@ -158,6 +159,8 @@ const invoke = (
     nameUnavailable = false,
     revoked = false,
     dm = false,
+    nestedGuild = "",
+    nestedOnly = false,
     server = "",
     selectedRoom = "",
     roomMenu = "context-room",
@@ -190,7 +193,7 @@ const invoke = (
           if (payload.components) events.push(payload.components);
         }),
     });
-    const targets = new Map<unknown, string>();
+    const { targets } = fixture;
     const reads: Reads = {
       retries: retries ?? (yield* makeSearchRetries),
       servers: stallDirectory
@@ -256,6 +259,8 @@ const invoke = (
     };
     const handler = contextHandler(reads);
     const ix = commandInteraction(channelId, userId, dm, server, selectedRoom);
+    if (nestedGuild) ix.guild = { id: nestedGuild, features: [], locale: ix.locale };
+    if (nestedOnly) delete ix.guild_id;
     if (mode === "rooms") {
       const choices = yield* dispatchRoomAutocomplete(reads, ix, server, query);
       return [...events, choices];
@@ -270,7 +275,16 @@ const invoke = (
     const action = commandAction(handler, mode, server, selectedRoom, roomMenu);
     yield* action.pipe(Effect.provide(response), Effect.provideService(Ix.Interaction, ix));
     return events;
-  }).pipe(Effect.provide(Layer.sync(Fixture, () => ({ events: [], canManage: authorized }))));
+  }).pipe(
+    Effect.provide(
+      Layer.sync(Fixture, () => ({
+        events: [],
+        canManage: authorized,
+        targets: new Map<unknown, string>(),
+        replies: [],
+      })),
+    ),
+  );
 
 const accessCheck = [
   ["authorize", "100", "400"],
@@ -1062,5 +1076,34 @@ it.effect(
         { flags: MessageFlags.Ephemeral },
         "I couldn’t access that selection. Check your selection or permissions.",
       ]);
+    }),
+);
+
+it.effect(
+  "uses the same invocation server for context and room suggestions with either guild representation",
+  () =>
+    Effect.gen(function* () {
+      const rows = [room, south];
+      for (const options of [
+        { nestedOnly: true, nestedGuild: "100" },
+        { nestedGuild: "101", nestedOnly: false },
+      ]) {
+        const local = yield* invoke("200", rows, options);
+        expect(local).toContainEqual(["rooms", "100"]);
+        expect(local.at(-1)).toContain("Inferred room: Room A");
+        const unmapped = yield* invoke("999", rows, options);
+        expect(unmapped).toContainEqual(["rooms", "100"]);
+        expect(unmapped.at(-2)).toContain("Inferred room: Unresolved");
+        const choices = yield* invoke("999", rows, { ...options, mode: "rooms" });
+        expect(choices).toContainEqual(["rooms", "100"]);
+        expect(choicesFrom(choices.at(-1))).toHaveLength(1);
+        const remote = { ...options, names, server: yield* southChoice };
+        const switched = yield* invoke("201", rows, remote);
+        expect(switched.at(-2)).toContain("Selected server: South");
+        expect(switched.at(-2)).toContain("Inferred room: Unresolved");
+        const suggestions = yield* invoke("201", rows, { ...remote, mode: "rooms" });
+        expect(suggestions).toContainEqual(["rooms", "101"]);
+        expect(suggestions).not.toContainEqual(["rooms", "100"]);
+      }
     }),
 );
