@@ -1,4 +1,11 @@
-import { checkFocus, resolveCheckScope, type CheckScope, type CheckSelection } from "./sheetCheck";
+import {
+  checkedTabNotice,
+  explainVisibility,
+  checkFocus,
+  resolveCheckScope,
+  type CheckScope,
+  type CheckSelection,
+} from "./sheetCheck";
 import { createHash } from "node:crypto";
 import { inlineCode } from "@discordjs/formatters";
 import { combinedDraft, draftChanges, literalDraftText } from "./sheetChanges";
@@ -1908,7 +1915,7 @@ const collectCheckFindings = (
   stale: boolean,
 ) => {
   const local = scopedFindings(scope, [
-    ...diagnostics,
+    ...explainVisibility(configuration, diagnostics, tabs),
     ...configurationDimensionDiagnostics(configuration, tabs ?? []).map((d) => ({
       ...d,
       dimensions: true,
@@ -1977,7 +1984,14 @@ export const runSheetCheck = (
         draft,
       });
       const warning = checkWarnings(stale, configuration, scope);
-      const content = [report, warning].filter(Boolean).join("\n");
+      const notice = yield* checkedTabNotice(
+        workspaceId,
+        configuration,
+        scope,
+        stale ? undefined : metadata,
+      );
+      yield* access;
+      const content = [report, notice, warning].filter(Boolean).join("\n");
       return yield* reply(
         content.length <= 2000
           ? content

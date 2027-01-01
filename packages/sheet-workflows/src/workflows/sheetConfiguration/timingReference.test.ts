@@ -2040,11 +2040,17 @@ const resizeCandidate = () => {
   };
 };
 
+const ResizeCandidate = Context.Service<ReturnType<typeof resizeCandidate>>("test/ResizeCandidate");
+const resizeLayer = Layer.sync(ResizeCandidate, resizeCandidate);
+const withResizeCandidate =
+  <A, E, R>(run: (fixture: ReturnType<typeof resizeCandidate>) => Effect.Effect<A, E, R>) =>
+  () =>
+    Effect.flatMap(ResizeCandidate, run).pipe(Effect.provide(resizeLayer));
+
 for (const action of ["saveRevision", "activate", "rollback"] as const) {
   it.effect(
     "rechecks open hour dimensions before " + action + " and allows retry after repair",
-    () => {
-      const fixture = resizeCandidate();
+    withResizeCandidate((fixture) => {
       const { row, revision, snapshot, configuration } = fixture;
       return runWith(
         Effect.gen(function* () {
@@ -2084,14 +2090,13 @@ for (const action of ["saveRevision", "activate", "rollback"] as const) {
         makePersistence({ row, revision }),
         snapshot,
       ).pipe(withHistory("stored"));
-    },
+    }),
   );
 }
 
 it.effect(
   "keeps an in-bounds row mismatch in a repairable draft and publishes only the corrected version",
-  () => {
-    const { row, revision, snapshot, configuration } = resizeCandidate();
+  withResizeCandidate(({ row, revision, snapshot, configuration }) => {
     return runWith(
       Effect.gen(function* () {
         const operations = yield* SheetConfigurationWorkflowOperations;
@@ -2151,13 +2156,12 @@ it.effect(
       makePersistence({ row, revision }),
       snapshot,
     );
-  },
+  }),
 );
 
 it.effect(
   "rejects a grid extension after save and retries activation without another revision",
-  () => {
-    const { row, revision, snapshot, configuration, resize, reads } = resizeCandidate();
+  withResizeCandidate(({ row, revision, snapshot, configuration, resize, reads }) => {
     return runWith(
       Effect.gen(function* () {
         const operations = yield* SheetConfigurationWorkflowOperations;
@@ -2192,13 +2196,12 @@ it.effect(
       makePersistence({ row, revision }),
       snapshot,
     );
-  },
+  }),
 );
 
 it.effect(
   "rechecks a persisted 93/92 mismatch after external repair without saving another draft",
-  () => {
-    const { row, revision, snapshot, configuration, resize, reads } = resizeCandidate();
+  withResizeCandidate(({ row, revision, snapshot, configuration, resize, reads }) => {
     return runWith(
       Effect.gen(function* () {
         const operations = yield* SheetConfigurationWorkflowOperations;
@@ -2250,5 +2253,25 @@ it.effect(
       makePersistence({ row, revision }),
       snapshot,
     );
-  },
+  }),
+);
+
+it.effect("isolates the resized grid and read transcript across layer builds", () =>
+  Effect.gen(function* () {
+    const first = yield* Effect.provide(ResizeCandidate, resizeLayer);
+    first.resize(99);
+    const height = (fixture: ReturnType<typeof resizeCandidate>) =>
+      fixture.snapshot
+        .describe(spreadsheetId, "fresh")
+        .pipe(
+          Effect.map(
+            (result) => result.tabs.find((tab) => tab.sheetId === scheduleSheetId)?.rowCount,
+          ),
+        );
+    expect(yield* height(first)).toBe(99);
+    const second = yield* Effect.provide(ResizeCandidate, resizeLayer);
+    expect(second.reads).toEqual([]);
+    expect(yield* height(second)).toBe(100);
+    expect(first.reads).toEqual(["fresh"]);
+  }),
 );

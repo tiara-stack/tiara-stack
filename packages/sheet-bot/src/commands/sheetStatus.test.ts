@@ -804,6 +804,7 @@ const makeHarness = (
     },
     serverName: "North",
     tabName: "Day Two",
+    metadataFetchedAtEpochMs: 1,
     includeEveningTab: mode === "multiple",
     unverified: false,
     additionalTabs:
@@ -1830,7 +1831,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                         ? "live-sheet"
                         : requests.at(-1)?.spreadsheetId,
                     ...historyEvidence(),
-                    metadataFetchedAtEpochMs: 1,
+                    metadataFetchedAtEpochMs: h.metadataFetchedAtEpochMs,
                     tabs: [
                       {
                         sheetId: h.tabId,
@@ -2763,6 +2764,9 @@ it.effect("blocks in-bounds visibility ranges spanning multiple rows or columns"
     for (const mode of ["wide-visibility", "tall-visibility"] as const) {
       const { reply } = yield* checkSheet(mode);
       expect(reply).toContain("schedules[0].visibleCell (InvalidRange)");
+      expect(reply).toContain(
+        "Expected 1 × 1 visible cell, got " + (mode === "wide-visibility" ? "1 × 2." : "2 × 1."),
+      );
       expect(reply).toContain("tab IDs and grid bounds passed");
       expect(reply).toContain("Readiness: blocked");
     }
@@ -2782,6 +2786,7 @@ for (const mode of ["historical", "historical-only"] as const) {
           const draft = yield* invoke("9600", options);
           expect(draft).toContain("Draft v4");
           expect(draft).toContain("schedules[0].visibleCell (InvalidRange)");
+          expect(draft).toContain("Expected 1 × 1 visible cell, got 93 × 3. Use explicit bounds.");
           expect(draft).toContain("Readiness: blocked");
           options.push({ type: Kind.String, name: "action", value: "live" });
         }
@@ -7631,7 +7636,8 @@ const googleHandoff = (file: string, replacing = false, cancellation = "cancelle
   };
   return {
     metadata,
-    authorize: (action: string) => {
+    draft: starterSheetConfiguration(file),
+    authorize: (action: "preview" | "stage" | "replace" | "approve") => {
       expect(requested).toBe(action);
       verified = true;
       nonce = crypto.randomUUID();
@@ -7644,9 +7650,16 @@ const googleHandoff = (file: string, replacing = false, cancellation = "cancelle
   };
 };
 
+const GoogleHandoff = Context.Service<ReturnType<typeof googleHandoff>>("test/GoogleHandoff");
+const replacementLayer = (outcome?: string) =>
+  Layer.sync(GoogleHandoff, () => googleHandoff("replacement", true, outcome));
+const setupHandoffLayer = Layer.sync(GoogleHandoff, () => googleHandoff("live-sheet"));
+const replacementInput = (action: string, approval?: string) =>
+  connectInput("replacement", action, approval);
+
 it.effect("stages a same-title replacement, approves one mapping and blocks publication", () =>
   Effect.gen(function* () {
-    const handoff = googleHandoff("replacement", true);
+    const handoff = yield* GoogleHandoff;
     const twoRanges = { ...live, teams: [], schedules: [] };
     const layer = Layer.sync(Harness, () => {
       const h = makeHarness("active", true, north);
@@ -7679,26 +7692,32 @@ it.effect("stages a same-title replacement, approves one mapping and blocks publ
       const { invoke, h } = yield* sheetCommandHarness("connect", {
         sheetsVerifyMetadata: handoff.metadata,
       });
-      const options = (action: string, approval?: string) =>
-        connectInput("replacement", action, approval);
-      expect(yield* invoke("100", options("preview"))).toContain("action:resume approval:100");
+      expect(yield* invoke("100", replacementInput("preview"))).toContain(
+        "action:resume approval:100",
+      );
       handoff.authorize("preview");
-      const preview = yield* invoke("101", options("resume", "100"));
+      const preview = yield* invoke("101", replacementInput("resume", "100"));
       expect(preview).toContain("Tournament");
       expect(preview).toContain("action:replace approval:101");
-      expect(yield* invoke("102", options("replace", "101"), "caller")).toContain("expired");
-      expect(yield* invoke("103", options("replace", "101"))).toContain("Authorize Google");
+      expect(yield* invoke("102", replacementInput("replace", "101"), "caller")).toContain(
+        "expired",
+      );
+      expect(yield* invoke("103", replacementInput("replace", "101"))).toContain(
+        "Authorize Google",
+      );
       expect(handoff.staged()).toBe(false);
       handoff.authorize("replace");
       h.advanceDraft();
-      const staged = yield* invoke("104", options("resume", "103"));
+      const staged = yield* invoke("104", replacementInput("resume", "103"));
       for (const detail of ["0 of 2", "users.userIds", "action:approve approval:104"])
         expect(staged).toContain(detail);
-      expect(yield* invoke("105", options("approve", "104"))).toContain("Authorize Google");
+      expect(yield* invoke("105", replacementInput("approve", "104"))).toContain(
+        "Authorize Google",
+      );
       expect(handoff.approved()).toBe(0);
       handoff.authorize("approve");
       h.advanceDraft();
-      const remaining = yield* invoke("106", options("resume", "105"));
+      const remaining = yield* invoke("106", replacementInput("resume", "105"));
       expect(remaining).toContain("1 of 2 approved");
       expect(remaining).toContain("users.userSheetNames");
       const save = yield* sheetCommandHarness("save");
@@ -7717,15 +7736,14 @@ it.effect("stages a same-title replacement, approves one mapping and blocks publ
       Effect.provide(Unstorage.memoryLayer),
       Effect.provide(connectLayer),
     );
-  }),
+  }).pipe(Effect.provide(replacementLayer())),
 );
 
 it.effect(
   "carries one connected draft through all five private edit groups and a complete check",
   () =>
     Effect.gen(function* () {
-      const handoff = googleHandoff("live-sheet");
-      let draft = starterSheetConfiguration("live-sheet");
+      const handoff = yield* GoogleHandoff;
       const setup = Layer.sync(Harness, () => {
         const h = makeHarness("initial", true, north, []);
         h.metadata.observations = 1;
@@ -7739,7 +7757,7 @@ it.effect(
                     Effect.map(
                       Option.map((current) => ({
                         ...current,
-                        draft,
+                        draft: handoff.draft,
                         draftVersion: current.draftVersion - 3,
                       })),
                     ),
@@ -7764,7 +7782,7 @@ it.effect(
         ).toContain("Authorize Google");
         expect(handoff.staged()).toBe(false);
         handoff.authorize("stage");
-        expect(draft.schedules).toEqual([]);
+        expect(handoff.draft.schedules).toEqual([]);
         const { invoke, h, start } = yield* sheetCommandHarness("edit");
         const groups = [
           [
@@ -7840,10 +7858,10 @@ it.effect(
           expect(h.queued).toHaveLength(index + 1);
           const write = h.queued[index];
           expect(write).toMatchObject({ workspaceId: north, expectedDraftVersion: 1 + index });
-          draft = applySetupWrite(draft, write);
+          handoff.draft = applySetupWrite(handoff.draft, write);
           h.advanceDraft();
         }
-        expect(draft).toMatchObject({
+        expect(handoff.draft).toMatchObject({
           users: { userSheetNames: { startColumn: 2 } },
           schedules: [{ fillRange: { startColumn: 3 } }],
           teams: [{ name: "Green" }],
@@ -7868,7 +7886,7 @@ it.effect(
         Effect.provide(Unstorage.memoryLayer),
         Effect.provide(connectLayer),
       );
-    }),
+    }).pipe(Effect.provide(setupHandoffLayer)),
 );
 
 const applySetupWrite = (draft: WebSheetConfiguration, write: unknown): WebSheetConfiguration => {
@@ -7951,7 +7969,7 @@ it.effect(
   "expires a private connection before a delayed return and rejects a different caller",
   () =>
     Effect.gen(function* () {
-      const handoff = googleHandoff("replacement", true);
+      const handoff = yield* GoogleHandoff;
       const { invoke, h } = yield* sheetCommandHarness("connect", {
         sheetsVerifyMetadata: handoff.metadata,
       });
@@ -7968,34 +7986,42 @@ it.effect(
       );
       expect(handoff.cancelled()).toBe(false);
       expect(h.queued).toEqual([]);
-    }).pipe(Effect.provide(transferLayer), Effect.provide(connectLayer)),
+    }).pipe(
+      Effect.provide(replacementLayer()),
+      Effect.provide(transferLayer),
+      Effect.provide(connectLayer),
+    ),
 );
 
 it.effect(
   "cancels a pending Google link across all private handles and hides other callers' numbers",
   () =>
     Effect.gen(function* () {
-      const handoff = googleHandoff("replacement", true);
+      const handoff = yield* GoogleHandoff;
       const { invoke, h } = yield* sheetCommandHarness("connect", {
         sheetsVerifyMetadata: handoff.metadata,
       });
-      const options = (action: string, approval?: string) =>
-        connectInput("replacement", action, approval);
-      expect(yield* invoke("300", options("preview"))).toContain("approval:300");
+      expect(yield* invoke("300", replacementInput("preview"))).toContain("approval:300");
       handoff.authorize("preview");
-      expect(yield* invoke("301", options("resume", "300"))).toContain("approval:301");
-      expect(yield* invoke("302", options("replace", "301"))).toContain("Authorize Google");
-      expect(yield* invoke("303", options("cancel"))).toContain("approval number");
-      const unknown = yield* invoke("304", options("cancel", "999"));
+      expect(yield* invoke("301", replacementInput("resume", "300"))).toContain("approval:301");
+      expect(yield* invoke("302", replacementInput("replace", "301"))).toContain(
+        "Authorize Google",
+      );
+      expect(yield* invoke("303", replacementInput("cancel"))).toContain("approval number");
+      const unknown = yield* invoke("304", replacementInput("cancel", "999"));
       expect(unknown).toContain("Unknown");
-      expect(yield* invoke("305", options("cancel", "302"), "caller")).toEqual(unknown);
-      expect(yield* invoke("306", options("cancel", "302"), "channel")).toEqual(unknown);
-      expect(yield* invoke("307", options("cancel", "302"))).toContain("Cancelled");
+      expect(yield* invoke("305", replacementInput("cancel", "302"), "caller")).toEqual(unknown);
+      expect(yield* invoke("306", replacementInput("cancel", "302"), "channel")).toEqual(unknown);
+      expect(yield* invoke("307", replacementInput("cancel", "302"))).toContain("Cancelled");
       expect(handoff.cancelled()).toBe(true);
       for (const id of ["300", "301", "302"])
-        expect(yield* invoke("4" + id, options("resume", id))).toContain("expired");
+        expect(yield* invoke("4" + id, replacementInput("resume", id))).toContain("expired");
       expect(h.queued).toEqual([]);
-    }).pipe(Effect.provide(transferLayer), Effect.provide(connectLayer)),
+    }).pipe(
+      Effect.provide(replacementLayer()),
+      Effect.provide(transferLayer),
+      Effect.provide(connectLayer),
+    ),
 );
 
 for (const [outcome, message] of [
@@ -8008,7 +8034,7 @@ for (const [outcome, message] of [
 ] as const) {
   it.effect("reports a " + outcome + " consent cancellation without suggesting rollback", () =>
     Effect.gen(function* () {
-      const handoff = googleHandoff("replacement", true, outcome);
+      const handoff = yield* GoogleHandoff;
       const { invoke, h } = yield* sheetCommandHarness("connect", {
         sheetsVerifyMetadata: handoff.metadata,
       });
@@ -8019,12 +8045,16 @@ for (const [outcome, message] of [
         /Cancelled|Nothing was saved|Tournament|approval:|private provider failure/,
       );
       expect(h.queued).toEqual([]);
-    }).pipe(Effect.provide(transferLayer), Effect.provide(connectLayer)),
+    }).pipe(
+      Effect.provide(replacementLayer(outcome)),
+      Effect.provide(transferLayer),
+      Effect.provide(connectLayer),
+    ),
   );
 }
 it.effect("checks current management rights before cancelling a known ticket", () =>
   Effect.gen(function* () {
-    const handoff = googleHandoff("replacement", true);
+    const handoff = yield* GoogleHandoff;
     const { invoke, h } = yield* sheetCommandHarness("connect", {
       sheetsVerifyMetadata: handoff.metadata,
     });
@@ -8032,7 +8062,11 @@ it.effect("checks current management rights before cancelling a known ticket", (
     h.revoke();
     expect(yield* invoke("501", connectInput("replacement", "cancel", "500"))).toContain("allowed");
     expect(handoff.cancelled()).toBe(false);
-  }).pipe(Effect.provide(transferLayer), Effect.provide(connectLayer)),
+  }).pipe(
+    Effect.provide(replacementLayer()),
+    Effect.provide(transferLayer),
+    Effect.provide(connectLayer),
+  ),
 );
 
 const focusedFill = [
@@ -8070,6 +8104,7 @@ it.effect(
       expect(complete).toContain("Readiness: blocked");
       const names = yield* invoke("8203", [transferServer, namedOption("focus", "names")]);
       expect(names).toContain("users.userIds");
+      expect(names).toContain("Expected 1 column, got 0.");
       expect(names).toContain("Focused result: blocked");
       const active = yield* invoke("8204", [...focusedFill, namedOption("action", "live")]);
       expect(active).toContain("File live-sheet · Live revision r1");
@@ -8139,8 +8174,11 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const { invoke, h, requests } = yield* sheetCommandHarness("check");
+      expect(yield* invoke("8229", focusedFill)).not.toContain("Tab renamed");
       h.tabName = "Renamed";
-      expect(yield* invoke("8230", focusedFill)).toContain("Focused result: passed");
+      const renamed = yield* invoke("8230", focusedFill);
+      expect(renamed).toContain("Focused result: passed");
+      expect(renamed).toContain("Tab renamed. Same tab ID: 0");
       h.tabId = 77;
       const missing = yield* invoke("8231", focusedFill);
       expect(missing).toContain("hourRange (SheetMissing)");
@@ -8160,7 +8198,7 @@ it.effect(
       const revoked = yield* invoke("8233", focusedFill);
       expect(revoked).toContain("Access lost");
       expect(revoked).not.toMatch(/sharing|private details|users\.|Workspace |Focused check/);
-      expect(requests).toHaveLength(4);
+      expect(requests).toHaveLength(5);
       expect(h.queued).toEqual([]);
     }).pipe(
       Effect.provide(Layer.sync(Harness, () => makeHarness("invalid", true, north))),
@@ -8398,4 +8436,92 @@ it.effect("saves the identical checkpoint after external grid repair without re-
     ]);
     expect(save.requests.map((r) => r.readPolicy)).toEqual(["fresh", "fresh", "fresh"]);
   }).pipe(Effect.provide(resizingLayer(true)), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("scopes draft visibility dimensions to the visible field, including during outages", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("check");
+    const visible = [transferServer, namedOption("focus", "visible")];
+    const problem = "Expected 1 × 1 visible cell, got 1 × 2.";
+    const result = yield* invoke("8811", visible);
+    expect(result).toContain(problem);
+    expect(result).toContain("Focused result: blocked");
+    const other = yield* invoke("8812", focusedFill);
+    expect(other).toContain("Focused result: passed");
+    expect(other).not.toContain("visibleCell");
+    h.metadataFailure = true;
+    expect(yield* invoke("8813", visible)).toContain(problem);
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("wide-visibility", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect(
+  "reports only in-scope same-ID renames privately without changing complete readiness",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("check");
+      const complete = [transferServer];
+      expect(yield* invoke("8820", complete)).not.toContain("Tab renamed");
+      h.tabName = "@everyone **private title**";
+      expect(yield* invoke("8821", [transferServer, namedOption("focus", "event")])).not.toContain(
+        "Tab renamed",
+      );
+      expect(yield* invoke("8822", complete, "caller")).not.toContain("Tab renamed");
+      const result = yield* invoke("8823", complete);
+      expect(result).toContain("Tab renamed. Same tab ID: 0");
+      expect(result).toContain("Readiness: ready");
+      expect(result).not.toMatch(/everyone|private title/);
+      expect(yield* invoke("8824", complete)).not.toContain("Tab renamed");
+      h.metadataFetchedAtEpochMs += 24 * 60 * 60 * 1000;
+      h.tabName = "After expiry";
+      expect(yield* invoke("8826", complete)).not.toContain("Tab renamed");
+      h.tabId = 77;
+      const replaced = yield* invoke("8825", complete);
+      expect(replaced).toContain("SheetMissing");
+      expect(replaced).not.toContain("Tab renamed");
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("pending", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+);
+
+it.effect("does not consume or expose rename notices on stale, unavailable or revoked checks", () =>
+  Effect.gen(function* () {
+    const { invoke, h, started, release } = yield* sheetCommandHarness("check");
+    yield* invoke("8830", focusedFill);
+    h.tabName = "Private renamed";
+    h.blockNextSubmission = true;
+    const pending = yield* invoke("8831", focusedFill).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    h.advanceDraft();
+    yield* Deferred.succeed(release, undefined);
+    const stale = yield* Fiber.join(pending);
+    expect(stale).toContain("Results are stale");
+    expect(stale).not.toMatch(/Tab renamed|Private renamed/);
+    h.metadataFailure = true;
+    expect(yield* invoke("8832", focusedFill)).not.toContain("Tab renamed");
+    h.metadataFailure = false;
+    h.metadataDenial = "workspace";
+    const denied = yield* invoke("8833", focusedFill);
+    expect(denied).toContain("Access lost");
+    expect(denied).not.toMatch(/Tab renamed|Private renamed|live-sheet/);
+    h.metadataDenial = "";
+    expect(yield* invoke("8834", focusedFill)).toContain("Tab renamed. Same tab ID: 0");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("isolates Google consent and draft state across layer builds", () =>
+  Effect.gen(function* () {
+    const first = yield* Effect.provide(GoogleHandoff, setupHandoffLayer);
+    first.draft = starterSheetConfiguration("other");
+    const second = yield* Effect.provide(GoogleHandoff, setupHandoffLayer);
+    expect(second.metadata).not.toBe(first.metadata);
+    expect(second.draft.spreadsheetId).toBe("live-sheet");
+    expect(second.staged()).toBe(false);
+  }),
 );

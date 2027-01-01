@@ -78,6 +78,8 @@ Choose a group (`schedules`, `users`, `teams`, `runners` or `event`) or a field 
 
 Without `focus`, `/sheet check` checks the complete draft or falls back to live when no draft exists. Add `action:live` to check live explicitly. Repeat `server` when checking another server. Checks never save or publish changes. If Google Sheets denies access, check sharing and retry. If verification is temporarily unavailable, retry later with the same server and focus.
 
+A draft visibility range must be exactly one cell. Checks show its expected and actual size. When a tab keeps its ID, a rename alone does not block publication. The bot can flag a rename by comparing the tab with your last successful metadata check of that tab in the same server and file within 24 hours. A replacement tab has a new ID and needs explicit repair.
+
 ### Publish a reviewed correction
 
 For direct publication instead of staging, use the approval command offered in the private preview
