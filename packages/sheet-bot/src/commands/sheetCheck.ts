@@ -67,7 +67,20 @@ const plainRoom = Schema.is(
 export const checkRoomArgument = (workspaceId: string, { room, roomKey }: CheckSelection) => {
   if (roomKey !== undefined) return "room_key:" + roomKey;
   if (room === undefined) return "";
-  return plainRoom(room) ? "room:" + room : "room_key:" + checkRoomKey(workspaceId, room);
+  return room.length <= 100 && plainRoom(room)
+    ? "room:" + room
+    : "room_key:" + checkRoomKey(workspaceId, room);
+};
+
+// Stored names have no Discord input limit. Do not cut a surrogate pair or
+// a Markdown escape, and keep the complete key in commands, not the label.
+const checkRoomLabel = ({ room, roomKey }: CheckSelection) => {
+  if (room === undefined) return "";
+  if (room.length <= 100) {
+    const escaped = literalDraftText(room);
+    if (escaped.length <= 200) return escaped;
+  }
+  return roomKey ? "Room key " + roomKey.slice(0, 12) + "…" : "Room name omitted (long)";
 };
 
 const scheduleScope = (
@@ -92,7 +105,7 @@ const scheduleScope = (
   const label = [
     "Schedules",
     field ? selected.join(" + ") : "all fields",
-    room === undefined ? "" : literalDraftText(room),
+    checkRoomLabel(selection),
     day === undefined ? "" : "Day " + day,
     count + " matched",
   ]

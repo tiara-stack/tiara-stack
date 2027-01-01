@@ -177,9 +177,14 @@ const retryRooms = [
   "A" + "\u2028".repeat(98) + "Z",
   "a".repeat(64),
 ];
+const oversizedRooms = [
+  "A".repeat(2300),
+  "**Room** @everyone <@123456789012345678>" + "\u2028".repeat(400) + "East",
+  "🌙".repeat(1400) + "West",
+];
 const retryConfiguration = {
   ...live,
-  schedules: retryRooms.map((channel, index) => ({
+  schedules: [...retryRooms, ...oversizedRooms].map((channel, index) => ({
     ...schedule,
     entryId: "retry-" + index,
     channel,
@@ -206,6 +211,7 @@ type Mode =
   | "shared-teams"
   | "unnamed-teams"
   | "overflow-teams"
+  | "check-overflow"
   | "ambiguous-runners"
   | "distinct-entries"
   | "duplicate-entries"
@@ -525,12 +531,23 @@ const makeHarness = (
                   })),
                 )
                 .pipe(
-                  Match.whenOr("shared-teams", "overflow-teams", (kind) => ({
+                  Match.whenOr("shared-teams", "overflow-teams", "check-overflow", (kind) => ({
                     ...live,
+                    ...(kind === "check-overflow"
+                      ? {
+                          spreadsheetId: "x".repeat(160),
+                          schedules: Array.from({ length: 6 }, (_, i) => ({
+                            ...schedule,
+                            entryId: "big" + i,
+                            day: i + 1,
+                            visibleCell: { ...localRange, endColumn: 9, endRow: 500 },
+                          })),
+                        }
+                      : {}),
                     teams: [
                       { ...team, name: "Blue" },
                       { ...team, name: "Sky", entryId: "sky" },
-                      ...Array.from({ length: kind === "overflow-teams" ? 8 : 0 }, (_, i) => {
+                      ...Array.from({ length: kind === "shared-teams" ? 0 : 8 }, (_, i) => {
                         const other = { ...localRange, startColumn: 3, endColumn: 4 };
                         return {
                           ...team,
@@ -8636,7 +8653,9 @@ for (const [index, room] of retryRooms.entries()) {
         roomOption(room),
       ]);
       const content = replyContent(reply);
-      expect(content).toContain(literalDraftText(room));
+      const label =
+        literalDraftText(room).length <= 200 ? literalDraftText(room) : "Room name omitted (long)";
+      expect(content).toContain(label);
       expect(content).not.toMatch(/\n\/other|\*\*Room\*\*/);
       expect(reply).toContain('"allowed_mentions":{"parse":[]}');
       expect(content.length).toBeLessThanOrEqual(2000);
@@ -8662,7 +8681,11 @@ for (const [index, room] of retryRooms.entries()) {
       expect(active).toContain("Live revision r1");
       for (const result of [draft, active]) {
         expect(result).toContain(
-          "fill + hours · " + literalDraftText(room) + " · Day 2 · 1 matched",
+          "fill + hours · " +
+            (label === "Room name omitted (long)"
+              ? "Room key " + String(retry.at(-1)?.value).slice(0, 12) + "…"
+              : label) +
+            " · Day 2 · 1 matched",
         );
         expect(result).toContain(
           index === 0 ? "Expected 93 hour rows, got 92 fill rows." : "Focused result: passed",
@@ -8721,4 +8744,109 @@ it.effect("never guesses a room from a key, broadens a missing match or bypasses
     expect(requests).toHaveLength(1);
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(retryLayer)),
+);
+
+for (const [index, room] of oversizedRooms.entries()) {
+  it.effect("keeps retry and live commands intact for oversized stored room " + index, () =>
+    Effect.gen(function* () {
+      const { invoke, h, requests } = yield* sheetCommandHarness("check");
+      const key = checkRoomArgument(north, { room }).slice("room_key:".length);
+      expect(key).toMatch(/^[a-f0-9]{64}$/u);
+      const options = [
+        transferServer,
+        namedOption("focus", "fill"),
+        dayOption(2),
+        namedOption("room_key", key),
+      ];
+      h.metadataFailure = true;
+      const reply = yield* invoke("8870", options);
+      const content = replyContent(reply);
+      expect(content.length).toBeLessThanOrEqual(2000);
+      expect(reply).toContain('"allowed_mentions":{"parse":[]}');
+      expect(content).not.toMatch(/@everyone|<@|\*\*Room|\p{Cs}/u);
+      expect(content).toContain("Focused result: blocked");
+      expect(content).toContain("Workspace readiness: not assessed");
+      expect(content).toContain("Day 2 · 1 matched");
+      expect(content).toContain("Room key " + key.slice(0, 12));
+      const draft = retryOptions(content);
+      const liveOptions = retryOptions(content, "Check live with");
+      expect(draft).toEqual(options);
+      expect(liveOptions).toEqual([namedOption("action", "live"), ...options]);
+      h.metadataFailure = false;
+      const checked = replyContent(yield* invoke("8871", draft));
+      h.tabName = "Private changed title";
+      const renamed = replyContent(yield* invoke("8872", draft));
+      expect(renamed).toContain("Tab renamed");
+      expect(renamed).not.toContain(h.tabName);
+      const active = replyContent(yield* invoke("8873", liveOptions));
+      for (const result of [checked, renamed, active]) {
+        expect(result.length).toBeLessThanOrEqual(2000);
+        expect(result).toContain("Focused result: passed");
+        expect(result).toContain("Workspace readiness: not assessed");
+        expect(result).toContain("Room key " + key.slice(0, 12));
+      }
+      expect(checked).toContain("Draft v4");
+      expect(active).toContain("Live revision r1");
+      expect(requests.map((r) => r.spreadsheetId)).toEqual([
+        "next-sheet",
+        "next-sheet",
+        "next-sheet",
+        "live-sheet",
+      ]);
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(retryLayer)),
+  );
+}
+it.effect(
+  "combines a rename and overflowing team warnings without losing readiness or commands",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("check");
+      yield* invoke("8880", [transferServer]);
+      h.tabName = "Do not disclose this title";
+      const reply = yield* invoke("8881", [transferServer]);
+      const content = replyContent(reply);
+      expect(content.length).toBeLessThanOrEqual(2000);
+      expect(content).toContain("Tab renamed");
+      expect(content).not.toContain(h.tabName);
+      expect(content).toContain("Readiness: blocked");
+      expect(content).toContain("Expected 1 × 1 visible cell");
+      expect(content).toContain("Run again: /sheet check server:" + north);
+      expect(content).toContain("Check live with /sheet check action:live server:" + north);
+      expect(content).toContain("Review shared team mappings in /sheet status server:" + north);
+      expect(reply).toContain('"allowed_mentions":{"parse":[]}');
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("check-overflow", true, north, []))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+);
+
+it.effect(
+  "keeps a blocked verdict and live command when stored review text alone exceeds the limit",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h } = yield* sheetCommandHarness("check");
+      const reply = replyContent(yield* invoke("8890", [transferServer]));
+      expect(reply.length).toBeLessThanOrEqual(2000);
+      expect(reply).toContain("Readiness: blocked");
+      expect(reply).not.toContain("Readiness: ready");
+      expect(reply).toContain("Run again: /sheet check server:" + north);
+      expect(reply).toContain("Check live with /sheet check action:live server:" + north);
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        Layer.sync(Harness, () =>
+          makeHarness("pending", true, north, [
+            {
+              severity: "error",
+              code: "Conflict",
+              path: "spreadsheetId",
+              message: "Replacement review: 1 of " + "9".repeat(2200) + " approved.",
+            },
+          ]),
+        ),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
 );
