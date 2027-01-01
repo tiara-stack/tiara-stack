@@ -288,9 +288,11 @@ const makeHarness = (
     schedules: [{ ...schedule, fillRange: { ...localRange, startColumn: 3, endColumn: 4 } }],
   };
 
+  let eventDraft: WebSheetConfiguration | undefined;
   const savedConfiguration = () => {
     if (revisionReplica.corrupt) return { schemaVersion: "malformed" };
     if (revisionReplica.mismatch) return candidate;
+    if (eventDraft) return eventDraft;
     return {
       ...(mode === "live-only" ? applied : merged),
       schemaVersion: 2,
@@ -314,10 +316,11 @@ const makeHarness = (
     retryStateReads: 0,
     retryMetadataReads: 0,
     activation: "success",
+    providerCode: "",
     saved: false,
     version: mode === "live-only" ? 5 : 6,
   };
-  const stagedConfiguration = () => (simulation.saved ? applied : null);
+  const stagedConfiguration = () => (simulation.saved ? (eventDraft ?? applied) : null);
   const userColumns = {
     userNotes: { ...range, startColumn: 3, endColumn: 4, endRow: 47 },
     userIds: { ...range, endRow: 47 },
@@ -773,6 +776,12 @@ const makeHarness = (
   const workflow: Parameters<typeof runSheetEdit>[2] &
     Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationActivate"> = {
     enqueueSheetConfigurationSaveDraft: (input, options) => {
+      if (
+        mode === "live-only" &&
+        input.configuration &&
+        input.configuration.event.startTimeEpochMs !== live.event.startTimeEpochMs
+      )
+        eventDraft = input.configuration;
       queued.push(input);
       return Effect.succeed({
         ...reference,
@@ -874,6 +883,8 @@ const makeHarness = (
     metadataDenial: "",
     previouslyLiveRevisionId: "saved" as string | undefined,
     renameAtSubmission: 0,
+    resizeAtSubmission: 0,
+    denyAtSubmission: 0,
     metadata: { submissions: 0, observations: 0 },
     queued,
     client,
@@ -1687,6 +1698,44 @@ const commandTranscriptLayer = Layer.sync(CommandTranscript, () => ({
   files: [],
   delivery: { next: Effect.void, attempts: [] },
 }));
+const simulatedActivationFailure = (h: ReturnType<typeof makeHarness>) => {
+  if (h.simulation.providerCode)
+    return Option.some({
+      _tag: "Failure" as const,
+      failure: {
+        _tag: "Declared" as const,
+        error: {
+          _tag: "ExternalOperationRejected",
+          code: h.simulation.providerCode,
+          message: "private provider failure",
+        },
+      },
+    });
+  if (["failed", "retry-changed", "retry-missing", "external"].includes(h.simulation.activation))
+    return Option.some({
+      _tag: "Failure" as const,
+      failure: {
+        _tag: "Declared" as const,
+        error: {
+          _tag:
+            h.simulation.activation === "external"
+              ? "ExternalOperationRejected"
+              : "BusinessRuleRejected",
+        },
+      },
+    });
+  return undefined;
+};
+const simulatedTab = (h: ReturnType<typeof makeHarness>) => ({
+  sheetId: h.tabId,
+  title: h.metadata.submissions === h.renameAtSubmission ? "Temporary" : h.tabName,
+  hidden: false,
+  sheetType: "GRID",
+  rowCount: h.metadata.submissions === h.resizeAtSubmission ? h.rowCount + 1 : h.rowCount,
+  columnCount: h.columnCount,
+});
+const simulatedDenial = (h: ReturnType<typeof makeHarness>) =>
+  h.metadataDenial && (!h.denyAtSubmission || h.denyAtSubmission === h.metadata.submissions);
 const sheetCommandHarness = Effect.fnUntraced(function* (
   subcommand:
     | "history"
@@ -1773,23 +1822,8 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
               expect(reference.contractIdentity).toBe("sheetConfiguration.activate");
               yield* h.simulation.beforeActivationResult;
               if (h.simulation.activation === "revoked") h.revoke();
-              if (
-                ["failed", "retry-changed", "retry-missing", "external"].includes(
-                  h.simulation.activation,
-                )
-              )
-                return Option.some({
-                  _tag: "Failure" as const,
-                  failure: {
-                    _tag: "Declared" as const,
-                    error: {
-                      _tag:
-                        h.simulation.activation === "external"
-                          ? "ExternalOperationRejected"
-                          : "BusinessRuleRejected",
-                    },
-                  },
-                });
+              const rejected = simulatedActivationFailure(h);
+              if (rejected) return rejected;
               if (h.simulation.activation === "unknown")
                 return Option.some({
                   _tag: "Failure" as const,
@@ -1866,7 +1900,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
           observeSheetsDescribe: (reference) => {
             expect(reference).toEqual(ref);
             h.metadata.observations++;
-            if (h.metadataDenial) return deniedMetadata(reference, h.metadataDenial);
+            if (simulatedDenial(h)) return deniedMetadata(reference, h.metadataDenial);
             if (subcommand === "edit" && h.metadata.observations === 1)
               return Stream.make(
                 Option.some({
@@ -1890,15 +1924,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
                     ...historyEvidence(),
                     metadataFetchedAtEpochMs: h.metadataFetchedAtEpochMs,
                     tabs: [
-                      {
-                        sheetId: h.tabId,
-                        title:
-                          h.metadata.submissions === h.renameAtSubmission ? "Temporary" : h.tabName,
-                        hidden: false,
-                        sheetType: "GRID",
-                        rowCount: h.rowCount,
-                        columnCount: h.columnCount,
-                      },
+                      simulatedTab(h),
                       ...(h.includeEveningTab
                         ? [
                             {
@@ -5098,7 +5124,8 @@ const checkActivationResult = Effect.fnUntraced(function* (
   invoke: Effect.Success<typeof editCommandHarness>["invoke"],
   h: ReturnType<typeof makeHarness>,
 ) {
-  if (outcome === "success") {
+  if (outcome === "success" || outcome === "renamed") {
+    if (outcome === "renamed") expect(result).toContain("Tab renamed");
     expect(result).toContain("Now live");
     expect(result).toContain(revisionId);
     expect(result).toContain(isolated.value);
@@ -5130,9 +5157,9 @@ const checkActivationResult = Effect.fnUntraced(function* (
       return;
     }
     if (outcome === "retry-changed") {
-      h.tabName = "Renamed";
+      h.rowCount++;
       expect(yield* invoke("7005", retry)).toContain("Spreadsheet changed");
-      h.tabName = "Day Two";
+      h.rowCount--;
       expect(yield* invoke("7006", retry)).toContain("expired");
       expect(h.queued).toHaveLength(3);
       return;
@@ -5188,7 +5215,7 @@ for (const outcome of [
       if (outcome === "changed") h.advanceDraft();
       if (outcome === "renamed") h.tabName = "Other";
       const result = yield* invoke("7003", [applyNow], "original", "apply_now");
-      if (["changed", "pending", "renamed"].includes(outcome)) {
+      if (["changed", "pending"].includes(outcome)) {
         expect(result).toContain("expired");
         h.tabName = "Day Two";
         expect(yield* invoke("7004", [applyNow], "original", "apply_now")).toContain("expired");
@@ -5275,9 +5302,9 @@ it.effect("invalidates Apply now after a final tab mismatch even when the tabs r
     expect(yield* invoke("7001", [resume, fillOption, isolated])).toContain(
       "apply_now approval:7001",
     );
-    h.renameAtSubmission = h.metadata.submissions + 2;
+    h.resizeAtSubmission = h.metadata.submissions + 2;
     expect(yield* invoke("7002", [applyNow], "original", "apply_now")).toContain("expired");
-    expect(h.metadata.submissions).toBe(h.renameAtSubmission);
+    expect(h.metadata.submissions).toBe(h.resizeAtSubmission);
     expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
@@ -5320,6 +5347,7 @@ for (const [group, options, detail] of [
           return;
         }
         expect(preview).toContain(detail);
+        expect(preview).toContain("temporarily unavailable");
         expect(preview).toContain("save_to_draft:7001");
         expect(yield* invoke("7002", [applyNow], "original", "apply_now")).toContain("expired");
         expect(h.queued).toEqual([]);
@@ -5335,7 +5363,10 @@ it.effect("does not offer a range preview when mandatory metadata fails", () =>
     const { invoke, h, resume } = yield* editCommandHarness;
     h.metadataFailure = true;
     const preview = yield* invoke("7001", [resume, fillOption, isolated]);
-    expect(preview).not.toMatch(/apply_now|save_to_draft|Proposed:|private provider failure/);
+    expect(preview).toContain("temporarily unavailable");
+    expect(preview).not.toMatch(
+      /sharing|apply_now|save_to_draft|Proposed:|private provider failure/,
+    );
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
 );
@@ -5351,7 +5382,7 @@ for (const denial of ["workspace", "spreadsheet"]) {
         namedOption("name", "Kai"),
         namedOption("hours", "8-10"),
       ]);
-      expect(result).toContain("Access lost");
+      expect(result).toContain(denial === "workspace" ? "Access lost" : "Google Sheets sharing");
       expect(result).not.toMatch(/Kai|apply_now|save_to_draft|private details/);
       expect(yield* invoke("7002", [savePreview])).toContain("start a new");
       expect(h.queued).toEqual([]);
@@ -5367,6 +5398,7 @@ it.effect("retains only the private proposal after a final verification outage",
     );
     h.failAtSubmission = h.metadata.submissions + 2;
     const stopped = yield* invoke("7002", [applyNow], "original", "apply_now");
+    expect(stopped).toContain("temporarily unavailable");
     expect(stopped).toContain("resume:true");
     expect(stopped).not.toContain("private provider failure");
     expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
@@ -5483,7 +5515,7 @@ for (const failure of ["tab change", "metadata outage"]) {
         "apply_now approval:7001",
       );
       yield* TestClock.adjust("299 seconds");
-      if (failure === "tab change") h.renameAtSubmission = h.metadata.submissions + 1;
+      if (failure === "tab change") h.resizeAtSubmission = h.metadata.submissions + 1;
       else h.failAtSubmission = h.metadata.submissions + 1;
       const stopped = yield* invoke("7002", [applyNow], "original", "apply_now");
       expect(stopped).toContain("resume:true");
@@ -5704,7 +5736,7 @@ for (const failure of [
   "outage",
   "bindings",
   "configuration",
-  "renamed",
+  "resized",
   "revoked",
   "workspace",
   "spreadsheet",
@@ -5724,16 +5756,17 @@ for (const failure of [
       expect(h.simulation.saved).toBe(true);
       if (failure === "bindings") h.tabId = 1;
       if (failure === "configuration") h.advanceDraft();
-      if (failure === "renamed") h.tabName = "Renamed";
+      if (failure === "resized") h.rowCount++;
       if (failure === "revoked") h.revoke();
-      if (failure === "workspace" || failure === "spreadsheet") h.metadataDenial = failure;
+      if (["workspace", "spreadsheet"].includes(failure)) h.metadataDenial = failure;
       yield* Deferred.succeed(release, undefined);
       const result = yield* Fiber.join(pending);
-      if (["revoked", "workspace", "spreadsheet"].includes(failure)) {
+      if (["revoked", "workspace"].includes(failure)) {
         expect(result).toMatch(/allowed|Access lost/);
         expect(result).not.toMatch(/Draft staged|r1|sheet status|Day Two|private details/);
       } else {
         expectStagedStop(result);
+        if (failure === "spreadsheet") expect(result).toContain("Google Sheets sharing");
         expect(result).not.toContain("private provider failure");
       }
       expect(h.queued).toMatchObject([
@@ -8849,4 +8882,188 @@ it.effect(
       ),
       Effect.provide(Unstorage.memoryLayer),
     ),
+);
+
+for (const kind of ["event", "range"] as const) {
+  for (const phase of [1, 2, 3, 4]) {
+    it.effect(kind + " Apply now follows a title-only rename at verification " + phase, () =>
+      Effect.gen(function* () {
+        const { invoke, h, start, resume } = yield* editCommandHarness;
+        const input =
+          kind === "event" ? [start[0]!, ...eventCorrection] : [resume, fillOption, isolated];
+        expect(yield* invoke("7001", input)).toContain("apply_now approval:7001");
+        h.renameAtSubmission = h.metadata.submissions + phase;
+        const result = yield* invoke("7002", [applyNow], "original", "apply_now");
+        expect(result).toContain("Now live");
+        expect(result).toContain("Tab renamed");
+        expect(result).not.toContain("Temporary");
+        expect(h.queued).toHaveLength(3);
+        expect(h.queued[0]).toMatchObject({
+          configuration:
+            kind === "event"
+              ? { event: { startTimeEpochMs: 86400000 } }
+              : { schedules: [{ sheetId: 0, fillRange: { startColumn: 3 } }] },
+        });
+        expect(yield* invoke("7003", [applyNow], "original", "apply_now")).toContain("expired");
+      }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+    );
+  }
+}
+for (const change of ["reused title", "different ID", "grid"]) {
+  it.effect("rejects " + change + " during isolated review", () =>
+    Effect.gen(function* () {
+      const { invoke, h, resume } = yield* editCommandHarness;
+      if (change === "reused title") h.includeEveningTab = true;
+      expect(yield* invoke("7001", [resume, fillOption, isolated])).toContain(
+        "apply_now approval:7001",
+      );
+      if (change === "reused title") {
+        h.includeEveningTab = false;
+        h.tabName = "New title";
+        h.additionalTabs.push({
+          sheetId: 1,
+          title: "Day Two",
+          hidden: false,
+          sheetType: "GRID",
+          rowCount: 100,
+          columnCount: 20,
+        });
+      }
+      if (change === "different ID") h.tabId = 1;
+      if (change === "grid") h.columnCount++;
+      const result = yield* invoke("7002", [applyNow], "original", "apply_now");
+      expect(result).toContain("resume:true");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+it.effect("allows a same-ID rename when retrying a saved isolated revision", () =>
+  Effect.gen(function* () {
+    const { invoke, h, retry } = yield* failedCorrection();
+    h.tabName = "Renamed";
+    const queued = yield* invoke("7010", retry);
+    expect(queued).toContain("activation queued");
+    expect(queued).toContain("Tab renamed");
+    expect(h.queued).toHaveLength(4);
+    expect(yield* invoke("7011", retry)).toContain("expired");
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+for (const action of ["edit", "save", "review"] as const) {
+  for (const scenario of ["spreadsheet", "workspace", "outage", "revoked"] as const) {
+    it.effect(action + " distinguishes " + scenario + " without disclosure or writes", () =>
+      Effect.gen(function* () {
+        const { h, invoke, started, release } = yield* sheetCommandHarness(action);
+        if (action === "review")
+          expect(yield* invoke("9901", reviewedRevision)).toContain("approval:9901");
+        h.metadataFailure = scenario === "outage";
+        h.metadataDenial = scenario === "revoked" ? "spreadsheet" : scenario;
+        h.blockNextSubmission = true;
+        const options = {
+          edit: [
+            namedOption("server", "north-choice"),
+            namedOption("group", "schedules"),
+            roomOption("Room A"),
+            dayOption(2),
+          ],
+          save: [transferServer],
+          review: approval,
+        }[action];
+        const pending = yield* invoke("9902", options).pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        if (scenario === "revoked") h.revoke();
+        yield* Deferred.succeed(release, undefined);
+        const result = yield* Fiber.join(pending);
+        if (scenario === "spreadsheet") {
+          expect(result).toContain("Google Sheets sharing");
+          expect(result).not.toContain("Access lost");
+        } else if (scenario === "outage") {
+          expect(result).toContain("temporarily unavailable");
+          expect(result).toMatch(/retry/i);
+          expect(result).not.toMatch(/sharing|Access lost/);
+        } else {
+          expect(result).toMatch(/Access lost|allowed/);
+          expect(result).not.toMatch(/sharing|Room A|next-sheet|live-sheet|server:|Day Two/);
+        }
+        expect(result).not.toMatch(/private details|private provider failure|approval:|queued/);
+        expect(h.queued).toEqual([]);
+      }).pipe(Effect.provide(transferLayer)),
+    );
+  }
+}
+for (const phase of [2, 4]) {
+  it.effect("keeps provider denial actionable at isolated publication verification " + phase, () =>
+    Effect.gen(function* () {
+      const { invoke, h, resume } = yield* editCommandHarness;
+      yield* invoke("7001", [resume, fillOption, isolated]);
+      h.metadataDenial = "spreadsheet";
+      h.denyAtSubmission = h.metadata.submissions + phase;
+      const result = yield* invoke("7002", [applyNow], "original", "apply_now");
+      expect(result).toContain("Google Sheets sharing");
+      expect(result).not.toMatch(/Access lost|private details/);
+      expect(result).toContain(phase === 2 ? "resume:true" : "Saved revision");
+      expect(h.queued).toHaveLength(phase === 2 ? 0 : 2);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const code of ["AccessDenied", "RateLimited"] as const) {
+  it.effect("keeps activation receipt and safe guidance after " + code, () =>
+    Effect.gen(function* () {
+      const { invoke, h, resume } = yield* editCommandHarness;
+      yield* invoke("7001", [resume, fillOption, isolated]);
+      h.simulation.providerCode = code;
+      const result = yield* invoke("7002", [applyNow], "original", "apply_now");
+      expect(result).toContain("Request #7002");
+      expect(result).toContain(
+        code === "AccessDenied" ? "Google Sheets sharing" : "temporarily unavailable",
+      );
+      expect(result).toContain("Check request status before retrying");
+      expect(result).not.toMatch(/private provider failure|action:activate|Now live/);
+      expect(h.queued).toHaveLength(3);
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("rechecks sharing after a failed activation without offering an unverified retry", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    h.simulation.activation = "failed";
+    yield* invoke("7001", [resume, fillOption, isolated]);
+    h.metadataDenial = "spreadsheet";
+    h.denyAtSubmission = h.metadata.submissions + 5;
+    const result = yield* invoke("7002", [applyNow], "original", "apply_now");
+    expect(result).toContain("Saved revision");
+    expect(result).toContain("Google Sheets sharing");
+    expect(result).not.toMatch(/action:activate|private details|Access lost/);
+    expect(h.queued).toHaveLength(3);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("expires an activation retry if a different tab takes the original title", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    h.includeEveningTab = true;
+    h.simulation.activation = "failed";
+    yield* invoke("7001", [resume, fillOption, isolated]);
+    const result = yield* invoke("7002", [applyNow], "original", "apply_now");
+    expect(result).toContain("Retry activation");
+    h.tabName = "Evening";
+    h.includeEveningTab = false;
+    h.additionalTabs.push({
+      sheetId: 1,
+      title: "Day Two",
+      hidden: false,
+      sheetType: "GRID",
+      rowCount: 100,
+      columnCount: 20,
+    });
+    const retry = [
+      publicationServer,
+      namedOption("approval", "7002"),
+      namedOption("revision_id", h.getRevision()!),
+    ];
+    expect(yield* invoke("7003", retry)).toContain("Spreadsheet changed");
+    expect(yield* invoke("7004", retry)).toContain("expired");
+    expect(h.queued).toHaveLength(3);
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
 );
