@@ -5,7 +5,7 @@ import { ownedInertSmokeTargetId } from "sheet-workflow-contracts";
 const Identifier = Schema.NonEmptyString.check(Schema.isTrimmed());
 
 /** Evidence returned by an operator-controlled provider permission check. */
-const VerifiedDevelopmentTarget = Schema.Struct({
+export const VerifiedDevelopmentTarget = Schema.Struct({
   target: Identifier,
   kind: Schema.Literals(["spreadsheet", "guild"]),
   resourceId: Identifier,
@@ -123,7 +123,8 @@ export const makeDevelopmentTargetRegistry = (approvedGoogleIdentity: string) =>
             yield* requireRegisteredTargetIdentity(target);
             yield* sql`INSERT INTO main.preview_verified_targets (target, kind, resource_id, credential_identity, can_read, can_write, verified_at)
           VALUES (${target.target}, ${target.kind}, ${target.resourceId}, ${target.credentialIdentity}, 1, 1, ${target.verifiedAt})
-          ON CONFLICT(target) DO UPDATE SET can_read=1, can_write=1, verified_at=excluded.verified_at`;
+          ON CONFLICT(target) DO UPDATE SET can_read=1, can_write=1, verified_at=excluded.verified_at
+          WHERE excluded.verified_at > preview_verified_targets.verified_at`;
             if (target.kind === "spreadsheet")
               yield* sql`INSERT INTO main.preview_target_credential_identity (singleton, identity) VALUES (1, ${target.credentialIdentity}) ON CONFLICT(singleton) DO NOTHING`;
           }),

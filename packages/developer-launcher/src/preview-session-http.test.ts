@@ -53,6 +53,23 @@ const makeHandler = (
     authenticateWorkload,
   }).pipe(Layer.provide(HttpRouter.layer));
 
+it.effect("leaves target registration unmounted by default", () =>
+  Effect.gen(function* () {
+    const handler = yield* HttpRouter.toHttpEffect(
+      makeHandler(deadController(), () => Effect.die("unexpected auth")),
+    );
+    const req = new Request("https://controller.invalid/_internal/preview/v1/target/register", {
+      method: "POST",
+    });
+    const error = yield* Effect.flip(
+      handler.pipe(
+        Effect.provideService(HttpServerRequest.HttpServerRequest, HttpServerRequest.fromWeb(req)),
+      ),
+    );
+    expect(error.reason._tag).toBe("RouteNotFound");
+  }),
+);
+
 describe("preview session controller HTTP routes", () => {
   it("refuses to configure routes with empty controller credentials", () => {
     expect(() =>

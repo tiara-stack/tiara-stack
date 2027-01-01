@@ -131,7 +131,7 @@ export interface PreviewSessionControllerHttpOptions {
   ) => Effect.Effect<PreviewWorkloadAuthenticatedIdentity, PreviewSessionError>;
 }
 
-const tokenMatches = (headers: Headers.Headers, expected: Redacted.Redacted<string>) => {
+export const tokenMatches = (headers: Headers.Headers, expected: Redacted.Redacted<string>) => {
   const supplied =
     getBearerToken(Option.getOrUndefined(Headers.get(headers, "authorization"))) ?? "";
   const expectedToken = Redacted.value(expected);
@@ -495,7 +495,7 @@ export const makePreviewSessionControllerHttpClient = (options: {
   };
 };
 
-const controllerPost = (options: {
+export const controllerPost = (options: {
   readonly controllerUrl: string;
   readonly httpClient: HttpClient.HttpClient;
 }) => {
@@ -503,6 +503,8 @@ const controllerPost = (options: {
   if (base.protocol !== "https:") throw new Error("Preview session controller URL must use HTTPS");
   const root = `${base.origin}/_internal/preview/v1`;
   const post = <I, O>(input: {
+    readonly exactStatus?: number;
+    readonly parseResponse?: (text: string) => Effect.Effect<unknown, Error>;
     readonly path: string;
     readonly token: Redacted.Redacted<string>;
     readonly requestSchema: Schema.Codec<I, unknown, never, never>;
@@ -530,7 +532,12 @@ const controllerPost = (options: {
               }),
           ),
         );
-        const ok = yield* HttpClientResponse.filterStatusOk(response).pipe(
+        const status = input.exactStatus;
+        const ok = yield* (
+          status === undefined
+            ? HttpClientResponse.filterStatusOk(response)
+            : HttpClientResponse.filterStatus(response, (n) => n === status)
+        ).pipe(
           Effect.catchCause((cause) =>
             Cause.hasInterrupts(cause)
               ? Effect.interrupt
@@ -540,12 +547,23 @@ const controllerPost = (options: {
           ),
           Effect.mapError(
             () =>
-              new PreviewSessionControllerHttpClientError({ reason: "controller-request-denied" }),
+              new PreviewSessionControllerHttpClientError({
+                reason:
+                  status !== undefined && ![400, 401, 403].includes(response.status)
+                    ? "controller-request-failed"
+                    : "controller-request-denied",
+              }),
           ),
         );
-        return yield* HttpClientResponse.schemaBodyJson(input.responseSchema)(
-          withCancellableHttpClientResponseJson(ok),
-        ).pipe(
+        const body = withCancellableHttpClientResponseJson(ok);
+        const strict = status === undefined ? undefined : { onExcessProperty: "error" as const };
+        const decoded = input.parseResponse
+          ? body.text.pipe(
+              Effect.flatMap(input.parseResponse),
+              Effect.flatMap(Schema.decodeUnknownEffect(input.responseSchema, strict)),
+            )
+          : HttpClientResponse.schemaBodyJson(input.responseSchema, strict)(body);
+        return yield* decoded.pipe(
           Effect.mapError(
             () =>
               new PreviewSessionControllerHttpClientError({
