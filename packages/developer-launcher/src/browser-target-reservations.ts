@@ -11,7 +11,12 @@ export class ReservationDenied extends Schema.TaggedErrorClass<ReservationDenied
   {},
 ) {}
 const denied = Effect.fail(new ReservationDenied());
-const key = (p: Principal) => "preview-external-target:" + JSON.stringify([p.sessionId, p.workId]);
+// A delivery key cannot be replayed by moving it to another session.
+// Keep the external prefix so both modes share the existing attempt index.
+const key = (p: Principal, mode: Mode) =>
+  "preview-external-target:" +
+  JSON.stringify(mode === "read" ? [p.sessionId, p.workId] : [p.workId]);
+type Mode = "read" | "write";
 const standalone = (sql: SqlClient.SqlClient) =>
   Effect.gen(function* () {
     if (Option.isSome(yield* Effect.serviceOption(sql.transactionService))) return yield* denied;
@@ -77,21 +82,32 @@ const verifyStore = (sql: SqlClient.SqlClient, create = false) =>
 const scope = (
   sql: SqlClient.SqlClient,
   p: Principal,
-) => sql`work_id=${key(p)} AND session_id=${p.sessionId} AND generation=${p.generation}
- AND admitting_role=${p.role} AND admitting_oauth_client_id=${p.oauthClientId} AND mode='read' AND definitive_rejection=0`;
+  mode: Mode,
+) => sql`work_id=${key(p, mode)} AND session_id=${p.sessionId} AND generation=${p.generation}
+ AND admitting_role=${p.role} AND admitting_oauth_client_id=${p.oauthClientId} AND mode=${mode} AND definitive_rejection=0`;
 
-const reserve = (sql: SqlClient.SqlClient, p: Principal, target: string) =>
+const reserve = (sql: SqlClient.SqlClient, p: Principal, target: string, mode: Mode) =>
   Effect.gen(function* () {
     const history =
-      yield* sql`INSERT OR IGNORE INTO preview_target_reservation_attempts(work_id,admission_attempt_id) VALUES(${key(p)},${p.admissionAttemptId}) RETURNING work_id`;
+      yield* sql`INSERT OR IGNORE INTO preview_target_reservation_attempts(work_id,admission_attempt_id) VALUES(${key(p, mode)},${p.admissionAttemptId}) RETURNING work_id`;
     if (history.length !== 1) return yield* denied;
     const rows =
       yield* sql`INSERT INTO preview_target_reservations(work_id,session_id,generation,target,mode,state,admitting_role,admitting_oauth_client_id,admission_attempt_id)
- VALUES(${key(p)},${p.sessionId},${p.generation},${target},'read','active',${p.role},${p.oauthClientId},${p.admissionAttemptId})
+ VALUES(${key(p, mode)},${p.sessionId},${p.generation},${target},${mode},'active',${p.role},${p.oauthClientId},${p.admissionAttemptId})
  ON CONFLICT(work_id) DO UPDATE SET state='active',admission_attempt_id=excluded.admission_attempt_id
- WHERE ${scope(sql, p)} AND target=excluded.target AND state='settled' AND admission_attempt_id<>excluded.admission_attempt_id
+ WHERE excluded.mode='read' AND ${scope(sql, p, mode)} AND target=excluded.target AND state='settled' AND admission_attempt_id<>excluded.admission_attempt_id
  RETURNING work_id`;
     if (rows.length !== 1) return yield* denied;
+  });
+
+const requireWriter = (sql: SqlClient.SqlClient, target: string, issuer: string | undefined) =>
+  Effect.gen(function* () {
+    if (!issuer?.trim()) return yield* denied;
+    const eligible = yield* sql`SELECT 1 FROM preview_verified_targets v
+ WHERE v.target=${target} AND v.kind='guild' AND v.credential_identity=${issuer}
+ AND NOT EXISTS (SELECT 1 FROM preview_target_reservations r WHERE r.target=v.target
+ AND r.mode='write' AND r.state IN ('active','quarantined'))`;
+    if (eligible.length !== 1) return yield* denied;
   });
 
 // Only the private HTTP adapter can supply the authenticated principal.
@@ -100,9 +116,10 @@ export const makeBrowserReservationRoutes = (
   authority: Parameters<typeof browserTargetRoutes>[0],
   account: string,
   now: () => number,
-  guild?: Parameters<typeof browserTargetRoutes>[2],
+  guild?: { readonly credentialIdentity: string },
 ) =>
   Effect.gen(function* () {
+    const issuer = guild?.credentialIdentity;
     const sql = yield* SqlClient.SqlClient;
     yield* standalone(sql);
     yield* sql.withTransaction(verifyStore(sql, true));
@@ -121,11 +138,15 @@ export const makeBrowserReservationRoutes = (
           }),
         );
       });
-    const transition = (p: Principal, state: "settled" | "quarantined") =>
+    const transition = (p: Principal, mode: Mode, state: "settled" | "quarantined") =>
       transaction(
         p,
         Effect.gen(function* () {
-          const exact = sql`${scope(sql, p)} AND admission_attempt_id=${p.admissionAttemptId}
+          const issuerGuard =
+            mode === "read"
+              ? sql`1`
+              : sql`EXISTS (SELECT 1 FROM preview_verified_targets v WHERE v.target=preview_target_reservations.target AND v.kind='guild' AND v.credential_identity=${issuer ?? null})`;
+          const exact = sql`${issuerGuard} AND ${scope(sql, p, mode)} AND admission_attempt_id=${p.admissionAttemptId}
  AND EXISTS (SELECT 1 FROM preview_session_workload_identities WHERE session_id=${p.sessionId} AND generation=${p.generation} AND role=${p.role} AND oauth_client_id=${p.oauthClientId})
  AND EXISTS (SELECT 1 FROM preview_sessions WHERE id=${p.sessionId} AND ((generation=${p.generation} AND phase='active' AND lease_deadline>${now()}) OR (generation>=${p.generation} AND ended_at IS NOT NULL)))`;
           const changed =
@@ -143,32 +164,32 @@ export const makeBrowserReservationRoutes = (
           }
         }),
       );
-    return browserTargetRoutes(
-      authority,
-      {
-        admit: (p) =>
-          transaction(
-            p,
-            Effect.gen(function* () {
-              yield* sessions.authorizeWorkload(p.sessionId, p.generation, p.role, p.oauthClientId);
-              const target = yield* registry.findVerifiedTarget({
-                kind: "spreadsheet",
-                resourceId: p.resourceId,
-              });
-              const allowed =
-                yield* sql`SELECT 1 FROM preview_session_allowed_work WHERE session_id=${p.sessionId} AND kind='target' AND value=${target}`;
-              if (allowed.length !== 1) return yield* denied;
-              yield* reserve(sql, p, target);
-              const counted =
-                yield* sql`UPDATE preview_sessions SET unsettled=unsettled+1 WHERE id=${p.sessionId} AND generation=${p.generation} AND phase='active' AND ended_at IS NULL AND lease_deadline>${now()} RETURNING id`;
-              if (counted.length !== 1) return yield* denied;
-              return { target };
-            }),
-          ),
-        settle: (p) => transition(p, "settled").pipe(Effect.as({ settled: true as const })),
-        quarantine: (p) =>
-          transition(p, "quarantined").pipe(Effect.as({ quarantined: true as const })),
-      },
-      guild,
-    );
+    const backend = (mode: Mode): Backend => ({
+      admit: (p) =>
+        transaction(
+          p,
+          Effect.gen(function* () {
+            yield* sessions.authorizeWorkload(p.sessionId, p.generation, p.role, p.oauthClientId);
+            const target = yield* registry.findVerifiedTarget({
+              kind: mode === "read" ? "spreadsheet" : "guild",
+              resourceId: p.resourceId,
+            });
+            const allowed =
+              yield* sql`SELECT 1 FROM preview_session_allowed_work WHERE session_id=${p.sessionId} AND kind='target' AND value=${target}`;
+            if (allowed.length !== 1) return yield* denied;
+            if (mode === "write") yield* requireWriter(sql, target, issuer);
+            yield* reserve(sql, p, target, mode);
+            const counted =
+              yield* sql`UPDATE preview_sessions SET unsettled=unsettled+1 WHERE id=${p.sessionId} AND generation=${p.generation} AND phase='active' AND ended_at IS NULL AND lease_deadline>${now()} RETURNING id`;
+            if (counted.length !== 1) return yield* denied;
+            return { target };
+          }),
+        ),
+      settle: (p) => transition(p, mode, "settled").pipe(Effect.as({ settled: true as const })),
+      quarantine: (p) =>
+        transition(p, mode, "quarantined").pipe(Effect.as({ quarantined: true as const })),
+    });
+    // No trusted pre-write rejection witness exists on the ordinary store.
+    const writer = guild ? { ...backend("write"), releaseIfNotExecuted: () => denied } : undefined;
+    return browserTargetRoutes(authority, backend("read"), writer);
   }).pipe(Effect.mapError(() => new ReservationDenied()));
