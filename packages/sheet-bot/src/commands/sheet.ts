@@ -2829,14 +2829,18 @@ const makeReviewedCheckpoints = <A extends object>() =>
       lookup: () => Effect.die("Unknown approval"),
     });
     const locked = (yield* Semaphore.make(1)).withPermits(1);
+    const owns = (key: string, owner: symbol) =>
+      Cache.getOption(cache, key).pipe(
+        Effect.map((current) => Option.isSome(current) && current.value === owner),
+      );
     return {
       cancel: (key: string) => locked(Cache.invalidate(cache, key)),
       reserve: (key: string, owner: symbol) => locked(Cache.set(cache, key, owner)),
+      isReserved: (key: string, owner: symbol) => locked(owns(key, owner)),
       publish: (key: string, owner: symbol, value: A) =>
         locked(
           Effect.gen(function* () {
-            const current = yield* Cache.getOption(cache, key);
-            if (Option.isNone(current) || current.value !== owner) return false;
+            if (!(yield* owns(key, owner))) return false;
             yield* Cache.set(cache, key, value);
             return true;
           }),
@@ -3275,9 +3279,14 @@ const makeDiscardSubCommand = Effect.gen(function* () {
               return yield* reply(
                 "The full diff is too long for Discord. Review and discard in SheetWeb. Nothing was discarded.",
               );
+            const stale = "Review cancelled, replaced or expired. Nothing was discarded.";
+            if (!(yield* approvals.isReserved(key, owner))) return yield* reply(stale);
+            // Keep the reservation non-actionable while Discord delivers the review.
+            // Cancellation or a newer review can still take ownership during this wait.
+            const delivered = yield* reply(content);
             if (!(yield* approvals.publish(key, owner, { id, ...checkpoint })))
-              return yield* reply("Review cancelled, replaced or expired. Nothing was discarded.");
-            return yield* reply(content);
+              return yield* reply(stale);
+            return delivered;
           }
           const id = yield* requireString(confirmation, "confirm");
           yield* recheckAccess;

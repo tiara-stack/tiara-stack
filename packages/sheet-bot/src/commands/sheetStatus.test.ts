@@ -1926,7 +1926,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
       );
       yield* destination.response.awaitInitialResponse;
       expect(destination.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
-      return JSON.stringify(destination.replies[1]);
+      return JSON.stringify(destination.replies.at(-1));
     }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))));
   return {
     delivery,
@@ -6141,6 +6141,62 @@ for (const scenario of [
   );
 }
 
+const discardConfirmation = (id: string) => [publicationServer, namedOption("confirm", id)];
+const expiredDiscard = `Review changed or expired. Run /sheet discard server_id:${north} again.`;
+
+it.effect("rejects confirmation after failed discard delivery", () =>
+  Effect.gen(function* () {
+    const { invoke, h, delivery } = yield* sheetCommandHarness("discard");
+    delivery.next = Effect.fail(new Error("Discord rejected the private reply"));
+    const failed = yield* invoke("9901", [publicationServer]);
+    expect(failed).toContain("couldn't complete");
+    expect(failed).not.toContain("confirm:");
+    expect(replyContent(yield* invoke("9902", discardConfirmation("9901")))).toBe(expiredDiscard);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const outcome of ["delivered", "cancelled", "superseded"] as const) {
+  it.effect("keeps delayed discard delivery reserved until " + outcome, () =>
+    Effect.gen(function* () {
+      const { invoke, h, delivery, started, release } = yield* sheetCommandHarness("discard");
+      delivery.next = Deferred.succeed(started, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+      );
+      const first = yield* invoke("9901", [publicationServer]).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      expect(replyContent(yield* invoke("9902", discardConfirmation("9901")))).toBe(expiredDiscard);
+      if (outcome === "cancelled")
+        expect(
+          yield* invoke("9903", [
+            publicationServer,
+            { type: Kind.Boolean, name: "cancel", value: true },
+          ]),
+        ).toContain("Cancelled");
+      if (outcome === "superseded")
+        expect(yield* invoke("9903", [publicationServer])).toContain("confirm:9903");
+      yield* Deferred.succeed(release, undefined);
+      const final = yield* Fiber.join(first);
+      if (outcome === "delivered") expect(final).toContain("confirm:9901");
+      else {
+        expect(final).toContain("Review cancelled, replaced or expired");
+        expect(final).not.toContain("confirm:");
+        expect(replyContent(yield* invoke("9904", discardConfirmation("9901")))).toBe(
+          expiredDiscard,
+        );
+      }
+      expect(h.queued).toEqual([]);
+      if (outcome === "cancelled") return;
+      const confirm = discardConfirmation(outcome === "delivered" ? "9901" : "9903");
+      expect(yield* invoke("9905", confirm)).toContain("discard queued");
+      expect(replyContent(yield* invoke("9906", confirm))).toBe(expiredDiscard);
+      expect(h.queued).toEqual([
+        { workspaceId: north, expectedDraftVersion: 4, expectedBaselineDigest: null },
+      ]);
+    }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
 const delayedDiscard = Effect.fnUntraced(function* (readNumber: number, mode: Mode = "pending") {
   const started = yield* Deferred.make<void>();
   const release = yield* Deferred.make<void>();
@@ -7000,7 +7056,17 @@ it.effect("keeps a retained revision available for repair after a tab is deleted
   }).pipe(Effect.provide(historyLayer)),
 );
 
-for (const change of ["expiry", "draft", "grid", "file", "access"]) {
+const expiredHistory = `Review changed or expired. Run /sheet history server_id:${north} again.`;
+for (const [change, expected] of [
+  ["expiry", expiredHistory],
+  ["draft", expiredHistory],
+  ["grid", "Restore disabled. A tab or range is unavailable. Copy to draft for repair."],
+  [
+    "file",
+    `Restore disabled. Could not verify the spreadsheet or confirm this revision was previously live. Copy to draft for repair. If this saved revision matches the current draft, use \`/sheet review revision_id:saved server_id:${north}\``,
+  ],
+  ["access", "You aren't allowed to manage Sheet Configuration in that server."],
+] as const) {
   it.effect("rejects retained revision approval after " + change, () =>
     Effect.gen(function* () {
       const { invoke, h } = yield* sheetCommandHarness("history");
@@ -7011,7 +7077,7 @@ for (const change of ["expiry", "draft", "grid", "file", "access"]) {
       if (change === "file") h.unverified = true;
       if (change === "access") h.revoke();
       const reply = yield* invoke("101", historyAction("restore", "100"));
-      expect(reply).toMatch(/expired|disabled|aren't allowed/);
+      expect(replyContent(reply)).toBe(expected);
       expect(reply).not.toMatch(/next-sheet|live-sheet|r1|queued/);
       expect(h.queued).toEqual([]);
     }).pipe(Effect.provide(historyLayer)),
