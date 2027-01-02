@@ -44,7 +44,7 @@ it.effect("leads returning users from the opt-in update to private help and the 
       "/schedule list",
       "/checkin send",
       "/order",
-      "/kick manual",
+      "/kick",
       "/sheet review",
       "/requests",
       "/dm monitor",
@@ -54,14 +54,14 @@ it.effect("leads returning users from the opt-in update to private help and the 
       expect(replies[1]).toContain(example);
     expect(replies[1]).toContain("/slot list day:2 visibility:public");
     expect(replies[1]).toMatch(
-      /\/sheet edit .*?\/sheet edit save_to_draft:… .*?latest private preview number in the same channel within five minutes.*?\/sheet check.*?\/sheet save.*?\/sheet review revision_id:…/,
+      /\/sheet edit .*?\/sheet edit save_to_draft:… .*?latest private preview number in the same channel within five minutes.*?\/sheet check.*?\/sheet review action:save.*?\/sheet review revision_id:…/,
     );
-    expect(replies[1]).toContain("/sheet apply_now publishes one correction");
-    expect(replies[1]).toContain("/sheet apply_all publishes all reviewed changes");
-    expect(replies[1]).toContain("server_id");
-    expect(replies[1]).toContain("Roll back");
+    expect(replies[1]).toContain("/sheet review action:apply_now publishes one correction");
+    expect(replies[1]).toContain("/sheet review action:apply_all publishes all reviewed changes");
+    expect(replies[1]).toContain("/sheet check focus:fill");
+    expect(replies[1]).toContain("server");
     expect(replies[1]).toContain("/sheet history to compare, copy or restore");
-    expect(replies[1]).toContain("/sheet rollback revision_id:legacy");
+    expect(replies[1]).not.toMatch(/server_id|\/sheet rollback|\/kick manual/);
     expect(String(replies[1]).length).toBeLessThanOrEqual(2000);
   }).pipe(Effect.provide(Layer.sync(HelpReplies, () => []))),
 );
@@ -119,5 +119,69 @@ it.live("links the opt-in announcement to the migration heading in TiaraDocs", (
       ([, title]) => "#" + title?.trim().toLowerCase().replaceAll(" ", "-"),
     );
     expect(headings).toContain(link.hash);
+    const quick = yield* fs.readFileString(
+      fileURLToPath(
+        new URL(
+          "../../../sheet-web/content/docs/tiarabot/quick-reference/commands.mdx",
+          import.meta.url,
+        ),
+      ),
+    );
+    const monitor = yield* fs.readFileString(
+      fileURLToPath(
+        new URL(
+          "../../../sheet-web/content/docs/tiarabot/monitors/post-schedule.mdx",
+          import.meta.url,
+        ),
+      ),
+    );
+    const fillers = monitor
+      .split("## List unique fillers across hours")[1]
+      ?.split("## Publish current openings")[0];
+    expect(fillers).toContain("/fillers room:Room A start_hour:8 end_hour:12");
+    expect(fillers).toContain("logical room name");
+    expect(fillers).toContain("no running channel");
+    expect(fillers).toContain("read-only");
+    expect(fillers).not.toMatch(/room:<running-channel>|choose[^.]*configured running channel/i);
+    const migration = (guide: string) =>
+      guide.split("## Command migration")[1]?.split("### Choose a destination")[0];
+    expect(migration(quick)).toEqual(migration(source));
+    for (const guide of [source, quick]) {
+      expect(guide).not.toContain("**Planned**");
+      const instructions = guide.split("### Choose a destination")[1];
+      expect(instructions).toContain("/kick`");
+      expect(instructions).toContain("`/team`, `/slot`, `/server`");
+      expect(instructions).toContain("select a server suggestion by name or use its ID");
+      expect(instructions).toContain(
+        "Owner-only `/feature` commands always require an explicit server ID",
+      );
+      expect(instructions).toContain(
+        "announcement channel privately before choosing **Confirm** within five minutes",
+      );
+      expect(instructions).toContain("the flag changes without an announcement");
+      expect(instructions).toContain("choose an owner-only server suggestion by name");
+      expect(instructions).toContain(
+        "Each suggestion supplies the displayed ID. There is no default server",
+      );
+      expect(instructions).not.toContain("For `/slot list`, enter the target server’s Discord ID");
+      expect(instructions).toContain("The acknowledgement and any denial stay private");
+      expect(instructions).toContain("resume:true choice:2 field:encoding range:bold");
+      expect(instructions).toContain("`none`, `regex`, `bold` and `underline`");
+      expect(instructions).toContain("group:users field:notes range:unset");
+      expect(instructions).toContain("field:oshis range:unset");
+      expect(instructions).toContain("removes monitor IDs and names together");
+      expect(instructions).toContain("group:teams field:label");
+      expect(instructions).toContain("/sheet edit resume:true page:2");
+      expect(instructions).toContain("Only numbers on the latest private page work");
+      expect(instructions).toContain("field:move range:up");
+      expect(instructions).toContain("/sheet history");
+      expect(instructions).toContain("`room_key`");
+      expect(instructions).toContain("leave `room` empty");
+      expect(instructions).not.toMatch(
+        /server_id|channel_name|\/kick manual|\/sheet (?:rollback|save|discard|activate|apply_)/,
+      );
+      for (const action of ["save", "activate", "discard", "apply_now", "apply_all"])
+        expect(instructions).toContain("/sheet review action:" + action);
+    }
   }).pipe(Effect.provide(NodeFileSystem.layer)),
 );

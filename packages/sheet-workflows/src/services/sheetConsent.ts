@@ -1,3 +1,4 @@
+import { continueChatConsent } from "./chatConsent";
 import { Effect, Option } from "effect";
 import { SqlClient } from "effect/unstable/sql";
 import type { EffectivePrincipal } from "sheet-auth/identity";
@@ -157,6 +158,10 @@ export const consentStore = Effect.gen(function* () {
       const owner = discordOwner(principal);
       if (!sql || !owner) return yield* consentDenied();
       const { workspaceId, spreadsheetId } = input;
+      if (input.continuation) {
+        if (principal.kind !== "user") return yield* consentDenied();
+        return yield* continueChatConsent(sql, input, owner, principal.userId);
+      }
       if (input.probe) {
         const rows =
           yield* sql`SELECT 1 FROM sheet_connect_consent WHERE probe_id=${invocation} AND discord_id=${owner} AND workspace_id=${workspaceId} AND spreadsheet_id=${spreadsheetId} AND expires_at>CURRENT_TIMESTAMP`;

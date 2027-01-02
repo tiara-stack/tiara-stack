@@ -75,7 +75,7 @@ export const makeUpdateAnnouncements = (sheetWebBaseUrl: URL = defaultSheetWebBa
       id: "sticky-slot-buttons-2026-09-05",
       publishedAt: "2026-09-05T00:00:00.000Z",
       title: "Sticky slot buttons",
-      description: `The /slot button now stays easy to reach in its configured channel. TiaraBot reposts it after each new human message to keep it at or near the bottom, while each press still refreshes the current open slots. Read the TiaraDocs guide: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/monitors/post-schedule")}`,
+      description: `The Open slots button now stays easy to reach in its configured channel. TiaraBot reposts it after each new human message to keep it at or near the bottom, while each press still refreshes the current open slots. Read the TiaraDocs guide: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/monitors/post-schedule")}`,
       color: 0x33ccbb,
     },
     {
@@ -91,14 +91,14 @@ export const makeUpdateAnnouncements = (sheetWebBaseUrl: URL = defaultSheetWebBa
       publishedAt: "2026-09-05T04:00:00.000Z",
       title: "Remove sticky slot buttons",
       description:
-        "Monitors can now run /slot remove in a channel to delete its Open slots button and stop it from reposting. Run /slot button again when the channel needs the button back.",
+        "Monitors can now run /slot remove in a channel to delete its Open slots button and stop it from reposting. To bring it back, specify the schedule day, for example /slot post day:2.",
       color: 0x33ccbb,
     },
     {
       id: "feature-flag-command-2026-09-06",
       publishedAt: "2026-09-06T00:00:00.000Z",
       title: "Bot owner feature-flag controls",
-      description: `The TiaraBot owner can now enable or disable a server feature flag with /feature. After the workflow commits the change, TiaraBot posts the resulting announcement in the target server. Read the TiaraDocs command reference for details: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/command-reference")}`,
+      description: `The TiaraBot owner can use /feature enable or /feature disable. Both commands require flag_name and server. After the workflow commits the change, TiaraBot posts the resulting announcement in the target server. Read the TiaraDocs command reference for details: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/command-reference")}`,
       color: 0x33ccbb,
     },
     {
@@ -112,14 +112,14 @@ export const makeUpdateAnnouncements = (sheetWebBaseUrl: URL = defaultSheetWebBa
       id: "hourly-checkin-messages-2026-09-07",
       publishedAt: "2026-09-07T08:00:00.000Z",
       title: "Hourly check-in messages",
-      description: `Mana/moni can now save a message for each running channel and event-relative schedule hour from SheetWeb or /checkin saved. Supported placeholders can mention fillers, name the running channel, show the hour, and show its time window. Leave a value blank to restore TiaraBot's randomized default. Read the TiaraDocs guide: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/monitors/check-in-messages")}`,
+      description: `Mana/moni can save a message for one room and schedule hour in SheetWeb or Discord. For example, use /checkin edit hour:8 to edit the message for Hour 8. Supported placeholders can mention fillers, name the running channel, show the hour, and show its time window. Leave a value blank to restore TiaraBot's randomized default. Read the TiaraDocs guide: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/monitors/check-in-messages")}`,
       color: 0x33ccbb,
     },
     {
       id: "unique-channel-fillers-2026-09-09",
       publishedAt: "2026-09-09T00:00:00.000Z",
       title: "Unique filler lookup",
-      description: `Mana/moni can now use /fillers list to get each unique filler scheduled in a running channel between two inclusive schedule hours. The response puts raw Discord mention tokens in a code block, so copy the lines and paste them into another message to mention the fillers. Choose the configured channel, then provide start_hour and finish_hour. TiaraBot skips blanks and break rows, collapses repeated assignments, and leaves unresolved names as plain text. Large results or unresolved names containing code fences use a fillers.txt attachment. Read the TiaraDocs command reference: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/command-reference")}`,
+      description: `Mana/moni can use /fillers start_hour:8 end_hour:10 to list each filler scheduled from Hour 8 through Hour 10, inclusive. Both hours are required. The room is optional. The response puts raw Discord mention tokens in a code block, so copy the lines and paste them into another message to mention the fillers. TiaraBot skips blanks and break rows, collapses repeated assignments, and leaves unresolved names as plain text. Large results or unresolved names containing code fences use a fillers.txt attachment. Read the TiaraDocs command reference: ${makeSheetWebDocumentationUrl(sheetWebBaseUrl, "docs/tiarabot/command-reference")}`,
       color: 0x33ccbb,
     },
     {
@@ -133,7 +133,7 @@ export const makeUpdateAnnouncements = (sheetWebBaseUrl: URL = defaultSheetWebBa
       id: "command-migration-2027-01-01",
       publishedAt: "2027-01-01T00:00:00.000Z",
       title: "Find your TiaraBot commands",
-      description: `Check your room privately with /context. Try /schedule day:2, /fillers or /order for your event. Review a saved revision privately with /sheet review revision_id:… before activation. Find replacements in /help or open the migration guide: ${commandMigrationUrl(sheetWebBaseUrl)}`,
+      description: `Check your room privately with /context. Try /schedule day:2, /fillers start_hour:8 end_hour:10 or /order for your event. Review a saved revision privately with /sheet review revision_id:… before activation. Find replacements in /help or open the migration guide: ${commandMigrationUrl(sheetWebBaseUrl)}`,
       color: 0x33ccbb,
     },
   ] as const satisfies ReadonlyArray<UpdateAnnouncementSource>;

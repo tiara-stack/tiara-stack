@@ -1,9 +1,10 @@
+import { rememberChatPreview, pendingChatAction } from "../services/chatConsent";
 import { reviewReplacement } from "../services/sheetReplacement";
 import { recoverDraftPreview } from "../services/draftPreview";
 import { connectFields, connectMetadata } from "../workflows/shared/connectMetadata";
 import { stageSheetConsent } from "../services/stageSheetConsent";
 import { createHash } from "node:crypto";
-import { Config, Effect, Match, Option, Redacted, Schedule, Schema, Stream } from "effect";
+import { Config, Effect, Equal, Match, Option, Redacted, Schedule, Schema, Stream } from "effect";
 import { SqlClient } from "effect/unstable/sql";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
 import { OAuth2Client } from "google-auth-library";
@@ -163,13 +164,15 @@ const beginConsent = (
   clientId: string,
   previewOnly: boolean,
   recoverable: boolean,
+  userId: string,
 ) =>
   Effect.gen(function* () {
     const nonce = crypto.randomUUID();
     const rows =
       yield* sql`UPDATE sheet_connect_consent SET state_hash=${hash(nonce)} WHERE ticket=${ticket} AND discord_id=${owner} AND preview_id IS NULL AND stage_id IS NULL RETURNING ticket`;
     if (!rows.length) return yield* consentDenied();
-    return yield* json({ state: nonce, clientId, previewOnly, recoverable });
+    const chat = yield* pendingChatAction(sql, ticket, userId);
+    return yield* json({ state: nonce, clientId, previewOnly, recoverable, chat });
   });
 export const cancelConsent = (sql: SqlClient.SqlClient, ticket: string, owner: string) =>
   Effect.gen(function* () {
@@ -239,6 +242,14 @@ export const consentRoute = <R>(
     run(executor, context, SheetsVerifyMetadata, { ...input, probe: true }, probe),
   );
 
+type ChatAction = Effect.Success<ReturnType<typeof pendingChatAction>>;
+const matchesChatAction = (chat: ChatAction, request: typeof body.Type) =>
+  !chat ||
+  (chat.action === request.action &&
+    chat.review?.fingerprint === request.fingerprint &&
+    chat.review?.approved === request.approved);
+const matchesChatFile = (chat: ChatAction, info: { title: string; tabNames: readonly string[] }) =>
+  !chat || (chat.title === info.title && Equal.equals(chat.tabNames, info.tabNames));
 export const makeConsentRoute = <R>(
   authenticate: Authenticate,
   personal: typeof readGoogle,
@@ -263,8 +274,12 @@ export const makeConsentRoute = <R>(
       const auth = yield* ReadOnlyWorkflowAuthorization;
       const authorize = auth.authorize(SheetsVerifyMetadata, context.principal, input);
       yield* authorize;
+      if (context.principal.kind !== "user") return yield* consentDenied();
+      const userId = context.principal.userId;
       if (action === "begin")
-        return yield* beginConsent(sql, ticket, owner, clientId, previewOnly, recoverable);
+        return yield* beginConsent(sql, ticket, owner, clientId, previewOnly, recoverable, userId);
+      const chat = yield* pendingChatAction(sql, ticket, userId);
+      if (!matchesChatAction(chat, request)) return yield* consentDenied();
       const proof = yield* claimAction(sql, owner, request, previewOnly, recoverable);
       const probe = proof.probe;
       const { tabs, ...info } = yield* personal(
@@ -274,40 +289,50 @@ export const makeConsentRoute = <R>(
         origin,
         proof.code,
       );
+      if (!matchesChatFile(chat, info)) return yield* consentDenied();
       yield* runner(context, input, probe);
       yield* consentCandidate(sql, ticket, owner);
       yield* authorize;
-      if (action !== "stage") {
-        if (previewOnly && reviewAction(action)) {
-          const review = yield* reviewReplacement(sql, {
-            ticket,
-            probe,
-            principal: context.principal,
-            tabs,
-            action,
-            fingerprint,
-            approved,
-            workspaceId: input.workspaceId,
-            spreadsheetId: input.spreadsheetId,
-            version,
-          });
-          return yield* json({
-            ...info,
-            previewOnly,
-            review,
-            spreadsheetId: input.spreadsheetId,
-            verifiedAt: new Date().toISOString(),
-          });
-        }
-        if (action === "recover") yield* recoverDraftPreview(sql, context.principal, ticket, probe);
-        else yield* completePreview(sql, ticket, owner, probe, previewOnly);
-        return yield* json({
-          ...info,
-          previewOnly,
-          spreadsheetId: input.spreadsheetId,
-          verifiedAt: new Date().toISOString(),
-        });
-      }
+      const verifiedAt = new Date().toISOString();
+      if (action !== "stage")
+        return yield* sql.withTransaction(
+          Effect.gen(function* () {
+            if (previewOnly && reviewAction(action)) {
+              const review = yield* reviewReplacement(sql, {
+                ticket,
+                probe,
+                principal: context.principal,
+                tabs,
+                action,
+                fingerprint,
+                approved,
+                workspaceId: input.workspaceId,
+                spreadsheetId: input.spreadsheetId,
+                version,
+              });
+              yield* rememberChatPreview(sql, ticket, userId, { ...info, verifiedAt, review });
+              return yield* json({
+                ...info,
+                previewOnly,
+                review,
+                spreadsheetId: input.spreadsheetId,
+                verifiedAt,
+              });
+            }
+            if (action === "recover")
+              yield* recoverDraftPreview(sql, context.principal, ticket, probe);
+            else {
+              yield* completePreview(sql, ticket, owner, probe, previewOnly);
+              yield* rememberChatPreview(sql, ticket, userId, { ...info, verifiedAt });
+            }
+            return yield* json({
+              ...info,
+              previewOnly,
+              spreadsheetId: input.spreadsheetId,
+              verifiedAt,
+            });
+          }),
+        );
       yield* stageSheetConsent(sql, {
         ticket,
         probe,

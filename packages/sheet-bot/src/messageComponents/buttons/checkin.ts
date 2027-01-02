@@ -23,7 +23,6 @@ import {
 import { discordApplicationLayer } from "../../discord/application";
 import { enqueueSheetWorkflow } from "@/utils/sheetWorkflowMigration";
 const checkinButtonEnqueueRejectedMessage = "I couldn't process your check-in. Please try again.";
-const checkinButtonEnqueueUnauthorizedMessage = "You aren't allowed to check in from this message.";
 const checkinButtonEnqueuePendingMessage =
   "Your check-in is still processing. I'll update this message when it finishes.";
 const getInteractionMessage = Effect.gen(function* () {
@@ -69,7 +68,6 @@ const enqueueCheckinButton = Effect.fn("checkinButton.enqueueWorkflow")(function
     enqueue: workflowClient.enqueueCheckinsRespond,
     clientOwnsInvocationId: true,
     rejectedMessage: checkinButtonEnqueueRejectedMessage,
-    unauthorizedMessage: checkinButtonEnqueueUnauthorizedMessage,
     pendingMessage: checkinButtonEnqueuePendingMessage,
   });
 });

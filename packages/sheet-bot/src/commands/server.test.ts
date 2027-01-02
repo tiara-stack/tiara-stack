@@ -1,3 +1,4 @@
+import { resolveWorkspaceId } from "../utils/commandHelpers";
 import { expect, it } from "@effect/vitest";
 import { DiscordREST, Ix } from "dfx";
 import { CommandHelper } from "dfx/Interactions/commandHelper";
@@ -19,7 +20,7 @@ import {
   type APIMessageComponentInteraction,
   RoleFlags,
 } from "discord-api-types/v10";
-import { Effect, ConfigProvider, Deferred, Layer, Schema } from "effect";
+import { Context, Effect, ConfigProvider, Deferred, Layer, Schema } from "effect";
 import { HttpClient } from "effect/unstable/http";
 import { ResponseReference, serverChannelControls } from "sheet-bot-api";
 import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
@@ -29,6 +30,7 @@ import { makeClearServerChannelComponent, makeServerCommand } from "./server";
 it.effect("registers direct server settings and groups monitor role changes", () =>
   Effect.gen(function* () {
     const command = yield* makeServerCommand({
+      resolve: resolveWorkspaceId,
       capabilityStore: { issueResponseReference: () => Effect.die("unexpected reference") },
       workflowClient: {
         enqueueWorkspacesDeliverConfig: () => Effect.die("unexpected read"),
@@ -79,6 +81,16 @@ const resolved: NonNullable<APIChatInputApplicationCommandInteraction["data"]["r
   },
 };
 
+const ServerTranscript = Context.Service<{
+  calls: unknown[];
+  controls: string[];
+  replies: unknown[];
+}>("test/ServerTranscript");
+const serverTranscriptLayer = Layer.sync(ServerTranscript, () => ({
+  calls: [],
+  controls: [],
+  replies: [],
+}));
 const run = (
   options: NonNullable<APIChatInputApplicationCommandInteraction["data"]["options"]>,
   customId?: string,
@@ -115,9 +127,7 @@ const run = (
       guild: { id: guild, features: [], locale: Locale.EnglishUS },
     };
     const done = yield* Deferred.make<void>();
-    const calls: unknown[] = [];
-    const controls: string[] = [];
-    const replies: unknown[] = [];
+    const { calls, controls, replies } = yield* ServerTranscript;
     const capture = <const Identity extends string>(contractIdentity: Identity, input: unknown) =>
       Effect.gen(function* () {
         calls.push(input);
@@ -125,6 +135,7 @@ const run = (
         return { invocationId, contractIdentity, wireVersion: "1" as const };
       });
     const services: Parameters<typeof makeServerCommand>[0] = {
+      resolve: resolveWorkspaceId,
       capabilityStore: {
         issueResponseReference: ({ workspaceId, permittedOperations }) => {
           calls.push({ workspaceId, permittedOperations });
@@ -255,7 +266,7 @@ const run = (
     );
     expect(replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
     return { calls, replies, controls };
-  });
+  }).pipe(Effect.provide(serverTranscriptLayer));
 
 const server = { type: Type.String, name: "server", value: other } as const;
 const channel = { type: Type.Channel, name: "channel", value: id } as const;

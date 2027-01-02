@@ -1,6 +1,6 @@
 import { Ix } from "dfx";
 import { ButtonStyle, ComponentType } from "discord-api-types/v10";
-import { Clock, Effect, Equal, Option, Predicate } from "effect";
+import { Effect, Equal, Option, Predicate } from "effect";
 import {
   type KickRecovery,
   type KickReport,
@@ -8,13 +8,15 @@ import {
   type KickReview,
   type MembersKickInput,
 } from "sheet-workflow-contracts";
-import { roomValue } from "./context";
+import { denied, roomValue } from "./context";
 import type { checkinServices } from "./room";
 
 import {
   beginRoomReview,
   reply,
   type Room,
+  rejectReview,
+  reviewWithAccess,
   resolveReviewRoom,
   makeRoomConfirmation,
 } from "./roomConfirmation";
@@ -26,6 +28,7 @@ type Request = {
   hour: number | undefined;
 };
 type ReviewRequest = Request & { previewIds?: readonly string[] };
+type ReviewAttempt = ReviewRequest & { verifyingReceipt: boolean };
 type Dependencies<R> = Pick<Effect.Success<typeof checkinServices>, "resolve"> & {
   rooms: (server: string) => Effect.Effect<readonly Room[], unknown>;
   recover?: (
@@ -44,22 +47,30 @@ type Dependencies<R> = Pick<Effect.Success<typeof checkinServices>, "resolve"> &
   send: (input: Omit<MembersKickInput, "responseReference">) => Effect.Effect<unknown, unknown, R>;
 };
 const prefix = "kick-review:";
-const retry =
-  "Check monitor access, the running room and the schedule, then review /kick manual again.";
-const reviewTimeoutMs = 30_000;
+const retry = "Check monitor access, the running room and the schedule, then review /kick again.";
 const resolveCleanup =
   <R>(deps: Dependencies<R>) =>
   (request: ReviewRequest) =>
     Effect.gen(function* () {
-      const deadline = (yield* Clock.currentTimeMillis) + reviewTimeoutMs;
-      const resolved = yield* resolveReviewRoom(deps, request);
-      if (!resolved) return;
-      const { server, workspaceId, room } = resolved;
-      return yield* reviewRoom(deps, request, server, workspaceId, room, deadline);
-    }).pipe(
-      Effect.timeout(reviewTimeoutMs),
-      Effect.catch(() => Effect.succeed(undefined)),
-    );
+      // The same deadline covers server discovery, receipt lookup and preview.
+      // Classify even an outer timeout using only this attempt's ownership check.
+      const attempt = { ...request, verifyingReceipt: false };
+      const result = yield* reviewWithAccess(deps.resolve(request.server), (server, deadline) =>
+        Effect.gen(function* () {
+          const resolved = yield* resolveReviewRoom(server, deps, request);
+          if (!resolved) return;
+          return yield* reviewRoom(
+            deps,
+            attempt,
+            server,
+            resolved.workspaceId,
+            resolved.room,
+            deadline,
+          );
+        }),
+      );
+      return attempt.verifyingReceipt ? undefined : result;
+    });
 
 const matchesCleanup = (reviewed: KickReview, room: Room, hour: number | undefined) =>
   reviewed.roleId === room.roleId &&
@@ -68,7 +79,7 @@ const matchesCleanup = (reviewed: KickReview, room: Room, hour: number | undefin
 
 const reviewRoom = <R>(
   deps: Dependencies<R>,
-  request: ReviewRequest,
+  request: ReviewAttempt,
   server: Parameters<typeof roomValue>[0],
   workspaceId: WorkspaceId,
   room: Room,
@@ -149,17 +160,24 @@ const matchesOriginalRequest = (
 
 const cleanupScope = <R>(
   deps: Dependencies<R>,
-  request: ReviewRequest,
+  request: ReviewAttempt,
   workspaceId: WorkspaceId,
   room: Room,
 ) =>
   Effect.gen(function* () {
     if (!request.retry) return { hour: request.hour, report: undefined, recovery: undefined };
-    if (!deps.recover) return;
-    const original = yield* deps.recover(request.retry, (report) =>
-      matchesOriginalRequest(report, workspaceId, room, request.hour),
-    );
-    if (!original) return;
+    if (!deps.recover) return yield* Effect.fail(denied);
+    // A mismatched target on the caller's own report permits correction.
+    // A missing or foreign report proves no access to the request.
+    request.verifyingReceipt = true;
+    let matches: boolean | undefined;
+    const original = yield* deps.recover(request.retry, (report) => {
+      request.verifyingReceipt = false;
+      matches = matchesOriginalRequest(report, workspaceId, room, request.hour);
+      return matches;
+    });
+    if (matches === false) return;
+    if (!matches || !original) return yield* Effect.fail(denied);
     const { report, invocationId } = original;
     // A fresh receipt can make additional members safe, but the approval only
     // covers the members shown on the original confirmation screen.
@@ -209,9 +227,9 @@ const parseRequest = (command: Command): Request | undefined => {
 export const makeKickHandler = <R>(deps: Dependencies<R>) =>
   Effect.gen(function* () {
     const resolve = resolveCleanup(deps);
-    const { save, select } = yield* makeRoomConfirmation({
+    const { deliver, select } = yield* makeRoomConfirmation({
       prefix,
-      command: "/kick manual",
+      command: "/kick",
       cancelled: "Cancelled. No roles removed.",
       retry,
       resolve,
@@ -220,9 +238,9 @@ export const makeKickHandler = <R>(deps: Dependencies<R>) =>
     const submit = Effect.fn("kick.review")(function* (command: Command) {
       const { response, ix, user } = yield* beginRoomReview;
       const request = parseRequest(command);
-      if (!user || !request) return yield* reply(retry);
+      if (!user || !request) return yield* reply(denied);
       const target = yield* resolve(request);
-      if (!target) return yield* reply(retry);
+      if (!target) return yield* rejectReview(target, retry);
       if (target.notice !== undefined) return yield* reply(target.notice);
       const members = target.input.reviewed.memberIds.map((id) => "<@" + id + ">").join(" ");
       const content =
@@ -236,7 +254,7 @@ export const makeKickHandler = <R>(deps: Dependencies<R>) =>
         content.length > 2000
           ? new File([ids.join("\n")], "lockdown-members.txt", { type: "text/plain" })
           : undefined;
-      yield* save(ix.id, user, request.retry ? { ...request, previewIds: ids } : request, target);
+
       const payload: Parameters<typeof response.editReply>[0]["payload"] = {
         content: attachment
           ? `Remove lockdown role? ${target.label} · Review ${ids.length} members in lockdown-members.txt. Confirm within five minutes.`
@@ -262,9 +280,15 @@ export const makeKickHandler = <R>(deps: Dependencies<R>) =>
           },
         ],
       };
-      yield* attachment
-        ? response.editReplyWithFiles([attachment], { payload })
-        : response.editReply({ payload });
+      yield* deliver(
+        ix.id,
+        user,
+        request.retry ? { ...request, previewIds: ids } : request,
+        target,
+        attachment
+          ? response.editReplyWithFiles([attachment], { payload })
+          : response.editReply({ payload }),
+      );
     });
     return { submit, select, prefix };
   });

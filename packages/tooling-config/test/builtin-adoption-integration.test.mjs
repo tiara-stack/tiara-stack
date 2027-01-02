@@ -736,7 +736,10 @@ it("keeps inherited-site adoption evidence repository-relative and content-addre
   });
   expect(path.isAbsolute(browserShardCleanup.evidencePath)).toBe(false);
   expect(JSON.stringify(browserShardCleanupEvidence)).not.toContain("/opt/data/");
-  expect(baselineManifest.$provenance.siteCount).toBe(199);
+  expect(baselineManifest.$provenance.siteCount).toBe(198);
+  expect(
+    baselineManifest["packages/sheet-workflows/src/workflows/workspaces/conversationSelection.ts"],
+  ).toBeUndefined();
   expect(baselineManifest[browserShardCleanupEvidence.targetFile]).toBeUndefined();
   const runtimeSource = readFileSync(
     path.join(root, browserShardCleanupEvidence.targetFile),
@@ -778,7 +781,7 @@ const assertRouteBaselineState = (routeProof, lintResult, routeDiagnostics) => {
       .map((rule) => [rule, builtinRows.filter((entry) => entry.rule === rule).length]),
   );
   expect(builtinCounts).toEqual({
-    "typescript/no-unsafe-type-assertion": 695,
+    "typescript/no-unsafe-type-assertion": 687,
     "typescript/restrict-template-expressions": 51,
   });
   expect(baselineManifest.$provenance.builtinBaselineCounts).toEqual(builtinCounts);

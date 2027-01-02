@@ -13,16 +13,18 @@ within five minutes while signed in with the same Discord account. If login
 redirects you away, reopen the private link. The dashboard verifies Google
 access before showing the title, ID suffix, full ID on demand, tab names and
 verification time. Cancel before staging to leave configuration unchanged.
-**Verify and stage draft** checks both accounts again and saves incomplete
-setup. Reauthorizing a matching pending draft preserves its ranges. Resume
+Return to Discord and follow the private `action:resume` instruction to inspect the file. Choose `action:stage` in chat and authorize Google again to save incomplete setup. SheetWeb also supports **Verify and stage draft**. Reauthorizing a matching pending draft preserves its ranges. Resume
 with `/sheet status`. After a timeout check status before retrying.
+
+Use `/sheet connect action:cancel` with the same server, spreadsheet and approval number in the original conversation. Cancellation and staging compete for the same server-side ticket. A confirmed cancellation blocks outstanding links and callbacks. If staging finished first, inspect the draft with `/sheet status`. Cancellation never rolls back completed work. If the bot cannot confirm the result, do not authorize the link.
 
 ### Operator setup
 
-1. Apply all pending sheet database migrations in order through 0028 before
+1. Apply all pending sheet database migrations in order through 0029 before
    deploying the workflow API and runner. Migration 0027 (`sheet_consent`)
    creates `sheet_connect_consent`. Migration 0028 (`sheet_replacement`) adds
    `sheet_connect_consent.review_fingerprint` and creates `sheet_replacement_review`.
+   Migration 0029 adds the private chat preview and requested action to the same expiring consent ticket.
    Both workflow processes must use the same PostgreSQL database. Keep the
    consent and review tables private to the server. Deploy SheetWeb and the bot last.
 2. Enable the Google Sheets API and create a Web application OAuth client.
@@ -56,14 +58,14 @@ to introduce an unverified spreadsheet.
 Run `/sheet connect` with the replacement link or ID. Verify privately in SheetWeb
 and compare the full live, pending and proposed file IDs, even if the titles match.
 Staging changes the shared draft and keeps unrelated pending edits. It approves
-zero ranges. Verify and approve each mapping individually. If a tab is missing
+zero ranges. Follow the Discord `action:replace` prompt, then `action:resume` and `action:approve` for each mapping. Google read authorization is required for each change. If a tab is missing
 or a range no longer fits, repair the draft from `/sheet status` and reopen
 `/sheet connect` with the pending ID. Select **Review replacement** to resume.
 
 Draft edits restart review. A changed tab ID, title or grid size requires a
 fresh review. Stopping after staging leaves the draft pending. Live changes
 only after a separate revision save and activation. Run `/sheet check` first.
-Use `/sheet rollback` only for revisions previously live in this workspace.
+Use `/sheet history action:restore` only for revisions previously live in this workspace.
 A saved revision must pass activation before it becomes a rollback target.
 
 ### Recovering preview for a draft created before migration 0027

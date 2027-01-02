@@ -3,10 +3,14 @@ import {
   type ConversationRef,
   type RespondReceipt,
   type SendMessageReceipt,
+  selectWorkspaceConversation,
   conversationRefFrom,
 } from "sheet-bot-api";
 import type { WorkspacesFeatureFlagsSetAndDeliverInput } from "sheet-workflow-contracts/values";
-import type { InteractiveDeclaredFailure } from "sheet-workflow-contracts";
+import {
+  WorkspacesFeatureFlagsSetAndDeliver,
+  type InteractiveDeclaredFailure,
+} from "sheet-workflow-contracts";
 import { TrustedSheetPersistence } from "sheet-zero-server/persistence";
 import { config } from "@/config";
 import { SheetBotCacheClient } from "@/services/sheetBotCacheClient";
@@ -16,7 +20,7 @@ import {
   interactiveDeliveryRejected,
   interactiveInvalidRequest,
 } from "../shared/interactive";
-import { loadWorkspaceConversations, selectWorkspaceConversation } from "./conversationSelection";
+import { loadWorkspaceConversations } from "./conversationSelection";
 import {
   makeWorkspaceFeatureFlagCommittedReference,
   normalizeWorkspaceFeatureFlagName,
@@ -177,6 +181,42 @@ export const workspaceFeatureFlagWorkflowOperationsLayer = Layer.effect(
     const clientId = yield* config.sheetBotClientId;
     const client = { platform: "discord", clientId } as const;
 
+    const currentDestination = (input: WorkspacesFeatureFlagsSetAndDeliverInput) =>
+      Effect.gen(function* () {
+        const reviewed = input.reviewedConversationId;
+        if (!reviewed || input.responseReference !== undefined) return null;
+        const conversations = yield* loadWorkspaceConversations({
+          cache: cache.get().cache,
+          client,
+          workspaceId: input.workspaceId,
+          policy: WorkspacesFeatureFlagsSetAndDeliver.authorizationPolicy.policy,
+          operation: selectOperation,
+          operationError,
+        });
+        const selected = selectWorkspaceConversation(conversations, input.systemConversationId);
+        return selected?.id === reviewed
+          ? conversationRefFrom(client, input.workspaceId, reviewed)
+          : null;
+      });
+
+    // Cache reads map provider errors before they reach the workflow. Only
+    // suppress the same terminal outcomes as sendMessage after the flag commits.
+    const postCommitDestination = (input: WorkspacesFeatureFlagsSetAndDeliverInput) =>
+      currentDestination(input).pipe(
+        Effect.catchIf(
+          (error) =>
+            Match.value(error).pipe(
+              Match.tag("ResourceNotFound", () => true),
+              Match.tag("InvalidRequest", ({ code }) => code === "ProviderRequestRejected"),
+              Match.tag("WorkspaceFeatureFlagWorkflowOperationsError", ({ cause }) =>
+                Predicate.isTagged("BotResponseExpired")(cause),
+              ),
+              Match.orElse(() => false),
+            ),
+          () => Effect.succeed(null),
+        ),
+      );
+
     const setDesiredState: WorkspaceFeatureFlagWorkflowOperations["Service"]["setDesiredState"] = (
       input,
     ) =>
@@ -188,36 +228,59 @@ export const workspaceFeatureFlagWorkflowOperationsLayer = Layer.effect(
           flagName,
           `${setOperation}.load`,
         );
-        if (!desiredStateMatches(input.enabled, initial)) {
-          const mutation = (
-            input.enabled
-              ? persistence.workspaces.addWorkspaceFeatureFlag
-              : persistence.workspaces.removeWorkspaceFeatureFlag
-          )({ workspaceId: input.workspaceId, flagName }).pipe(
-            Effect.timeout("30 seconds"),
-            Effect.mapError((cause) => operationError(setOperation, cause)),
-          );
-          yield* mutation.pipe(
-            Effect.catchCause((mutationCause) =>
-              Cause.hasInterrupts(mutationCause)
-                ? Effect.failCause(mutationCause)
-                : Effect.uninterruptible(
-                    loadFeatureFlag(
-                      persistence,
-                      input.workspaceId,
-                      flagName,
-                      `${setOperation}.reconcile`,
-                    ).pipe(
-                      Effect.flatMap((current) =>
-                        desiredStateMatches(input.enabled, current)
-                          ? Effect.void
-                          : Effect.failCause(mutationCause),
-                      ),
-                    ),
-                  ),
+        const committed = {
+          workspaceId: input.workspaceId,
+          flagName,
+          enabled: input.enabled,
+          committedReference: makeWorkspaceFeatureFlagCommittedReference(
+            clientId,
+            input.workspaceId,
+            flagName,
+          ),
+        };
+        // A previous attempt may have committed but lost its final read.
+        // Reconcile that write before checking whether a new one is permitted.
+        if (desiredStateMatches(input.enabled, initial)) return committed;
+        if (
+          !input.responseReference &&
+          input.reviewedConversationId &&
+          !(yield* currentDestination(input))
+        ) {
+          return yield* Effect.fail(
+            interactiveInvalidRequest(
+              "FeatureDestinationChanged",
+              "The announcement destination changed. Review the feature change again.",
             ),
           );
         }
+        const mutation = (
+          input.enabled
+            ? persistence.workspaces.addWorkspaceFeatureFlag
+            : persistence.workspaces.removeWorkspaceFeatureFlag
+        )({ workspaceId: input.workspaceId, flagName }).pipe(
+          Effect.timeout("30 seconds"),
+          Effect.mapError((cause) => operationError(setOperation, cause)),
+        );
+        yield* mutation.pipe(
+          Effect.catchCause((mutationCause) =>
+            Cause.hasInterrupts(mutationCause)
+              ? Effect.failCause(mutationCause)
+              : Effect.uninterruptible(
+                  loadFeatureFlag(
+                    persistence,
+                    input.workspaceId,
+                    flagName,
+                    `${setOperation}.reconcile`,
+                  ).pipe(
+                    Effect.flatMap((current) =>
+                      desiredStateMatches(input.enabled, current)
+                        ? Effect.void
+                        : Effect.failCause(mutationCause),
+                    ),
+                  ),
+                ),
+          ),
+        );
         const current = yield* loadFeatureFlag(
           persistence,
           input.workspaceId,
@@ -229,20 +292,11 @@ export const workspaceFeatureFlagWorkflowOperationsLayer = Layer.effect(
             operationError(setOperation, "The authoritative feature-flag state conflicts"),
           );
         }
-        return {
-          workspaceId: input.workspaceId,
-          flagName,
-          enabled: input.enabled,
-          committedReference: makeWorkspaceFeatureFlagCommittedReference(
-            clientId,
-            input.workspaceId,
-            flagName,
-          ),
-        };
+        return committed;
       });
 
     const selectAnnouncementConversation: WorkspaceFeatureFlagWorkflowOperations["Service"]["selectAnnouncementConversation"] =
-      (input, state, policy) =>
+      (input, state) =>
         Effect.gen(function* () {
           yield* requireCanonicalState(clientId, input, state);
           if (Predicate.isNotUndefined(input.responseReference)) {
@@ -253,18 +307,7 @@ export const workspaceFeatureFlagWorkflowOperationsLayer = Layer.effect(
               ),
             );
           }
-          const conversations = yield* loadWorkspaceConversations({
-            cache: cache.get().cache,
-            client,
-            workspaceId: input.workspaceId,
-            policy,
-            operation: selectOperation,
-            operationError,
-          });
-          const selected = selectWorkspaceConversation(conversations, input.systemConversationId);
-          return Predicate.isUndefined(selected)
-            ? null
-            : conversationRefFrom(client, input.workspaceId, selected.id);
+          return yield* postCommitDestination(input);
         });
 
     const respond: WorkspaceFeatureFlagWorkflowOperations["Service"]["respond"] = (
@@ -334,6 +377,10 @@ export const workspaceFeatureFlagWorkflowOperationsLayer = Layer.effect(
             ),
           );
         }
+        // An action retry may run long after the selection checkpoint. Never
+        // substitute another channel, even after the flag has been committed.
+        const current = yield* postCommitDestination(input);
+        if (!current || !sameConversationReference(conversation, current)) return null;
         return yield* delivery
           .get()
           .delivery.sendMessage({ payload: { conversation, deliveryKey, message } })

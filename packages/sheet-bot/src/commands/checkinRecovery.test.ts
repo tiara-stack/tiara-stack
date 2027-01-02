@@ -11,7 +11,7 @@ import { WorkflowTransportUnavailable } from "sheet-workflow-http-client";
 import { requestHandlers } from "./requests";
 import { requestKey, requestIndexKey } from "../utils/requestReceipt";
 import { enqueueCheckin } from "./checkin";
-import { interaction } from "./commandFixture";
+import { interaction, selectionDenied, Unauthorized } from "./commandFixture";
 
 it.effect("releases failed retry setup and keeps only the winning ambiguous request", () =>
   Effect.gen(function* () {
@@ -43,7 +43,7 @@ it.effect("releases failed retry setup and keeps only the winning ambiguous requ
       ),
     );
     const claim = requestKey("400", "100") + ":retry";
-    const run = (id: string, failure?: "reference" | "reply") =>
+    const run = (id: string, failure?: "reference" | "reply" | "denied") =>
       Effect.gen(function* () {
         const response = yield* InteractionResponse;
         yield* enqueueCheckin(
@@ -51,6 +51,8 @@ it.effect("releases failed retry setup and keeps only the winning ambiguous requ
           {
             enqueueCheckinsOpen: () =>
               Effect.gen(function* () {
+                if (failure === "denied")
+                  return yield* Effect.fail(new Unauthorized({ message: "private" }));
                 attempts++;
                 return yield* Effect.fail(
                   new WorkflowTransportUnavailable({
@@ -107,6 +109,9 @@ it.effect("releases failed retry setup and keeps only the winning ambiguous requ
     ).toEqual(["104", "101"].map((id) => id.padStart(20, "0")));
     yield* browse;
     expect(replies.at(-1)).toEqual({ content: "No recent requests available." });
+    yield* run("106", "denied");
+    expect(replies.at(-1)).toEqual({ content: selectionDenied, components: [] });
+    expect(yield* Effect.promise(() => storage.getKeys("requests:400:"))).toEqual([]);
     yield* Effect.all([run("102"), run("103")], { concurrency: "unbounded" });
     const winner = yield* Effect.promise(() => storage.getItem<{ number: string }>(claim));
     expect(["102", "103"]).toContain(winner?.number);

@@ -1,10 +1,10 @@
+import { accessFailure } from "../utils/commandHelpers";
 import { Ix } from "dfx";
 import { InteractionResponse } from "dfx-discord-utils/utils";
 import { ButtonStyle, ComponentType, MessageFlags } from "discord-api-types/v10";
 import { WorkspaceId } from "sheet-workflow-contracts";
-import type { checkinServices } from "./room";
 import { Schema, Cache, Clock, Duration, Effect, Equal, Option, Ref } from "effect";
-import { roomValue } from "./context";
+import { denied, roomValue } from "./context";
 
 export const reviewButtons = (prefix: string, id: string) => ({
   type: ComponentType.ActionRow as const,
@@ -62,16 +62,43 @@ export const beginRoomReview = Effect.gen(function* () {
   return { response, ix, user: caller(ix) };
 });
 
+// Undefined means access was never established or was revoked. Null means
+// the authorized caller needs to correct the target or retry the operation.
+export const reviewWithAccess = <A, T>(
+  access: Effect.Effect<A | undefined, unknown, Ix.Interaction>,
+  review: (
+    authorized: A,
+    deadline: number,
+  ) => Effect.Effect<T | undefined, unknown, Ix.Interaction>,
+) =>
+  Effect.gen(function* () {
+    if (!caller(yield* Ix.Interaction)) return;
+    const deadline = (yield* Clock.currentTimeMillis) + 30_000;
+    const authorized = yield* access.pipe(Effect.timeout("30 seconds"));
+    if (!authorized) return;
+    const remaining = deadline - (yield* Clock.currentTimeMillis);
+    if (remaining <= 0) return null;
+    return yield* review(authorized, deadline).pipe(
+      Effect.timeout(remaining),
+      Effect.map((target) => target ?? null),
+      Effect.catch((error) =>
+        Effect.succeed(error === denied || accessFailure(error) ? undefined : null),
+      ),
+    );
+  }).pipe(Effect.catch(() => Effect.succeed(undefined)));
+
+export const rejectReview = (target: null | undefined, retry: string) =>
+  reply(target === undefined ? denied : retry);
+
 export const resolveReviewRoom = (
-  deps: Pick<Effect.Success<typeof checkinServices>, "resolve"> & {
+  server: Parameters<typeof roomValue>[0],
+  deps: {
     rooms: (id: string) => Effect.Effect<readonly Room[], unknown>;
   },
   request: { server: unknown; room: unknown },
 ) =>
   Effect.gen(function* () {
     const ix = yield* Ix.Interaction;
-    const server = yield* deps.resolve(request.server);
-    if (!server) return;
     const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(server.id);
     const local = (ix.guild_id ?? ix.guild?.id) === server.id;
     const room = selectRoom(
@@ -99,6 +126,7 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
       request: Request;
       target: { readonly input: Input };
       claimed: Ref.Ref<boolean>;
+      delivered: boolean;
       expires: number;
     };
     const pending = yield* Cache.make<string, Pending>({
@@ -106,15 +134,26 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
       timeToLive: reviewLifetime,
       lookup: () => Effect.die("Unknown review"),
     });
-    const save = (id: string, user: string, request: Request, target: Pending["target"]) =>
+    const deliver = (
+      id: string,
+      user: string,
+      request: Request,
+      target: Pending["target"],
+      sendReview: Effect.Effect<unknown, unknown>,
+    ) =>
       Effect.gen(function* () {
-        yield* Cache.set(pending, id, {
+        const entry: Pending = {
           caller: user,
           request,
           target,
+          delivered: false,
           claimed: yield* Ref.make(false),
           expires: (yield* Clock.currentTimeMillis) + Duration.toMillis(reviewLifetime),
-        });
+        };
+        yield* Cache.set(pending, id, entry);
+        yield* sendReview;
+        // Eviction, expiry or replacement detaches this exact reservation.
+        entry.delivered = true;
       });
     const claim = (id: string) =>
       Effect.gen(function* () {
@@ -124,15 +163,19 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
         const ix = yield* Ix.Interaction;
         if (!entry || entry.caller !== caller(ix)) return;
         if (options.matchesLocation && !options.matchesLocation(entry.target.input, ix)) return;
+        if (!entry.delivered && match.action === "confirm") return;
         if (yield* Ref.getAndSet(entry.claimed, true)) return;
         return { entry, action: match.action };
       });
-    const stillCurrent = (entry: Pending) =>
+    const rejection = (entry: Pending) =>
       Effect.gen(function* () {
         const current = yield* options.resolve(entry.request);
-        return (
-          Equal.equals(current, entry.target) && (yield* Clock.currentTimeMillis) < entry.expires
-        );
+        if (current === undefined) return denied;
+        if (
+          !Equal.equals(current, entry.target) ||
+          (yield* Clock.currentTimeMillis) >= entry.expires
+        )
+          return options.retry;
       });
     const select = Effect.gen(function* () {
       const response = yield* InteractionResponse;
@@ -142,8 +185,9 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
         return yield* reply(`This review is unavailable or expired. Run ${options.command} again.`);
       const { entry, action } = claimed;
       if (action === "cancel") return yield* reply(options.cancelled);
-      if (!(yield* stillCurrent(entry))) return yield* reply(options.retry);
+      const reason = yield* rejection(entry);
+      if (reason !== undefined) return yield* reply(reason);
       yield* options.send(entry.target.input);
     });
-    return { save, select };
+    return { deliver, select };
   });

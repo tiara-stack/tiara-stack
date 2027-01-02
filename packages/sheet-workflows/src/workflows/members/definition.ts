@@ -328,7 +328,7 @@ export const makeMembersKickSerializedWorkflowBody = <
             ...execution,
             message: {
               content:
-                "Cleanup details changed or approval is missing. No new removals started. Review /kick manual again.",
+                "Cleanup details changed or approval is missing. No new removals started. Review /kick again.",
               allowedMentions: "none",
             },
             recoveryRequired: false,

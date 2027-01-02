@@ -15,6 +15,8 @@ import { Entity, ShardingConfig } from "effect/unstable/cluster";
 import { InvocationId, workflowContractKey } from "effect-zero-workflow/contract";
 import { WorkflowInvocationUnauthorized } from "effect-zero-workflow/contract/transport";
 import {
+  BotAdmissionDenied,
+  BotResponseExpired,
   type BotApplication,
   BotCollectionCursor,
   type BotConversationPage,
@@ -89,6 +91,7 @@ const announcementInput = Schema.decodeUnknownSync(WorkspacesFeatureFlagsSetAndD
   workspaceId: "workspace-1",
   flagName: "feature`one\\two",
   enabled: true,
+  reviewedConversationId: "system-conversation",
   systemConversationId: "system-conversation",
 });
 const responseInput = Schema.decodeUnknownSync(WorkspacesFeatureFlagsSetAndDeliver.input)({
@@ -214,6 +217,8 @@ const makeBot = (overrides: BotOverrides = {}): SheetBotHttpClient =>
     },
   }) as unknown /* oxlint-disable typescript/no-unsafe-type-assertion -- inherited master site */ as SheetBotHttpClient /* oxlint-enable typescript/no-unsafe-type-assertion -- inherited master site */;
 
+const listReviewedChannel = () =>
+  Effect.succeed({ items: [{ id: "system-conversation", type: 0, canSendMessages: true }] });
 const basePersistence = () => makeTrustedSheetPersistenceMock() as TrustedSheetPersistenceShape;
 
 const makeOperations = (
@@ -534,7 +539,10 @@ describe("workspace feature-flag Workflow Definition slice", () => {
             current = Option.none();
           }),
       };
-      const operations = yield* makeOperations(workspaces, makeBot());
+      const operations = yield* makeOperations(
+        workspaces,
+        makeBot({ listConversations: listReviewedChannel }),
+      );
       expect(yield* operations.setDesiredState(announcementInput)).toEqual(state);
       expect(yield* operations.setDesiredState(announcementInput)).toEqual(state);
       expect(mutations).toEqual(["enable"]);
@@ -554,6 +562,261 @@ describe("workspace feature-flag Workflow Definition slice", () => {
       expect(yield* operations.setDesiredState(announcementInput)).toEqual(state);
       expect(mutations).toEqual(["enable", "disable", "enable"]);
     }),
+  );
+
+  for (const enabled of [true, false]) {
+    it.effect(
+      "reconciles a committed " +
+        (enabled ? "enable" : "disable") +
+        " after a lost read and a destination change",
+      () =>
+        Effect.gen(function* () {
+          const input = { ...announcementInput, enabled };
+          let stored = !enabled;
+          let reads = 0;
+          const mutations: boolean[] = [];
+          const write = (value: boolean) =>
+            Effect.sync(() => {
+              mutations.push(value);
+              stored = value;
+            });
+          const operations = yield* makeOperations(
+            {
+              ...basePersistence().workspaces,
+              getWorkspaceFeatureFlag: () =>
+                Effect.suspend(() => {
+                  if (++reads === 2)
+                    return Effect.fail(
+                      new ZeroApiError.ZeroClientExecutorError({
+                        operation: "query",
+                        message: "lost final read",
+                      }),
+                    );
+                  return Effect.succeed(stored ? Option.some(featureFlagRow()) : Option.none());
+                }),
+              addWorkspaceFeatureFlag: () => write(true),
+              removeWorkspaceFeatureFlag: () => write(false),
+            },
+            makeBot({
+              listConversations: () =>
+                mutations.length === 0
+                  ? listReviewedChannel()
+                  : Effect.succeed({
+                      items: [{ id: "replacement", type: 0, canSendMessages: true }],
+                    }),
+            }),
+          );
+          expect(yield* Effect.flip(operations.setDesiredState(input))).toMatchObject({
+            _tag: "WorkspaceFeatureFlagWorkflowOperationsError",
+            operation: expect.stringContaining("load-result"),
+          });
+          expect(stored).toBe(enabled);
+          const committed = yield* operations.setDesiredState(input);
+          expect(committed).toEqual({ ...state, enabled });
+          expect(mutations).toEqual([enabled]);
+          expect(
+            yield* operations.selectAnnouncementConversation(
+              input,
+              committed,
+              WorkspacesFeatureFlagsSetAndDeliver.authorizationPolicy.policy,
+            ),
+          ).toBeNull();
+        }),
+    );
+  }
+
+  const afterCommit = (stage: "selection" | "recheck" | "delivery", failure: unknown) =>
+    Effect.gen(function* () {
+      let reads = 0;
+      const failedRead = { selection: 1, recheck: 2, delivery: undefined }[stage];
+      const keys: string[] = [];
+      const operations = yield* makeOperations(
+        basePersistence().workspaces,
+        makeBot({
+          listConversations: () =>
+            ++reads === failedRead ? Effect.fail(failure) : listReviewedChannel(),
+          sendMessage: ({ payload }) => {
+            keys.push(payload.deliveryKey);
+            return Effect.fail(failure);
+          },
+        }),
+      );
+      const policy = WorkspacesFeatureFlagsSetAndDeliver.authorizationPolicy.policy;
+      const body = makeWorkspacesFeatureFlagsSetAndDeliverWorkflowBody({
+        set: () => Effect.succeed(state),
+        select: () => operations.selectAnnouncementConversation(announcementInput, state, policy),
+        respond: () => Effect.die("unexpected response"),
+        announce: ({ conversation: target, message }) =>
+          operations.announce(
+            announcementInput,
+            state,
+            target,
+            message,
+            announcementDeliveryKey,
+            policy,
+          ),
+      });
+      const result = yield* Effect.exit(
+        body({ invocationId, principal: userPrincipal, input: announcementInput }),
+      );
+      expect(keys).toEqual(stage === "delivery" ? [announcementDeliveryKey] : []);
+      return result;
+    });
+  for (const stage of ["selection", "recheck", "delivery"] as const) {
+    it.effect(
+      "preserves the committed result without receipts for unavailable announcement " + stage,
+      () =>
+        Effect.gen(function* () {
+          for (const failure of [
+            new BotResourceNotFound({ resource: "conversation", message: "gone" }),
+            new BotRequestRejected({ message: "rejected" }),
+            new BotResponseExpired({ message: "expired" }),
+          ]) {
+            expect(yield* afterCommit(stage, failure)).toEqual(
+              Exit.succeed({
+                workspaceId: state.workspaceId,
+                flagName: state.flagName,
+                enabled: state.enabled,
+                announcementConversationId: null,
+                announcementMessageId: null,
+                deliveryReceipts: [],
+              }),
+            );
+          }
+        }),
+    );
+    it.effect("keeps access revocation and transient errors visible at " + stage, () =>
+      Effect.gen(function* () {
+        for (const [failure, tag] of [
+          [new BotAdmissionDenied({ message: "revoked" }), "AuthorizationRevoked"],
+          [
+            new BotDependencyUnavailable({ message: "outage" }),
+            "WorkspaceFeatureFlagWorkflowOperationsError",
+          ],
+        ] as const) {
+          const result = yield* afterCommit(stage, failure);
+          expect(Exit.isFailure(result)).toBe(true);
+          if (Exit.isFailure(result))
+            expect(Option.getOrThrow(Cause.findErrorOption(result.cause))).toMatchObject({
+              _tag: tag,
+            });
+        }
+      }),
+    );
+  }
+
+  it.effect("blocks new writes when the reviewed channel cannot be verified", () =>
+    Effect.gen(function* () {
+      for (const [error, tag] of [
+        [
+          new BotResourceNotFound({ resource: "conversation", message: "gone" }),
+          "ResourceNotFound",
+        ],
+        [new BotRequestRejected({ message: "rejected" }), "InvalidRequest"],
+        [new BotAdmissionDenied({ message: "revoked" }), "AuthorizationRevoked"],
+      ] as const) {
+        const operations = yield* makeOperations(
+          {
+            ...basePersistence().workspaces,
+            getWorkspaceFeatureFlag: () => Effect.succeed(Option.none()),
+            addWorkspaceFeatureFlag: () => Effect.die("unapproved write"),
+          },
+          makeBot({ listConversations: () => Effect.fail(error) }),
+        );
+        expect(yield* Effect.flip(operations.setDesiredState(announcementInput))).toMatchObject({
+          _tag: tag,
+        });
+      }
+    }),
+  );
+
+  it.effect(
+    "rejects a changed announcement before mutation and never redirects a committed change",
+    () =>
+      Effect.gen(function* () {
+        const operations = yield* makeOperations(
+          {
+            ...basePersistence().workspaces,
+            getWorkspaceFeatureFlag: () => Effect.succeed(Option.none()),
+            addWorkspaceFeatureFlag: () => Effect.die("unapproved write"),
+          },
+          makeBot({
+            listConversations: () =>
+              Effect.succeed({ items: [{ id: "other", type: 0, canSendMessages: true }] }),
+          }),
+        );
+        const policy = WorkspacesFeatureFlagsSetAndDeliver.authorizationPolicy.policy;
+        expect(yield* Effect.flip(operations.setDesiredState(announcementInput))).toMatchObject({
+          _tag: "InvalidRequest",
+          code: "FeatureDestinationChanged",
+        });
+        expect(
+          yield* operations.selectAnnouncementConversation(announcementInput, state, policy),
+        ).toBeNull();
+      }),
+  );
+
+  it.effect("never discovers a new destination for a flag-only or legacy execution", () =>
+    Effect.gen(function* () {
+      const operations = yield* makeOperations(basePersistence().workspaces, makeBot());
+      const policy = WorkspacesFeatureFlagsSetAndDeliver.authorizationPolicy.policy;
+      const { reviewedConversationId: _reviewed, ...legacy } = announcementInput;
+      for (const input of [legacy, { ...legacy, reviewedConversationId: null }]) {
+        expect(yield* operations.selectAnnouncementConversation(input, state, policy)).toBeNull();
+        expect(
+          yield* operations.announce(
+            input,
+            state,
+            conversation,
+            makeWorkspaceFeatureFlagMessage(state.flagName, state.enabled),
+            announcementDeliveryKey,
+            policy,
+          ),
+        ).toBeNull();
+      }
+    }),
+  );
+
+  it.effect(
+    "honors the reviewed general channel and suppresses delivery if it loses send permission",
+    () =>
+      Effect.gen(function* () {
+        const { systemConversationId: _system, ...input } = announcementInput;
+        let sendable = true;
+        const operations = yield* makeOperations(
+          basePersistence().workspaces,
+          makeBot({
+            listConversations: () =>
+              Effect.succeed({
+                items: [
+                  { id: "first", type: 0, position: 0, canSendMessages: true },
+                  {
+                    id: conversation.conversationId,
+                    type: 5,
+                    name: "General",
+                    position: 1,
+                    canSendMessages: sendable,
+                  },
+                ],
+              }),
+          }),
+        );
+        const policy = WorkspacesFeatureFlagsSetAndDeliver.authorizationPolicy.policy;
+        expect(yield* operations.selectAnnouncementConversation(input, state, policy)).toEqual(
+          conversation,
+        );
+        sendable = false;
+        expect(
+          yield* operations.announce(
+            input,
+            state,
+            conversation,
+            makeWorkspaceFeatureFlagMessage(state.flagName, state.enabled),
+            announcementDeliveryKey,
+            policy,
+          ),
+        ).toBeNull();
+      }),
   );
 
   it.effect("selects deterministically through bounded pages and treats no target as absence", () =>
@@ -674,6 +937,7 @@ describe("workspace feature-flag Workflow Definition slice", () => {
       const announcing = yield* makeOperations(
         basePersistence().workspaces,
         makeBot({
+          listConversations: listReviewedChannel,
           sendMessage: ({ payload }) => {
             announcementKeys.push(payload.deliveryKey);
             announcementAttempt += 1;
@@ -714,6 +978,7 @@ describe("workspace feature-flag Workflow Definition slice", () => {
       const bestEffort = yield* makeOperations(
         basePersistence().workspaces,
         makeBot({
+          listConversations: listReviewedChannel,
           sendMessage: () => Effect.fail(new BotRequestRejected({ message: "no commit" })),
         }),
       );

@@ -33,6 +33,8 @@ import {
   sheetTitleFromRange,
   sourceForLegacySettings,
   configurationBindingDiagnostics,
+  configurationPublicationDiagnostics,
+  sheetConfigurationRanges,
   scheduleTimeReferenceMetadataFrom,
   scheduleTimeReferenceFromMetadata,
   scheduleTimeReferenceMetadataForSource,
@@ -326,10 +328,9 @@ const readConfigurationBindings = (options: {
 }) =>
   options.snapshotProvider
     .describe(options.configuration.spreadsheetId, "fresh")
-    .pipe(Effect.map(({ tabs }) => configurationBindingDiagnostics(options.configuration, tabs)));
-
-const validateConfigurationBindings = (options: Parameters<typeof readConfigurationBindings>[0]) =>
-  readConfigurationBindings(options).pipe(Effect.mapError(mapSnapshotError));
+    .pipe(
+      Effect.map(({ tabs }) => configurationPublicationDiagnostics(options.configuration, tabs)),
+    );
 
 const publicationBindings = Effect.fn("configuration.publicationBindings")(function* (
   snapshotProvider: SheetSnapshotProvider["Service"],
@@ -344,9 +345,16 @@ const publicationBindings = Effect.fn("configuration.publicationBindings")(funct
       }
     | undefined,
 ) {
-  const { tabs } = yield* snapshotProvider
+  const { tabs, spreadsheetId } = yield* snapshotProvider
     .describe(configuration.spreadsheetId, "fresh")
     .pipe(Effect.mapError(mapSnapshotError));
+  if (spreadsheetId !== configuration.spreadsheetId)
+    return yield* Effect.fail(
+      interactiveBusinessRuleRejected(
+        "ConfigurationBindingChanged",
+        "Could not verify the selected spreadsheet.",
+      ),
+    );
   if (
     review &&
     (review.approved !== review.total ||
@@ -360,7 +368,18 @@ const publicationBindings = Effect.fn("configuration.publicationBindings")(funct
       ),
     );
   }
-  return configurationBindingDiagnostics(configuration, tabs);
+  const referenced = new Set(
+    sheetConfigurationRanges(configuration).map(([, range]) => range.sheetId),
+  );
+  return {
+    diagnostics: configurationPublicationDiagnostics(configuration, tabs),
+    verifiedGrid: {
+      spreadsheetId,
+      tabs: tabs
+        .filter((tab) => referenced.has(tab.sheetId))
+        .map(({ sheetId, rowCount, columnCount }) => ({ sheetId, rowCount, columnCount })),
+    },
+  };
 });
 
 const unverifiedDraftBindings = (error: SheetSnapshotProviderError) =>
@@ -2057,7 +2076,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           input.configuration.spreadsheetId,
           source,
         );
-        const bindingDiagnostics = yield* publicationBindings(
+        const { diagnostics: bindingDiagnostics, verifiedGrid } = yield* publicationBindings(
           snapshotProvider,
           input.configuration,
           input.expectedDraftVersion,
@@ -2067,7 +2086,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           return yield* Effect.fail(
             interactiveBusinessRuleRejected(
               "ConfigurationBindingChanged",
-              "One or more configured sheet tabs or ranges are no longer available. Refresh the configuration and repair its bindings.",
+              "One or more configured tabs, ranges or dimensions are invalid. Refresh the configuration and repair its bindings.",
             ),
           );
         }
@@ -2133,6 +2152,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           .saveSheetConfigurationRevision({
             workspaceId: input.workspaceId,
             verifiedDraftVersion: input.expectedDraftVersion,
+            verifiedGrid,
             expectedDraftVersion: input.expectedDraftVersion,
             revisionId: input.revisionId,
             createdAtEpochMs,
@@ -2214,7 +2234,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           Effect.mapError((error) => operationError("sheetConfiguration.decodeRevision", error)),
         );
         yield* requireValidStoredRevision(candidateConfiguration);
-        const bindingDiagnostics = yield* publicationBindings(
+        const { diagnostics: bindingDiagnostics, verifiedGrid } = yield* publicationBindings(
           snapshotProvider,
           candidateConfiguration,
           input.expectedDraftVersion,
@@ -2230,7 +2250,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
           return yield* Effect.fail(
             interactiveBusinessRuleRejected(
               "ConfigurationBindingChanged",
-              "One or more configured sheet tabs or ranges are no longer available. Repair the activation candidate before activating it.",
+              "One or more configured tabs, ranges or dimensions are invalid. Repair the activation candidate before activating it.",
             ),
           );
         }
@@ -2251,6 +2271,7 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
             workspaceId: input.workspaceId,
             revisionId: input.revisionId,
             verifiedDraftVersion: input.expectedDraftVersion,
+            verifiedGrid,
             expectedDraftVersion: input.expectedDraftVersion,
             expectedBaselineDigest: input.expectedBaselineDigest,
             ...attributionFields(attribution),
@@ -2330,10 +2351,12 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
             );
           }
           if (observed.configuration !== null) {
-            const bindingDiagnostics = yield* validateConfigurationBindings({
-              configuration: observed.configuration,
+            const { diagnostics: bindingDiagnostics } = yield* publicationBindings(
               snapshotProvider,
-            });
+              observed.configuration,
+              input.expectedDraftVersion,
+              undefined,
+            );
             if (hasBlockingDiagnostics(bindingDiagnostics)) {
               return yield* Effect.fail(
                 interactiveBusinessRuleRejected(
@@ -2386,15 +2409,17 @@ export const sheetConfigurationWorkflowOperationsLayer = Layer.effect(
             ),
           );
         }
-        const bindingDiagnostics = yield* validateConfigurationBindings({
-          configuration,
+        const { diagnostics: bindingDiagnostics } = yield* publicationBindings(
           snapshotProvider,
-        });
+          configuration,
+          input.expectedDraftVersion,
+          undefined,
+        );
         if (hasBlockingDiagnostics(bindingDiagnostics)) {
           return yield* Effect.fail(
             interactiveBusinessRuleRejected(
               "ConfigurationBindingChanged",
-              "One or more rollback ranges are no longer available. Repair the revision before rolling back.",
+              "One or more rollback ranges or dimensions are invalid. Repair the revision before rolling back.",
             ),
           );
         }

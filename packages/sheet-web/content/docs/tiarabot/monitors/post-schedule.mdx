@@ -1,11 +1,11 @@
 ---
 title: Post and update the schedule
-description: Use /screenshot, /schedule list, and /slot for schedule posts and live openings.
+description: Use /screenshot, /schedule, and /slot for schedule posts and live openings.
 ---
 
 ## Capture the schedule sheet
 
-Run `/screenshot` with the required `channel_name` and `day` (and `server_id` only when needed). TiaraBot opens the configured schedule tab/range in the linked Google Sheet and returns it as `screenshot.png`.
+Run `/screenshot` with `day` and an optional `room` (and `server` only when needed). TiaraBot opens the configured schedule tab/range in the linked Google Sheet and returns it as `screenshot.png`.
 
 Attach that image to your server’s schedule, booming, opening-hours, or update post. TiaraBot does not write the announcement text or choose its timing.
 
@@ -16,12 +16,13 @@ Attach that image to your server’s schedule, booming, opening-hours, or update
 
 ## Verify one person
 
-Use `/schedule list day:<day> user:<person>` for an ephemeral Fill/Overfill/Standby lookup. It is useful for a conflict or replacement check, not as the full public schedule.
+Use `/schedule day:<day> user:<person>` for an ephemeral Fill/Overfill/Standby lookup. It is useful for a conflict or replacement check, not as the full public schedule.
 
 ## List unique fillers across hours
 
-Use `/fillers list channel_name:<running-channel> start_hour:<start> finish_hour:<finish>` to
-list the unique fillers scheduled in one running channel. Both hour bounds are included. TiaraBot
+Use `/fillers room:Room A start_hour:8 end_hour:12` to list the unique fillers scheduled in Room A.
+Choose the logical room name from the suggestions, even if the room has no running channel yet.
+Enter event-relative schedule hours. Both hour bounds are included. TiaraBot
 reads Fill cells, skips blanks and break rows, and shows a filler once even when that account is
 scheduled for several hours. The response puts one raw Discord mention token per line inside a
 fenced code block, so you can copy the lines and paste them into another Discord message. TiaraBot
@@ -30,14 +31,13 @@ account, the result uses the name in the sheet. Large results include a `fillers
 with the same one-per-line format. TiaraBot also uses the attachment when an unresolved filler name
 contains a code fence, so the lookup remains safe to copy.
 
-Choose the configured running channel from autocomplete, then enter the event-relative schedule
-hours. The command is read-only. It does not include Overfill or Standby entries, assign a slot, or
+The command is read-only. It does not include Overfill or Standby entries, assign a slot, or
 change the schedule.
 
 ## Publish current openings
 
 - `/slot list day:<day>` returns Open Slots and Filled Slots.
-- `/slot button day:<day>` posts a persistent **Open slots** button. It is reposted after each new human message to keep it at or near the bottom of the channel, so it remains easy to reach. Each press refreshes the current open-slot response.
-- `/slot remove` deletes the channel's **Open slots** button and stops sticky reposts. Run `/slot button` again to enable it later.
+- `/slot post day:<day>` posts a persistent **Open slots** button. It is reposted after each new human message to keep it at or near the bottom of the channel, so it remains easy to reach. Each press refreshes the current open-slot response.
+- `/slot remove` deletes the channel's **Open slots** button and stops sticky reposts. Run `/slot post` again to enable it later.
 
 These are read-only views. Use the returned information with your server’s schedule-sign-up procedure. Some servers ping earlier or later. TiaraBot does not impose that timing.

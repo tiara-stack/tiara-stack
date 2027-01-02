@@ -1,4 +1,5 @@
-import { MembersCache } from "dfx-discord-utils/discord/cache";
+import { discordGatewayLayer } from "../discord/gateway";
+import { targetingLayer } from "./context";
 import {
   CommandHelper,
   InteractionResponse,
@@ -10,15 +11,14 @@ import {
   SheetWorkflowHttpClient,
   type SchedulesDeliverChannelFillersInput,
   type SheetWorkflowHttpClientShape,
-  SheetZeroClient,
 } from "../services";
 import { prefixedUnstorageLayer } from "../discord/cache";
-import { discordConfigLayer } from "../discord/config";
+
 import {
   makeRoomAutocomplete,
   makeRoomHandler,
   makeRoomPicker,
-  lookupReads,
+  monitorLookups,
   type LookupDeps,
 } from "./scheduleRooms";
 import { ApplicationIntegrationType, InteractionContextType } from "discord-api-types/v10";
@@ -29,7 +29,6 @@ import {
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 
 const fillersEnqueueRejectedMessage = "I couldn't start the filler lookup. Please try again.";
-const fillersEnqueueUnauthorizedMessage = "You aren't allowed to view fillers in that workspace.";
 const fillersEnqueuePendingMessage =
   "The filler lookup is still processing. I'll update this message when it finishes.";
 
@@ -50,7 +49,6 @@ export const enqueueChannelFillers = Effect.fn("fillers.enqueueWorkflow")(functi
     enqueue: workflowClient.enqueueSchedulesDeliverChannelFillers,
     clientOwnsInvocationId: true,
     rejectedMessage: fillersEnqueueRejectedMessage,
-    unauthorizedMessage: fillersEnqueueUnauthorizedMessage,
     pendingMessage: fillersEnqueuePendingMessage,
   });
 });
@@ -77,8 +75,9 @@ export const fillersCommandLayer = Layer.unwrap(
   Effect.gen(function* () {
     const workflow = yield* SheetWorkflowHttpClient;
     const store = yield* BotCapabilityStore;
+    const reads = yield* monitorLookups;
     const handler = yield* makeFillersHandler({
-      ...(yield* lookupReads),
+      ...reads,
       deliver: (input) =>
         Effect.flatMap(InteractionResponse, (response) =>
           enqueueChannelFillers(response, workflow, store, input),
@@ -109,20 +108,25 @@ export const fillersCommandLayer = Layer.unwrap(
               .addStringOption((o) =>
                 o.setName("room").setAutocomplete(true).setDescription("Scheduled room"),
               )
-              .addStringOption((o) => o.setName("server").setDescription("Target server ID")),
+              .addStringOption((o) =>
+                o
+                  .setName("server")
+                  .setDescription("Search servers by name or enter an ID")
+                  .setAutocomplete(true),
+              ),
           handler.submit,
         ),
       ),
       registerGlobalAutocompleteLayer(makeRoomPicker(handler)),
-      registerGlobalAutocompleteLayer(makeRoomAutocomplete("fillers")),
+      registerGlobalAutocompleteLayer(Effect.succeed(reads.serverAutocomplete("fillers"))),
+      registerGlobalAutocompleteLayer(Effect.succeed(makeRoomAutocomplete("fillers", reads))),
     );
   }),
 ).pipe(
   Layer.provide(
     Layer.mergeAll(
-      SheetWorkflowHttpClient.layer,
-      SheetZeroClient.layer,
-      MembersCache.layer.pipe(Layer.provide([prefixedUnstorageLayer, discordConfigLayer])),
+      targetingLayer,
+      discordGatewayLayer,
       BotCapabilityStore.layer.pipe(Layer.provide(prefixedUnstorageLayer)),
     ),
   ),

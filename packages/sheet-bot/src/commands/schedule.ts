@@ -1,4 +1,5 @@
 import { ApplicationIntegrationType, InteractionContextType } from "discord-api-types/v10";
+
 import { Effect, Layer } from "effect";
 
 import { CommandHelper, type CommandInteractionResponseContext } from "dfx-discord-utils/utils";
@@ -12,15 +13,17 @@ import {
 import {
   makeInteractionResponseReferenceInput,
   requireNumber,
-  beginServerCommand,
   serverOption,
-  resolveTargetUserIdentity,
 } from "../utils/commandHelpers";
-import { registerGlobalCommandLayer } from "../utils/registerGlobalCommandLayer";
+import { targetingLayer } from "./context";
+import { beginUserLookup, makeServerResolver, serverAutocomplete } from "./serverTargets";
+import {
+  registerGlobalAutocompleteLayer,
+  registerGlobalCommandLayer,
+} from "../utils/registerGlobalCommandLayer";
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 
 const scheduleEnqueueRejectedMessage = "I couldn't start the schedule lookup. Please try again.";
-const scheduleEnqueueUnauthorizedMessage = "You aren't allowed to view that user's schedule.";
 const scheduleEnqueuePendingMessage =
   "The schedule lookup is still processing. I'll update this message when it finishes.";
 type ScheduleWorkflowInput = Omit<SchedulesDeliverUserScheduleInput, "responseReference">;
@@ -42,12 +45,12 @@ export const enqueueSchedule = Effect.fn("schedule.enqueueWorkflow")(function* (
     enqueue: workflowClient.enqueueSchedulesDeliverUserSchedule,
     clientOwnsInvocationId: true,
     rejectedMessage: scheduleEnqueueRejectedMessage,
-    unauthorizedMessage: scheduleEnqueueUnauthorizedMessage,
     pendingMessage: scheduleEnqueuePendingMessage,
   });
 });
 
 export const makeScheduleCommand = Effect.gen(function* () {
+  const resolve = yield* makeServerResolver;
   const workflowClient = yield* SheetWorkflowHttpClient;
   const capabilityStore = yield* BotCapabilityStore;
 
@@ -73,10 +76,10 @@ export const makeScheduleCommand = Effect.gen(function* () {
         )
         .addStringOption(serverOption),
     Effect.fn("schedule.list")(function* (command) {
-      const { response, workspaceId } = yield* beginServerCommand(command);
+      const selected = yield* beginUserLookup(command, resolve);
+      if (!selected) return;
+      const { response, workspaceId, targetUser } = selected;
       const day = yield* requireNumber(command.optionValue("day"), "day");
-      const targetUser = yield* resolveTargetUserIdentity(command.optionUserValueOptional("user"));
-
       yield* enqueueSchedule(response, workflowClient, capabilityStore, {
         workspaceId,
         day,
@@ -87,10 +90,13 @@ export const makeScheduleCommand = Effect.gen(function* () {
   );
 });
 
-export const scheduleCommandLayer = registerGlobalCommandLayer(makeScheduleCommand).pipe(
+export const scheduleCommandLayer = Layer.mergeAll(
+  registerGlobalCommandLayer(makeScheduleCommand),
+  registerGlobalAutocompleteLayer(serverAutocomplete("schedule")),
+).pipe(
   Layer.provide(
     Layer.mergeAll(
-      SheetWorkflowHttpClient.layer,
+      targetingLayer,
       BotCapabilityStore.layer.pipe(Layer.provide(prefixedUnstorageLayer)),
     ),
   ),

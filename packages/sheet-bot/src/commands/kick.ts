@@ -1,3 +1,4 @@
+import { ApplicationIntegrationType, InteractionContextType } from "discord-api-types/v10";
 import type { KickReport } from "sheet-workflow-contracts";
 import {
   makeKickProgress,
@@ -26,7 +27,12 @@ import {
 
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { decodeWorkflowInvocationId, makeWorkflowInvocationId } from "sheet-workflow-http-client";
-import { queuedReceipt, RequestRecord, requestKey } from "../utils/requestReceipt";
+import {
+  roomSubmissionPending,
+  startingRoomReceipt,
+  RequestRecord,
+  requestKey,
+} from "../utils/requestReceipt";
 import { Effect, Layer, Option, Predicate, Schema } from "effect";
 
 import {
@@ -38,15 +44,12 @@ import {
   SheetWorkflowHttpRequestContext,
 } from "../services";
 import { prefixedUnstorageLayer } from "../discord/cache";
-import { registerSingleSubCommandLayer } from "../utils/registerGlobalCommandLayer";
+import { registerGlobalCommandLayer } from "../utils/registerGlobalCommandLayer";
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 
 import { registerGlobalAutocompleteLayer } from "../utils/registerGlobalCommandLayer";
 
 const kickEnqueueRejectedMessage = "I couldn't start member cleanup. Please try again.";
-const kickEnqueueUnauthorizedMessage = "You aren't allowed to run member cleanup.";
-const kickEnqueuePendingMessage =
-  "Member cleanup is still processing. I'll update this message when it finishes.";
 export const enqueueKick = Effect.fn("kick.enqueueWorkflow")(function* (
   response: Pick<CommandInteractionResponseContext, "editReply">,
   workflowClient: Pick<SheetWorkflowHttpClientShape, "enqueueMembersKick">,
@@ -59,24 +62,22 @@ export const enqueueKick = Effect.fn("kick.enqueueWorkflow")(function* (
   const storage = yield* Unstorage;
   const owner = yield* Interaction.user();
   const recovery = input.recovery;
-  if (!recovery) {
-    const receipt = yield* queuedReceipt({
-      workspaceId: input.workspaceId,
-      operation: "Lockdown cleanup",
-      reference: { invocationId, contractIdentity: "members.kick", wireVersion: "1" },
+  const record = {
+    workspaceId: input.workspaceId,
+    operation: "Lockdown cleanup",
+    reference: { invocationId, contractIdentity: "members.kick", wireVersion: "1" },
+  } as const;
+  const receipt = yield* startingRoomReceipt(record, input, recovery ? requestNumber : undefined);
+  if (!receipt.components)
+    return yield* response.editReply({
+      payload: { content: "Could not save the cleanup request. No roles removed." },
     });
-    if (!receipt.components)
-      return yield* response.editReply({
-        payload: { content: "Could not save the cleanup request. No roles removed." },
-      });
-    yield* response.editReply({
-      payload: {
-        ...receipt,
-        content:
-          "Submitting lockdown request #" + requestNumber + ". Check /requests for progress.",
-      },
-    });
-  }
+  const removeReceipt = recovery
+    ? Effect.void
+    : Effect.tryPromise(() =>
+        storage.compareAndRemoveItem(requestKey(owner.id, confirmation), record),
+      ).pipe(Effect.ignore({ log: true }));
+  yield* response.editReply({ payload: receipt }).pipe(Effect.onError(() => removeReceipt));
   yield* enqueueSheetWorkflow({
     response,
     operation: "member cleanup",
@@ -106,10 +107,15 @@ export const enqueueKick = Effect.fn("kick.enqueueWorkflow")(function* (
         ),
       );
     },
+    report: (content) =>
+      Effect.gen(function* () {
+        if (content === roomSubmissionPending) return;
+        yield* removeReceipt;
+        yield* response.editReply({ payload: { content, components: [] } });
+      }),
     clientOwnsInvocationId: true,
     rejectedMessage: kickEnqueueRejectedMessage,
-    unauthorizedMessage: kickEnqueueUnauthorizedMessage,
-    pendingMessage: kickEnqueuePendingMessage + " Request #" + requestNumber,
+    pendingMessage: roomSubmissionPending,
   });
 });
 
@@ -153,7 +159,7 @@ export const loadKickRecovery =
       };
     });
 
-const makeManualSubCommand = Effect.gen(function* () {
+const makeKickCommand = Effect.gen(function* () {
   const workflowClient = yield* SheetWorkflowHttpClient;
   const capabilityStore = yield* BotCapabilityStore;
 
@@ -182,6 +188,7 @@ const makeManualSubCommand = Effect.gen(function* () {
           const { result } = yield* terminalRunFromSubscription(() =>
             zero.observeMembersKick(user.id, ref),
           );
+          if (result._tag === "Failure") return yield* Effect.fail(result.failure);
           if (
             result._tag !== "Success" ||
             result.value.workspaceId !== target.workspaceId ||
@@ -203,10 +210,25 @@ const makeManualSubCommand = Effect.gen(function* () {
   yield* registry.register(
     Ix.builder.add(yield* makeRoomPicker(handler)).catchAllCause(Effect.log),
   );
-  return yield* CommandHelper.makeSubCommand(
+  return yield* buildKickCommand(handler.submit);
+});
+
+export const buildKickCommand = (
+  submit: Effect.Success<ReturnType<typeof makeKickHandler>>["submit"],
+) =>
+  CommandHelper.makeCommand(
     (builder) =>
       builder
-        .setName("manual")
+        .setName("kick")
+        .setIntegrationTypes(
+          ApplicationIntegrationType.GuildInstall,
+          ApplicationIntegrationType.UserInstall,
+        )
+        .setContexts(
+          InteractionContextType.BotDM,
+          InteractionContextType.Guild,
+          InteractionContextType.PrivateChannel,
+        )
         .setDescription("Review and remove lockdown roles")
         .addStringOption(roomServerOption)
         .addStringOption(runningRoomOption)
@@ -214,17 +236,11 @@ const makeManualSubCommand = Effect.gen(function* () {
           o.setName("retry").setDescription("Original lockdown request number to recheck"),
         )
         .addNumberOption((o) => o.setName("hour").setDescription("Schedule hour to review")),
-    (command) => handler.submit(command),
+    (command) => submit(command),
   );
-});
 
 export const kickCommandLayer = Layer.mergeAll(
-  registerSingleSubCommandLayer({
-    commandName: "kick",
-    commandDescription: "Review lockdown role cleanup",
-    subCommandName: "manual",
-    makeSubCommand: makeManualSubCommand,
-  }),
+  registerGlobalCommandLayer(makeKickCommand),
   ...(["server", "room"] as const).map((key) =>
     registerGlobalAutocompleteLayer(
       checkinServices.pipe(Effect.map((svc) => roomAutocompleteDefinition(svc, key, "kick"))),

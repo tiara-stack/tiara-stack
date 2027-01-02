@@ -3,6 +3,7 @@ import { Effect, Schema } from "effect";
 import type { SqlClient } from "effect/unstable/sql";
 import {
   WebSheetConfiguration,
+  replacementProgressDiagnostic,
   configurationBindingDiagnostics,
   formatSheetRangeOption,
   sheetConfigurationRanges,
@@ -207,13 +208,7 @@ export const reviewReplacement = (sql: SqlClient.SqlClient, request: Request) =>
       if (writing) {
         // A past initial setup for this ID cannot confer approval on its replacement.
         yield* sql`DELETE FROM sheet_verified_binding WHERE workspace_id=${workspaceId} AND spreadsheet_id=${spreadsheetId}`;
-        if (!complete)
-          diagnostics.push({
-            code: "Conflict",
-            severity: "error",
-            path: "spreadsheetId",
-            message: `Replacement review: ${approved} of ${total} approved. Resume with /sheet connect.`,
-          });
+        if (!complete) diagnostics.push(replacementProgressDiagnostic(approved, total));
         const changed =
           yield* sql`UPDATE sheet_db_config_workspace_sheet SET draft=${JSON.stringify(configuration)},
         draft_version=${nextVersion}, base_revision_id=coalesce(base_revision_id,active_revision_id),

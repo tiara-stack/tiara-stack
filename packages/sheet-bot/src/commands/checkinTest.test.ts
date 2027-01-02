@@ -17,7 +17,7 @@ import {
   MessageFlags,
 } from "discord-api-types/v10";
 import { ConfigProvider, Context, Deferred, Effect, Fiber, Layer, Schema } from "effect";
-import { interaction } from "./commandFixture";
+import { interaction, selectionDenied, Unauthorized } from "./commandFixture";
 import { makeTestHandler } from "./checkinTest";
 
 const server = { id: "123456789012345680", name: "North" };
@@ -39,6 +39,8 @@ class TestTranscript extends Context.Service<
       workspaceId: string;
       reads: number;
       slow: boolean;
+      uncertain: boolean;
+      reject: boolean;
       monitor: string;
     };
   }
@@ -51,6 +53,8 @@ const transcriptLayer = Layer.sync(TestTranscript, () => ({
     workspaceId: server.id,
     reads: 0,
     slow: false,
+    uncertain: false,
+    reject: false,
     monitor: "400",
   },
 }));
@@ -58,8 +62,10 @@ const reference = Schema.decodeSync(ResponseReference)("test-reference");
 const fixture = Effect.gen(function* () {
   const { events, sends, state } = yield* TestTranscript;
   const handler = yield* makeTestHandler({
-    capabilities: () =>
-      state.slow ? Effect.sleep("3 seconds").pipe(Effect.as(state)) : Effect.succeed(state),
+    capabilities: () => {
+      if (state.uncertain) return Effect.fail(new Error("private"));
+      return state.slow ? Effect.sleep("3 seconds").pipe(Effect.as(state)) : Effect.succeed(state);
+    },
     monitor: () =>
       Effect.sync(() => {
         state.reads++;
@@ -82,16 +88,18 @@ const fixture = Effect.gen(function* () {
           response,
           {
             enqueueCheckinsTestAuto: (payload) =>
-              Effect.sync(() => {
-                sends.push(payload);
-                return {
-                  invocationId: workflowInvocationIdFromString(
-                    "123e4567-e89b-42d3-a456-426614174000",
-                  ),
-                  contractIdentity: CheckinsTestAuto.identity,
-                  wireVersion: CheckinsTestAuto.wireVersion,
-                };
-              }),
+              state.reject
+                ? Effect.fail(new Unauthorized({ message: "private" }))
+                : Effect.sync(() => {
+                    sends.push(payload);
+                    return {
+                      invocationId: workflowInvocationIdFromString(
+                        "123e4567-e89b-42d3-a456-426614174000",
+                      ),
+                      contractIdentity: CheckinsTestAuto.identity,
+                      wireVersion: CheckinsTestAuto.wireVersion,
+                    };
+                  }),
           },
           {
             issueResponseReference: (details) => {
@@ -212,7 +220,7 @@ it.effect(
     Effect.gen(function* () {
       const { events, sends, run } = yield* fixture;
       yield* run(undefined, "123456789012345681");
-      expect(events).toEqual([privateReply, { content: expect.stringContaining("Manage Server") }]);
+      expect(events).toEqual([privateReply, { content: selectionDenied }]);
       expect(sends).toEqual([]);
     }),
 );
@@ -225,7 +233,7 @@ it.effect("rejects DMs, missing Manage Server and cross-server confirmation priv
     state.capabilities = ["manage"];
     yield* run();
     yield* run("confirm", "other");
-    expect(events[1]).toMatchObject({ content: expect.stringContaining("Manage Server") });
+    expect(events[1]).toMatchObject({ content: selectionDenied });
     expect(events[3]).toEqual(events[1]);
     expect(events[7]).toMatchObject({ content: expect.stringContaining("unavailable") });
     expect(events.filter((_, i) => i % 2 === 0)).toEqual(Array(4).fill(privateReply));
@@ -242,10 +250,7 @@ for (const capabilities of [["monitor"], [], ["manage"], ["manage", "monitor"]])
         state.capabilities = capabilities;
         yield* run();
         if (!capabilities.includes("manage")) {
-          expect(events).toEqual([
-            privateReply,
-            { content: expect.stringContaining("Manage Server") },
-          ]);
+          expect(events).toEqual([privateReply, { content: selectionDenied }]);
           expect(state.reads).toBe(0);
           expect(sends).toEqual([]);
           return;
@@ -257,18 +262,16 @@ for (const capabilities of [["monitor"], [], ["manage"], ["manage", "monitor"]])
       }),
   );
 }
-for (const reason of ["revoked", "wrong workspace"]) {
+for (const reason of ["revoked", "wrong workspace", "uncertain"]) {
   it.effect("privately rejects confirmation before rediscovery when access is " + reason, () =>
     Effect.gen(function* () {
       const { state, run, sends, events } = yield* fixture;
       yield* run();
       if (reason === "revoked") state.capabilities = ["monitor"];
+      else if (reason === "uncertain") state.uncertain = true;
       else state.workspaceId = "123456789012345681";
       yield* run("confirm");
-      expect(events.slice(2)).toEqual([
-        privateReply,
-        { content: expect.stringContaining("Manage Server") },
-      ]);
+      expect(events.slice(2)).toEqual([privateReply, { content: selectionDenied }]);
       expect(state.reads).toBe(1);
       expect(sends).toEqual([]);
     }),
@@ -310,5 +313,17 @@ it.effect("acknowledges privately while a slow confirmation rechecks access", ()
     yield* TestClock.adjust("1 second");
     yield* Fiber.join(click);
     expect(sends).toHaveLength(1);
+  }),
+);
+
+it.effect("denies a revoked test enqueue privately without posting a preview", () =>
+  Effect.gen(function* () {
+    const { run, state, events, sends } = yield* fixture;
+    yield* run();
+    state.reject = true;
+    yield* run("confirm");
+    expect(events[2]).toEqual(privateReply);
+    expect(events.at(-1)).toEqual({ content: selectionDenied });
+    expect(sends).toEqual([]);
   }),
 );

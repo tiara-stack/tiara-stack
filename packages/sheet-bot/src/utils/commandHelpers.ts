@@ -1,9 +1,20 @@
-import { Effect, Option, Predicate, Schema, pipe } from "effect";
+import { Effect, Match, Option, Predicate, Schema, pipe } from "effect";
 import { Interaction, InteractionResponse } from "dfx-discord-utils/utils";
 import { MessageFlags } from "discord-api-types/v10";
 import type { NumberOptionBuilder, StringOptionBuilder } from "dfx-discord-utils/utils";
 import { interactionDeadlineEpochMs } from "./interactionDeadline";
 import * as Data from "effect/Data";
+
+export const denied = "I couldn’t access that selection. Check your selection or permissions.";
+
+export const accessFailure = (error: unknown) =>
+  Match.value(error).pipe(
+    Match.when({ _tag: "WorkflowObservationUnauthorized" }, () => true),
+    Match.when({ _tag: "WorkflowInvocationUnauthorized" }, () => true),
+    Match.when({ _tag: "AuthorizationRevoked" }, () => true),
+    Match.when({ _tag: "Declared", error: { _tag: "AuthorizationRevoked" } }, () => true),
+    Match.orElse(() => false),
+  );
 
 class SheetBotUtilsCommandHelpersError extends Data.TaggedError(
   "SheetBotUtilsCommandHelpersError",
@@ -17,7 +28,7 @@ type DiscordUserIdentity = {
   readonly username: string;
 };
 
-const isDiscordSnowflakeId = (value: string): boolean => /^\d{17,20}$/.test(value);
+export const isDiscordSnowflakeId = (value: string): boolean => /^\d{17,20}$/.test(value);
 
 const decodeDiscordSnowflakeId = (value: string, label: string): Effect.Effect<string, Error> =>
   isDiscordSnowflakeId(value)
@@ -56,42 +67,19 @@ export const requireString = (value: unknown, label: string): Effect.Effect<stri
     ? Effect.succeed(value)
     : Effect.fail(new SheetBotUtilsCommandHelpersError({ message: `${label} must be a string` }));
 
-export const requireBoolean = (value: unknown, label: string): Effect.Effect<boolean, Error> =>
-  Predicate.isBoolean(value)
-    ? Effect.succeed(value)
-    : Effect.fail(new SheetBotUtilsCommandHelpersError({ message: `${label} must be a boolean` }));
-
 export const requireNumber = (value: unknown, label: string): Effect.Effect<number, Error> =>
   Predicate.isNumber(value)
     ? Effect.succeed(value)
     : Effect.fail(new SheetBotUtilsCommandHelpersError({ message: `${label} must be a number` }));
 
 export const serverOption = (option: StringOptionBuilder) =>
-  option.setName("server").setDescription("Target server ID (defaults to this server)");
-
-export const serverIdOption = (description: string) => (option: StringOptionBuilder) =>
-  option.setName("server_id").setDescription(description);
+  option
+    .setName("server")
+    .setDescription("Search servers by name or enter an ID")
+    .setAutocomplete(true);
 
 export const requiredDayOption = (description: string) => (option: NumberOptionBuilder) =>
   option.setName("day").setDescription(description).setRequired(true);
-
-export const optionalPayloadField = <const Key extends string, Value>(
-  key: Key,
-  value: Option.Option<Value>,
-): Partial<Record<Key, Value>> =>
-  pipe(
-    value,
-    Option.match({
-      onSome: (resolved) =>
-        ({
-          [key]: resolved,
-        }) /* oxlint-disable typescript/no-unsafe-type-assertion -- inherited master site */ as Record<
-          Key,
-          Value
-        > /* oxlint-enable typescript/no-unsafe-type-assertion -- inherited master site */,
-      onNone: () => ({}),
-    }),
-  );
 
 const toDiscordUserIdentity = (value: unknown): Option.Option<DiscordUserIdentity> =>
   Option.all({
@@ -144,15 +132,6 @@ export const deferEphemeralReply = Effect.gen(function* () {
   yield* response.deferReply({ flags: MessageFlags.Ephemeral });
   return response;
 });
-
-export const beginServerCommand = (command: {
-  optionValueOptional(name: "server"): Option.Option<string>;
-}) =>
-  Effect.gen(function* () {
-    const response = yield* deferEphemeralReply;
-    const workspaceId = yield* resolveWorkspaceId(command.optionValueOptional("server"));
-    return { response, workspaceId };
-  });
 
 const getInteractionChannelId = Effect.gen(function* () {
   const interactionChannel = yield* Interaction.channel();

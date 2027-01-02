@@ -1,16 +1,16 @@
 ---
 title: Generate and post room order
-description: Use /room_order manual and its navigation, send, and pin controls.
+description: Use /order and its navigation, send, and pin controls.
 ---
 
 ## Generate the draft
 
-Run `/room_order manual` with the underscore included. It accepts these optional inputs:
+Run `/order`. It accepts these optional inputs:
 
-- `channel_name`.
+- `room`.
 - `hour`.
-- `heal` for the healer-needed value.
-- `server_id`.
+- `healers` for the healer-needed value.
+- `server`.
 
 TiaraBot resolves the running room/hour, generates an order from sheet data, and posts an interactive draft in the running room.
 The complete draft appears immediately and may briefly include the muted line **Controls are being

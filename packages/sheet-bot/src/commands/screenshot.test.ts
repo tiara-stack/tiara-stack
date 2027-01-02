@@ -1,5 +1,19 @@
+import { roomLabels } from "./roomLabels";
+import { handlers } from "dfx/Interactions/handlers";
+import type { APIApplicationCommandAutocompleteInteraction } from "dfx/types";
+import {
+  ApplicationCommandOptionType as Kind,
+  ApplicationCommandType,
+} from "discord-api-types/v10";
+import { choiceValue, makeSearchRetries } from "./context";
 import { enqueueChannelFillers, makeFillersHandler } from "./fillers";
-import { lookupReads, makeRoomPicker, scheduleRooms } from "./scheduleRooms";
+import {
+  lookupReads,
+  makeRoomPicker,
+  scheduleRooms,
+  scopedLookups,
+  makeRoomAutocomplete,
+} from "./scheduleRooms";
 import { expect, it } from "@effect/vitest";
 import { Discord, DiscordREST, Ix } from "dfx";
 import { InteractionResponse, provideInteractionToken } from "dfx-discord-utils/utils";
@@ -23,7 +37,7 @@ import {
   Schema,
 } from "effect";
 import { WorkspaceId } from "sheet-workflow-contracts/values";
-import { interaction } from "./commandFixture";
+import { interaction, Unauthorized } from "./commandFixture";
 import { ResponseReference } from "sheet-bot-api";
 import { SheetWorkflowHttpClient, SheetZeroClient } from "../services";
 import {
@@ -41,11 +55,9 @@ const room = { workspaceId, conversationId: "200", name: "Room A", running: true
 const deniedReply = {
   content: "I couldn’t access that selection. Check your selection or permissions.",
 };
-const fixture = Effect.gen(function* () {
+const makeCaptureState = () => {
   // Share the transcript across a command and its follow-ups, never across tests.
   const captures: (typeof request & { conversationName: string })[] = [];
-  const readStarted = yield* Deferred.make<void>();
-  const resumeRead = yield* Deferred.make<void>();
   const events: unknown[] = [];
   let publication: Effect.Effect<void, unknown> = Effect.void;
   const publishWith = (effect: Effect.Effect<void, unknown>) => {
@@ -61,6 +73,15 @@ const fixture = Effect.gen(function* () {
     server: Option.none<string>(),
     explicit: Option.none<string>(),
   };
+  return { captures, events, publishWith, state, publication: () => publication };
+};
+const CaptureState = Context.Service<ReturnType<typeof makeCaptureState>>(
+  "test/screenshotCaptureState",
+);
+const fixture = Effect.gen(function* () {
+  const { captures, events, publishWith, state, publication } = yield* CaptureState;
+  const readStarted = yield* Deferred.make<void>();
+  const resumeRead = yield* Deferred.make<void>();
   const handler = yield* makeScreenshotHandler({
     authorize: (server) =>
       Effect.sync(() => {
@@ -96,7 +117,7 @@ const fixture = Effect.gen(function* () {
     editReply: ({ payload }) =>
       Effect.gen(function* () {
         events.push(payload);
-        if (payload.components) yield* publication;
+        if (payload.components) yield* publication();
       }),
   });
   const run = (channel: string, pick?: { custom_id: string; value: string }, user = "400") =>
@@ -121,7 +142,7 @@ const fixture = Effect.gen(function* () {
       Effect.provide(response),
     );
   return { events, state, run, captures, readStarted, resumeRead, publishWith };
-});
+}).pipe(Effect.provide(Layer.sync(CaptureState, makeCaptureState)));
 const privateReply = { flags: MessageFlags.Ephemeral };
 const page = (payload: unknown) => {
   const data = Schema.decodeUnknownSync(
@@ -398,9 +419,11 @@ const recordReplies = (events: unknown[]) =>
       }),
   });
 
-for (const command of ["screenshot", "fillers"] as const) {
+for (const { command, revoked } of (["screenshot", "fillers"] as const).flatMap((command) =>
+  [false, true].map((revoked) => ({ command, revoked })),
+)) {
   it.effect(
-    `routes the registered ${command} picker only to the authorized follow-up’s private response`,
+    `routes the registered ${command} picker only to the authorized follow-up’s private response · revoked=${revoked}`,
     () =>
       Effect.gen(function* () {
         const { events, issued } = yield* LookupTranscript;
@@ -424,13 +447,15 @@ for (const command of ["screenshot", "fillers"] as const) {
             readonly wireVersion: Version;
           }) =>
           (payload: unknown) =>
-            Deferred.succeed(enqueued, payload).pipe(
-              Effect.as({
-                invocationId,
-                contractIdentity: contract.identity,
-                wireVersion: contract.wireVersion,
-              }),
-            );
+            revoked
+              ? Effect.fail(new Unauthorized({ message: "private policy" }))
+              : Deferred.succeed(enqueued, payload).pipe(
+                  Effect.as({
+                    invocationId,
+                    contractIdentity: contract.identity,
+                    wireVersion: contract.wireVersion,
+                  }),
+                );
         const workflow = {
           enqueueScreenshotsCaptureAndDeliver: recordEnqueue(ScreenshotsCaptureAndDeliver),
           enqueueSchedulesDeliverChannelFillers: recordEnqueue(SchedulesDeliverChannelFillers),
@@ -480,6 +505,18 @@ for (const command of ["screenshot", "fillers"] as const) {
         expect(events.slice(-2)).toEqual([privateReply, deniedReply]);
         expect(issued).toEqual([]);
         expect(yield* Deferred.isDone(enqueued)).toBe(false);
+        if (revoked) {
+          yield* handler.select.pipe(
+            provideInteractionToken,
+            Effect.provideService(Ix.Interaction, click),
+            Effect.provideService(Ix.MessageComponentData, click.data),
+            Effect.provide(recordReplies(events)),
+          );
+          expect(events.slice(-2)).toEqual([privateReply, deniedReply]);
+          expect(issued).toHaveLength(1);
+          expect(yield* Deferred.isDone(enqueued)).toBe(false);
+          return;
+        }
         const initial = yield* picker.handle.pipe(
           Effect.provideService(Ix.Interaction, click),
           Effect.provideService(Ix.MessageComponentData, click.data),
@@ -862,3 +899,555 @@ it.effect(
       );
     }).pipe(Effect.provide(transcriptLayer)),
 );
+
+const AutocompleteReplies = Context.Service<unknown[]>("test/lookupAutocompleteReplies");
+const autocompleteRepliesLayer = Layer.sync(AutocompleteReplies, () => []);
+const LookupState = Context.Service<{
+  state: { allowed: boolean; name: string; running: boolean; names: readonly string[] };
+  loaded: string[];
+  events: unknown[];
+  delivered: unknown[];
+}>("test/lookupState");
+const lookupStateLayer = Layer.sync(LookupState, () => ({
+  state: { allowed: true, name: "North", running: false, names: ["Room A"] },
+  loaded: [],
+  events: [],
+  delivered: [],
+}));
+
+const lookupAutocomplete = (
+  reads: ReturnType<typeof scopedLookups>,
+  command: "screenshot" | "fillers",
+  ix: ReturnType<typeof interaction>,
+  roomFocus?: { server?: string; query?: string },
+) =>
+  Effect.gen(function* () {
+    const input: APIApplicationCommandAutocompleteInteraction = {
+      ...ix,
+      type: InteractionType.ApplicationCommandAutocomplete,
+      data: {
+        id: ix.data.id,
+        name: command,
+        type: ApplicationCommandType.ChatInput,
+        options:
+          roomFocus === undefined
+            ? [{ type: Kind.String, name: "server", value: "", focused: true }]
+            : [
+                ...(roomFocus.server === undefined
+                  ? []
+                  : [{ type: Kind.String, name: "server", value: roomFocus.server } as const]),
+                ...(command === "screenshot"
+                  ? [{ type: Kind.Number, name: "day", value: "2" } as const]
+                  : [
+                      { type: Kind.Integer, name: "start_hour", value: "4" } as const,
+                      { type: Kind.Integer, name: "end_hour", value: "8" } as const,
+                    ]),
+                {
+                  type: Kind.String,
+                  name: "room",
+                  value: roomFocus.query ?? "room",
+                  focused: true,
+                },
+              ],
+      },
+    };
+    const definitions = Ix.builder
+      .add(reads.serverAutocomplete(command))
+      .add(makeRoomAutocomplete(command, reads));
+    const replies = yield* Effect.provide(AutocompleteReplies, autocompleteRepliesLayer);
+    const dispatch = handlers(definitions.definitions, (_, reply) =>
+      Effect.sync(() => {
+        replies.push(reply);
+      }),
+    );
+    yield* dispatch[InteractionType.ApplicationCommandAutocomplete](input).pipe(
+      Effect.provideService(Ix.Interaction, input),
+    );
+    expect(replies).toHaveLength(1);
+    return Schema.decodeUnknownSync(
+      Schema.Struct({
+        data: Schema.Struct({
+          choices: Schema.Array(Schema.Struct({ name: Schema.String, value: Schema.String })),
+        }),
+      }),
+    )(replies[0]).data.choices;
+  });
+
+const lookupDirectory = Effect.gen(function* () {
+  const remote = { id: "100000000000000002", name: "North" };
+  const local = { id: workspaceId, name: "North" };
+  const hidden = { id: "100000000000000003", name: "Secret" };
+  const { state, loaded } = yield* LookupState;
+  const reads = scopedLookups(
+    {
+      retries: yield* makeSearchRetries,
+      servers: Effect.sync(() => [local, { ...remote, name: state.name }, hidden]),
+      workflow: {
+        authorizationLoadWorkspaceCapabilities: {
+          enqueue: () => Effect.die("Unexpected manager check"),
+          get: () => Stream.never,
+          list: () => Stream.never,
+        },
+      },
+      observe: () => Stream.never,
+      serverName: () => Effect.die("Unexpected name lookup"),
+      channelNames: () => Effect.die("Unexpected channels"),
+      conversations: () => Effect.die("Unexpected running rooms"),
+    },
+    {
+      authorize: (id) => Effect.sync(() => state.allowed && id !== hidden.id),
+      conversations: (id) =>
+        Effect.sync(() => {
+          loaded.push(id);
+          return scheduleRooms(
+            id,
+            state.running ? [{ ...room, workspaceId: id, conversationId: "300" }] : [],
+            state.names,
+          );
+        }),
+    },
+  );
+  return { reads, state, loaded, remote, local, hidden };
+});
+
+const lookupSession = (command: "screenshot" | "fillers") =>
+  Effect.gen(function* () {
+    const directory = yield* lookupDirectory;
+    const { reads } = directory;
+    const { events, delivered } = yield* LookupState;
+    const deps = {
+      ...reads,
+      deliver: (input: unknown) =>
+        Effect.sync(() => {
+          delivered.push(input);
+        }),
+    };
+    const handler = yield* {
+      screenshot: () => makeScreenshotHandler(deps),
+      fillers: () => makeFillersHandler(deps),
+    }[command]();
+    const ix = interaction("300", "400", command);
+    const submitLookup = (server?: string, chosen?: string) =>
+      handler
+        .submit({
+          optionValue: (key: "start_hour" | "end_hour" | "day") =>
+            ({ start_hour: 4, end_hour: 8, day: 2 })[key],
+          optionValueOptional: (key) => Option.fromNullishOr({ server, room: chosen }[key]),
+        })
+        .pipe(Effect.provideService(Ix.Interaction, ix), Effect.provide(recordReplies(events)));
+    const selectLookup = (pick: { custom_id: string; value: string }) =>
+      handler.select.pipe(
+        Effect.provideService(Ix.MessageComponentData, {
+          custom_id: pick.custom_id,
+          component_type: ComponentType.StringSelect,
+          values: [pick.value],
+        }),
+        Effect.provideService(Ix.Interaction, { ...ix, id: String(events.length + 1) }),
+        Effect.provide(recordReplies(events)),
+      );
+    return { ...directory, events, delivered, ix, submitLookup, selectLookup };
+  });
+
+for (const command of ["screenshot", "fillers"] as const) {
+  it.effect(command + " uses the invoking guild for room suggestions and local inference", () =>
+    Effect.gen(function* () {
+      const { reads, remote, local, state, loaded, events, delivered, ix, submitLookup } =
+        yield* lookupSession(command);
+      state.running = true;
+      delete ix.guild_id;
+      ix.guild = { id: local.id, features: [], locale: ix.locale };
+      const rooms = (server?: string) =>
+        lookupAutocomplete(reads, command, ix, server === undefined ? {} : { server });
+      expect(yield* rooms()).toMatchObject([{ name: "Room A" }]);
+      yield* submitLookup();
+      expect(delivered).toMatchObject([{ workspaceId: local.id, conversationName: "Room A" }]);
+      expect(events).toEqual([privateReply]);
+      // The remote room deliberately reuses the local channel ID. It must still prompt.
+      const selected = choiceValue(remote);
+      const remoteRooms = yield* rooms(selected);
+      yield* submitLookup(selected);
+      expect(page(events.at(-1)).options[0]?.label).toBe("Room A");
+      expect(delivered).toHaveLength(1);
+      // The top-level ID wins when both representations are present.
+      ix.guild_id = remote.id;
+      expect(yield* rooms()).toEqual(remoteRooms);
+      yield* submitLookup();
+      expect(delivered).toMatchObject([
+        { workspaceId: local.id },
+        { workspaceId: remote.id, conversationName: "Room A" },
+      ]);
+      delete ix.guild_id;
+      delete ix.guild;
+      expect(yield* rooms()).toEqual([]);
+      yield* submitLookup();
+      expect(events.slice(-2)).toEqual([privateReply, deniedReply]);
+      expect(loaded).toEqual([local.id, local.id, remote.id, remote.id, remote.id, remote.id]);
+      expect(delivered).toHaveLength(2);
+    }).pipe(Effect.provide(lookupStateLayer)),
+  );
+
+  it.effect(command + " scopes DM and remote choices and refuses stale or revoked selections", () =>
+    Effect.gen(function* () {
+      const { reads, remote, local, hidden, state, loaded, events, delivered, ix, submitLookup } =
+        yield* lookupSession(command);
+      ix.user = Option.getOrThrow(Option.fromNullishOr(ix.member?.user));
+      delete ix.guild_id;
+      delete ix.member;
+      const servers = yield* lookupAutocomplete(reads, command, ix);
+      expect(servers.map((s) => s.value)).toEqual([choiceValue(local), choiceValue(remote)]);
+      expect(servers[0]?.name).not.toEqual(servers[1]?.name);
+      expect(JSON.stringify(servers)).not.toContain("Secret");
+      const selected = servers[1]!.value;
+      const rooms = yield* lookupAutocomplete(reads, command, ix, { server: selected });
+      expect(rooms).toMatchObject([{ name: "Room A" }]);
+      const chosen = rooms[0]!.value;
+      const submit = (server?: string) => submitLookup(server, chosen);
+      yield* submit();
+      expect(events).toEqual([privateReply, deniedReply]);
+      yield* submit(selected);
+      ix.guild_id = workspaceId;
+      yield* submit(selected);
+      expect(delivered).toEqual(
+        Array(2).fill({
+          workspaceId: remote.id,
+          conversationName: "Room A",
+          ...(command === "screenshot" ? { day: 2 } : { startHour: 4, finishHour: 8 }),
+        }),
+      );
+      yield* submit(choiceValue(local));
+      expect(events.at(-1)).toEqual(deniedReply);
+      expect(loaded).toEqual([remote.id, remote.id, remote.id, local.id]);
+      state.name = "Renamed";
+      expect(yield* lookupAutocomplete(reads, command, ix, { server: selected })).toEqual([]);
+      yield* submit(selected);
+      yield* submit(choiceValue(hidden));
+      state.name = remote.name;
+      state.allowed = false;
+      expect(yield* lookupAutocomplete(reads, command, ix)).toEqual([]);
+      expect(yield* lookupAutocomplete(reads, command, ix, { server: selected })).toEqual([]);
+      yield* submit(selected);
+      yield* submit(remote.id);
+      expect(events.slice(-8)).toEqual([
+        privateReply,
+        deniedReply,
+        privateReply,
+        deniedReply,
+        privateReply,
+        deniedReply,
+        privateReply,
+        deniedReply,
+      ]);
+      expect(loaded).toHaveLength(4);
+      expect(delivered).toHaveLength(2);
+    }).pipe(Effect.provide(lookupStateLayer)),
+  );
+}
+
+const sharedStart = "Room " + "🌙".repeat(70);
+const sharedEnd = "🌿".repeat(65);
+const eastRoom = sharedStart + " East " + sharedEnd;
+const westRoom = sharedStart + " West " + sharedEnd;
+const expectedLookup = (
+  command: "screenshot" | "fillers",
+  id: string,
+  conversationName: string,
+) => ({
+  workspaceId: id,
+  conversationName,
+  ...(command === "screenshot" ? { day: 2 } : { startHour: 4, finishHour: 8 }),
+});
+const expectValidLabels = (labels: readonly string[]) => {
+  expect(new Set(labels).size).toBe(labels.length);
+  for (const label of labels) {
+    expect(label.length).toBeGreaterThan(0);
+    expect(label.length).toBeLessThanOrEqual(100);
+    expect(label).not.toMatch(/\p{Cs}/u);
+  }
+};
+for (const command of ["screenshot", "fillers"] as const) {
+  for (const [direction, target] of [
+    ["East", eastRoom],
+    ["West", westRoom],
+  ] as const) {
+    it.effect(
+      command + " completes only the chosen unmapped " + direction + " room across pages",
+      () =>
+        Effect.gen(function* () {
+          const { reads, state, events, delivered, remote, ix, submitLookup, selectLookup } =
+            yield* lookupSession(command);
+          const server = choiceValue(remote);
+          state.names = [eastRoom, ...Array.from({ length: 24 }, (_, i) => "Room " + i), westRoom];
+          const suggestions = yield* lookupAutocomplete(reads, command, ix, {
+            server,
+            query: direction,
+          });
+          expect(suggestions).toHaveLength(1);
+          expect(suggestions[0]?.name).toContain(direction);
+          expect(suggestions[0]!.value.length).toBeLessThanOrEqual(100);
+          yield* submitLookup(server);
+          expect(events[0]).toEqual(privateReply);
+          const first = events.at(-1);
+          const firstLabels = page(first).options.map((o) => o.label);
+          expect(firstLabels).toContain("Room 0");
+          expect(firstLabels[0]).toContain("East");
+          const next = choose(first, "Next page");
+          yield* selectLookup(next);
+          const second = events.at(-1);
+          const secondLabels = page(second).options.map((o) => o.label);
+          expect(secondLabels.some((label) => label.includes("West"))).toBe(true);
+          expectValidLabels([...firstLabels, ...secondLabels]);
+          expect(delivered).toEqual([]);
+          let current = second;
+          if (direction === "East") {
+            yield* selectLookup(choose(second, "Previous page"));
+            current = events.at(-1);
+          }
+          const picked = choose(current, suggestions[0]!.name);
+          state.names = [...state.names].reverse();
+          yield* selectLookup(picked);
+          yield* selectLookup(picked);
+          expect(delivered).toEqual([expectedLookup(command, remote.id, target)]);
+          expect(events.at(-1)).toEqual(deniedReply);
+        }).pipe(Effect.provide(lookupStateLayer)),
+    );
+  }
+  it.effect(
+    command + " distinguishes long suffixes and equal abbreviations in autocomplete and selection",
+    () =>
+      Effect.gen(function* () {
+        const { reads, state, remote, ix, events, delivered, submitLookup, selectLookup } =
+          yield* lookupSession(command);
+        const server = choiceValue(remote);
+        const prefix = "Room " + "x".repeat(105);
+        const literal = prefix.slice(0, 50) + "…" + (prefix + " Alpha").slice(-49);
+        const names = [prefix + " Alpha", prefix + " Beta", eastRoom, westRoom, literal, "Room A"];
+        state.names = names;
+        const choices = yield* lookupAutocomplete(reads, command, ix, { server });
+        expect(choices).toHaveLength(names.length);
+        expectValidLabels(choices.map((c) => c.name));
+        expect(choices.map((c) => c.value)).toEqual(
+          expect.arrayContaining(
+            names.map((name) => "room:" + choiceValue({ id: remote.id, name })),
+          ),
+        );
+        expect(choices[0]?.name).toContain("Alpha");
+        expect(choices[1]?.name).toContain("Beta");
+        expect(choices[4]?.name).toBe(literal);
+        expect(choices.at(-1)?.name).toBe("Room A");
+        yield* submitLookup(server);
+        const menu = events.at(-1);
+        expect(page(menu).options.map((o) => o.label)).toEqual(choices.map((c) => c.name));
+        const stale = choose(menu, choices[2]!.name);
+        for (const option of choices) yield* submitLookup(server, option.value);
+        expect(delivered).toEqual(names.map((name) => expectedLookup(command, remote.id, name)));
+        state.names = [westRoom];
+        yield* submitLookup(server, choices[2]!.value);
+        expect(events.at(-1)).toEqual(deniedReply);
+        yield* selectLookup(stale);
+        expect(events.at(-1)).toMatchObject({
+          content: expect.stringContaining("no longer valid"),
+        });
+        expect(delivered).toHaveLength(names.length);
+        state.allowed = false;
+        yield* submitLookup(server, choices[3]!.value);
+        expect(events.at(-1)).toEqual(deniedReply);
+        expect(delivered).toHaveLength(names.length);
+      }).pipe(Effect.provide(lookupStateLayer)),
+  );
+}
+
+it.effect("keeps literal page-control names distinct from navigation", () =>
+  Effect.gen(function* () {
+    const { events, state, delivered, local, submitLookup, selectLookup } =
+      yield* lookupSession("screenshot");
+    state.names = [
+      "Next page",
+      "Next page (1)",
+      ...Array.from({ length: 24 }, (_, i) => "Room " + i),
+      "Previous page",
+    ];
+    yield* submitLookup(local.id);
+    const first = events.at(-1);
+    const options = page(first).options;
+    expectValidLabels(options.map((option) => option.label));
+    const next = options.find((o) => o.description === "Go to room page 2");
+    expect(next).toBeDefined();
+    yield* selectLookup(choose(first, next!.label));
+    const second = events.at(-1);
+    expectValidLabels(page(second).options.map((o) => o.label));
+    expect(delivered).toEqual([]);
+    yield* selectLookup(choose(second, "Previous page"));
+    expect(delivered).toEqual([expectedLookup("screenshot", local.id, "Previous page")]);
+  }).pipe(Effect.provide(lookupStateLayer)),
+);
+
+const nestedRoom = (middle: string) => "x".repeat(110) + middle + "z".repeat(60);
+const nestedRooms = [
+  nestedRoom("A"),
+  nestedRoom("B" + "y".repeat(100) + "East"),
+  nestedRoom("B" + "y".repeat(100) + "West"),
+];
+for (const limit of [56, 100] as const) {
+  it("shows both levels of a nested room collision at " + limit + " units", () => {
+    const names = ["A", "B"].flatMap((branch) =>
+      ["East", "West"].map((direction) => nestedRoom(branch + "🌙".repeat(65) + direction)),
+    );
+    const literal = roomLabels([names[0]!], limit)(names[0]!);
+    const all = [...names, literal];
+    const label = roomLabels(all, limit);
+    const reversed = roomLabels([...all].reverse(), limit);
+    expect(label(literal)).toBe(literal);
+    expectValidLabels(all.map(label));
+    for (const [index, name] of names.entries()) {
+      const detail = label(name);
+      expect(detail).toBe(reversed(name));
+      expect(detail.length).toBeLessThanOrEqual(limit);
+      expect(detail).toContain(index < 2 ? "A" : "B");
+      expect(detail).toContain(index % 2 === 0 ? "East" : "West");
+    }
+  });
+}
+for (const command of ["screenshot", "fillers"] as const) {
+  for (const [index, query] of ["A", "East", "West"].entries()) {
+    it.effect(
+      command + " shows and selects the nested " + query + " room before and after reordering",
+      () =>
+        Effect.gen(function* () {
+          const { reads, state, events, delivered, remote, ix, submitLookup, selectLookup } =
+            yield* lookupSession(command);
+          const server = choiceValue(remote);
+          state.names = nestedRooms;
+          yield* submitLookup(server);
+          const first = events.at(-1);
+          const labels = page(first).options.map((option) => option.label);
+          expectValidLabels(labels);
+          expect(labels[0]).toContain("A");
+          expect(labels[1]).toContain("East");
+          expect(labels[2]).toContain("West");
+          const picked = choose(first, labels[index]!);
+          state.names = [...nestedRooms].reverse();
+          const suggestions = yield* lookupAutocomplete(reads, command, ix, {
+            server,
+            query: query === "A" ? "xAz" : query,
+          });
+          expect(suggestions).toHaveLength(1);
+          expect(suggestions[0]?.name).toBe(labels[index]);
+          const expected = expectedLookup(command, remote.id, nestedRooms[index]!);
+          yield* selectLookup(picked);
+          expect(delivered).toEqual([expected]);
+          yield* submitLookup(server, suggestions[0]!.value);
+          expect(delivered).toEqual([expected, expected]);
+        }).pipe(Effect.provide(lookupStateLayer)),
+    );
+  }
+}
+
+it("retains a distinguishing middle branch between two other splits", () => {
+  const names = ["A", "B"].flatMap((first) =>
+    ["Red", "Blue"].flatMap((middle) =>
+      ["East", "West"].map((last) =>
+        nestedRoom(first + "x".repeat(110) + middle + "y".repeat(100) + last),
+      ),
+    ),
+  );
+  for (const limit of [56, 100] as const) {
+    const label = roomLabels(names, limit);
+    expectValidLabels(names.map(label));
+    for (const name of names) {
+      const text = label(name);
+      expect(text.length).toBeLessThanOrEqual(limit);
+      for (const detail of ["A", "B", "Red", "Blue", "East", "West"]) {
+        if (name.includes(detail)) expect(text).toContain(detail);
+      }
+    }
+  }
+});
+
+it("bounds deep collision groups and keeps the final Unicode difference", () => {
+  const chain = Array.from({ length: 128 }, (_, index) => nestedRoom("🌙".repeat(index) + "a"));
+  const stem = "🌙".repeat(128);
+  const names = [...chain, nestedRoom(stem + "🌍East"), nestedRoom(stem + "🌎West")];
+  for (const limit of [56, 100] as const) {
+    const labels = roomLabels(names, limit);
+    const visible = names.map(labels);
+    expectValidLabels(visible);
+    expect(visible.every((label) => label.length <= limit)).toBe(true);
+    expect(visible.at(-2)).toContain("🌍East");
+    expect(visible.at(-1)).toContain("🌎West");
+  }
+});
+
+const clusteredRoom = (direction: string, left = "AAAA", right = "AAAA") =>
+  nestedRoom(left + "x".repeat(100) + direction + "y".repeat(100) + right);
+const codeVariants = ["BAAA", "ABAA", "AABA", "AAAB"];
+const clusteredRooms = [
+  clusteredRoom("East"),
+  clusteredRoom("West"),
+  ...codeVariants.map((code) => clusteredRoom("East", code)),
+  ...codeVariants.flatMap((code) =>
+    ["East", "West"].map((direction) => clusteredRoom(direction, "AAAA", code)),
+  ),
+];
+
+for (const limit of [56, 100] as const) {
+  it("merges adjacent code differences without hiding direction at " + limit + " units", () => {
+    const label = roomLabels(clusteredRooms, limit);
+    const reordered = roomLabels([...clusteredRooms].reverse(), limit);
+    expect(clusteredRooms).toHaveLength(14);
+    expectValidLabels(clusteredRooms.map(label));
+    for (const name of clusteredRooms) {
+      expect(label(name)).toBe(reordered(name));
+      expect(label(name).length).toBeLessThanOrEqual(limit);
+    }
+    for (const direction of ["East", "West"]) {
+      expect(label(clusteredRoom(direction))).toContain(direction);
+    }
+  });
+}
+for (const command of ["screenshot", "fillers"] as const) {
+  for (const direction of ["East", "West"]) {
+    it.effect(
+      command +
+        " retains " +
+        direction +
+        " in filtered 14-room choices and delivers the exact name",
+      () =>
+        Effect.gen(function* () {
+          const { reads, state, events, delivered, remote, ix, submitLookup, selectLookup } =
+            yield* lookupSession(command);
+          const server = choiceValue(remote);
+          state.names = clusteredRooms;
+          yield* submitLookup(server);
+          const menu = events.at(-1);
+          const name = clusteredRoom(direction);
+          const pickedLabel = page(menu).options[clusteredRooms.indexOf(name)]!.label;
+          expect(pickedLabel).toContain(direction);
+          state.names = [...clusteredRooms].reverse();
+          const choices = yield* lookupAutocomplete(reads, command, ix, {
+            server,
+            query: direction,
+          });
+          const choice = choices.find((c) => c.name === pickedLabel);
+          expect(choice?.name).toContain(direction);
+          expect(choice?.value).toEqual("room:" + choiceValue({ id: remote.id, name }));
+          yield* selectLookup(choose(menu, pickedLabel));
+          yield* submitLookup(server, choice!.value);
+          const expected = expectedLookup(command, remote.id, name);
+          expect(delivered).toEqual([expected, expected]);
+        }).pipe(Effect.provide(lookupStateLayer)),
+    );
+  }
+}
+
+it("keeps whole emoji when clustered directions split at the low surrogate", () => {
+  const names = clusteredRooms.map((name) =>
+    name.replace("East", "🌍East").replace("West", "🌎West"),
+  );
+  for (const limit of [56, 100] as const) {
+    const visible = names.map(roomLabels(names, limit));
+    expectValidLabels(visible);
+    expect(visible.every((label) => label.length <= limit)).toBe(true);
+    expect(visible[0]).toContain("🌍East");
+    expect(visible[1]).toContain("🌎West");
+  }
+});

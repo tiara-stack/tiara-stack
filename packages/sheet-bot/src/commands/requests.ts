@@ -1,3 +1,4 @@
+import { denied } from "../utils/commandHelpers";
 import { makeKickProgress, observeWithKickAttempts } from "../utils/kickAttempts";
 import { Ix } from "dfx";
 import { Interaction } from "dfx-discord-utils";
@@ -48,14 +49,14 @@ const decodeRequestNumber = Schema.decodeUnknownEffect(
 );
 const replyTimeoutMs = 15_000;
 const observationTimeoutMs = 10_000;
-const denial = { content: "This request is unavailable." };
+const denial = { content: denied };
 const revisionDetails = (value: {
   workspaceId: string;
   revision?: { revisionId: string };
   activeRevisionId?: string | null;
 }) => {
   if (value.revision)
-    return ` Saved revision ${value.revision.revisionId}. Live unchanged. Use /sheet review revision_id:${value.revision.revisionId} server_id:${value.workspaceId}`;
+    return ` Saved revision ${value.revision.revisionId}. Live unchanged. Use /sheet review revision_id:${value.revision.revisionId} server:${value.workspaceId}`;
   if (value.activeRevisionId !== undefined)
     return ` Active revision: ${value.activeRevisionId ?? "none"}.`;
   return "";

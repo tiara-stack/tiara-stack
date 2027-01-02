@@ -263,3 +263,22 @@ it("restores a historical visibility rectangle by ID without republishing it", a
   expect(services.revision).not.toHaveBeenCalled();
   expect(services.save).toHaveBeenCalledTimes(1);
 });
+
+it("allows review after external grid repair without another draft write", async () => {
+  const { submit } = setup({
+    ...providerError,
+    code: "GridDimensionMismatch",
+    path: "schedules[0].fillRange",
+    message: "Expected 93 hour rows, got 92 fill rows.",
+  });
+  await submit("Save draft");
+  fireEvent.click(screen.getByRole("button", review));
+  expect(
+    await screen.findByText("Grid dimensions will be checked again before activation"),
+  ).toBeDefined();
+  expect(screen.getByRole("button", { name: "ACTIVATE DRAFT" }).hasAttribute("disabled")).toBe(
+    false,
+  );
+  expect(services.save).toHaveBeenCalledTimes(1);
+  expect(services.revision).not.toHaveBeenCalled();
+});

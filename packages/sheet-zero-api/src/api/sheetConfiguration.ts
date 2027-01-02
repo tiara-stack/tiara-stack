@@ -15,6 +15,7 @@ import {
   migrateLegacySourceBinding,
   SheetConfigurationAuditOutcome,
   sheetPublicationDiagnostics,
+  configurationPublicationDiagnostics,
   SheetConfigurationImportAttemptStatus,
   SheetConfigurationSource,
   ScheduleTimeReferenceMetadata,
@@ -194,19 +195,47 @@ const isWorkflowPersistence = Schema.is(
   }),
 );
 
+const VerifiedGrid = Schema.Struct({
+  spreadsheetId: Schema.NonEmptyString,
+  tabs: Schema.Array(
+    Schema.Struct({
+      sheetId: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+      rowCount: Schema.Int.check(Schema.isGreaterThan(0)),
+      columnCount: Schema.Int.check(Schema.isGreaterThan(0)),
+    }),
+  ),
+});
+const verifiedDimensions = (
+  configuration: typeof CurrentWebSheetConfiguration.Type,
+  grid: typeof VerifiedGrid.Type | undefined,
+) => {
+  if (!grid || grid.spreadsheetId !== configuration.spreadsheetId) return false;
+  if (new Set(grid.tabs.map((t) => t.sheetId)).size !== grid.tabs.length) return false;
+  return (
+    configurationPublicationDiagnostics(
+      configuration,
+      grid.tabs.map((tab) => ({ ...tab, title: String(tab.sheetId) })),
+    ).length === 0
+  );
+};
+
 // The caller also checks the stored version and candidate equality in this transaction.
-// Only a fresh check by the trusted workflow may supersede a prior provider failure.
+// An older provider-only receipt cannot attest to grid dimensions.
 const publicationDiagnostics = (
+  configuration: typeof CurrentWebSheetConfiguration.Type,
   value: unknown,
   ctx: unknown,
   args: {
     readonly expectedDraftVersion: number;
     readonly verifiedDraftVersion?: number | undefined;
+    readonly verifiedGrid?: typeof VerifiedGrid.Type | undefined;
   },
 ) => {
   const verified =
     args.verifiedDraftVersion === args.expectedDraftVersion && isWorkflowPersistence(ctx);
-  return sheetPublicationDiagnostics(value, verified);
+  const gridVerified = verified && verifiedDimensions(configuration, args.verifiedGrid);
+  if (args.verifiedGrid !== undefined && !gridVerified) return undefined;
+  return sheetPublicationDiagnostics(value, verified, gridVerified);
 };
 
 type SheetConfigurationSourceValue = typeof SheetConfigurationSource.Type;
@@ -647,6 +676,7 @@ export const makeSheetConfigurationGroup = <
       request: Schema.Struct({
         workspaceId: WorkspaceId,
         verifiedDraftVersion: Schema.optional(Schema.Int),
+        verifiedGrid: Schema.optional(VerifiedGrid),
         expectedDraftVersion: Schema.Int,
         revisionId: RevisionId,
         createdAtEpochMs: Schema.Int,
@@ -685,7 +715,7 @@ export const makeSheetConfigurationGroup = <
         ) {
           throw makeArgumentError("The Sheet Configuration is not valid");
         }
-        if (publicationDiagnostics(workspace.diagnostics, ctx, args) === undefined) {
+        if (publicationDiagnostics(configuration, workspace.diagnostics, ctx, args) === undefined) {
           throw makeArgumentError("Resolve Sheet Configuration diagnostics before saving");
         }
         if (workspace.draft === null) {
@@ -771,6 +801,7 @@ export const makeSheetConfigurationGroup = <
         workspaceId: WorkspaceId,
         revisionId: RevisionId,
         verifiedDraftVersion: Schema.optional(Schema.Int),
+        verifiedGrid: Schema.optional(VerifiedGrid),
         expectedDraftVersion: Schema.Int,
         expectedBaselineDigest: Schema.NullOr(Schema.String),
         ...auditRequestFields,
@@ -866,7 +897,7 @@ export const makeSheetConfigurationGroup = <
             "Establish the active legacy Sheet Configuration timing reference before activating",
           );
         }
-        const diagnostics = publicationDiagnostics(active.diagnostics, ctx, args);
+        const diagnostics = publicationDiagnostics(candidate, active.diagnostics, ctx, args);
         if (diagnostics === undefined) {
           throw makeArgumentError("Resolve Sheet Configuration diagnostics before activating");
         }

@@ -93,6 +93,7 @@ import {
   sheetRangeFromCoordinates,
   sheetTitleFromRange,
   validateWebSheetConfiguration,
+  isGridDimensionMismatch,
 } from "sheet-domain";
 import type { SheetConfigurationFileInspection, SheetConfigurationRevision } from "sheet-domain";
 import {
@@ -1241,7 +1242,10 @@ function StudioLoaded({
     if (editing === null) return state.diagnostics;
     return dirty ? Effect.runSync(validateWebSheetConfiguration(editing)) : state.diagnostics;
   }, [dirty, editing, state.diagnostics]);
-  const hasErrors = diagnostics.some(({ severity }) => severity === "error");
+  const errorCount = diagnostics.filter(
+    (diagnostic) => diagnostic.severity === "error" && !isGridDimensionMismatch(diagnostic),
+  ).length;
+  const hasErrors = errorCount > 0;
   const establishedScheduleTimeReference = scheduleTimeReferenceMetadataForSource(state.source);
   const displayConfiguration = editing ?? state.configuration ?? activeConfiguration ?? null;
   const displayState =
@@ -1256,7 +1260,6 @@ function StudioLoaded({
     state.source.kind === "owned" &&
     state.activeRevisionId !== null &&
     activationChanges.length === 0;
-  const errorCount = diagnostics.filter(({ severity }) => severity === "error").length;
   const hasPendingRangeEdit = pendingRangeState.dirty || pendingRangeState.invalid;
   const pendingInputError = Object.keys(pendingInputErrors)
     .sort()
@@ -1942,6 +1945,7 @@ function StudioLoaded({
           activeRevisionId={state.activeRevisionId}
           changes={activationChanges}
           errorCount={errorCount}
+          readyMessage={activationReadiness(diagnostics.some(isGridDimensionMismatch))}
           busy={busy}
           status={status}
           statusRef={statusRef}
@@ -2218,6 +2222,11 @@ function StudioLoaded({
   );
 }
 
+const activationReadiness = (recheckGrid: boolean) =>
+  recheckGrid
+    ? "Grid dimensions will be checked again before activation"
+    : "Ready to activate this draft";
+
 // The inline review keeps activation in the editor's flow without an interruptive modal.
 // fallow-ignore-next-line complexity
 function ActivationReview({
@@ -2227,6 +2236,7 @@ function ActivationReview({
   activeRevisionId,
   changes,
   errorCount,
+  readyMessage,
   busy,
   status,
   statusRef,
@@ -2240,6 +2250,7 @@ function ActivationReview({
   readonly activeRevisionId: string | null;
   readonly changes: ReadonlyArray<ConfigurationChange>;
   readonly errorCount: number;
+  readonly readyMessage: string;
   readonly busy: string | undefined;
   readonly status: Status;
   readonly statusRef: { readonly current: HTMLDivElement | null };
@@ -2297,7 +2308,7 @@ function ActivationReview({
               ACTIVATION CHECKPOINT
             </p>
             <h3 className="mt-1 text-lg font-black">
-              {errorCount > 0 ? "Resolve mapping errors first" : "Ready to activate this draft"}
+              {errorCount > 0 ? "Resolve mapping errors first" : readyMessage}
             </h3>
           </div>
           <span className="shrink-0 border border-[#33ccbb]/30 bg-[#33ccbb]/10 px-2 py-1 font-mono text-[10px] font-black tracking-[0.1em] text-[#73e9dc]">

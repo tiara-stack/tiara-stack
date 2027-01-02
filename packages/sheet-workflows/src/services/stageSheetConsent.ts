@@ -1,6 +1,6 @@
 import { Effect } from "effect";
 import type { SqlClient } from "effect/unstable/sql";
-import { validateDecodedWebSheetConfiguration } from "sheet-domain";
+import { starterSheetConfiguration, validateDecodedWebSheetConfiguration } from "sheet-domain";
 import type { EffectivePrincipal } from "sheet-auth/identity";
 import { verifiedDraftVersion, consentDenied, discordOwner, type ConsentRow } from "./sheetConsent";
 
@@ -15,22 +15,7 @@ const savePending = Effect.fn("sheetConsent.savePending")(function* (
   stage: Stage,
 ) {
   const { workspaceId, spreadsheetId, version } = stage;
-  const range = {
-    sheetId: 0,
-    startRow: 7,
-    endRow: "sheet-end",
-    startColumn: 0,
-    endColumn: 0,
-  } as const;
-  const starter = {
-    schemaVersion: 1 as const,
-    spreadsheetId,
-    users: { userIds: range, userSheetNames: range },
-    teams: [],
-    schedules: [],
-    runners: [],
-    event: { startTimeEpochMs: 0 },
-  };
+  const starter = starterSheetConfiguration(spreadsheetId);
   const draft = JSON.stringify(starter);
   const diagnostics = JSON.stringify(validateDecodedWebSheetConfiguration(starter));
   // CAS on the configuration row serializes independent tickets for the same setup.

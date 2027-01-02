@@ -7,10 +7,7 @@ For caller access and every slash-command parameter, see [Command permissions an
 
 ## Command migration
 
-Use `/help` for tasks. The table shows the planned final names. Rows marked **Planned** are still changing.
-Today, `/sheet status`, `/sheet check`, `/sheet connect` and `/sheet edit` use `server`.
-For `/sheet export`, `/sheet import`, `/sheet save`, `/sheet review`, `/sheet activate`,
-`/sheet discard`, `/sheet history` and `/sheet rollback`, use `server_id` until the switch to `server`.
+Use `/help` for tasks. The old paths are retired. Replace `server_id` with `server`.
 Replace `channel_name` with `room` and use `channel` for a Discord conversation.
 Keep `day`, `hour`, `user` and `start_hour` where applicable. For `/slot list`, replace
 `message_type:ephemeral` with `visibility:private` and `message_type:persistent` with `visibility:public`.
@@ -20,7 +17,7 @@ Keep `day`, `hour`, `user` and `start_hour` where applicable. For `/slot list`, 
 | `/schedule list`, `/fillers list`, `/team list`                                  | `/schedule`, `/fillers`, `/team`. Rename `finish_hour` to `end_hour`                                           |
 | `/screenshot`, `/status`                                                         | Keep both. Status reports bot readiness                                                                        |
 | `/room_order manual`                                                             | `/order` with `healers` replacing `heal`                                                                       |
-| `/kick manual`                                                                   | **Planned** — `/kick`. Keep using `/kick manual` until cutover.                                                |
+| `/kick manual`                                                                   | `/kick` for private review and confirmation                                                                    |
 | `/checkin manual`, `/checkin saved`, `/checkin test_auto`                        | `/checkin send`, `/checkin edit`, `/checkin test`. Edit the saved message for one hour                         |
 | `/slot button`, `/slot list`, `/slot remove`                                     | `/slot post`, `/slot list`, `/slot remove`                                                                     |
 | `/channel list_config`, `/channel set`, `/channel unset`                         | `/room status`, `/room set`, `/room unset`. Select `room`, `channel` and `checkin_channel` separately          |
@@ -32,8 +29,8 @@ Keep `day`, `hour`, `user` and `start_hour` where applicable. For `/slot list`, 
 | `/preference checkin-dm`, `/preference monitor-dm`, `/preference dm client`      | `/dm checkin`, `/dm monitor` with status, enable and disable, plus `/dm client`                                |
 | `/sheet list`, `/server set sheet`, `/sheet set`                                 | `/sheet status` for inspection, `/sheet connect` for either setup path                                         |
 | `/sheet edit_scalar`, `/sheet edit_range`, `/sheet edit_entry`                   | `/sheet edit` with guided or direct inputs                                                                     |
-| `/sheet save`, `/sheet activate`, `/sheet discard`                               | **Planned** — consolidated actions in `/sheet review`. Today use separate commands below.                      |
-| `/sheet rollback`                                                                | `/sheet history` for revisions. Keep `/sheet rollback revision_id:legacy` for legacy settings.                 |
+| `/sheet save`, `/sheet activate`, `/sheet discard`                               | `/sheet review` with `action:save`, `action:activate` or `action:discard`                                      |
+| `/sheet rollback`                                                                | `/sheet history` for revisions. Restore legacy settings in SheetWeb.                                           |
 | `/sheet export`, `/sheet import`                                                 | Keep `/sheet export` and `/sheet import`. Replace the import `confirm` flag with exact-file preview approval   |
 
 ### Choose a destination
@@ -42,40 +39,62 @@ Run `/context` privately to check the server, running channel and check-in desti
 Corrections apply once. The current server is selected even in an unmapped channel.
 In DMs or when targeting another server, check how the command accepts `server`.
 For `/context` and `/room`, type a server name and select a suggestion from autocomplete.
-Pasting a Discord server ID alone won’t select it. For `/slot list`, enter the target server’s Discord ID.
-Owner-only `/feature` commands always require an explicit server ID.
-An explicit server wins and switching clears the room.
+Pasting a Discord server ID alone won’t select it.
+For `/schedule`, `/team`, `/slot`, `/server`, `/screenshot`, `/fillers` and `/sheet`, select a server suggestion by name or use its ID. Follow the server ID included in private save and recovery instructions.
+Suggestions depend on the selected user and action. Use the target server itself for public slot lists, slot buttons, and Discord role or channel selections. In DMs you can inspect server settings, change automatic check-in or request private lookups with an explicit server.
+Owner-only `/feature` commands always require an explicit server ID. Type the numeric ID or choose an owner-only server suggestion by name.
+Each suggestion supplies the displayed ID. There is no default server, even when you run the command in a server.
+Review the flag, action, server and announcement channel privately before choosing **Confirm** within five minutes.
+If no channel is sendable, the flag changes without an announcement.
+An explicit server wins. After switching servers, select the room again. A room suggestion from another server won’t work.
 Only a unique running-channel match supplies a room. In a check-in channel or an unmapped
 channel, choose a room when prompted. Selecting it completes a pending private lookup.
 
 Try `/schedule day:2` for your own server-wide schedule or `/screenshot day:2` in the running channel.
 Schedule, fillers and screenshot results are private. Only `/slot list` accepts `visibility`.
-It defaults to private. Monitors can share slots with `/slot list day:2 visibility:public` in the same server. Slot posts stay in the invoking channel and tests stay in this server.
+It defaults to private. Monitors can share slots with `/slot list day:2 visibility:public` in the same server. Only the successful list appears publicly in the invoking channel. The acknowledgement and any denial stay private. Slot posts stay in the invoking channel and tests stay in this server.
 Review the destination before sending a remote check-in. Only the selected room’s check-in
-channel receives the post. Use `/kick manual` to review affected members before confirming lockdown role removal. Kick results and action receipts stay private.
+channel receives the post. Use `/kick` to review affected members before confirming lockdown role removal. Kick results and action receipts stay private.
 Use `/requests` or `/requests number:123` to recover your own interrupted work.
 
 ### Review sheet changes privately
 
-Use `/sheet status` to compare live and pending work. Connect a file with `/sheet connect` if needed.
+Use `/sheet status` to compare live and pending work. To connect a file, enter its link or ID in `/sheet connect`. Open the private link and authorize read access with Google. Return to the same Discord channel within five minutes. Run `/sheet connect` again with the same spreadsheet, the displayed server and approval number, and `action:resume`.
+
+- To stop a pending connection, use `/sheet connect` with the same server and spreadsheet, `action:cancel` and the `approval` number from the private reply in the same channel. A confirmed cancellation closes every prompt and Google link for that ticket. It leaves any completed work intact. If cancellation is unconfirmed, leave the link unopened and check `/sheet status` for the same server.
+- For a new file, check the title, ID suffix and tabs. Choose `action:stage` with the new approval number and authorize Google again. The draft starts with no schedules.
+- For replacement, compare IDs even if titles match. Choose `action:replace` to stage without approving any ranges. Resume after Google authorization. Inspect the displayed mapping, choose `action:approve` for just that range, authorize and resume. Repeat for each match. Repair missing mappings before publication. An expired link requires fresh verification.
+- To add a schedule intentionally, use `/sheet edit group:schedules field:add room:Room A day:2 tab:Day Two range:A8:A,D8:D,E8:E,F8:F,G8`. Enter the five ranges on the selected tab in order — hours, fill, overfill, standby and one visibility cell. Preview and save the entry, then edit individual fields as needed. A failed lookup creates nothing. The default encoding is `none`. To start with another encoding, append it after the visibility cell, for example `A8:A,D8:D,E8:E,F8:F,G8,bold`.
+- To change schedule encoding, use `/sheet edit group:schedules room:Room A day:2 field:encoding range:bold`. The choices are `none`, `regex`, `bold` and `underline`. If several entries match, check the tab and hours, then use `/sheet edit resume:true choice:2 field:encoding range:bold` with the number shown for your entry. Compare live, pending and proposed values before saving.
+- To change the selected schedule’s room, day or tab, use `field:room`, `field:day` or `field:tab` and put the new value in `range`. Check every mapping when changing tabs. Use `field:break range:auto` for automatic breaks or `range:unset` to clear the selected `monitor`, `note` or `screenshot` range.
+- To move a schedule one place, use `/sheet edit group:schedules room:Room A day:2 field:move range:up` or `range:down`. Use `field:remove` without a range to review the mappings you would lose. If prompted, choose the matching tab and hours before confirming.
+- To remove optional Users mappings, use `/sheet edit group:users field:notes range:unset` for notes or `field:oshis range:unset` for preferences. Either `field:monitor_ids range:unset` or `field:monitor_names range:unset` removes monitor IDs and names together. Check both ranges in the private preview. User IDs and names are required. Removing a mapping leaves spreadsheet data unchanged.
+- To set or clear an optional team label, run `/sheet edit group:teams field:label`. For another page, run `/sheet edit resume:true page:2` separately. Only numbers on the latest private page work. Use a number shown there in `/sheet edit resume:true choice:2 rename:Blue` or `/sheet edit resume:true choice:2 range:unset`. Check the selected team and shared cells. The team mappings stay in place.
+
+Use `group:event` for the local start and time zone. Use `group:teams` or `group:runners` with `name` to edit an entry. Use `copy_from` to copy one, `field:before` or `field:after` with the other name in `range` to reorder, or `field:remove` to review removal. Set runner availability with `hours:8-10,12-14` or clear it with `hours:none`. Run `/sheet check` after staging all five groups.
+
 A private `/sheet edit` preview changes nothing. To stage your correction in the shared draft,
 run `/sheet edit save_to_draft:…` with the latest private preview number in the same channel within five minutes.
 If the preview expires, request a new one. Wait for confirmation, then run `/sheet check` and
-review the full draft before using `/sheet save`. Without a draft, the check reads live settings.
-Only a complete check establishes readiness.
+review the full draft before using `/sheet review action:save server:…`. Without a draft, the check reads live settings.
+If Google Sheets denies access, check sharing and retry. If verification is temporarily unavailable, retry later with the same server and focus.
+
+When retrying or checking live, copy `room_key` from the private reply if shown, and leave `room` empty. Keep the same server, day and focus.
+
+Only a complete check establishes readiness. Use `/sheet check focus:fill room:Room A day:2` to check fill rows against hours, or `/sheet check focus:names` to check names against IDs. Add `action:live` to check the live revision. Omit the focus and its filters to check the whole workspace. [Check options and dependencies](/docs/tiarabot/command-reference#check-one-group-or-field).
 
 For direct publication instead of staging, use the approval command offered in the private preview
 in the same channel within five minutes.
 
-- `/sheet apply_now approval:…` saves and activates one eligible, isolated correction.
-- `/sheet apply_all approval:…` publishes **all reviewed pending changes**, including your proposal.
+- `/sheet review action:apply_now approval:…` saves and activates one eligible, isolated correction.
+- `/sheet review action:apply_all approval:…` publishes **all reviewed pending changes**, including your proposal.
   Review the full draft first. Choose **Save to draft** instead to stage only your correction.
 
-Both commands are available today. Consolidating actions under `/sheet review` is planned.
+Use the preview number as `approval`. The preview fixes the target, so omit `server` for these two actions.
 
-Use `/sheet save` to create a revision without changing live settings. Pass its ID to
-`/sheet review` as `revision_id`. Inspect the private preview before using `/sheet activate`
-with the revision ID and approval number. Use `/sheet discard` to review a draft before discarding it.
+Use `/sheet review action:save` to create a revision without changing live settings. Pass its ID to
+`/sheet review` as `revision_id`. Inspect the private preview before using `/sheet review action:activate`
+with the revision ID and approval number. Use `/sheet review action:discard` to review a draft before discarding it.
 
 Run `/sheet history` privately to list retained revisions. Supply `revision_id` to compare
 one with live and see pending draft changes separately. For rows marked `revision_json:`,
@@ -90,17 +109,18 @@ revision with the approval number from your comparison within five minutes.
 - **Restore live** (`action:restore`) rolls back live settings and resets the shared draft.
   Only previously live revisions qualify. Resolve unrelated pending work first. Exporting
   a backup with `/sheet export source:draft` leaves the draft in place. To remove it,
-  review and confirm `/sheet discard` separately. Compare again after any draft or live change.
+  review and confirm `/sheet review action:discard` separately. Compare again after any draft or live change.
 
-Use `/sheet activate` for a reviewed candidate that has never been live.
-Use `/sheet rollback revision_id:legacy` for the retained legacy source.
+Use `/sheet review action:activate` for a reviewed candidate that has never been live.
 
 To restore an earlier revision in SheetWeb, open **Dashboard → Server settings → Sheet mappings** and choose
 **Roll back** in activation history. **Restore legacy source** returns to the retained legacy settings.
 
 Export defaults to Live even with a draft.
 Choose `source:draft` or `source:previous` with `revision_id` explicitly. If nothing is live, select Draft to export it.
-For `/sheet import`, attach a `file` for preview. Within five minutes, use the same server and channel
+For `/sheet import`, attach a `file` for preview. Check the uploaded filename, destination and changes
+in the private reply or its `import-preview.txt` attachment. If the review fails to arrive, request a fresh preview.
+Within five minutes, use the same server and channel
 with the displayed `approval` number and an `action` such as **Save to draft** or **Cancel**.
 Back up pending work with **Export existing draft** before separately confirming **Replace draft**.
 Preview the exact JSON upload before approving replacement of the shared draft. A different file needs a new preview.
@@ -125,7 +145,7 @@ sheet status. Opening the dashboard leaves your proposal unsaved.
 | `/slot post`                           | Mana/moni                         | Persistent button for refreshed open-slot results.                                                                                                                                | Write a schedule-sign-up post.                                            |
 | `/slot remove`                         | Mana/moni                         | Deletes the persistent button and stops it from reposting in the current channel.                                                                                                 | Keep the sticky button active.                                            |
 | `/order`                               | Mana/moni                         | Sheet-backed interactive room-order draft.                                                                                                                                        | Let fillers claim positions.                                              |
-| `/kick manual`                         | Monitor                           | Ad-hoc fallback that removes the lockdown role from members not scheduled for the hour; on automatic-check-in servers, automatic cleanup runs separately at :15.                  | Edit the schedule or replace a filler.                                    |
+| `/kick`                                | Monitor                           | Ad-hoc fallback that removes the lockdown role from members not scheduled for the hour; on automatic-check-in servers, automatic cleanup runs separately at :15.                  | Edit the schedule or replace a filler.                                    |
 | `/team`                                | Shared                            | Read-only saved team tags/ISV/talent/effect lookup.                                                                                                                               | Submit or edit a team.                                                    |
 | `/sheet`                               | Manage Server or Administrator    | Manage the web-native Sheet Configuration draft, revisions, activation, rollback, and JSON export/import.                                                                         | Edit the legacy Settings tab directly.                                    |
 | Team-submission channel                | Shared, gated                     | With both a channel mapping and server feature flag, parses team-shaped messages, shows the planned write, and asks the submitter to Confirm or Reject. Confirm writes the teams. | React, reply, persist, or write when the flag is disabled.                |
@@ -133,8 +153,8 @@ sheet status. Opening the dashboard leaves your proposal unsaved.
 | `/dm monitor`                          | Any Discord user                  | Monitor DM status/enable/disable.                                                                                                                                                 | Change check-in timing.                                                   |
 | `/dm client`                           | Any Discord user                  | Choose `client_id` and optional `platform`.                                                                                                                                       | Enable notifications.                                                     |
 | `/server`                              | Manage Server or Administrator    | Auto-check-in, monitor-role, monitor-channel, and optional update-announcement-channel config.                                                                                    | General event configuration.                                              |
-| `/feature enable` / `/feature disable` | TiaraBot owner                    | Supply `server` and `flag_name` to change a flag and announce the change in the target server.                                                                                    | Change flags without the bot owner's Discord account.                     |
+| `/feature enable` / `/feature disable` | TiaraBot owner                    | Supply `server` and `flag_name`. Confirm the announcement channel privately when one is available.                                                                                | Change flags without the bot owner's Discord account.                     |
 | `/room set`                            | Manage Server or Administrator    | Running channel, logical name, optional lockdown role, check-in destination.                                                                                                      | Apply the lockdown permission overwrites or configure every announcement. |
 | `/lockdown setup`                      | TiaraBot monitor or Manage Server | Replaces a selected channel's overwrites with the standard lockdown-role, monitor-role, and hidden-for-everyone permissions.                                                      | Preserve additional role or member-specific channel overwrites.           |
 | `/lockdown undo`                       | TiaraBot monitor or Manage Server | Removes all permission overwrites from a selected channel so inherited permissions apply again.                                                                                   | Remove the saved Lockdown role from TiaraBot's channel configuration.     |
-| `/status`                              | Shared                            | TiaraBot service readiness.                                                                                                                                                       | Runner, room, event, sheet, or cutoff status.                             |
+| `/status`                              | Shared by the application owner   | TiaraBot service readiness.                                                                                                                                                       | Runner, room, event, sheet, or cutoff status.                             |

@@ -120,14 +120,50 @@ export const SheetSnapshotMerge = Schema.Struct({
 export type SheetSnapshotMerge = Schema.Schema.Type<typeof SheetSnapshotMerge>;
 
 // A candidate has no workspace binding yet. This operation cannot request cell data.
+const connectNonce = Schema.String.check(Schema.isUUID());
+export const SheetConnectContinuation = Schema.Struct({
+  ticket: connectNonce,
+  action: Schema.Literals(["resume", "stage", "replace", "approve", "cancel"]),
+  nonce: Schema.optional(connectNonce),
+});
+export const SheetConnectPreview = Schema.Struct({
+  nonce: connectNonce,
+  title: Schema.String,
+  verifiedAt: Schema.String,
+  tabNames: Schema.Array(Schema.String),
+  review: Schema.optional(
+    Schema.Struct({
+      liveId: Schema.NullOr(Schema.String),
+      pendingId: Schema.NullOr(Schema.String),
+      fingerprint: Schema.NonEmptyString,
+      approved: NonNegativeInt,
+      total: NonNegativeInt,
+      staged: Schema.Boolean,
+      path: Schema.String,
+      liveRange: Schema.String,
+      proposed: Schema.String,
+      repair: Schema.Boolean,
+    }),
+  ),
+});
 export const SheetsVerifyMetadataInput = Schema.Struct({
+  continuation: Schema.optional(SheetConnectContinuation),
   ...WorkspaceFields,
   version: Schema.optional(Schema.Int),
   probe: Schema.optional(Schema.Boolean),
   spreadsheetId: SpreadsheetId.check(Schema.isPattern(/^[a-zA-Z0-9_-]{1,160}$/)),
 });
 export type SheetsVerifyMetadataInput = typeof SheetsVerifyMetadataInput.Type;
+export const SheetConnectCancellation = Schema.Literals([
+  "cancelled",
+  "stopped",
+  "committed",
+  "expired",
+  "unknown",
+]);
 export const SheetsVerifyMetadataSuccess = Schema.Struct({
+  cancellation: Schema.optional(SheetConnectCancellation),
+  preview: Schema.optional(SheetConnectPreview),
   ...WorkspaceFields,
   spreadsheetId: SpreadsheetId,
   ticket: Schema.NullOr(Schema.String.check(Schema.isUUID())),
@@ -1024,7 +1060,7 @@ export const formatKickReport = (
       return `Check /requests number:${number} for all removals, including any skipped by this retry.`;
     return report.failedMemberIds.length + report.uncertainMemberIds.length === 0
       ? "All removals confirmed."
-      : `Use /kick manual retry:${number} in the same room to check outstanding removals before confirming again.`;
+      : `Use /kick retry:${number} in the same room to check outstanding removals before confirming again.`;
   };
   const summary = (details: boolean) =>
     [
@@ -1175,6 +1211,8 @@ export const WorkspacesFeatureFlagsSetAndDeliverInput = Schema.Struct({
   responseReference: Schema.optional(ResponseReference),
   flagName: FeatureFlagName,
   enabled: Schema.Boolean,
+  // Null means no sendable channel. Legacy executions without a review also fail closed.
+  reviewedConversationId: Schema.optional(Schema.NullOr(Identifier)),
   systemConversationId: Schema.optional(Schema.String),
 });
 export type WorkspacesFeatureFlagsSetAndDeliverInput = Schema.Schema.Type<

@@ -6,7 +6,7 @@ import {
   type CheckinsOpenInput,
 } from "sheet-workflow-contracts";
 import type { CheckinTarget } from "../utils/requestReceipt";
-import { choiceValue, roomValue } from "./context";
+import { denied, choiceValue, roomValue } from "./context";
 import type { checkinServices } from "./room";
 
 import {
@@ -14,6 +14,8 @@ import {
   beginRoomReview,
   reply,
   type Room,
+  rejectReview,
+  reviewWithAccess,
   resolveReviewRoom,
   makeRoomConfirmation,
 } from "./roomConfirmation";
@@ -73,42 +75,41 @@ const matchesReview = (room: Room, destination: string, reviewed: CheckinReview)
 export const makeSendHandler = <R>(deps: Dependencies<R>) =>
   Effect.gen(function* () {
     const resolve = (request: Request) =>
-      Effect.gen(function* () {
-        const resolved = yield* resolveReviewRoom(deps, request);
-        if (!resolved) return;
-        const { server, workspaceId, room, local, ix } = resolved;
-        const channel = destinationFor(room, yield* deps.channels(server.id));
-        if (!channel) return;
-        const destination = channel.id;
-        const reviewed = yield* deps.review(workspaceId, room.conversationId, request.hour);
-        if (!matchesReview(room, destination, reviewed)) return;
-        return {
-          local: local && destination === ix.channel_id,
-          label: `${server.name} · ${reviewed.room} · hour ${reviewed.hour} → #${channel.name} (${destination})`,
-          key: roomValue(server, room),
-          input: {
-            retryNumber: request.retryNumber,
-            target: {
-              server: choiceValue(server),
-              room: roomValue(server, room),
-              destination,
-              ...overrides(request),
+      reviewWithAccess(deps.resolve(request.server), (server) =>
+        Effect.gen(function* () {
+          const resolved = yield* resolveReviewRoom(server, deps, request);
+          if (!resolved) return;
+          const { workspaceId, room, local, ix } = resolved;
+          const channel = destinationFor(room, yield* deps.channels(server.id));
+          if (!channel) return;
+          const destination = channel.id;
+          const reviewed = yield* deps.review(workspaceId, room.conversationId, request.hour);
+          if (!matchesReview(room, destination, reviewed)) return;
+          return {
+            local: local && destination === ix.channel_id,
+            label: `${server.name} · ${reviewed.room} · hour ${reviewed.hour} → #${channel.name} (${destination})`,
+            key: roomValue(server, room),
+            input: {
+              retryNumber: request.retryNumber,
+              target: {
+                server: choiceValue(server),
+                room: roomValue(server, room),
+                destination,
+                ...overrides(request),
+              },
+              workflow: {
+                workspaceId,
+                conversationId: room.conversationId,
+                reviewed,
+                ...overrides(request),
+              },
             },
-            workflow: {
-              workspaceId,
-              conversationId: room.conversationId,
-              reviewed,
-              ...overrides(request),
-            },
-          },
-        };
-      }).pipe(
-        Effect.timeout("30 seconds"),
-        Effect.catch(() => Effect.succeed(undefined)),
+          };
+        }),
       );
     const send = (input: NonNullable<Effect.Success<ReturnType<typeof resolve>>>["input"]) =>
       deps.send(input.workflow, input.target, input.retryNumber);
-    const { save, select } = yield* makeRoomConfirmation({
+    const { deliver, select } = yield* makeRoomConfirmation({
       prefix,
       command: "/checkin send",
       cancelled: "Cancelled. No check-in sent.",
@@ -119,17 +120,22 @@ export const makeSendHandler = <R>(deps: Dependencies<R>) =>
     const start = (review: Effect.Success<typeof beginRoomReview>, request: Request) =>
       Effect.gen(function* () {
         const { response, ix, user } = review;
-        if (!user) return yield* reply(retry);
+        if (!user) return yield* reply(denied);
         const target = yield* resolve(request);
-        if (!target) return yield* reply(retry);
+        if (!target) return yield* rejectReview(target, retry);
         if (target.local && !request.retryNumber) return yield* send(target.input);
-        yield* save(ix.id, user, request, target);
-        yield* response.editReply({
-          payload: {
-            content: `Send check-in to ${target.label}? Confirm within five minutes.`,
-            components: [reviewButtons(prefix, ix.id)],
-          },
-        });
+        yield* deliver(
+          ix.id,
+          user,
+          request,
+          target,
+          response.editReply({
+            payload: {
+              content: `Send check-in to ${target.label}? Confirm within five minutes.`,
+              components: [reviewButtons(prefix, ix.id)],
+            },
+          }),
+        );
       });
     const submit = (command: {
       optionValueOptional: (name: Exclude<keyof Request, "retryNumber">) => Option.Option<unknown>;
@@ -144,7 +150,7 @@ export const makeSendHandler = <R>(deps: Dependencies<R>) =>
           (hour !== undefined && !Predicate.isNumber(hour)) ||
           (template !== undefined && !Predicate.isString(template))
         )
-          return yield* reply(retry);
+          return yield* reply(denied);
         return yield* start(review, { server: read("server"), room: read("room"), hour, template });
       });
     const followUp = Effect.gen(function* () {
@@ -152,12 +158,13 @@ export const makeSendHandler = <R>(deps: Dependencies<R>) =>
       const number = /^checkin-send:retry:(\d{1,20})$/.exec(id)?.[1];
       if (!number || !deps.recover) return yield* select;
       const review = yield* beginRoomReview;
+      if (!review.user) return yield* reply(denied);
       const target = yield* deps.recover(number).pipe(
         Effect.timeout("10 seconds"),
         Effect.catch(() => Effect.succeed(undefined)),
       );
       if (!target) {
-        return yield* reply("Retry unavailable. Check status on the original request.");
+        return yield* reply(denied);
       }
       return yield* start(review, {
         server: target.server,

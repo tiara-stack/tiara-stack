@@ -1,3 +1,4 @@
+import { denied } from "../utils/commandHelpers";
 import { createHash } from "node:crypto";
 import { Discord, DiscordREST, Ix } from "dfx";
 import { DiscordApplication, DiscordLayer } from "dfx-discord-utils/discord";
@@ -33,10 +34,12 @@ type Room = Pick<
   | "moveInvocationId"
 > & { readonly roleId?: string | null };
 
+export const invocationGuildId = (ix: Discord.APIInteraction) => ix.guild_id ?? ix.guild?.id;
+
 const contextCaller = (interaction: Discord.APIInteraction) =>
   interaction.member?.user ?? interaction.user;
 
-export const denied = "I couldn’t access that selection. Check your selection or permissions.";
+export { denied };
 
 const roomDetails = (room: Room | undefined, selected: boolean) =>
   room
@@ -318,7 +321,7 @@ const roomAutocomplete = (reads: Reads, query: string) =>
     if (!contextCaller(interaction)) return [];
     const server = yield* resolveServer(
       reads,
-      interaction.guild_id,
+      invocationGuildId(interaction),
       commandOption(interaction, "server"),
     );
     if (!server) return [];
@@ -404,7 +407,7 @@ const contextOptions = (interaction: Discord.APIInteraction, picked?: Picked) =>
 
 const contextPayload = (reads: Reads, interaction: Discord.APIInteraction, picked?: Picked) =>
   Effect.gen(function* () {
-    const invocation = interaction.guild_id;
+    const invocation = invocationGuildId(interaction);
     const channel = interaction.channel?.id;
     if (!channel || !contextCaller(interaction)) return { content: denied };
     const { explicit, override, key } = contextOptions(interaction, picked);

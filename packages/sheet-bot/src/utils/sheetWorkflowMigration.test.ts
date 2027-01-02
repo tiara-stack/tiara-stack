@@ -100,7 +100,6 @@ describe("direct workflow enqueue boundary", () => {
           return Effect.succeed({});
         },
         rejectedMessage: "rejected",
-        unauthorizedMessage: "unauthorized",
         pendingMessage: "pending",
       });
 
@@ -127,7 +126,6 @@ describe("direct workflow enqueue boundary", () => {
             return Effect.succeed({});
           },
           rejectedMessage: "rejected",
-          unauthorizedMessage: "unauthorized",
           pendingMessage: "pending",
         },
         messages,
@@ -154,7 +152,6 @@ describe("direct workflow enqueue boundary", () => {
             return Effect.succeed({});
           },
           rejectedMessage: "rejected",
-          unauthorizedMessage: "unauthorized",
           pendingMessage: "pending",
         },
         messages,
@@ -195,7 +192,6 @@ describe("direct workflow enqueue boundary", () => {
             );
           },
           rejectedMessage: "rejected",
-          unauthorizedMessage: "unauthorized",
           pendingMessage: "pending",
         },
         messages,

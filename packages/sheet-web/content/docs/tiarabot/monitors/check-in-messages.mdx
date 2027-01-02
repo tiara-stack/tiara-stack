@@ -50,13 +50,13 @@ reuse the prepared content.
 
 ## Edit a message in Discord
 
-Run `/checkin saved` to open TiaraBot's native one-hour editor.
+Run `/checkin edit` to open TiaraBot's native one-hour editor.
 
-| Option         | Required | Use                                                                                                             |
-| -------------- | -------- | --------------------------------------------------------------------------------------------------------------- |
-| `hour`         | Yes      | The event-relative schedule hour to edit.                                                                       |
-| `channel_name` | No       | The logical running-channel name. If omitted, TiaraBot uses the current Discord channel.                        |
-| `server_id`    | No       | The server to edit. If omitted, TiaraBot uses the current server. Supply it when running the command from a DM. |
+| Option   | Required | Use                                                                                                             |
+| -------- | -------- | --------------------------------------------------------------------------------------------------------------- |
+| `hour`   | Yes      | The event-relative schedule hour to edit.                                                                       |
+| `room`   | No       | The logical running-channel name. If omitted, TiaraBot uses the unique room running here or asks you to choose. |
+| `server` | No       | The server to edit. If omitted, TiaraBot uses the current server. Supply it when running the command from a DM. |
 
 The modal loads the current saved value. Submit a blank value to restore the Random default. If
 another editor saves the same hour first, TiaraBot rejects the outdated save instead of replacing
@@ -70,7 +70,7 @@ permission table.
 For automatic check-in, TiaraBot uses the saved message for the current event, running channel, and
 Schedule Hour. An absent or cleared value uses the randomized default.
 
-For `/checkin manual`, an explicit one-time `template` still takes precedence. Without that option,
+For `/checkin send`, an explicit one-time `template` still takes precedence. Without that option,
 TiaraBot uses the saved hourly message and then the randomized default.
 
 Saved messages belong to the current event and running channel. Two running channels can use

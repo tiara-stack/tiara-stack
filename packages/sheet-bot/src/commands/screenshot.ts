@@ -1,12 +1,13 @@
+import { discordGatewayLayer } from "../discord/gateway";
 import {
   makeRoomAutocomplete,
   makeRoomHandler,
   makeRoomPicker,
-  lookupReads,
+  monitorLookups,
   type LookupDeps,
 } from "./scheduleRooms";
 import { ApplicationIntegrationType, InteractionContextType } from "discord-api-types/v10";
-import { MembersCache } from "dfx-discord-utils/discord/cache";
+import { targetingLayer } from "./context";
 import {
   CommandHelper,
   InteractionResponse,
@@ -19,10 +20,9 @@ import {
   SheetWorkflowHttpClient,
   type ScreenshotsCaptureAndDeliverInput,
   type SheetWorkflowHttpClientShape,
-  SheetZeroClient,
 } from "../services";
 import { prefixedUnstorageLayer } from "../discord/cache";
-import { discordConfigLayer } from "../discord/config";
+
 import { requireNumber, requiredDayOption } from "../utils/commandHelpers";
 import {
   registerGlobalAutocompleteLayer,
@@ -31,7 +31,6 @@ import {
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 
 const screenshotEnqueueRejectedMessage = "I couldn't start the screenshot. Please try again.";
-const screenshotEnqueueUnauthorizedMessage = "You aren't allowed to capture screenshots.";
 const screenshotEnqueuePendingMessage =
   "The screenshot is still processing. I'll update this message when it finishes.";
 export const enqueueScreenshot = Effect.fn("screenshot.enqueueWorkflow")(function* (
@@ -49,7 +48,6 @@ export const enqueueScreenshot = Effect.fn("screenshot.enqueueWorkflow")(functio
     enqueue: workflowClient.enqueueScreenshotsCaptureAndDeliver,
     clientOwnsInvocationId: true,
     rejectedMessage: screenshotEnqueueRejectedMessage,
-    unauthorizedMessage: screenshotEnqueueUnauthorizedMessage,
     pendingMessage: screenshotEnqueuePendingMessage,
   });
 });
@@ -61,15 +59,17 @@ export const makeScreenshotHandler = <R, A>(deps: LookupDeps<{ day: number }, R,
 const makeHandlers = Effect.gen(function* () {
   const workflow = yield* SheetWorkflowHttpClient;
   const store = yield* BotCapabilityStore;
-  return yield* makeScreenshotHandler({
-    ...(yield* lookupReads),
+  const reads = yield* monitorLookups;
+  const handler = yield* makeScreenshotHandler({
+    ...reads,
     deliver: (input) =>
       Effect.flatMap(InteractionResponse, (response) =>
         enqueueScreenshot(response, workflow, store, input),
       ),
   });
+  return { handler, reads };
 });
-type Handlers = Effect.Success<typeof makeHandlers>;
+type Handlers = Effect.Success<typeof makeHandlers>["handler"];
 const makeScreenshotCommand = (handler: Handlers) =>
   Effect.gen(function* () {
     return yield* CommandHelper.makeCommand(
@@ -81,7 +81,12 @@ const makeScreenshotCommand = (handler: Handlers) =>
           .addStringOption((o) =>
             o.setName("room").setAutocomplete(true).setDescription("Scheduled room to capture"),
           )
-          .addStringOption((o) => o.setName("server").setDescription("Target server ID"))
+          .addStringOption((o) =>
+            o
+              .setName("server")
+              .setDescription("Search servers by name or enter an ID")
+              .setAutocomplete(true),
+          )
           .setIntegrationTypes(
             ApplicationIntegrationType.GuildInstall,
             ApplicationIntegrationType.UserInstall,
@@ -97,20 +102,20 @@ const makeScreenshotCommand = (handler: Handlers) =>
 
 export const screenshotCommandLayer = Layer.unwrap(
   makeHandlers.pipe(
-    Effect.map((handler) =>
+    Effect.map(({ handler, reads }) =>
       Layer.mergeAll(
         registerGlobalCommandLayer(makeScreenshotCommand(handler)),
         registerGlobalAutocompleteLayer(makeRoomPicker(handler)),
-        registerGlobalAutocompleteLayer(makeRoomAutocomplete("screenshot")),
+        registerGlobalAutocompleteLayer(Effect.succeed(reads.serverAutocomplete("screenshot"))),
+        registerGlobalAutocompleteLayer(Effect.succeed(makeRoomAutocomplete("screenshot", reads))),
       ),
     ),
   ),
 ).pipe(
   Layer.provide(
     Layer.mergeAll(
-      SheetWorkflowHttpClient.layer,
-      SheetZeroClient.layer,
-      MembersCache.layer.pipe(Layer.provide([prefixedUnstorageLayer, discordConfigLayer])),
+      targetingLayer,
+      discordGatewayLayer,
       BotCapabilityStore.layer.pipe(Layer.provide(prefixedUnstorageLayer)),
     ),
   ),

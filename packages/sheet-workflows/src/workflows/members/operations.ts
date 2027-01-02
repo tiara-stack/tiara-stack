@@ -618,7 +618,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
         return yield* Effect.fail(
           interactiveInvalidRequest(
             "MemberKickHourChanged",
-            "The cleanup hour changed. Review /kick manual again.",
+            "The cleanup hour changed. Review /kick again.",
           ),
         );
       }
@@ -631,7 +631,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
         return yield* Effect.fail(
           interactiveInvalidRequest(
             "MemberKickScheduleChanged",
-            "The schedule changed. Review /kick manual again.",
+            "The schedule changed. Review /kick again.",
           ),
         );
       }
@@ -651,7 +651,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
         return yield* Effect.fail(
           interactiveInvalidRequest(
             "MemberKickApprovalMissing",
-            "Review /kick manual before removing this role.",
+            "Review /kick before removing this role.",
           ),
         );
       }
@@ -682,7 +682,7 @@ export const memberKickWorkflowOperationsLayer = Layer.effect(
         return yield* Effect.fail(
           interactiveInvalidRequest(
             "MemberKickAssignmentChanged",
-            "The running room or lockdown role changed. Review /kick manual again.",
+            "The running room or lockdown role changed. Review /kick again.",
           ),
         );
       }

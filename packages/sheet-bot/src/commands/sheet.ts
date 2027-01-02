@@ -1,14 +1,23 @@
+import {
+  checkedTabNotice,
+  explainVisibility,
+  checkFocus,
+  checkRoomArgument,
+  resolveCheckScope,
+  type CheckScope,
+  type CheckSelection,
+} from "./sheetCheck";
 import { createHash } from "node:crypto";
 import { inlineCode } from "@discordjs/formatters";
 import { combinedDraft, draftChanges, literalDraftText } from "./sheetChanges";
-import { entryPreview, namedActions, sharedCells } from "./sheetEntries";
+import { entryPreview, namedActions, sharedCells, teamLabelPreview } from "./sheetEntries";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { Ix } from "dfx";
 import {
-  fields,
   eventPreview,
-  userFields,
   rangePreview,
+  addSchedulePreview,
+  scheduleSettings,
   type Tabs,
   type EditInput,
 } from "./sheetPreview";
@@ -23,11 +32,13 @@ import {
   CommandHelper,
   InteractionResponse,
   type CommandInteractionResponseContext,
+  type StringOptionBuilder,
 } from "dfx-discord-utils/utils";
 import {
   Cache,
   Cause,
   Clock,
+  Context,
   Data,
   DateTime,
   Duration,
@@ -64,8 +75,13 @@ import {
   serializeSheetConfigurationFile,
   sheetConfigurationRanges,
   configurationBindingDiagnostics,
+  sheetScheduleFields as fields,
+  sheetUserFields as userFields,
+  configurationDimensionDiagnostics,
+  configurationPublicationDiagnostics,
   decodeSheetDiagnostics,
   sheetPublicationDiagnostics,
+  isGridDimensionMismatch,
   validateDecodedWebSheetConfiguration,
   validateStoredSheetConfigurationRevision,
   SheetConfigurationDiagnostic,
@@ -74,9 +90,11 @@ import {
   sourceForLegacySettings,
 } from "sheet-domain";
 import {
+  type SheetConnectCancellation,
+  type SheetConnectContinuation,
+  type SheetConnectPreview,
   SheetConfigurationEditDraftInput,
   SheetConfigurationSaveDraftInput,
-  SheetConfigurationScalarEdit,
   SpreadsheetId,
   WorkspaceCapabilities,
   WorkspaceId,
@@ -88,12 +106,12 @@ import {
   type SheetWorkflowHttpClientShape,
 } from "../services";
 import {
+  accessFailure,
+  denied,
   decodeWorkflowWorkspaceId,
-  requireBoolean,
   requireString,
   resolveGuildId,
-  serverIdOption,
-  serverOption,
+  isDiscordSnowflakeId,
 } from "../utils/commandHelpers";
 import { config } from "../config";
 
@@ -212,9 +230,9 @@ const loadConfigurationState = Effect.fn("sheet.loadConfigurationState")(functio
   } satisfies SheetConfigurationState;
 });
 
-const missingLiveConfigurationMessage = (revision: string | null) =>
+const missingLiveConfigurationMessage = (revision: string | null, workspaceId: string) =>
   revision === null
-    ? "No live configuration to check. Use /sheet status to review setup."
+    ? `No live configuration to check. Use /sheet status server:${workspaceId} to review setup.`
     : "The live revision is unavailable. Try again.";
 
 const loadActiveConfiguration = Effect.fn("sheet.loadActiveConfiguration")(function* (
@@ -230,28 +248,6 @@ const loadActiveConfiguration = Effect.fn("sheet.loadActiveConfiguration")(funct
     : yield* decodeStored(WebSheetConfiguration, revision.configuration, "active configuration");
 });
 
-const starterRange = (startColumn: number, endColumn: number) => ({
-  sheetId: 0,
-  startRow: 7,
-  endRow: "sheet-end" as const,
-  startColumn,
-  endColumn,
-});
-
-const starterConfiguration = (spreadsheetId: typeof SpreadsheetId.Type) =>
-  ({
-    schemaVersion: 1,
-    spreadsheetId,
-    users: {
-      userIds: starterRange(1, 2),
-      userSheetNames: starterRange(2, 3),
-    },
-    teams: [],
-    event: { startTimeEpochMs: 0 },
-    schedules: [],
-    runners: [],
-  }) satisfies typeof WebSheetConfiguration.Type;
-
 const hasConfigurationErrors = (
   diagnostics: ReadonlyArray<typeof SheetConfigurationDiagnostic.Type>,
 ) => diagnostics.some(({ severity }) => severity === "error");
@@ -265,13 +261,6 @@ const isCommandHelperError = (error: unknown): error is { readonly message: stri
   Predicate.isTagged("SheetBotUtilsCommandHelpersError")(error) &&
   Predicate.hasProperty(error, "message") &&
   Predicate.isString(error.message);
-
-const sourceLabel = (source: typeof SheetConfigurationSource.Type) =>
-  source.kind === "legacy" // oxlint-disable-line no-nested-ternary -- inherited master site
-    ? `legacy (${source.binding.expectedTitle})`
-    : source.revisionId === null
-      ? "owned (unconfigured)"
-      : `owned (${source.revisionId})`;
 
 const configurationDiagnosticMessage = (
   diagnostics: ReadonlyArray<typeof SheetConfigurationDiagnostic.Type>,
@@ -473,8 +462,6 @@ const saveConfigurationImport = (options: {
 
 // The user-facing error map preserves actionable messages while hiding provider details.
 const workflowErrorMessages = {
-  WorkflowInvocationUnauthorized:
-    "You aren't allowed to manage Sheet Configuration in that server.",
   WorkflowInputRejected: "The Sheet Configuration request was rejected as invalid.",
   WorkflowTransportUnavailable:
     "The Sheet Configuration request could not reach the workflow service. Try again.",
@@ -483,15 +470,11 @@ const workflowErrorMessages = {
 type WorkflowErrorTag = keyof typeof workflowErrorMessages;
 
 const isWorkflowError = (error: unknown): error is { readonly _tag: WorkflowErrorTag } =>
-  (
-    Object.keys(
-      workflowErrorMessages,
-    ) /* oxlint-disable typescript/no-unsafe-type-assertion -- inherited master site */ as ReadonlyArray<WorkflowErrorTag>
-  ) /* oxlint-enable typescript/no-unsafe-type-assertion -- inherited master site */
-    .some((tag) => Predicate.isTagged(tag)(error));
+  Object.keys(workflowErrorMessages).some((tag) => Predicate.isTagged(tag)(error));
 
 const errorMessage = (error: unknown): string =>
   Match.value(error).pipe(
+    Match.when(accessFailure, () => denied),
     Match.when(isWorkflowError, ({ _tag }) => workflowErrorMessages[_tag]),
     Match.when(isSheetCommandError, ({ message }) => message),
     Match.when(isCommandHelperError, ({ message }) => message),
@@ -595,13 +578,9 @@ export const requireSheetConfigurationManageAccess = (
       workflowClient,
       observe,
       workspaceId,
-    );
+    ).pipe(Effect.mapError(() => new SheetCommandError({ message: denied })));
     if (capabilities.workspaceId !== workspaceId || !capabilities.capabilities.includes("manage")) {
-      return yield* Effect.fail(
-        new SheetCommandError({
-          message: "You aren't allowed to manage Sheet Configuration in that server.",
-        }),
-      );
+      return yield* Effect.fail(new SheetCommandError({ message: denied }));
     }
   });
 
@@ -724,22 +703,41 @@ const enqueueDraftEdit = (
     details,
   );
 
-const resolveWorkspace = (serverId: Option.Option<string>) =>
-  resolveGuildId(serverId).pipe(Effect.flatMap(decodeWorkflowWorkspaceId));
+const SheetServerResolver = Context.Service<(choice: string) => Target>(
+  "sheet-bot/SheetServerResolver",
+);
+
+// Prompted IDs use the same workspace.manage check as the invocation default.
+// Autocomplete values also bind the current name and membership of the selection.
+const resolveWorkspace = Effect.fn("sheet.resolveWorkspace")(function* (
+  server: Option.Option<string>,
+) {
+  if (Option.isNone(server) || isDiscordSnowflakeId(server.value))
+    return yield* resolveGuildId(server).pipe(
+      Effect.flatMap(decodeWorkflowWorkspaceId),
+      Effect.mapError(() => new SheetCommandError({ message: denied })),
+    );
+  const resolver = yield* Effect.serviceOption(SheetServerResolver);
+  const selection = Option.isSome(resolver)
+    ? yield* resolver.value(server.value).pipe(Effect.catch(() => Effect.succeed(undefined)))
+    : undefined;
+  if (!selection)
+    return yield* Effect.fail(
+      new SheetCommandError({
+        message: denied,
+      }),
+    );
+  return yield* decodeWorkflowWorkspaceId(selection.id);
+});
+
+const serverOption = (option: StringOptionBuilder) =>
+  option
+    .setName("server")
+    .setDescription("Search servers by name or use the server ID from a private prompt")
+    .setAutocomplete(true);
 
 const decodeCommandValue = <A>(schema: Schema.Decoder<A, never>, value: unknown, label: string) =>
   decodeValue(schema, value, `${label} is invalid.`);
-
-const scalarEditField = Schema.Literals([
-  "spreadsheet",
-  "event_start_time",
-  "team_name",
-  "schedule_channel",
-  "schedule_day",
-  "schedule_encoding",
-  "runner_name",
-  "team_tags",
-]);
 
 const rangeEditPath = Schema.Literals([
   "users.userIds",
@@ -767,9 +765,6 @@ const rangeEditPath = Schema.Literals([
   "schedules.visibleCell",
 ]);
 
-const entryCollection = Schema.Literals(["teams", "schedules", "runners"]);
-const entryAction = Schema.Literals(["add", "remove", "reorder"]);
-
 const missingCommandOption = (label: string) =>
   Effect.fail(new SheetCommandError({ message: `${label} is required.` }));
 
@@ -777,15 +772,6 @@ const commandStringOption = (value: Option.Option<unknown>, label: string) =>
   Option.match(value, {
     onNone: () => missingCommandOption(label),
     onSome: (candidate) => requireString(candidate, label),
-  });
-
-const commandNumberOption = (value: Option.Option<unknown>, label: string) =>
-  Option.match(value, {
-    onNone: () => missingCommandOption(label),
-    onSome: (candidate) =>
-      Schema.decodeUnknownEffect(Schema.Int)(candidate).pipe(
-        Effect.mapError(() => new SheetCommandError({ message: `${label} must be an integer.` })),
-      ),
   });
 
 const statusId = (id: string) => id.replace(/[^a-zA-Z0-9_-]/gu, "�").slice(0, 160);
@@ -807,6 +793,7 @@ const changedSections = (
 };
 
 type StatusContext = {
+  readonly workspaceId: string;
   readonly state: SheetConfigurationState;
   readonly live: SheetConfigurationState["configuration"];
   readonly editor: string;
@@ -833,7 +820,10 @@ const statusWithoutDiff = ({ state, live, editor }: StatusContext) => {
   return ["No pending changes.", `[Import legacy settings in SheetWeb](${editor})`];
 };
 
-const replacementBlocker = (diagnostics: SheetConfigurationState["diagnostics"]) => {
+const replacementBlocker = (
+  workspaceId: string,
+  diagnostics: SheetConfigurationState["diagnostics"],
+) => {
   const conflict = diagnostics.find(
     (d) =>
       d.code === "Conflict" &&
@@ -845,17 +835,27 @@ const replacementBlocker = (diagnostics: SheetConfigurationState["diagnostics"])
   return (
     (progress
       ? "Replacement review: " + progress + " approved. "
-      : "Replacement review required. ") + "Resume with /sheet connect using the pending file ID."
+      : "Replacement review required. ") +
+    `Resume with /sheet connect server:${workspaceId} using the pending file ID.`
   );
 };
 
-const draftErrorHint = (state: SheetConfigurationState) =>
-  replacementBlocker(state.diagnostics) ?? "Resolve draft errors before activation.";
+const draftErrorHint = (workspaceId: string, state: SheetConfigurationState) => {
+  if (
+    state.source.kind === "owned" &&
+    state.diagnostics.some(isGridDimensionMismatch) &&
+    !publicationBlocker(workspaceId, state.diagnostics)
+  )
+    return `After repairing the grid, run /sheet check server:${workspaceId} before /sheet review action:save server:${workspaceId}.`;
+  return (
+    replacementBlocker(workspaceId, state.diagnostics) ?? "Resolve draft errors before activation."
+  );
+};
 
 const draftWarnings = (legacy: boolean, draft: typeof WebSheetConfiguration.Type) =>
   legacy ? [] : [sharedCells(draft.teams).text].filter(Boolean);
 const pendingStatus = (context: StatusContext) => {
-  const { state, live, editor } = context;
+  const { state, live, editor, workspaceId } = context;
   const draft = state.configuration;
   const legacy = state.source.kind === "legacy";
   const changed = changedSections(live, draft);
@@ -871,7 +871,7 @@ const pendingStatus = (context: StatusContext) => {
     `Resume in SheetWeb · [Review all changes](${editor})`,
   ];
   if (hasConfigurationErrors(state.diagnostics)) {
-    lines.push(draftErrorHint(state));
+    lines.push(draftErrorHint(workspaceId, state));
     if (
       live === null &&
       !legacy &&
@@ -882,7 +882,9 @@ const pendingStatus = (context: StatusContext) => {
       lines.push("Finish configuring the user ranges in SheetWeb.");
     }
   } else if (!legacy) {
-    lines.push("Save revision with /sheet save. Review and activate with /sheet review.");
+    lines.push(
+      `Save revision with /sheet review action:save server:${workspaceId}. Review and activate with /sheet review revision_id:<ID> server:${workspaceId}.`,
+    );
   }
   return lines;
 };
@@ -910,7 +912,7 @@ const loadLiveStatus = Effect.fn("sheet.loadLiveStatus")(function* (
   const live = yield* loadActiveConfiguration(client, workspaceId, revision);
   if (revision !== null && live === null) {
     return yield* Effect.fail(
-      new SheetCommandError({ message: missingLiveConfigurationMessage(revision) }),
+      new SheetCommandError({ message: missingLiveConfigurationMessage(revision, workspaceId) }),
     );
   }
   return {
@@ -940,7 +942,7 @@ export const runSheetStatus = (
         `Live source: ${label}`,
         `Live spreadsheet: ${spreadsheet ? statusId(spreadsheet) : "none"}`,
         `Live revision: ${revision ? statusId(revision) : "none"}`,
-        ...pendingStatus({ state, live, editor }),
+        ...pendingStatus({ state, live, editor, workspaceId }),
         ...(state.source.kind === "legacy"
           ? ["JSON transfer cannot migrate the Settings tab."]
           : []),
@@ -962,38 +964,6 @@ const makeStatusSubCommand = Effect.gen(function* () {
   );
 });
 
-const makeListSubCommand = Effect.gen(function* () {
-  const zeroClient = yield* SheetZeroClient;
-  const workflowClient = yield* SheetWorkflowHttpClient;
-
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("list")
-        .setDescription("Show the active Sheet Configuration and drafts")
-        .addStringOption(serverIdOption("The server to inspect")),
-    (command) =>
-      runOwnedServerCommand(
-        command.optionValueOptional("server_id"),
-        zeroClient,
-        workflowClient,
-        Effect.fn("sheet.list")(function* ({ workspaceId, state }, response) {
-          const revisions = yield* zeroClient.getSheetConfigurationRevisions(workspaceId);
-          const draft = state.configuration === null ? "no draft" : `draft v${state.draftVersion}`;
-          return yield* response.editReply({
-            payload: {
-              content: [
-                `Sheet Configuration: ${sourceLabel(state.source)}`,
-                `State: ${draft}; ${revisions.length} immutable revision${revisions.length === 1 ? "" : "s"}.`,
-                `Active revision: ${state.activeRevisionId ?? "none"}.`,
-              ].join("\n"),
-            },
-          });
-        }),
-      ),
-  );
-});
-
 type TransferResponse = Pick<CommandInteractionResponseContext, "editReply" | "editReplyWithFiles">;
 const exportSources = Schema.Literals(["live", "draft", "previous"]);
 const exportLabels = { live: "Live", draft: "Draft", previous: "Previous revision" };
@@ -1007,7 +977,13 @@ const sendExport = Effect.fn("sheet.sendExport")(function* (
   revision?: string | null,
 ) {
   const label = exportLabels[source];
-  if (!configuration) return yield* publicationError(label + " unavailable. No file was exported.");
+  if (!configuration) {
+    const offer =
+      source === "live" && state.configuration
+        ? ` To export the draft, run /sheet export source:draft server:${workspaceId}`
+        : "";
+    return yield* publicationError(label + " unavailable. No file was exported." + offer);
+  }
   const incomplete =
     source === "draft" &&
     (hasConfigurationErrors(state.diagnostics) ||
@@ -1059,10 +1035,10 @@ const makeExportSubCommand = Effect.gen(function* () {
         .addStringOption((o) =>
           o.setName("revision_id").setDescription("Required for Previous revision"),
         )
-        .addStringOption(serverIdOption("The server to export")),
+        .addStringOption(serverOption),
     (command) =>
       runOwnedServerCommand(
-        command.optionValueOptional("server_id"),
+        command.optionValueOptional("server"),
         client,
         workflow,
         Effect.fn("sheet.export")(function* ({ workspaceId, state }, response) {
@@ -1090,6 +1066,85 @@ const makeExportSubCommand = Effect.gen(function* () {
   );
 });
 
+// Both the delivery reservation and its eventual approval use the same
+// deadline, including when a permission or metadata check delays consumption.
+const unexpiredSlot =
+  <A extends object>(cache: Cache.Cache<string, A>, deadline: (slot: A) => number | undefined) =>
+  (key: string) =>
+    Effect.gen(function* () {
+      const slot = Option.getOrUndefined(yield* Cache.getOption(cache, key));
+      if (!slot) return;
+      const expires = deadline(slot);
+      if (expires === undefined || (yield* Clock.currentTimeMillis) < expires) return slot;
+    });
+
+// A private review owns its slot while Discord is delivering it. Publication
+// fills that same slot without extending the original approval deadline.
+type ReviewOwner = string | symbol;
+type ReviewSlot<A> = { owner: ReviewOwner; expires: number; value?: A };
+const makeReviewedCheckpoints = <A extends object>() =>
+  Effect.gen(function* () {
+    const cache = yield* Cache.make<string, ReviewSlot<A>>({
+      capacity: 2048,
+      timeToLive: "5 minutes",
+      lookup: () => Effect.die("Unknown approval"),
+    });
+    const locked = (yield* Semaphore.make(1)).withPermits(1);
+    const current = unexpiredSlot(cache, (slot) => slot.expires);
+    const reserve = (key: string, owner: ReviewOwner) =>
+      Effect.gen(function* () {
+        yield* Cache.set(cache, key, {
+          owner,
+          expires: (yield* Clock.currentTimeMillis) + 300_000,
+        });
+      });
+    const pending = (key: string, owner: ReviewOwner) =>
+      current(key).pipe(
+        Effect.map((slot) => (slot?.owner === owner && !slot.value ? slot : undefined)),
+      );
+    const read = (
+      key: string,
+      matches: (value: A) => boolean,
+      action: "keep" | "consume" | { replaceWith: ReviewOwner },
+    ) =>
+      locked(
+        Effect.gen(function* () {
+          const slot = yield* current(key);
+          if (!slot?.value || !matches(slot.value)) return;
+          if (action === "consume") yield* Cache.invalidate(cache, key);
+          else if (action !== "keep") yield* reserve(key, action.replaceWith);
+          return { value: slot.value, expires: slot.expires };
+        }),
+      );
+    return {
+      read,
+      cancel: (key: string, owner?: ReviewOwner) =>
+        locked(
+          Effect.gen(function* () {
+            if (owner !== undefined && (yield* current(key))?.owner !== owner) return false;
+            yield* Cache.invalidate(cache, key);
+            return true;
+          }),
+        ),
+      reserve: (key: string, owner: ReviewOwner) => locked(reserve(key, owner)),
+      isReserved: (key: string, owner: ReviewOwner) =>
+        locked(pending(key, owner).pipe(Effect.map(Predicate.isNotUndefined))),
+      publish: (key: string, owner: ReviewOwner, value: A) =>
+        locked(
+          Effect.gen(function* () {
+            const slot = yield* pending(key, owner);
+            if (!slot) return false;
+            slot.value = value;
+            return true;
+          }),
+        ),
+      consume: (key: string, matches: (value: A) => boolean, expired: string) =>
+        read(key, matches, "consume").pipe(
+          Effect.flatMap((result) => (result ? Effect.void : publicationError(expired))),
+        ),
+    };
+  });
+
 type ImportReview = {
   id: string;
   attachment: ConfigurationAttachment;
@@ -1097,32 +1152,11 @@ type ImportReview = {
   checkpoint: string;
   expires: number;
 };
-export const makeImportReviews = Effect.gen(function* () {
-  const cache = yield* Cache.make<string, ImportReview>({
-    capacity: 2048,
-    timeToLive: "5 minutes",
-    lookup: () => Effect.die("Unknown import"),
-  });
-  const locked = (yield* Semaphore.make(1)).withPermits(1);
-  return {
-    remember: (key: string, review: ImportReview) => locked(Cache.set(cache, key, review)),
-    read: (key: string, id: string | undefined, keep: boolean) =>
-      locked(
-        Effect.gen(function* () {
-          const review = Option.getOrUndefined(yield* Cache.getOption(cache, key));
-          if (!review || review.id !== id || review.expires <= (yield* Clock.currentTimeMillis))
-            return;
-          if (!keep) yield* Cache.invalidate(cache, key);
-          return review;
-        }),
-      ),
-    clear: (key: string) => locked(Cache.invalidate(cache, key)),
-  };
-});
+export const makeImportReviews = makeReviewedCheckpoints<Omit<ImportReview, "expires">>();
 
 const importActions = Schema.Literals(["preview", "save", "replace", "cancel", "export"]);
-const reupload =
-  "Preview unavailable or expired. Re-upload the JSON file with /sheet import. Nothing was saved.";
+const reupload = (workspaceId: string) =>
+  `Preview unavailable or expired. Re-upload the JSON file with /sheet import server:${workspaceId}. Nothing was saved.`;
 const previewReport = (
   live: SheetConfigurationState["configuration"],
   draft: SheetConfigurationState["configuration"],
@@ -1141,6 +1175,7 @@ const previewReport = (
   ].join("\n");
 
 const inspectImport = Effect.fn("sheet.inspectImport")(function* (
+  workspaceId: string,
   httpClient: HttpClient.HttpClient,
   supplied: unknown,
   action: typeof importActions.Type,
@@ -1148,7 +1183,7 @@ const inspectImport = Effect.fn("sheet.inspectImport")(function* (
 ) {
   if (action === "export") return;
   const file = supplied === undefined ? review?.attachment : supplied;
-  if (!file) return yield* publicationError(reupload);
+  if (!file) return yield* publicationError(reupload(workspaceId));
   const attachment = yield* decodeCommandValue(ConfigurationAttachment, file, "file");
   const inspection = yield* readConfigurationAttachment(httpClient, attachment).pipe(
     Effect.mapError((error) =>
@@ -1161,18 +1196,29 @@ const inspectImport = Effect.fn("sheet.inspectImport")(function* (
 type ImportRequest = { file: unknown; action: string; approval: string | undefined };
 type ImportReviews = Effect.Success<typeof makeImportReviews>;
 const openImportReview = Effect.fn("sheet.openImportReview")(function* (
+  workspaceId: string,
   reviews: ImportReviews,
   key: string,
   action: typeof importActions.Type,
   approval: string | undefined,
 ) {
+  const id = (yield* Ix.Interaction).id;
   if (action === "preview") {
-    yield* reviews.clear(key);
+    yield* reviews.reserve(key, id);
     return undefined;
   }
-  const review = yield* reviews.read(key, approval, action === "export");
-  if (!review) return yield* publicationError(reupload);
-  return review;
+  if (action === "cancel") {
+    if (!approval || !(yield* reviews.cancel(key, approval)))
+      return yield* publicationError(reupload(workspaceId));
+    return undefined;
+  }
+  const review = yield* reviews.read(
+    key,
+    (value) => value.id === approval,
+    action === "export" ? "keep" : { replaceWith: id },
+  );
+  if (!review) return yield* publicationError(reupload(workspaceId));
+  return { ...review.value, expires: review.expires };
 });
 
 const readImportCheckpoint = Effect.fn("sheet.readImportCheckpoint")(function* (
@@ -1199,23 +1245,59 @@ const readImportCheckpoint = Effect.fn("sheet.readImportCheckpoint")(function* (
     .digest("hex");
 
   if (review && review.expires <= (yield* Clock.currentTimeMillis))
-    return yield* publicationError(reupload);
+    return yield* publicationError(reupload(workspaceId));
   if (!downloaded && (!draft || review?.checkpoint !== checkpoint))
-    return yield* publicationError(reupload);
+    return yield* publicationError(reupload(workspaceId));
   return { state, live, draft, checkpoint };
 });
 
 const approvedImport = (
   review: ImportReview | undefined,
   digest: string,
+  filename: string,
   checkpoint: string,
   action: typeof importActions.Type,
   pending: boolean,
 ) =>
   review !== undefined &&
   review.digest === digest &&
+  review.attachment.filename === filename &&
   review.checkpoint === checkpoint &&
   action === (pending ? "replace" : "save");
+
+// Keep control characters, direction overrides and Discord mentions literal.
+// Quote before escaping so filenames containing a literal escape stay distinct.
+const importFilename = (filename: string) =>
+  literalDraftText(
+    JSON.stringify(filename).replace(
+      /[@\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+      (character) => "\\u{" + character.codePointAt(0)?.toString(16) + "}",
+    ),
+  );
+
+const sendImportPreview = (
+  response: Pick<CommandInteractionResponseContext, "editReply" | "editReplyWithFiles">,
+  filename: string,
+  instructions: string,
+  report: string,
+) => {
+  const file = "Uploaded file: " + importFilename(filename);
+  const findings = file + "\n" + report;
+  const content = instructions + "\n" + findings;
+  const allowed_mentions = { parse: [] };
+  if (content.length <= 2000) return response.editReply({ payload: { content, allowed_mentions } });
+  const notice = "Review the attached filename, findings and changes.";
+  const summary = [instructions, file, notice].join("\n");
+  return response.editReplyWithFiles(
+    [new File([findings], "import-preview.txt", { type: "text/plain" })],
+    {
+      payload: {
+        content: summary.length <= 2000 ? summary : instructions + "\n" + notice,
+        allowed_mentions,
+      },
+    },
+  );
+};
 
 export const runSheetImport = (
   server: Option.Option<string>,
@@ -1234,9 +1316,15 @@ export const runSheetImport = (
       const reply = (content: string) => response.editReply({ payload: { content } });
       const key = (yield* promptKey) + workspaceId;
       const action = yield* decodeCommandValue(importActions, request.action, "action");
-      const review = yield* openImportReview(reviews, key, action, request.approval);
+      const review = yield* openImportReview(workspaceId, reviews, key, action, request.approval);
       if (action === "cancel") return yield* reply("Import cancelled. Nothing was saved.");
-      const inspection = yield* inspectImport(httpClient, request.file, action, review);
+      const inspection = yield* inspectImport(
+        workspaceId,
+        httpClient,
+        request.file,
+        action,
+        review,
+      );
       const { state, live, draft, checkpoint } = yield* readImportCheckpoint(
         client,
         workflowClient,
@@ -1253,7 +1341,9 @@ export const runSheetImport = (
         return yield* reply(
           "Import rejected. Use valid UTF-8 Sheet Configuration JSON (version 1). Nothing was saved.",
         );
-      if (approvedImport(review, digest, checkpoint, action, !!draft)) {
+      const id = (yield* Ix.Interaction).id;
+      if (!(yield* reviews.isReserved(key, id))) return yield* reply(reupload(workspaceId));
+      if (approvedImport(review, digest, attachment.filename, checkpoint, action, !!draft)) {
         return yield* saveConfigurationImport({
           response,
           workflowClient,
@@ -1263,12 +1353,11 @@ export const runSheetImport = (
           diagnostics,
         });
       }
-      const id = (yield* Ix.Interaction).id;
       const report = previewReport(live, draft, configuration, diagnostics);
       const instructions = [
         review ? "File, action or workspace state changed. Review again." : "",
         "Import preview · Workspace " + workspaceId + " · Draft v" + state.draftVersion,
-        "Within five minutes use /sheet import server_id:" + workspaceId + " approval:" + id,
+        "Within five minutes use /sheet import server:" + workspaceId + " approval:" + id,
         draft
           ? "Export existing draft (action:export) or Replace draft (action:replace)."
           : "Save to draft (action:save).",
@@ -1276,19 +1365,9 @@ export const runSheetImport = (
       ]
         .filter(Boolean)
         .join("\n");
-      yield* reviews.remember(key, {
-        id,
-        attachment,
-        digest,
-        checkpoint,
-        expires: (yield* Clock.currentTimeMillis) + 300000,
-      });
-      const content = instructions + "\n" + report;
-      if (content.length <= 2000) return yield* reply(content);
-      return yield* response.editReplyWithFiles(
-        [new File([report], "import-preview.txt", { type: "text/plain" })],
-        { payload: { content: instructions + "\nReview the attached findings and changes." } },
-      );
+      yield* sendImportPreview(response, attachment.filename, instructions, report);
+      if (!(yield* reviews.publish(key, id, { id, attachment, digest, checkpoint })))
+        return yield* reply(reupload(workspaceId));
     }),
   );
 
@@ -1318,13 +1397,13 @@ const makeImportSubCommand = Effect.gen(function* () {
         .addStringOption((o) =>
           o.setName("approval").setDescription("Number from your private preview"),
         )
-        .addStringOption(serverIdOption("The server to import into")),
+        .addStringOption(serverOption),
     (command) => {
       const file: unknown = Option.getOrUndefined(command.optionValueOptional("file"));
       const resolved = "resolved" in command.data ? command.data.resolved : undefined;
       const attachments = resolved && "attachments" in resolved ? resolved.attachments : undefined;
       return runSheetImport(
-        command.optionValueOptional("server_id"),
+        command.optionValueOptional("server"),
         zeroClient,
         workflowClient,
         httpClient,
@@ -1339,17 +1418,139 @@ const makeImportSubCommand = Effect.gen(function* () {
   );
 });
 
-const connectActions = Schema.Literals(["preview", "cancel"]);
+const connectActions = Schema.Literals([
+  "preview",
+  "cancel",
+  "resume",
+  "stage",
+  "replace",
+  "approve",
+]);
+type ConnectTurn = { ticket: string; nonce?: string };
+const makeConnectTurns = Effect.gen(function* () {
+  const active = yield* Cache.make<string, { turn: ConnectTurn; delivered: boolean }>({
+    capacity: 2048,
+    timeToLive: "5 minutes",
+    lookup: () => Effect.die("Unknown connection prompt"),
+  });
+  // Keep only the deadline after expiry so a recent, known number can get a
+  // precise reply without retaining the consent ticket beyond the prompt TTL.
+  const deadlines = yield* Cache.make<string, number>({
+    capacity: 4096,
+    timeToLive: "10 minutes",
+    lookup: () => Effect.die("Unknown connection deadline"),
+  });
+  const locked = (yield* Semaphore.make(1)).withPermits(1);
+  const get = (key: string) =>
+    Cache.getOption(active, key).pipe(
+      Effect.map((slot) =>
+        Option.isSome(slot) && slot.value.delivered ? slot.value.turn : undefined,
+      ),
+    );
+  return {
+    get,
+    expired: (key: string) =>
+      Effect.gen(function* () {
+        const deadline = yield* Cache.getOption(deadlines, key);
+        return Option.isSome(deadline) && deadline.value <= (yield* Clock.currentTimeMillis);
+      }),
+    reserve: (key: string, turn: ConnectTurn, parent: string | undefined) =>
+      locked(
+        Effect.gen(function* () {
+          // A delayed resume must not recreate an alias after cancellation.
+          if (parent && (yield* get(parent))?.ticket !== turn.ticket)
+            return yield* publicationError("Connection review changed or expired.");
+          const slot = { turn, delivered: false };
+          yield* Cache.set(active, key, slot);
+          yield* Cache.set(deadlines, key, (yield* Clock.currentTimeMillis) + 300_000);
+          return locked(
+            Effect.gen(function* () {
+              if (Option.getOrUndefined(yield* Cache.getOption(active, key)) !== slot)
+                return yield* publicationError("Connection review changed or expired.");
+              slot.delivered = true;
+            }),
+          );
+        }),
+      ),
+    close: (ticket: string) =>
+      locked(
+        Effect.gen(function* () {
+          for (const [key, { turn }] of yield* Cache.entries(active)) {
+            if (turn.ticket !== ticket) continue;
+            yield* Cache.invalidate(active, key);
+            yield* Cache.invalidate(deadlines, key);
+          }
+        }),
+      ),
+  };
+});
+type ConnectSession = {
+  turns: Effect.Success<typeof makeConnectTurns>;
+  approval: string | undefined;
+};
+const connectInstructions = (
+  workspaceId: string,
+  number: string,
+  action: typeof connectActions.Type,
+) =>
+  `/sheet connect server:${workspaceId} spreadsheet:<same ID> action:${action} approval:${number}`;
+const connectReview = (
+  workspaceId: string,
+  file: string,
+  preview: typeof SheetConnectPreview.Type,
+  number: string,
+) => {
+  const { review } = preview;
+  const lines = [
+    `Server ${workspaceId} · ${literalDraftText(preview.title).slice(0, 150)} · ID ending ${file.slice(-6)}`,
+    `Verified ${preview.verifiedAt} · Tabs: ${literalDraftText(preview.tabNames.join(", ")).slice(0, 240)}`,
+  ];
+  if (!review)
+    lines.push(
+      "Stage incomplete setup. Live stays unchanged.",
+      connectInstructions(workspaceId, number, "stage"),
+    );
+  else {
+    lines.push(
+      `Live ID ending ${review.liveId?.slice(-6) ?? "none"} · Pending ID ending ${review.pendingId?.slice(-6) ?? "none"}`,
+      `${review.approved} of ${review.total} approved.`,
+    );
+    if (review.path)
+      lines.push(
+        literalDraftText(review.path),
+        "Live: " + literalDraftText(review.liveRange),
+        "Proposed: " + literalDraftText(review.proposed),
+      );
+    if (!review.staged)
+      lines.push(
+        "Stage replacement without approving any ranges. Keep other pending settings.",
+        connectInstructions(workspaceId, number, "replace"),
+      );
+    else if (review.repair)
+      lines.push(`Repair this mapping with /sheet edit server:${workspaceId}, then reconnect.`);
+    else if (review.path)
+      lines.push("Approve only this mapping.", connectInstructions(workspaceId, number, "approve"));
+    else lines.push(`Run /sheet check server:${workspaceId}.`);
+  }
+  const content = lines.join("\n");
+  return content.length <= 2000 ? content : undefined;
+};
 type MetadataReader = SheetWorkflowHttpClientShape["sheetsVerifyMetadata"];
 const loadMetadata = SheetWorkflowHttpRequestContext.asInteractionUser(
   (
     reader: MetadataReader,
     workspaceId: typeof WorkspaceId.Type,
     spreadsheetId: typeof SpreadsheetId.Type,
-    version: number,
+    version: number | undefined,
+    continuation?: typeof SheetConnectContinuation.Type,
   ) =>
     Effect.gen(function* () {
-      const reference = yield* reader.enqueue({ workspaceId, spreadsheetId, version });
+      const reference = yield* reader.enqueue({
+        workspaceId,
+        spreadsheetId,
+        ...(version === undefined ? {} : { version }),
+        ...(continuation ? { continuation } : {}),
+      });
       const run = yield* terminalRunFromSubscription(() =>
         Stream.suspend(() => reader.get(reference)).pipe(
           Stream.repeat(Schedule.spaced("500 millis")),
@@ -1381,8 +1582,9 @@ const existingSetup = Effect.fn("sheet.existingSetup")(function* (
   const revision = state.activeRevisionId ?? state.source.revisionId;
   const live = yield* loadActiveConfiguration(client, workspaceId, revision);
   if (live?.spreadsheetId === id)
-    return "This spreadsheet is already connected. Nothing changed. Resume with /sheet status.";
-  if (revision !== null && !live) return "Live configuration unavailable. Retry /sheet status.";
+    return `This spreadsheet is already connected. Nothing changed. Resume with /sheet status server:${workspaceId}.`;
+  if (revision !== null && !live)
+    return `Live configuration unavailable. Retry /sheet status server:${workspaceId}.`;
   return null;
 });
 const verifySpreadsheet = Effect.fn("sheet.verifySpreadsheet")(function* (
@@ -1390,9 +1592,10 @@ const verifySpreadsheet = Effect.fn("sheet.verifySpreadsheet")(function* (
   workspaceId: typeof WorkspaceId.Type,
   read: MetadataReader,
   version: number,
+  continuation?: typeof SheetConnectContinuation.Type,
 ) {
   const failure = "Could not start private verification. Check the link and retry.";
-  const result = yield* loadMetadata(read, workspaceId, id, version).pipe(
+  const result = yield* loadMetadata(read, workspaceId, id, version, continuation).pipe(
     Effect.timeout("20 seconds"),
     Effect.option,
   );
@@ -1402,8 +1605,124 @@ const verifySpreadsheet = Effect.fn("sheet.verifySpreadsheet")(function* (
     result.value.spreadsheetId !== id
   )
     return yield* Effect.fail(new SheetCommandError({ message: failure }));
-  return { id, ticket: result.value.ticket };
+  return result.value;
 });
+
+const connectionTurn = Effect.fn("sheet.connectionTurn")(function* (
+  session: ConnectSession | undefined,
+  prefix: string,
+  action: Exclude<typeof connectActions.Type, "cancel">,
+) {
+  if (action === "preview") return;
+  const turn = session?.approval ? yield* session.turns.get(prefix + session.approval) : undefined;
+  if (!turn || (action !== "resume" && !turn.nonce))
+    return yield* publicationError(
+      "This connection review changed or expired. Start a fresh /sheet connect.",
+    );
+  return { ...turn, action };
+});
+const connectionReply = Effect.fn("sheet.connectionReply")(function* ({
+  workspaceId,
+  id,
+  number,
+  ticket,
+  selected,
+  preview,
+}: {
+  workspaceId: string;
+  id: string;
+  number: string;
+  ticket: string;
+  selected: typeof connectActions.Type;
+  preview: typeof SheetConnectPreview.Type | undefined;
+}) {
+  if (preview) return connectReview(workspaceId, id, preview, number);
+  const url = new URL("/dashboard/?connect=google", yield* config.sheetWebBaseUrl);
+  url.hash = ticket;
+  const resume = connectInstructions(workspaceId, number, "resume");
+  if (selected !== "preview") {
+    url.searchParams.set("request", number);
+    const next = Match.value(selected).pipe(
+      Match.when("stage", () => `Run /sheet status server:${workspaceId} to start editing.`),
+      Match.when(
+        "approve",
+        () =>
+          `If all mappings are approved, run /sheet check server:${workspaceId}. Otherwise use ${resume}.`,
+      ),
+      Match.orElse(() => `Use ${resume}.`),
+    );
+    return `[Authorize Google read access](${url.href}) to finish ${selected}. Live remains unchanged. ${next}`;
+  }
+  return (
+    "[Continue privately in SheetWeb](" +
+    url.href +
+    `). To replace a file, compare IDs and review each range individually. Staging leaves live unchanged. Sign in with this Discord account and grant one-time Google read access within five minutes. Nothing is staged until you confirm. Return here and use ${resume}.`
+  );
+});
+const cancelReplies: Record<typeof SheetConnectCancellation.Type, string> = {
+  cancelled:
+    "Cancelled this connection. Its Google link and approval numbers are no longer usable.",
+  stopped: "Stopped the remaining review. Previously staged work was not rolled back.",
+  committed: "This connection already completed. Cancellation did not undo it.",
+  expired: "This connection expired. Cancellation was not confirmed.",
+  unknown: "Unknown connection number. Check the server, spreadsheet and private reply.",
+};
+const requestConnectionCancellation = Effect.fn("sheet.requestConnectionCancellation")(function* (
+  reader: MetadataReader,
+  workspaceId: typeof WorkspaceId.Type,
+  id: typeof SpreadsheetId.Type,
+  ticket: string,
+) {
+  const result = yield* loadMetadata(reader, workspaceId, id, undefined, {
+    ticket,
+    action: "cancel",
+  }).pipe(Effect.timeout("20 seconds"), Effect.option, Effect.map(Option.getOrUndefined));
+  return result?.workspaceId === workspaceId &&
+    result.spreadsheetId === id &&
+    result.ticket === ticket
+    ? result.cancellation
+    : undefined;
+});
+const cancelConnectPrompt = Effect.fn("sheet.cancelConnectPrompt")(function* (
+  session: ConnectSession | undefined,
+  server: Option.Option<string>,
+  input: string,
+  client: StatusClient,
+  workflow: SheetConfigurationAuthorizationClient &
+    Pick<SheetWorkflowHttpClientShape, "sheetsVerifyMetadata">,
+) {
+  if (!session?.approval)
+    return "Enter the approval number from your private connection reply to cancel.";
+  const workspaceId = yield* resolveWorkspace(server);
+  const id = yield* connectId(input);
+  const key = (yield* promptKey) + ":" + workspaceId + ":" + id + ":" + session.approval;
+  const turn = yield* session.turns.get(key);
+  if (!turn)
+    return (yield* session.turns.expired(key)) ? cancelReplies.expired : cancelReplies.unknown;
+  const access = requireSheetConfigurationManageAccess(
+    workflow,
+    client.observeAuthorizationLoadWorkspaceCapabilities,
+    workspaceId,
+  );
+  yield* access;
+  const outcome = yield* requestConnectionCancellation(
+    workflow.sheetsVerifyMetadata,
+    workspaceId,
+    id,
+    turn.ticket,
+  );
+  if (outcome) yield* session.turns.close(turn.ticket);
+  yield* access;
+  const status = `Check /sheet status server:${workspaceId}.`;
+  if (!outcome)
+    return `Could not confirm cancellation. The Google link may still work. Do not authorize it. ${status}`;
+  return cancelReplies[outcome] + " " + status;
+});
+
+const connectHandle = (
+  ticket: string,
+  preview: typeof SheetConnectPreview.Type | undefined,
+): ConnectTurn => (preview ? { ticket, nonce: preview.nonce } : { ticket });
 
 export const runSheetConnect = (
   server: Option.Option<string>,
@@ -1412,23 +1731,32 @@ export const runSheetConnect = (
   client: StatusClient,
   workflow: SheetConfigurationAuthorizationClient &
     Pick<SheetWorkflowHttpClientShape, "sheetsVerifyMetadata">,
+  session?: ConnectSession,
 ) =>
   runDeferredCommand(server, (target, response) =>
     Effect.gen(function* () {
       const reply = (content: string) =>
         response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
-      if (action === "cancel") return yield* reply("Cancelled. Nothing was saved.");
+      const selected = yield* decodeCommandValue(connectActions, action, "action");
+      if (selected === "cancel") {
+        return yield* reply(yield* cancelConnectPrompt(session, target, input, client, workflow));
+      }
       const { workspaceId, state } = yield* loadOwnedCommandState(client, workflow, target);
       const id = yield* connectId(input);
       const existing = yield* existingSetup(client, workspaceId, state, id);
-      const ticket = existing
-        ? null
-        : (yield* verifySpreadsheet(
+      const prefix = (yield* promptKey) + ":" + workspaceId + ":" + id + ":";
+      const number = (yield* Ix.Interaction).id;
+      const continuation = yield* connectionTurn(session, prefix, selected);
+      const result = existing
+        ? undefined
+        : yield* verifySpreadsheet(
             id,
             workspaceId,
             workflow.sheetsVerifyMetadata,
             state.draftVersion,
-          )).ticket;
+            continuation,
+          );
+
       // Looking up revisions or preparing the handoff can outlast the manager's access.
       yield* requireSheetConfigurationManageAccess(
         workflow,
@@ -1437,29 +1765,73 @@ export const runSheetConnect = (
       );
 
       if (existing) return yield* reply(existing);
-      if (ticket === null)
+      if (!result?.ticket)
         return yield* reply(
-          "This spreadsheet is already verified and pending. Nothing changed. Resume with /sheet status.",
+          `This spreadsheet is already verified and pending. Nothing changed. Resume with /sheet status server:${workspaceId}.`,
         );
-      const url = new URL("/dashboard/?connect=google", yield* config.sheetWebBaseUrl);
-      url.hash = ticket;
-      return yield* reply(
-        "[Continue privately in SheetWeb](" +
-          url.href +
-          "). To replace a file, compare IDs and review each range individually. Staging leaves live unchanged. Sign in with this Discord account and grant one-time Google read access within five minutes. Nothing is staged until you confirm. Resume with /sheet status.",
+      const content = yield* connectionReply({
+        workspaceId,
+        id,
+        number,
+        ticket: result.ticket,
+        selected,
+        preview: result.preview,
+      });
+      if (!content)
+        return yield* reply(
+          "Review too long for Discord. Use the private SheetWeb link to review the mappings.",
+        );
+      if (!session) return yield* reply(content);
+      const publish = yield* session.turns.reserve(
+        prefix + number,
+        connectHandle(result.ticket, result.preview),
+        selected === "preview" ? undefined : prefix + session.approval,
       );
+      yield* reply(content);
+      yield* publish;
     }),
   );
 
 type CheckWorkflow = SheetConfigurationAuthorizationClient &
   Pick<SheetWorkflowHttpClientShape, "enqueueSheetsDescribe" | "observeSheetsDescribe">;
 
+const metadataProblem = (result: unknown) =>
+  Match.value(result).pipe(
+    Match.when(
+      { _tag: "Failure", failure: { _tag: "Declared", error: { _tag: "AuthorizationRevoked" } } },
+      () => "revoked" as const,
+    ),
+    Match.when(
+      {
+        _tag: "Failure",
+        failure: {
+          _tag: "Declared",
+          error: { _tag: "ExternalOperationRejected", code: "AccessDenied" },
+        },
+      },
+      () => "sharing" as const,
+    ),
+    Match.when(
+      {
+        _tag: "Failure",
+        failure: {
+          _tag: "Declared",
+          error: {
+            _tag: "ExternalOperationRejected",
+            code: Match.is("ProviderRejected", "RateLimited", "InvalidProviderResponse"),
+          },
+        },
+      },
+      () => "unavailable" as const,
+    ),
+    Match.orElse(() => undefined),
+  );
+
 const describeForCheck = SheetWorkflowHttpRequestContext.asInteractionUser(
   (
     reader: CheckWorkflow,
     workspaceId: typeof WorkspaceId.Type,
     file: string,
-    mode: "check" | "publication",
     historyRevisionId?: string,
   ) =>
     Effect.gen(function* () {
@@ -1476,7 +1848,8 @@ const describeForCheck = SheetWorkflowHttpRequestContext.asInteractionUser(
         ),
       );
       if (run.reference.invocationId !== reference.invocationId) return undefined;
-      if (metadataAccessDenied(run.result, mode)) return "revoked" as const;
+      const problem = metadataProblem(run.result);
+      if (problem) return problem === "unavailable" ? undefined : problem;
       if (run.result._tag !== "Success") return undefined;
       const result = run.result.value;
       return result.workspaceId === workspaceId &&
@@ -1491,25 +1864,26 @@ const freshPublicationMetadata = (
   workflow: CheckWorkflow,
   workspaceId: typeof WorkspaceId.Type,
   file: string,
-  mode: "check" | "publication" = "publication",
   options: { timeout?: Duration.Duration; historyRevisionId?: string } = {},
 ) =>
-  describeForCheck(workflow, workspaceId, file, mode, options.historyRevisionId).pipe(
+  describeForCheck(workflow, workspaceId, file, options.historyRevisionId).pipe(
     Effect.timeout(options.timeout ?? Duration.seconds(20)),
     Effect.catch((error) =>
-      Effect.succeed(
-        Predicate.isTagged("WorkflowInvocationUnauthorized")(error) ||
-          Predicate.isTagged("WorkflowObservationUnauthorized")(error)
-          ? ("revoked" as const)
-          : undefined,
-      ),
+      Effect.succeed(accessFailure(error) ? ("revoked" as const) : undefined),
     ),
   );
 
 const checkFindings = (diagnostics: ReadonlyArray<typeof SheetConfigurationDiagnostic.Type>) =>
   diagnostics
     .slice(0, 4)
-    .map(({ path, code }) => path + " (" + code + ")")
+    .map(
+      (finding) =>
+        finding.path +
+        " (" +
+        finding.code +
+        ")" +
+        (Predicate.hasProperty(finding, "dimensions") ? " " + finding.message : ""),
+    )
     .join(", ") + (diagnostics.length > 4 ? " and " + (diagnostics.length - 4) + " more" : "");
 
 const localCheckDiagnostics = (
@@ -1550,10 +1924,13 @@ const checkInputsChanged = (
       !Equal.equals(state.diagnostics, current.diagnostics)));
 
 // Both commands can request fresh verification. Only the workflow can attest to it.
-const publicationBlocker = (diagnostics: SheetConfigurationState["diagnostics"]) => {
-  const review = replacementBlocker(diagnostics);
+const publicationBlocker = (
+  workspaceId: string,
+  diagnostics: SheetConfigurationState["diagnostics"],
+) => {
+  const review = replacementBlocker(workspaceId, diagnostics);
   if (review) return review;
-  if (sheetPublicationDiagnostics(diagnostics, true) !== undefined) return undefined;
+  if (sheetPublicationDiagnostics(diagnostics, true, true) !== undefined) return undefined;
   if (
     diagnostics.some(
       ({ severity, code }) =>
@@ -1565,28 +1942,96 @@ const publicationBlocker = (diagnostics: SheetConfigurationState["diagnostics"])
 };
 
 const checkReadiness = (
+  workspaceId: string,
   freshChecksPassed: boolean,
   draft: boolean,
   diagnostics: SheetConfigurationState["diagnostics"],
 ) => {
   if (!freshChecksPassed) return "Readiness: blocked";
-  const blocker = draft ? publicationBlocker(diagnostics) : undefined;
+  const blocker = draft ? publicationBlocker(workspaceId, diagnostics) : undefined;
   if (blocker)
     return (
       "Readiness: blocked\nStored diagnostics still block publication. " +
       blocker +
-      " Then run /sheet check again."
+      ` Then run /sheet check server:${workspaceId} again.`
     );
   return "Readiness: ready at check time";
 };
 
+const focusedResult = (workspaceId: string, passed: boolean, liveOnly: boolean) =>
+  [
+    "Focused result: " + (passed ? "passed" : "blocked"),
+    "Workspace readiness: not assessed. Run " +
+      checkCommand(workspaceId, liveOnly) +
+      " without a focus.",
+  ].join("\n");
+
+type CheckProvider = "verified" | "sharing" | "unavailable";
+const checkMetadata = (
+  metadata: Exclude<Effect.Success<ReturnType<typeof freshPublicationMetadata>>, "revoked">,
+): { provider: CheckProvider; tabs: Tabs | undefined } => {
+  if (metadata === "sharing") return { provider: "sharing", tabs: undefined };
+  return { provider: metadata ? "verified" : "unavailable", tabs: metadata?.tabs };
+};
+const checkProviderSummary = (
+  provider: CheckProvider,
+  bindings: SheetConfigurationState["diagnostics"],
+  retry: string,
+) => {
+  if (provider !== "verified") {
+    const guidance =
+      provider === "sharing"
+        ? "access denied · check Google Sheets sharing and retry"
+        : "verification temporarily unavailable · retry";
+    return `unverified · ${guidance} ${retry}\nOpen-ended row counts are unverified.`;
+  }
+  return (
+    "verified fresh read access · " +
+    (bindings.length ? checkFindings(bindings) : "tab IDs and grid bounds passed")
+  );
+};
+// Keep the free-text room last so spaces in a name are part of the value.
+// Only render selections after resolveCheckScope has validated the focus.
+const checkCommand = (workspaceId: string, live: boolean, selection: CheckSelection = {}) =>
+  [
+    "/sheet check",
+    live ? "action:live" : "",
+    "server:" + workspaceId,
+    selection.focus ? "focus:" + selection.focus : "",
+    selection.day === undefined ? "" : "day:" + selection.day,
+    checkRoomArgument(workspaceId, selection),
+  ]
+    .filter(Boolean)
+    .join(" ");
+// Provider failures already include the retry command. Keep the command on
+// its own line so punctuation never becomes part of a trailing room value.
+const checkRetry = (provider: CheckProvider, passed: boolean, command: string) =>
+  provider === "verified" && !passed ? "Run again: " + command : "";
+
+// The first line is always generated by focusedResult or checkReadiness.
+const checkVerdict = (result: string) => result.split("\n", 1)[0] ?? "Check report unavailable.";
+
+const compactCheckDetails = (
+  localCount: number,
+  bindingCount: number,
+  provider: CheckProvider,
+  providerLine: string,
+) => [
+  "Configuration: " + (localCount ? localCount + " findings" : "passed"),
+  provider === "verified"
+    ? "Provider: verified fresh read access · " + bindingCount + " binding findings"
+    : providerLine,
+];
+
 const formatCheckReport = ({
+  scope,
+  selection,
   workspaceId,
   file,
   state,
   local,
   bindings,
-  verified,
+  provider,
   freshChecksPassed,
   time,
   stale,
@@ -1595,42 +2040,114 @@ const formatCheckReport = ({
   readonly workspaceId: string;
   readonly file: string;
   readonly state: OwnedSheetConfigurationState;
+  readonly selection: CheckSelection;
+  readonly scope: CheckScope | undefined;
   readonly local: SheetConfigurationState["diagnostics"];
   readonly bindings: SheetConfigurationState["diagnostics"];
-  readonly verified: boolean;
+  readonly provider: CheckProvider;
   readonly freshChecksPassed: boolean;
   readonly time: number;
   readonly stale: boolean;
   readonly draft: boolean;
 }) => {
+  const retry = checkCommand(workspaceId, !draft, selection);
   const label = draft
     ? "Draft v" + state.draftVersion
     : "Live revision " + statusId(state.source.revisionId ?? "");
-  const provider = verified
-    ? "verified fresh read access · " +
-      (bindings.length ? checkFindings(bindings) : "tab IDs and grid bounds passed")
-    : "unverified · check Google Sheets sharing and retry /sheet check.";
-  return [
+  const heading = [
     "Workspace " + workspaceId + " · File " + statusId(file) + " · " + label,
-    "Full configuration check · " + new Date(time).toISOString() + " UTC",
+    (scope ? "Focused check · " + scope.label : "Full configuration check") +
+      " · " +
+      new Date(time).toISOString() +
+      " UTC",
+  ];
+  const result = scope
+    ? focusedResult(workspaceId, freshChecksPassed, !draft)
+    : checkReadiness(workspaceId, freshChecksPassed, draft, state.diagnostics);
+  const staleNotice = stale ? "Inputs changed. Results are stale." : "";
+  const providerLine = "Provider: " + checkProviderSummary(provider, bindings, retry);
+  const retryLine = checkRetry(provider, freshChecksPassed, retry);
+  const live = draft ? "Check live with " + checkCommand(workspaceId, true, selection) : "";
+  const full = [
+    ...heading,
     "Configuration: " + (local.length ? checkFindings(local) : "passed"),
-    "Provider: " + provider,
-    checkReadiness(freshChecksPassed, draft, state.diagnostics),
-    stale ? "Inputs changed. Results are stale. Run /sheet check again." : "",
+    providerLine,
+    result,
+    staleNotice,
+    retryLine,
     "Does not verify assignment contents, write access or future availability.",
-    draft ? "Check live with /sheet check action:live." : "",
-  ]
-    .filter(Boolean)
-    .join("\n");
+  ];
+  // Keep commands whole even when individual diagnostics exhaust the budget.
+  const compact = [
+    ...heading,
+    ...compactCheckDetails(local.length, bindings.length, provider, providerLine),
+    scope ? result : checkVerdict(result),
+    staleNotice,
+    checkRetry(provider, false, retry),
+  ];
+  return { full, compact, live, result, retry, staleNotice };
 };
 
-const checkWarnings = (stale: boolean, configuration: typeof WebSheetConfiguration.Type) =>
-  stale ? "" : sharedCells(configuration.teams).text;
+const fitCheckReport = (
+  report: ReturnType<typeof formatCheckReport>,
+  notice: string,
+  warning: string,
+  workspaceId: string,
+) => {
+  const fallback = warning
+    ? "Review shared team mappings in /sheet status server:" + workspaceId + "."
+    : "";
+  const join = (lines: readonly string[]) => lines.filter(Boolean).join("\n");
+  const { full, compact, live, result, retry, staleNotice } = report;
+  const content = join([...full, notice, live, warning]);
+  if (content.length <= 2000) return content;
+  const abbreviated = join([...full, notice, live, fallback]);
+  if (abbreviated.length <= 2000) return abbreviated;
+  const summary = join([...compact, notice, live, fallback]);
+  if (summary.length <= 2000) return summary;
+  // Drop optional sections as a unit. Never cut through a selector.
+  const verdict = checkVerdict(result);
+  const essential = join([verdict, staleNotice, "Run again: " + retry, live]);
+  return essential.length <= 2000 ? essential : verdict;
+};
+
+const checkWarnings = (
+  stale: boolean,
+  configuration: typeof WebSheetConfiguration.Type,
+  scope: CheckScope | undefined,
+) => (stale || (scope && !scope.teams) ? "" : sharedCells(configuration.teams).text);
+const scopedFindings = (
+  scope: CheckScope | undefined,
+  findings: SheetConfigurationState["diagnostics"],
+) => (scope ? findings.filter((d) => scope.includes(d.path)) : findings);
+const collectCheckFindings = (
+  configuration: typeof WebSheetConfiguration.Type,
+  diagnostics: SheetConfigurationState["diagnostics"],
+  tabs: Tabs | undefined,
+  scope: CheckScope | undefined,
+  stale: boolean,
+) => {
+  const local = scopedFindings(scope, [
+    ...explainVisibility(configuration, diagnostics, tabs),
+    ...configurationDimensionDiagnostics(configuration, tabs ?? []).map((d) => ({
+      ...d,
+      dimensions: true,
+    })),
+  ]);
+  const bindings = scopedFindings(
+    scope,
+    tabs ? configurationBindingDiagnostics(configuration, tabs) : [],
+  );
+  const freshChecksPassed =
+    !stale && tabs !== undefined && !hasConfigurationErrors([...local, ...bindings]);
+  return { local, bindings, freshChecksPassed };
+};
 export const runSheetCheck = (
   server: Option.Option<string>,
   liveOnly: boolean,
   client: StatusClient,
   workflow: CheckWorkflow,
+  selection: CheckSelection = {},
 ) =>
   runDeferredCommand(server, (target, response) =>
     Effect.gen(function* () {
@@ -1645,41 +2162,49 @@ export const runSheetCheck = (
       const configuration = draft
         ? state.configuration
         : yield* loadActiveConfiguration(client, workspaceId, revision);
-      const reply = (content: string) =>
-        response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
-      if (!configuration) return yield* reply(missingLiveConfigurationMessage(revision));
-      const local = localCheckDiagnostics(configuration, state.source, draft);
-      const file = configuration.spreadsheetId;
-      const metadata = yield* freshPublicationMetadata(workflow, workspaceId, file, "check");
-      if (metadata === "revoked")
-        return yield* reply("Access lost. You aren't allowed to check this configuration.");
-      yield* requireSheetConfigurationManageAccess(
+      const access = requireSheetConfigurationManageAccess(
         workflow,
         client.observeAuthorizationLoadWorkspaceCapabilities,
         workspaceId,
       );
+      yield* access;
+      const reply = (content: string) =>
+        response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
+      if (!configuration)
+        return yield* reply(missingLiveConfigurationMessage(revision, workspaceId));
+      const scope = resolveCheckScope(workspaceId, configuration, selection);
+      if (Predicate.isString(scope)) return yield* reply(scope);
+      const diagnostics = localCheckDiagnostics(configuration, state.source, draft);
+      const file = configuration.spreadsheetId;
+      const metadata = yield* freshPublicationMetadata(workflow, workspaceId, file);
+      if (metadata === "revoked") return yield* reply(denied);
+      yield* access;
       const current = yield* loadConfigurationState(client, workspaceId, "publication");
+      yield* access;
       const stale = checkInputsChanged(state, current, liveOnly);
-      const bindings = metadata
-        ? configurationBindingDiagnostics(configuration, metadata.tabs)
-        : [];
-      const freshChecksPassed =
-        !stale && metadata !== undefined && !hasConfigurationErrors([...local, ...bindings]);
       const time = yield* Clock.currentTimeMillis;
+      const { provider, tabs } = checkMetadata(metadata);
       const report = formatCheckReport({
+        scope,
+        selection,
         workspaceId,
         file,
         state,
-        local,
-        bindings,
-        verified: metadata !== undefined,
-        freshChecksPassed,
+        provider,
+        ...collectCheckFindings(configuration, diagnostics, tabs, scope, stale),
         time,
         stale,
         draft,
       });
-      const warning = checkWarnings(stale, configuration);
-      return yield* reply([report, warning].filter(Boolean).join("\n"));
+      const warning = checkWarnings(stale, configuration, scope);
+      const notice = yield* checkedTabNotice(
+        workspaceId,
+        configuration,
+        scope,
+        stale ? undefined : metadata,
+      );
+      yield* access;
+      return yield* reply(fitCheckReport(report, notice, warning, workspaceId));
     }),
   );
 
@@ -1697,6 +2222,27 @@ const makeCheckSubCommand = Effect.gen(function* () {
             .setDescription("Choose the source to check")
             .addChoices({ name: "Check live", value: "live" }),
         )
+        .addStringOption((o) =>
+          o
+            .setName("focus")
+            .setDescription("Group or field with dependencies. Omit for workspace readiness.")
+            .addChoices(...checkFocus.literals.map((value) => ({ name: value, value }))),
+        )
+        .addStringOption((o) =>
+          o.setName("room").setDescription("Exact room for a schedule focus").setMaxLength(100),
+        )
+        .addStringOption((o) =>
+          o
+            .setName("room_key")
+            .setDescription(
+              "Copy the room key from a private check instead of entering a room name",
+            )
+            .setMinLength(64)
+            .setMaxLength(64),
+        )
+        .addIntegerOption((o) =>
+          o.setName("day").setDescription("Day for a schedule focus").setMinValue(1),
+        )
         .addStringOption(serverOption),
     (command) =>
       runSheetCheck(
@@ -1704,11 +2250,18 @@ const makeCheckSubCommand = Effect.gen(function* () {
         Option.contains(command.optionValueOptional("action"), "live"),
         client,
         workflow,
+        {
+          focus: Option.getOrUndefined(command.optionValueOptional("focus")),
+          room: Option.getOrUndefined(command.optionValueOptional("room")),
+          roomKey: Option.getOrUndefined(command.optionValueOptional("room_key")),
+          day: Option.getOrUndefined(command.optionValueOptional("day")),
+        },
       ),
   );
 });
 
 const makeConnectSubCommand = Effect.gen(function* () {
+  const turns = yield* makeConnectTurns;
   const client = yield* SheetZeroClient;
   const workflow = yield* SheetWorkflowHttpClient;
   return yield* CommandHelper.makeSubCommand(
@@ -1725,8 +2278,13 @@ const makeConnectSubCommand = Effect.gen(function* () {
         .addStringOption((option) =>
           option
             .setName("action")
-            .setDescription("Continue in SheetWeb or cancel without saving.")
+            .setDescription(
+              "Resume after Google authorization, stage a draft or approve one mapping",
+            )
             .addChoices(...connectActions.literals.map((value) => ({ name: value, value }))),
+        )
+        .addStringOption((o) =>
+          o.setName("approval").setDescription("Private connection preview number"),
         )
         .addStringOption(serverOption),
     (command) =>
@@ -1736,234 +2294,8 @@ const makeConnectSubCommand = Effect.gen(function* () {
         String(Option.getOrElse(command.optionValueOptional("action"), () => "preview")),
         client,
         workflow,
+        { turns, approval: Option.getOrUndefined(command.optionValueOptional("approval")) },
       ),
-  );
-});
-
-const makeSetSubCommand = Effect.gen(function* () {
-  const zeroClient = yield* SheetZeroClient;
-  const workflowClient = yield* SheetWorkflowHttpClient;
-
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("set")
-        .setDescription("Start or update an owned draft for a spreadsheet")
-        .addStringOption((option) =>
-          option
-            .setName("spreadsheet_id")
-            .setDescription("The Google Spreadsheet ID")
-            .setRequired(true),
-        )
-        .addStringOption(serverIdOption("The server to configure")),
-    // Each sheet command shares this deferred interaction boundary before its command-specific decode.
-    // fallow-ignore-next-line code-duplication
-    Effect.fn("sheet.set")(function* (command) {
-      yield* runDeferredCommand(command, (command, response) =>
-        // The set command validates ownership and spreadsheet binding before saving a draft.
-        // fallow-ignore-next-line complexity
-        Effect.gen(function* () {
-          const { workspaceId, state } = yield* loadOwnedCommandState(
-            zeroClient,
-            workflowClient,
-            command.optionValueOptional("server_id"),
-          );
-          const spreadsheetId = yield* Schema.decodeUnknownEffect(SpreadsheetId)(
-            yield* requireString(command.optionValue("spreadsheet_id"), "spreadsheet_id"),
-          ).pipe(
-            Effect.mapError(
-              () =>
-                new SheetCommandError({
-                  message: "The spreadsheet ID is not a valid Google Spreadsheet ID.",
-                }),
-            ),
-          );
-          const activeConfiguration =
-            state.configuration ??
-            (yield* loadActiveConfiguration(
-              zeroClient,
-              workspaceId,
-              state.activeRevisionId ?? state.source.revisionId,
-            ));
-          const configuration = activeConfiguration
-            ? { ...activeConfiguration, spreadsheetId }
-            : starterConfiguration(spreadsheetId);
-          const source = state.source;
-          const editReply = yield* enqueueAndReport(
-            response,
-            workspaceId,
-            "Sheet Configuration draft update",
-            "sheetConfiguration.saveDraft",
-            (options) =>
-              workflowClient.enqueueSheetConfigurationSaveDraft(
-                {
-                  workspaceId,
-                  expectedDraftVersion: state.draftVersion,
-                  source,
-                  legacyBinding: null,
-                  baseRevisionId: state.baseRevisionId ?? state.activeRevisionId,
-                  baselineDigest: state.baselineDigest,
-                  configuration,
-                  diagnostics: [],
-                },
-                options,
-              ),
-          );
-          return editReply;
-        }),
-      );
-    }),
-  );
-});
-
-const makeScalarEditSubCommand = Effect.gen(function* () {
-  const zeroClient = yield* SheetZeroClient;
-  const workflowClient = yield* SheetWorkflowHttpClient;
-
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("edit_scalar")
-        .setDescription("Set a typed scalar Sheet Configuration field")
-        .addStringOption((option) =>
-          option
-            .setName("field")
-            .setDescription("The scalar field to change")
-            .setRequired(true)
-            .addChoices(
-              { name: "Spreadsheet ID", value: "spreadsheet" },
-              { name: "Event start time (UTC ms)", value: "event_start_time" },
-              { name: "Team name", value: "team_name" },
-              { name: "Schedule channel", value: "schedule_channel" },
-              { name: "Schedule day", value: "schedule_day" },
-              { name: "Schedule encoding", value: "schedule_encoding" },
-              { name: "Runner name", value: "runner_name" },
-              { name: "Team constant tags", value: "team_tags" },
-            ),
-        )
-        .addStringOption((option) =>
-          option.setName("entry_id").setDescription("Stable team, schedule, or runner entry ID"),
-        )
-        .addStringOption((option) =>
-          option.setName("text").setDescription("Text value, or comma-separated team tags"),
-        )
-        .addIntegerOption((option) =>
-          option.setName("number").setDescription("Integer value for time or day fields"),
-        )
-        .addStringOption(serverIdOption("The server to configure")),
-    // fallow-ignore-next-line code-duplication
-    Effect.fn("sheet.editScalar")(function* (command) {
-      yield* runDeferredCommand(command, (command, response) =>
-        Effect.gen(function* () {
-          const { workspaceId, state } = yield* loadOwnedCommandState(
-            zeroClient,
-            workflowClient,
-            command.optionValueOptional("server_id"),
-          );
-          yield* requireConfigurationDraft(state.configuration);
-          const field = yield* decodeCommandValue(
-            scalarEditField,
-            command.optionValue("field"),
-            "field",
-          );
-          const entryId = () =>
-            commandStringOption(command.optionValueOptional("entry_id"), "entry_id");
-          const text = () => commandStringOption(command.optionValueOptional("text"), "text");
-          const scalarEditBuilders: Record<
-            typeof scalarEditField.Type,
-            () => Effect.Effect<typeof SheetConfigurationScalarEdit.Type, unknown, never>
-          > = {
-            spreadsheet: () =>
-              Effect.gen(function* () {
-                return {
-                  kind: "setSpreadsheetId" as const,
-                  value: yield* decodeCommandValue(SpreadsheetId, yield* text(), "spreadsheet ID"),
-                };
-              }),
-            event_start_time: () =>
-              Effect.gen(function* () {
-                return {
-                  kind: "setEventStartTime" as const,
-                  value: yield* commandNumberOption(
-                    command.optionValueOptional("number"),
-                    "event start time",
-                  ),
-                };
-              }),
-            team_name: () =>
-              Effect.gen(function* () {
-                return {
-                  kind: "setTeamName" as const,
-                  entryId: yield* entryId(),
-                  value: yield* text(),
-                };
-              }),
-            schedule_channel: () =>
-              Effect.gen(function* () {
-                return {
-                  kind: "setScheduleChannel" as const,
-                  entryId: yield* entryId(),
-                  value: yield* text(),
-                };
-              }),
-            schedule_day: () =>
-              Effect.gen(function* () {
-                return {
-                  kind: "setScheduleDay" as const,
-                  entryId: yield* entryId(),
-                  value: yield* commandNumberOption(
-                    command.optionValueOptional("number"),
-                    "schedule day",
-                  ),
-                };
-              }),
-            schedule_encoding: () =>
-              Effect.gen(function* () {
-                return {
-                  kind: "setScheduleEncoding" as const,
-                  entryId: yield* entryId(),
-                  value: yield* decodeCommandValue(
-                    Schema.Literals(["none", "regex", "bold", "underline"]),
-                    yield* text(),
-                    "schedule encoding",
-                  ),
-                };
-              }),
-            runner_name: () =>
-              Effect.gen(function* () {
-                return {
-                  kind: "setRunnerName" as const,
-                  entryId: yield* entryId(),
-                  value: yield* text(),
-                };
-              }),
-            team_tags: () =>
-              Effect.gen(function* () {
-                return {
-                  kind: "setTeamTags" as const,
-                  entryId: yield* entryId(),
-                  values: (yield* text())
-                    .split(",")
-                    .map((value) => value.trim())
-                    .filter((value) => value.length > 0),
-                };
-              }),
-          };
-          const edit = yield* scalarEditBuilders[field]();
-          const input = yield* decodeCommandValue(
-            SheetConfigurationEditDraftInput,
-            { workspaceId, expectedDraftVersion: state.draftVersion, edit },
-            "edit",
-          );
-          return yield* enqueueDraftEdit(
-            response,
-            workflowClient,
-            input,
-            "Sheet Configuration scalar edit",
-          );
-        }),
-      );
-    }),
   );
 });
 
@@ -1988,10 +2320,10 @@ const gridHandoff = Effect.fn("sheet.gridHandoff")(function* (
   // Combined rosters use .isv in the editor and .isv.range in persisted paths.
   const persisted = path === "teams.isv" ? `${selected}.range` : selected;
   if (!sheetConfigurationRanges(draft).some(([key]) => key === persisted)) {
-    return "This field has no selectable grid range. Nothing was saved. To enter a known A1 range, use /sheet edit_range with range.";
+    return "This field has no selectable grid range. Nothing was saved. To enter a known A1 range, use /sheet edit with range.";
   }
   const url = yield* editorUrl(workspaceId, section, selected, entryId);
-  return `[Select cells in SheetWeb](${url}). Nothing was saved. To enter a known A1 range here, use /sheet edit_range with range.`;
+  return `[Select cells in SheetWeb](${url}). Nothing was saved. To enter a known A1 range here, use /sheet edit with range.`;
 });
 
 export const runSheetRange = (
@@ -2037,209 +2369,6 @@ export const runSheetRange = (
     }),
   );
 
-const makeRangeEditSubCommand = Effect.gen(function* () {
-  const zeroClient = yield* SheetZeroClient;
-  const workflowClient = yield* SheetWorkflowHttpClient;
-
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("edit_range")
-        .setDescription("Enter a known A1 range or omit range to select cells in SheetWeb")
-        .addStringOption((option) =>
-          option
-            .setName("field")
-            .setDescription("The range field to change")
-            .setRequired(true)
-            .addChoices(...rangeEditPath.literals.map((value) => ({ name: value, value }))),
-        )
-        .addStringOption((option) =>
-          option.setName("range").setDescription("For example: 'Schedule Tab'!$D$3:$F$5"),
-        )
-        .addStringOption((option) =>
-          option.setName("entry_id").setDescription("Stable team or schedule entry ID"),
-        )
-        .addStringOption(serverIdOption("The server to configure")),
-    (command) =>
-      runSheetRange(
-        command.optionValueOptional("server_id"),
-        zeroClient,
-        workflowClient,
-        command.optionValue("field"),
-        command.optionValueOptional("entry_id"),
-        command.optionValueOptional("range"),
-      ),
-  );
-});
-
-const makeEntryEditSubCommand = Effect.gen(function* () {
-  const zeroClient = yield* SheetZeroClient;
-  const workflowClient = yield* SheetWorkflowHttpClient;
-
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("edit_entry")
-        .setDescription("Add, remove, or reorder a stable configuration entry")
-        .addStringOption((option) =>
-          option
-            .setName("collection")
-            .setDescription("The entry collection")
-            .setRequired(true)
-            .addChoices(
-              { name: "Teams", value: "teams" },
-              { name: "Schedules", value: "schedules" },
-              { name: "Runners", value: "runners" },
-            ),
-        )
-        .addStringOption((option) =>
-          option
-            .setName("action")
-            .setDescription("The collection operation")
-            .setRequired(true)
-            .addChoices(
-              { name: "Add", value: "add" },
-              { name: "Remove", value: "remove" },
-              { name: "Reorder", value: "reorder" },
-            ),
-        )
-        .addStringOption((option) =>
-          option.setName("entry_id").setDescription("Stable entry ID; generated for add"),
-        )
-        .addIntegerOption((option) =>
-          option.setName("position").setDescription("Zero-based position for add or reorder"),
-        )
-        .addBooleanOption((option) =>
-          option.setName("confirm").setDescription("Required and true when removing an entry"),
-        )
-        .addStringOption(serverIdOption("The server to configure")),
-    // fallow-ignore-next-line code-duplication
-    Effect.fn("sheet.editEntry")(function* (command) {
-      yield* runDeferredCommand(command, (command, response) =>
-        // Entry edits validate collection/action combinations before enqueueing one CAS operation.
-        // fallow-ignore-next-line complexity
-        Effect.gen(function* () {
-          const { workspaceId, state } = yield* loadOwnedCommandState(
-            zeroClient,
-            workflowClient,
-            command.optionValueOptional("server_id"),
-          );
-          const collection = yield* decodeCommandValue(
-            entryCollection,
-            command.optionValue("collection"),
-            "collection",
-          );
-          const action = yield* decodeCommandValue(
-            entryAction,
-            command.optionValue("action"),
-            "action",
-          );
-          const configuration = yield* requireConfigurationDraft(state.configuration);
-          const collectionLength = configuration[collection].length;
-          const rawEntryId = Option.getOrUndefined(command.optionValueOptional("entry_id"));
-          const entryId =
-            rawEntryId === undefined // oxlint-disable-line no-nested-ternary -- inherited master site
-              ? action === "add"
-                ? yield* Random.nextUUIDv4
-                : yield* Effect.fail(
-                    new SheetCommandError({
-                      message: `entry_id is required for ${action}.`,
-                    }),
-                  )
-              : yield* requireString(rawEntryId, "entry_id");
-          const confirm = yield* requireBoolean(
-            Option.getOrElse(command.optionValueOptional("confirm"), () => false),
-            "confirm",
-          );
-          if (action === "remove" && !confirm) {
-            return yield* Effect.fail(
-              new SheetCommandError({
-                message: "Removing an entry requires the confirm option to be true.",
-              }),
-            );
-          }
-          if (
-            action !== "add" &&
-            !configuration[collection].some(({ entryId: candidate }) => candidate === entryId)
-          ) {
-            return yield* Effect.fail(
-              new SheetCommandError({
-                message: `entry_id "${entryId}" was not found in ${collection}.`,
-              }),
-            );
-          }
-          const edit = yield* Match.value(action).pipe(
-            Match.when("add", () =>
-              Effect.gen(function* () {
-                const position = Option.isNone(command.optionValueOptional("position"))
-                  ? collectionLength
-                  : yield* commandNumberOption(command.optionValueOptional("position"), "position");
-                if (position < 0) {
-                  return yield* Effect.fail(
-                    new SheetCommandError({ message: "position must be zero or greater." }),
-                  );
-                }
-                if (position > collectionLength) {
-                  return yield* Effect.fail(
-                    new SheetCommandError({
-                      message: "The new entry position is outside the collection.",
-                    }),
-                  );
-                }
-                return { kind: "addEntry" as const, collection, entryId, position };
-              }),
-            ),
-            Match.when("reorder", () =>
-              Effect.gen(function* () {
-                const position = yield* commandNumberOption(
-                  command.optionValueOptional("position"),
-                  "position",
-                );
-                if (position < 0) {
-                  return yield* Effect.fail(
-                    new SheetCommandError({ message: "position must be zero or greater." }),
-                  );
-                }
-                if (position >= collectionLength) {
-                  return yield* Effect.fail(
-                    new SheetCommandError({
-                      message: "The entry position is outside the collection.",
-                    }),
-                  );
-                }
-                return { kind: "reorderEntry" as const, collection, entryId, position };
-              }),
-            ),
-            Match.when("remove", () =>
-              Effect.succeed({
-                kind: "removeEntry" as const,
-                collection,
-                entryId,
-                confirm: true as const,
-              }),
-            ),
-            Match.exhaustive,
-          );
-          const input = yield* decodeCommandValue(
-            SheetConfigurationEditDraftInput,
-            { workspaceId, expectedDraftVersion: state.draftVersion, edit },
-            "edit",
-          );
-          return yield* enqueueDraftEdit(
-            response,
-            workflowClient,
-            input,
-            `Sheet Configuration ${action} entry`,
-            rawEntryId === undefined && action === "add"
-              ? `Generated entry_id: ${entryId}.`
-              : undefined,
-          );
-        }),
-      );
-    }),
-  );
-});
-
 const publicationError = (message: string) => Effect.fail(new SheetCommandError({ message }));
 
 const changedSnapshot = Effect.fn("sheet.changedSnapshot")(function* (
@@ -2253,7 +2382,7 @@ const changedSnapshot = Effect.fn("sheet.changedSnapshot")(function* (
   const revision = state.source.revisionId;
   const live = yield* loadActiveConfiguration(client, workspaceId, revision);
   if (revision !== null && !live)
-    return yield* publicationError(missingLiveConfigurationMessage(revision));
+    return yield* publicationError(missingLiveConfigurationMessage(revision, workspaceId));
   const reference = scheduleTimeReferenceForDraft(draft.event, state.source);
   const snapshot = {
     ...draft,
@@ -2265,10 +2394,12 @@ const changedSnapshot = Effect.fn("sheet.changedSnapshot")(function* (
     Equal.equals(live, snapshot)
   )
     return;
-  const blocker = publicationBlocker(state.diagnostics);
+  const blocker = publicationBlocker(workspaceId, state.diagnostics);
   if (blocker) return yield* publicationError(blocker);
   if (!reference || hasConfigurationErrors(validateDecodedWebSheetConfiguration(draft)))
-    return yield* publicationError("Resolve configuration errors with /sheet check.");
+    return yield* publicationError(
+      `Resolve configuration errors with /sheet check server:${workspaceId}.`,
+    );
   return { draft, snapshot, live };
 });
 
@@ -2282,13 +2413,42 @@ const pendingSnapshot = Effect.fn("sheet.pendingSnapshot")(function* (
   return changed;
 });
 
-const configurationChanged = "Configuration changed. Retry /sheet status.";
+const configurationChanged = (workspaceId: string) =>
+  `Configuration changed. Retry /sheet status server:${workspaceId}.`;
 
+const publicationProblem = (configuration: typeof WebSheetConfiguration.Type, tabs: Tabs) => {
+  const issues = configurationPublicationDiagnostics(configuration, tabs);
+  if (!hasConfigurationErrors(issues)) return;
+  return (
+    issues.find((issue) => issue.code === "InvalidRange" || isGridDimensionMismatch(issue))
+      ?.message ?? "Spreadsheet bindings changed."
+  );
+};
+
+const sharingAdvice = "Google Sheets denied access. Check Google Sheets sharing.";
+const sharingGuidance = sharingAdvice + " Retry after restoring access.";
+const unavailableGuidance = "Spreadsheet unverified. Verification is temporarily unavailable.";
+const verifiedPublicationTabs = Effect.fn("sheet.verifiedPublicationTabs")(function* (
+  client: StatusClient,
+  workflow: CheckWorkflow,
+  workspaceId: typeof WorkspaceId.Type,
+  metadata: Effect.Success<ReturnType<typeof freshPublicationMetadata>>,
+) {
+  if (metadata === "revoked") return yield* publicationError(denied);
+  yield* requireSheetConfigurationManageAccess(
+    workflow,
+    client.observeAuthorizationLoadWorkspaceCapabilities,
+    workspaceId,
+  );
+  if (metadata === "sharing") return sharingGuidance;
+  if (!metadata) return `${unavailableGuidance} Retry /sheet check server:${workspaceId}.`;
+  return metadata.tabs;
+});
 const checkPublication = Effect.fn("sheet.checkPublication")(function* (
   client: StatusClient,
   workflow: CheckWorkflow,
   workspaceId: typeof WorkspaceId.Type,
-  state: OwnedSheetConfigurationState,
+  state: SheetConfigurationState,
   configuration: typeof WebSheetConfiguration.Type,
   phase: "staged" | "saved" | "activation" | "standard" = "standard",
 ) {
@@ -2296,18 +2456,12 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
     workflow,
     workspaceId,
     configuration.spreadsheetId,
-    "publication",
     phase === "standard" ? {} : { timeout: postWriteReadTimeout },
   );
-  if (metadata === "revoked") return yield* publicationError("Access lost.");
-  yield* requireSheetConfigurationManageAccess(
-    workflow,
-    client.observeAuthorizationLoadWorkspaceCapabilities,
-    workspaceId,
-  );
-  if (!metadata) return "Spreadsheet unverified. Retry /sheet check.";
-  if (hasConfigurationErrors(configurationBindingDiagnostics(configuration, metadata.tabs)))
-    return "Spreadsheet bindings changed. Run /sheet check.";
+  const tabs = yield* verifiedPublicationTabs(client, workflow, workspaceId, metadata);
+  if (Predicate.isString(tabs)) return tabs;
+  const problem = publicationProblem(configuration, tabs);
+  if (problem) return `${problem} Run /sheet check server:${workspaceId}.`;
   const read = loadConfigurationState(client, workspaceId, "publication");
   const current = yield* Match.value(phase).pipe(
     Match.when("staged", () => readAfterStaging(client, workflow, workspaceId, read)),
@@ -2320,9 +2474,13 @@ const checkPublication = Effect.fn("sheet.checkPublication")(function* (
     Match.when("standard", () => read),
     Match.exhaustive,
   );
-  if (!current) return "Could not verify the current configuration. Run /sheet review again.";
-  if (!Equal.equals(state, current)) return configurationChanged;
-  return metadata.tabs;
+  if (!current)
+    return `Could not verify the current configuration. Check /sheet status server:${workspaceId} before reviewing again.`;
+  if (!Equal.equals(state, current))
+    return phase === "staged" || phase === "saved"
+      ? "Configuration changed."
+      : configurationChanged(workspaceId);
+  return tabs;
 });
 
 const verifyPublication = (...args: Parameters<typeof checkPublication>) =>
@@ -2332,64 +2490,57 @@ const verifyPublication = (...args: Parameters<typeof checkPublication>) =>
     ),
   );
 
-const makeSaveSubCommand = Effect.gen(function* () {
+const makeSaveRevision = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
 
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("save")
-        .setDescription("Save the current owned draft as an immutable revision")
-        .addStringOption(serverIdOption("The server to configure")),
-    (command) =>
-      runOwnedServerCommand(
-        command.optionValueOptional("server_id"),
-        zeroClient,
-        workflowClient,
-        Effect.fn("sheet.save")(function* ({ workspaceId, state }, response) {
-          const { draft: configuration } = yield* pendingSnapshot(zeroClient, workspaceId, state);
-          const overlaps = sharedCells(configuration.teams);
-          if (!overlaps.complete) {
-            const review = yield* editorUrl(workspaceId, "teams").pipe(
-              Effect.map((url) => `[Review all team mappings in SheetWeb](${url})`),
-              Effect.catch(() => Effect.succeed("Review all team mappings in SheetWeb")),
-            );
-            return yield* response.editReply({
-              payload: {
-                content: `Too many shared cells to review here. Nothing was saved. ${review} and save there, or reduce the overlaps and retry /sheet save.`,
-                allowed_mentions: { parse: [] },
-              },
-            });
-          }
-          yield* verifyPublication(zeroClient, workflowClient, workspaceId, state, configuration);
-          const revisionId = yield* Random.nextUUIDv4;
-          return yield* enqueueAndReport(
-            response,
-            workspaceId,
-            "Sheet Configuration revision save",
-            "sheetConfiguration.saveRevision",
-            (options) =>
-              workflowClient.enqueueSheetConfigurationSaveRevision(
-                {
-                  workspaceId,
-                  expectedDraftVersion: state.draftVersion,
-                  revisionId,
-                  configuration,
-                },
-                options,
-              ),
-            [
-              overlaps.text,
-              "Live unchanged. Check status for the saved revision ID, then use /sheet review.",
-            ]
-              .filter(Boolean)
-              .join("\n"),
+  return (server: Option.Option<string>) =>
+    runOwnedServerCommand(
+      server,
+      zeroClient,
+      workflowClient,
+      Effect.fn("sheet.save")(function* ({ workspaceId, state }, response) {
+        const { draft: configuration } = yield* pendingSnapshot(zeroClient, workspaceId, state);
+        const overlaps = sharedCells(configuration.teams);
+        if (!overlaps.complete) {
+          const review = yield* editorUrl(workspaceId, "teams").pipe(
+            Effect.map((url) => `[Review all team mappings in SheetWeb](${url})`),
+            Effect.catch(() => Effect.succeed("Review all team mappings in SheetWeb")),
           );
-        }),
-        "publication",
-      ),
-  );
+          return yield* response.editReply({
+            payload: {
+              content: `Too many shared cells to review here. Nothing was saved. ${review} and save there, or reduce the overlaps and retry /sheet review action:save server:${workspaceId}.`,
+              allowed_mentions: { parse: [] },
+            },
+          });
+        }
+        yield* verifyPublication(zeroClient, workflowClient, workspaceId, state, configuration);
+        const revisionId = yield* Random.nextUUIDv4;
+        return yield* enqueueAndReport(
+          response,
+          workspaceId,
+          "Sheet Configuration revision save",
+          "sheetConfiguration.saveRevision",
+          (options) =>
+            workflowClient.enqueueSheetConfigurationSaveRevision(
+              {
+                workspaceId,
+                expectedDraftVersion: state.draftVersion,
+                revisionId,
+                configuration,
+              },
+              options,
+            ),
+          [
+            overlaps.text,
+            `Live unchanged. After saving, use /sheet review revision_id:${revisionId} server:${workspaceId}.`,
+          ]
+            .filter(Boolean)
+            .join("\n"),
+        );
+      }),
+      "publication",
+    );
 });
 
 type ReviewedSnapshot = Effect.Success<ReturnType<typeof pendingSnapshot>>["snapshot"];
@@ -2412,63 +2563,73 @@ const matchingRevision = Effect.fn("sheet.matchingRevision")(function* (
   const candidate = yield* loadActiveConfiguration(client, workspaceId, revisionId);
   if (!matchesSnapshot(candidate, snapshot))
     return yield* publicationError(
-      "Revision missing or stale. Save the current draft with /sheet save.",
+      `Revision missing or stale. Save the current draft with /sheet review action:save server:${workspaceId}.`,
     );
   return { candidate, live };
 });
 
+const renameNotice = "Tab renamed. Same tab ID.";
+const renameDetails = (renamed: boolean) => (renamed ? renameNotice : undefined);
+// Only display titles may change. A reused title could redirect a reviewed
+// A1 reference, so reject it even if the original tab still exists.
+const indexedTabs = (tabs: Tabs) => {
+  const ids = new Map(tabs.map((tab) => [tab.sheetId, tab]));
+  const titles = new Set(tabs.map((tab) => tab.title));
+  if (ids.size !== tabs.length || titles.size !== tabs.length) return;
+  return { ids, titles };
+};
+const tabChange = (reviewed: Tabs, current: Tabs) => {
+  const index = indexedTabs(current);
+  if (!index || reviewed.length !== current.length) return "changed";
+  const { ids, titles } = index;
+  let renamed = false;
+  for (const before of reviewed) {
+    const after = ids.get(before.sheetId);
+    if (!after || !Equal.equals(before, { ...after, title: before.title })) return "changed";
+    if (before.title === after.title) continue;
+    if (titles.has(before.title)) return "changed";
+    renamed = true;
+  }
+  return renamed ? "renamed" : "same";
+};
 type Approval = { id: string; revisionId: string; version: number; live: string | null };
 const makeApprovals = Effect.gen(function* () {
-  const cache = yield* Cache.make<string, { approval: Approval; tabs?: Tabs | undefined }>({
-    capacity: 2048,
-    timeToLive: "5 minutes",
-    lookup: () => Effect.die("Unknown approval"),
-  });
-  // Track the in-flight correction separately. Even a review that has since
-  // been consumed must prevent an older activation from issuing a retry.
-  const retryOwners = yield* Cache.make<string, string>({
-    capacity: 2048,
-    timeToLive: "5 minutes",
-    lookup: () => Effect.die("Unknown correction"),
-  });
-  const locked = (yield* Semaphore.make(1)).withPermits(1);
+  const slots = yield* makeReviewedCheckpoints<{ approval: Approval; tabs?: Tabs | undefined }>();
   return {
-    beginCorrection: (key: string, id: string) => locked(Cache.set(retryOwners, key, id)),
-    remember: (key: string, approval: Approval, tabs?: Tabs) =>
-      locked(
-        Effect.gen(function* () {
-          if (tabs) {
-            const owner = yield* Cache.getOption(retryOwners, key);
-            if (Option.isNone(owner) || owner.value !== approval.id) return false;
-          }
-          yield* Cache.invalidate(retryOwners, key);
-          yield* Cache.set(cache, key, { approval, tabs });
-          return true;
-        }),
-      ),
-    // Re-read under the lock so a late failure cannot remove a newer review.
+    beginCorrection: slots.reserve,
+    reserve: slots.reserve,
+    isReserved: slots.isReserved,
+    publish: (key: string, approval: Approval, tabs?: Tabs) =>
+      slots.publish(key, approval.id, { approval, tabs }),
     invalidateRetry: (key: string, id: string, revisionId: string) =>
-      locked(
-        Effect.gen(function* () {
-          const current = yield* Cache.getOption(cache, key);
-          if (Option.isNone(current) || !current.value.tabs) return;
-          const approval = current.value.approval;
-          if (approval.id === id && approval.revisionId === revisionId)
-            yield* Cache.invalidate(cache, key);
-        }),
-      ),
-    check: (key: string, value: Approval, tabs?: Tabs) =>
-      locked(
-        Effect.gen(function* () {
-          const current = yield* Cache.getOption(cache, key);
-          if (Option.isNone(current) || !Equal.equals(current.value.approval, value))
-            return yield* publicationError("Review changed or expired. Run /sheet review again.");
-          if (tabs === undefined) return current.value.tabs !== undefined;
-          yield* Cache.invalidate(cache, key);
-          if (current.value.tabs && !Equal.equals(current.value.tabs, tabs))
-            return yield* publicationError("Spreadsheet changed. Run /sheet review again.");
-        }),
-      ),
+      slots
+        .read(
+          key,
+          ({ approval, tabs }) =>
+            !!tabs && approval.id === id && approval.revisionId === revisionId,
+          "consume",
+        )
+        .pipe(Effect.asVoid),
+    check: (key: string, workspaceId: string, value: Approval, tabs?: Tabs) =>
+      Effect.gen(function* () {
+        const current = yield* slots.read(
+          key,
+          (item) => Equal.equals(item.approval, value),
+          tabs === undefined ? "keep" : "consume",
+        );
+        if (!current)
+          return yield* publicationError(
+            `Review changed or expired. Run /sheet review server:${workspaceId} revision_id:${historyRevisionArgument(value.revisionId)} again.`,
+          );
+        const previous = current.value.tabs;
+        if (tabs === undefined) return previous !== undefined;
+        const change = previous ? tabChange(previous, tabs) : "same";
+        if (change === "changed")
+          return yield* publicationError(
+            `Spreadsheet changed. Run /sheet review server:${workspaceId} revision_id:${historyRevisionArgument(value.revisionId)} again.`,
+          );
+        return change === "renamed";
+      }),
   };
 });
 type Approvals = Effect.Success<typeof makeApprovals>;
@@ -2479,77 +2640,184 @@ const activationInstructions = (
   approval: string,
   workspaceId: string,
 ) => {
-  const options = `approval:${approval} server_id:${workspaceId}`;
+  const options = `approval:${approval} server:${workspaceId}`;
   // Keep the ID a single literal option without letting it escape the Discord code block.
   if (/^[^\s`\p{Cc}\p{Cf}\p{Cs}]+$/u.test(revisionId)) {
-    const command = `/sheet activate revision_id:${revisionId} ${options}`;
+    const command = `/sheet review action:activate revision_id:${revisionId} ${options}`;
     const content = [summary, "```", command, "```"].join("\n");
     if (content.length <= 2000) return content;
   }
-  return `${summary}\nThe command cannot be displayed safely here. Open /sheet activate and enter the exact revision_id from your review, then ${options}.`;
+  return `${summary}\nThe command cannot be displayed safely here. Open /sheet review action:activate and enter the exact revision_id from your review, then ${options}.`;
 };
 
-const makeReviewSubCommand = (approvals: Approvals) =>
+const invalidReview = () =>
+  runDeferredCommand(undefined, (_, response) =>
+    response.editReply({
+      payload: {
+        content:
+          "Choose a /sheet review action or supply revision_id to review a saved revision. Nothing changed.",
+      },
+    }),
+  );
+
+// Preview numbers already bind the server. Never accept an override on apply.
+const noDiscard = { confirm: Schema.Undefined, cancel: Schema.Literal(false) };
+const noRevision = { revisionId: Schema.Undefined, approval: Schema.Undefined };
+const reviewRequest = Schema.Union([
+  Schema.Struct({ action: Schema.Literal("save"), ...noRevision, ...noDiscard }),
+  Schema.Struct({
+    action: Schema.Literal("discard"),
+    ...noRevision,
+    confirm: Schema.UndefinedOr(Schema.NonEmptyString),
+    cancel: Schema.Boolean,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("review"),
+    revisionId: Schema.NonEmptyString,
+    approval: Schema.Undefined,
+    ...noDiscard,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("activate"),
+    revisionId: Schema.NonEmptyString,
+    approval: Schema.UndefinedOr(Schema.NonEmptyString),
+    ...noDiscard,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("apply_all"),
+    revisionId: Schema.Undefined,
+    approval: Schema.NonEmptyString,
+    ...noDiscard,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("apply_now"),
+    revisionId: Schema.Undefined,
+    approval: Schema.NonEmptyString,
+    ...noDiscard,
+  }),
+]);
+
+const makeReviewSubCommand = (approvals: Approvals, edit: ReturnType<typeof continueEdit>) =>
   Effect.gen(function* () {
     const client = yield* SheetZeroClient;
     const workflow = yield* SheetWorkflowHttpClient;
+    const save = yield* makeSaveRevision;
+    const discard = yield* makeDiscard;
     return yield* CommandHelper.makeSubCommand(
       (builder) =>
         builder
           .setName("review")
-          .setDescription("Review a saved revision privately before activation")
+          .setDescription("Review a saved revision or act on a private preview")
           .addStringOption((o) =>
-            o.setName("revision_id").setDescription("Saved revision ID").setRequired(true),
+            o
+              .setName("action")
+              .setDescription("Omit to review a saved revision")
+              .addChoices(
+                { name: "Save revision", value: "save" },
+                { name: "Activate revision", value: "activate" },
+                { name: "Discard draft", value: "discard" },
+                { name: "Apply now", value: "apply_now" },
+                { name: "Apply all changes", value: "apply_all" },
+              ),
           )
-          .addStringOption(serverIdOption("The server to configure")),
-      (command) =>
-        runOwnedServerCommand(
-          command.optionValueOptional("server_id"),
-          client,
-          workflow,
-          Effect.fn("sheet.review")(function* ({ workspaceId, state }, response) {
-            const revisionId = yield* requireString(
-              command.optionValue("revision_id"),
-              "revision_id",
-            );
-            const { candidate, live } = yield* matchingRevision(
-              client,
-              workspaceId,
-              state,
-              revisionId,
-            );
-            yield* requireSheetConfigurationManageAccess(
-              workflow,
-              client.observeAuthorizationLoadWorkspaceCapabilities,
-              workspaceId,
-            );
-            const id = (yield* Ix.Interaction).id;
-            yield* approvals.remember((yield* promptKey) + workspaceId, {
-              id,
-              revisionId,
-              version: state.draftVersion,
-              live: state.source.revisionId,
-            });
-            return yield* response.editReply({
-              payload: {
-                allowed_mentions: { parse: [] },
-                content: activationInstructions(
-                  [
-                    `Server ${workspaceId} · Draft v${state.draftVersion}`,
-                    `Live: ${live ? statusId(live.spreadsheetId) : "none"} → ${statusId(candidate.spreadsheetId)}`,
-                    "Changed: " + changedSections(live, candidate).join(", "),
-                    formatSheetConfigurationSummary(candidate),
-                    "Live unchanged. To recheck and activate here within five minutes:",
-                  ].join("\n"),
-                  revisionId,
-                  id,
-                  workspaceId,
-                ),
-              },
-            });
+          .addStringOption((o) =>
+            o.setName("revision_id").setDescription("Saved revision to review or activate"),
+          )
+          .addStringOption((o) =>
+            o
+              .setName("approval")
+              .setDescription("Private approval number for activation or application"),
+          )
+          .addStringOption((o) =>
+            o.setName("confirm").setDescription("Discard confirmation number"),
+          )
+          .addBooleanOption((o) => o.setName("cancel").setDescription("Cancel discard review"))
+          .addStringOption(serverOption),
+      (command) => {
+        const action = command.optionValueOrElse("action", () => "review");
+        const server = command.optionValueOptional("server");
+        const revisionId = Option.getOrUndefined(command.optionValueOptional("revision_id"));
+        const approval = Option.getOrUndefined(command.optionValueOptional("approval"));
+        const confirm = Option.getOrUndefined(command.optionValueOptional("confirm"));
+        const cancel = command.optionValueOrElse("cancel", () => false);
+        const request = Schema.decodeUnknownOption(reviewRequest)({
+          action,
+          revisionId,
+          approval,
+          confirm,
+          cancel,
+        });
+        if (Option.isNone(request)) return invalidReview();
+        const apply = (id: string, all: boolean) =>
+          Option.isSome(server)
+            ? invalidReview()
+            : edit(undefined, {}, false, id, all, all ? undefined : approvals);
+        return Match.value(request.value).pipe(
+          Match.discriminatorsExhaustive("action")({
+            save: () => save(server),
+            discard: (r) =>
+              r.confirm && r.cancel ? invalidReview() : discard(server, r.cancel, r.confirm),
+            apply_all: (r) => apply(r.approval, true),
+            apply_now: (r) => apply(r.approval, false),
+            activate: (r) =>
+              runSheetActivation(server, client, workflow, r.revisionId, {
+                approvals,
+                id: r.approval ?? "",
+              }),
+            review: ({ revisionId }) =>
+              runOwnedServerCommand(
+                server,
+                client,
+                workflow,
+                Effect.fn("sheet.review")(function* ({ workspaceId, state }, response) {
+                  const id = (yield* Ix.Interaction).id;
+                  const key = (yield* promptKey) + workspaceId;
+                  yield* approvals.reserve(key, id);
+                  const { candidate, live } = yield* matchingRevision(
+                    client,
+                    workspaceId,
+                    state,
+                    revisionId,
+                  );
+                  yield* requireSheetConfigurationManageAccess(
+                    workflow,
+                    client.observeAuthorizationLoadWorkspaceCapabilities,
+                    workspaceId,
+                  );
+                  yield* response.editReply({
+                    payload: {
+                      allowed_mentions: { parse: [] },
+                      content: activationInstructions(
+                        [
+                          `Server ${workspaceId} · Draft v${state.draftVersion}`,
+                          `Live: ${live ? statusId(live.spreadsheetId) : "none"} → ${statusId(candidate.spreadsheetId)}`,
+                          "Changed: " + changedSections(live, candidate).join(", "),
+                          formatSheetConfigurationSummary(candidate),
+                          "Live unchanged. To recheck and activate here within five minutes:",
+                        ].join("\n"),
+                        revisionId,
+                        id,
+                        workspaceId,
+                      ),
+                    },
+                  });
+                  if (
+                    !(yield* approvals.publish(key, {
+                      id,
+                      revisionId,
+                      version: state.draftVersion,
+                      live: state.source.revisionId,
+                    }))
+                  )
+                    return yield* publicationError(
+                      "Activation review replaced or expired. Review the revision again.",
+                    );
+                }),
+                "publication",
+              ),
           }),
-          "publication",
-        ),
+        );
+      },
     );
   });
 
@@ -2559,7 +2827,11 @@ const requireLegacyCandidate = Effect.fn("sheet.requireLegacyCandidate")(functio
   state: SheetConfigurationState,
   revisionId: string,
 ) {
-  if (!state.baselineDigest || !state.configuration || hasConfigurationErrors(state.diagnostics)) {
+  if (
+    !state.baselineDigest ||
+    !state.configuration ||
+    hasConfigurationErrors(state.diagnostics.filter((d) => !isGridDimensionMismatch(d)))
+  ) {
     return yield* legacyHandoff(workspaceId, state);
   }
   const candidate = yield* loadActiveConfiguration(zeroClient, workspaceId, revisionId);
@@ -2569,6 +2841,7 @@ const requireLegacyCandidate = Effect.fn("sheet.requireLegacyCandidate")(functio
     scheduleTimeReferenceMetadataForSource(state.source),
   );
   if (
+    !candidate ||
     !scheduleTimeReference ||
     !Equal.equals(candidate, {
       ...draft,
@@ -2577,9 +2850,10 @@ const requireLegacyCandidate = Effect.fn("sheet.requireLegacyCandidate")(functio
     })
   )
     return yield* legacyHandoff(workspaceId, state);
+  return candidate;
 });
 
-type ActivationConfirmation = { approvals: Approvals; id: string; workflow: CheckWorkflow };
+type ActivationConfirmation = { approvals: Approvals; id: string };
 
 const invalidateFailedRetry = (
   target: Option.Option<string>,
@@ -2596,10 +2870,10 @@ const invalidateFailedRetry = (
     );
   }).pipe(Effect.ignore);
 
-export const runSheetActivation = (
+const runSheetActivation = (
   server: Option.Option<string>,
   zeroClient: StatusClient,
-  workflowClient: SheetConfigurationAuthorizationClient &
+  workflowClient: CheckWorkflow &
     Pick<SheetWorkflowHttpClientShape, "enqueueSheetConfigurationActivate">,
   revision: string,
   confirmation?: ActivationConfirmation,
@@ -2613,16 +2887,29 @@ export const runSheetActivation = (
         "activation",
       );
       const revisionId = yield* requireString(revision, "revision_id");
-      const review = replacementBlocker(state.diagnostics);
+      const review = replacementBlocker(workspaceId, state.diagnostics);
       if (state.source.kind === "owned" && review)
         return yield* Effect.fail(new SheetCommandError({ message: review }));
+      let renamed = false;
       if (state.source.kind === "legacy") {
         if (confirmation?.id)
-          return yield* publicationError("Source changed. Retry /sheet status.");
-        yield* requireLegacyCandidate(zeroClient, workspaceId, state, revisionId);
+          return yield* publicationError(
+            `Source changed. Retry /sheet status server:${workspaceId}.`,
+          );
+        const candidate = yield* requireLegacyCandidate(zeroClient, workspaceId, state, revisionId);
+        yield* verifyPublication(
+          zeroClient,
+          workflowClient,
+          workspaceId,
+          state,
+          candidate,
+          "activation",
+        );
       } else {
         if (!confirmation?.id)
-          return yield* publicationError("Run /sheet review before activation.");
+          return yield* publicationError(
+            `Run /sheet review server:${workspaceId} revision_id:${historyRevisionArgument(revisionId)} before activation.`,
+          );
         const key = (yield* promptKey) + workspaceId;
         const approval = {
           id: confirmation.id,
@@ -2630,7 +2917,7 @@ export const runSheetActivation = (
           version: state.draftVersion,
           live: state.source.revisionId,
         };
-        const retry = yield* confirmation.approvals.check(key, approval);
+        const retry = yield* confirmation.approvals.check(key, workspaceId, approval);
         const owned = { ...state, source: state.source };
         const { candidate } = yield* readForActivation(
           zeroClient,
@@ -2640,13 +2927,13 @@ export const runSheetActivation = (
         );
         const tabs = yield* verifyPublication(
           zeroClient,
-          confirmation.workflow,
+          workflowClient,
           workspaceId,
           owned,
           candidate,
           retry ? "activation" : "standard",
         );
-        yield* confirmation.approvals.check(key, approval, tabs);
+        renamed = yield* confirmation.approvals.check(key, workspaceId, approval, tabs);
       }
       return yield* enqueueAndReport(
         response,
@@ -2663,43 +2950,10 @@ export const runSheetActivation = (
             },
             options,
           ),
+        renameDetails(renamed),
       );
     }).pipe(Effect.onError(() => invalidateFailedRetry(target, revision, confirmation))),
   );
-
-const makeActivateSubCommand = (approvals: Approvals) =>
-  Effect.gen(function* () {
-    const zeroClient = yield* SheetZeroClient;
-    const workflowClient = yield* SheetWorkflowHttpClient;
-
-    return yield* CommandHelper.makeSubCommand(
-      (builder) =>
-        builder
-          .setName("activate")
-          .setDescription("Activate a saved Sheet Configuration revision")
-          .addStringOption((option) =>
-            option.setName("revision_id").setDescription("The revision ID").setRequired(true),
-          )
-          .addStringOption((o) =>
-            o
-              .setName("approval")
-              .setDescription("Number from your private /sheet review for owned configurations"),
-          )
-          .addStringOption(serverIdOption("The server to configure")),
-      (command) =>
-        runSheetActivation(
-          command.optionValueOptional("server_id"),
-          zeroClient,
-          workflowClient,
-          command.optionValue("revision_id"),
-          {
-            approvals,
-            id: Option.getOrElse(command.optionValueOptional("approval"), () => ""),
-            workflow: workflowClient,
-          },
-        ),
-    );
-  });
 
 // Never present a sanitized or truncated ID as a usable command argument.
 const historyRevisionArgument = (revisionId: string) =>
@@ -2758,109 +3012,12 @@ const historySelection = Effect.fn("sheet.historySelection")(function* (
   );
 });
 
-const makeRollbackSubCommand = Effect.gen(function* () {
-  const zeroClient = yield* SheetZeroClient;
-  const workflowClient = yield* SheetWorkflowHttpClient;
-
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("rollback")
-        .setDescription("Restore legacy settings. Review revisions in /sheet history.")
-        .addStringOption((option) =>
-          option
-            .setName("revision_id")
-            .setDescription('Enter "legacy" here. Use /sheet history for revision IDs.')
-            .setRequired(true),
-        )
-        .addStringOption(serverIdOption("The server to configure")),
-    (command) =>
-      runOwnedServerCommand(
-        command.optionValueOptional("server_id"),
-        zeroClient,
-        workflowClient,
-        Effect.fn("sheet.rollback")(function* ({ workspaceId, state }, response) {
-          const revisionText = yield* requireString(
-            command.optionValue("revision_id"),
-            "revision_id",
-          );
-          if (revisionText.toLowerCase() !== "legacy")
-            return yield* response.editReply({
-              payload: {
-                content:
-                  "Review the rollback first with " +
-                  inlineCode(
-                    `/sheet history ${historySelector(revisionText)} server_id:${workspaceId}`,
-                  ),
-                allowed_mentions: { parse: [] },
-              },
-            });
-          return yield* enqueueAndReport(
-            response,
-            workspaceId,
-            "Sheet Configuration rollback",
-            "sheetConfiguration.rollback",
-            (options) =>
-              workflowClient.enqueueSheetConfigurationRollback(
-                {
-                  workspaceId,
-                  expectedDraftVersion: state.draftVersion,
-                  revisionId: null,
-                },
-                options,
-              ),
-          );
-        }),
-      ),
-  );
-});
-
 type DiscardApproval = {
   id: string;
   version: number;
   live: string | null;
   baseline: string | null;
 };
-const makeReviewedCheckpoints = <A extends object>() =>
-  Effect.gen(function* () {
-    const cache = yield* Cache.make<string, A | symbol>({
-      capacity: 2048,
-      timeToLive: "5 minutes",
-      lookup: () => Effect.die("Unknown approval"),
-    });
-    const locked = (yield* Semaphore.make(1)).withPermits(1);
-    const owns = (key: string, owner: symbol) =>
-      Cache.getOption(cache, key).pipe(
-        Effect.map((current) => Option.isSome(current) && current.value === owner),
-      );
-    return {
-      cancel: (key: string) => locked(Cache.invalidate(cache, key)),
-      reserve: (key: string, owner: symbol) => locked(Cache.set(cache, key, owner)),
-      isReserved: (key: string, owner: symbol) => locked(owns(key, owner)),
-      publish: (key: string, owner: symbol, value: A) =>
-        locked(
-          Effect.gen(function* () {
-            if (!(yield* owns(key, owner))) return false;
-            yield* Cache.set(cache, key, value);
-            return true;
-          }),
-        ),
-      consume: (key: string, matches: (current: A) => boolean, expired: string) =>
-        locked(
-          Effect.gen(function* () {
-            const current = yield* Cache.getOption(cache, key);
-            if (
-              Option.isNone(current) ||
-              typeof current.value === "symbol" ||
-              !matches(current.value)
-            )
-              return yield* publicationError(expired);
-            yield* Cache.invalidate(cache, key);
-          }),
-        ),
-    };
-  });
-
 // Reauthorize before exposing either the state or a state-specific read error.
 const loadReviewedState = Effect.fn("sheet.loadReviewedState")(function* (
   client: StatusClient,
@@ -2892,7 +3049,7 @@ const discardChanges = Effect.fn("sheet.discardChanges")(function* (
 
 const historyActions = Schema.Literals(["compare", "copy", "replace", "restore"]);
 const staleHistory = (workspaceId: string) =>
-  `Review changed or expired. Run /sheet history server_id:${workspaceId} again.`;
+  `Review changed or expired. Run /sheet history server:${workspaceId} again.`;
 
 const historyReport = (
   state: OwnedSheetConfigurationState,
@@ -2919,16 +3076,17 @@ const historyBindings = (
   metadata: Exclude<Effect.Success<ReturnType<typeof freshPublicationMetadata>>, "revoked">,
 ) => {
   const command = inlineCode(
-    `/sheet review revision_id:${historyRevisionArgument(row.revisionId)} server_id:${workspaceId}`,
+    `/sheet review revision_id:${historyRevisionArgument(row.revisionId)} server:${workspaceId}`,
   );
   const guidance = `Copy to draft for repair. If this saved revision matches the current draft, use ${command}`;
+  if (metadata === "sharing") return sharingGuidance + " " + guidance;
   if (!metadata || row.spreadsheetId !== revision.spreadsheetId)
     return (
       "Could not verify the spreadsheet or confirm this revision was previously live. " + guidance
     );
   if (metadata.previouslyLiveRevisionId !== row.revisionId)
     return "Only previously live revisions can be restored. " + guidance;
-  if (hasConfigurationErrors(configurationBindingDiagnostics(revision, metadata.tabs)))
+  if (hasConfigurationErrors(configurationPublicationDiagnostics(revision, metadata.tabs)))
     return "A tab or range is unavailable. Copy to draft for repair.";
   return undefined;
 };
@@ -2948,7 +3106,7 @@ const historyRestoreBlocker = (
     state.baselineDigest !== null ||
     state.diagnostics.length
   )
-    return `Resolve pending work first. Review /sheet discard server_id:${workspaceId} separately if needed, then refresh /sheet history server_id:${workspaceId}.`;
+    return `Resolve pending work first. Review /sheet review action:discard server:${workspaceId} separately if needed, then refresh /sheet history server:${workspaceId}.`;
   if (
     hasConfigurationErrors(validateStoredSheetConfigurationRevision(revision)) ||
     !scheduleTimeReferenceMetadataForEventFromSource(revision.event)
@@ -2974,14 +3132,14 @@ const historyInstructions = (
       state.draftVersion,
     "Within five minutes use " +
       inlineCode(
-        `/sheet history server_id:${workspaceId} ${historySelector(revisionId)} approval:${id}`,
+        `/sheet history server:${workspaceId} ${historySelector(revisionId)} approval:${id}`,
       ),
     copyAction === "replace"
       ? "Copy to draft replaces the entire shared draft (action:replace)."
       : "Copy to draft (action:copy).",
     ...(copyAction === "replace" && state.configuration
       ? [
-          `Back up with /sheet export source:draft server_id:${workspaceId}. Export leaves pending work in place.`,
+          `Back up with /sheet export source:draft server:${workspaceId}. Export leaves pending work in place.`,
         ]
       : []),
     `Copy preserves live and history. For a different file, use /sheet connect server:${workspaceId} spreadsheet:<ID> before editing or publishing.`,
@@ -3016,7 +3174,7 @@ const makeHistorySubCommand = Effect.gen(function* () {
     const row = retained.find((r) => r.revisionId === revisionId);
     if (!row)
       return yield* publicationError(
-        `Choose a retained revision from /sheet history server_id:${workspaceId}.`,
+        `Choose a retained revision from /sheet history server:${workspaceId}.`,
       );
     const active = rows.find((r) => r.revisionId === state.source.revisionId);
     return { row, active };
@@ -3035,7 +3193,9 @@ const makeHistorySubCommand = Effect.gen(function* () {
     );
 
     if (!active && state.source.revisionId !== null)
-      return yield* publicationError(missingLiveConfigurationMessage(state.source.revisionId));
+      return yield* publicationError(
+        missingLiveConfigurationMessage(state.source.revisionId, workspaceId),
+      );
     const live = active
       ? yield* decodeStored(WebSheetConfiguration, active.configuration, "active configuration")
       : null;
@@ -3045,10 +3205,9 @@ const makeHistorySubCommand = Effect.gen(function* () {
       revision.spreadsheetId,
       // Stored comparisons can survive a Sheets denial. Reauthorize the manager
       // below before disclosing values or copying, and require metadata for restore.
-      "check",
       { historyRevisionId: row.revisionId },
     );
-    if (metadata === "revoked") return yield* publicationError("Access lost.");
+    if (metadata === "revoked") return yield* publicationError(denied);
     const current = yield* loadReviewedState(client, workspaceId, access);
     if (!Equal.equals(current, state)) return yield* publicationError(staleHistory(workspaceId));
     const bindings = historyBindings(workspaceId, revision, row, metadata);
@@ -3097,10 +3256,10 @@ const makeHistorySubCommand = Effect.gen(function* () {
         .addStringOption((o) =>
           o.setName("approval").setDescription("Number from your private comparison"),
         )
-        .addStringOption(serverIdOption("The server to inspect")),
+        .addStringOption(serverOption),
     (command) =>
       runDeferredCommand(
-        command.optionValueOptional("server_id"),
+        command.optionValueOptional("server"),
         Effect.fn("sheet.history")(function* (target, response) {
           const workspaceId = yield* resolveWorkspace(target);
           const key = (yield* promptKey) + workspaceId;
@@ -3135,7 +3294,7 @@ const makeHistorySubCommand = Effect.gen(function* () {
           if (selection.listing !== undefined)
             return yield* send(
               `Workspace ${workspaceId} · Compare with ` +
-                inlineCode(`/sheet history revision_id:<ID> server_id:${workspaceId}`),
+                inlineCode(`/sheet history revision_id:<ID> server:${workspaceId}`),
               selection.listing.inline,
               selection.listing.plain,
             );
@@ -3197,7 +3356,7 @@ const makeHistorySubCommand = Effect.gen(function* () {
                   },
                   options,
                 ),
-              `Check /sheet status server:${workspaceId} after completion. Refresh /sheet history server_id:${workspaceId} before further changes.`,
+              `Check /sheet status server:${workspaceId} after completion. Refresh /sheet history server:${workspaceId} before further changes.`,
             );
           }
           const id = (yield* Ix.Interaction).id;
@@ -3214,106 +3373,89 @@ const makeHistorySubCommand = Effect.gen(function* () {
   );
 });
 
-const makeDiscardSubCommand = Effect.gen(function* () {
+const makeDiscard = Effect.gen(function* () {
   const zeroClient = yield* SheetZeroClient;
   const workflowClient = yield* SheetWorkflowHttpClient;
 
   const approvals = yield* makeReviewedCheckpoints<DiscardApproval>();
-  return yield* CommandHelper.makeSubCommand(
-    (builder) =>
-      builder
-        .setName("discard")
-        .setDescription("Review all pending changes before discarding the shared draft")
-        .addStringOption((o) =>
-          o
-            .setName("confirm")
-            .setDescription("Discard draft using the ID from your private review"),
-        )
-        .addBooleanOption((o) =>
-          o.setName("cancel").setDescription("Cancel your review and keep the shared draft"),
-        )
-        .addStringOption(serverIdOption("The server to configure")),
-    (command) =>
-      runDeferredCommand(
-        command.optionValueOptional("server_id"),
-        Effect.fn("sheet.discard")(function* (target, response) {
-          const workspaceId = yield* resolveWorkspace(target);
-          const key = (yield* promptKey) + workspaceId;
-          const cancel = Option.getOrElse(command.optionValueOptional("cancel"), () => false);
-          const confirmation = Option.getOrUndefined(command.optionValueOptional("confirm"));
-          // Claim the slot before authorization and replica reads. A pending owner
-          // can be replaced or cancelled, but can never serve as an approval.
-          const owner = Symbol();
-          if (cancel) yield* approvals.cancel(key);
-          else if (confirmation === undefined) yield* approvals.reserve(key, owner);
-          const recheckAccess = requireSheetConfigurationManageAccess(
-            workflowClient,
-            zeroClient.observeAuthorizationLoadWorkspaceCapabilities,
-            workspaceId,
-          );
-          const state = yield* loadReviewedState(zeroClient, workspaceId, recheckAccess);
-          const reply = (content: string) =>
-            response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
-          if (cancel) {
-            return yield* reply("Cancelled. The shared draft was left unchanged.");
-          }
-          const checkpoint = {
-            version: state.draftVersion,
-            live: state.source.revisionId,
-            baseline: state.baselineDigest,
-          };
-          if (confirmation === undefined) {
-            const result = yield* Effect.result(discardChanges(zeroClient, workspaceId, state));
-            yield* recheckAccess;
-            const changes = yield* Effect.fromResult(result);
-            if (changes === undefined)
-              return yield* reply("There is no Sheet Configuration draft to discard.");
-            const id = (yield* Ix.Interaction).id;
-            const content = [
-              `Server ${workspaceId} · Shared draft v${state.draftVersion} · Live → draft`,
-              changes,
-              "Discard draft removes all pending changes for everyone and invalidates draft candidates. Live settings and saved revisions stay unchanged.",
-              `Cancel and keep the draft: /sheet discard cancel:true server_id:${workspaceId}`,
-              `Discard draft here within five minutes: /sheet discard confirm:${id} server_id:${workspaceId}`,
-            ].join("\n");
-            if (content.length > 2000)
-              return yield* reply(
-                "The full diff is too long for Discord. Review and discard in SheetWeb. Nothing was discarded.",
-              );
-            const stale = "Review cancelled, replaced or expired. Nothing was discarded.";
-            if (!(yield* approvals.isReserved(key, owner))) return yield* reply(stale);
-            // Keep the reservation non-actionable while Discord delivers the review.
-            // Cancellation or a newer review can still take ownership during this wait.
-            const delivered = yield* reply(content);
-            if (!(yield* approvals.publish(key, owner, { id, ...checkpoint })))
-              return yield* reply(stale);
-            return delivered;
-          }
-          const id = yield* requireString(confirmation, "confirm");
+  return (server: Option.Option<string>, cancel: boolean, confirmation: string | undefined) =>
+    runDeferredCommand(
+      server,
+      Effect.fn("sheet.discard")(function* (target, response) {
+        const workspaceId = yield* resolveWorkspace(target);
+        const key = (yield* promptKey) + workspaceId;
+        // Claim the slot before authorization and replica reads. A pending owner
+        // can be replaced or cancelled, but can never serve as an approval.
+        const owner = Symbol();
+        if (cancel) yield* approvals.cancel(key);
+        else if (confirmation === undefined) yield* approvals.reserve(key, owner);
+        const recheckAccess = requireSheetConfigurationManageAccess(
+          workflowClient,
+          zeroClient.observeAuthorizationLoadWorkspaceCapabilities,
+          workspaceId,
+        );
+        const state = yield* loadReviewedState(zeroClient, workspaceId, recheckAccess);
+        const reply = (content: string) =>
+          response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
+        if (cancel) {
+          return yield* reply("Cancelled. The shared draft was left unchanged.");
+        }
+        const checkpoint = {
+          version: state.draftVersion,
+          live: state.source.revisionId,
+          baseline: state.baselineDigest,
+        };
+        if (confirmation === undefined) {
+          const result = yield* Effect.result(discardChanges(zeroClient, workspaceId, state));
           yield* recheckAccess;
-          yield* approvals.consume(
-            key,
-            (current) => Equal.equals(current, { id, ...checkpoint }),
-            `Review changed or expired. Run /sheet discard server_id:${workspaceId} again.`,
-          );
-          return yield* enqueueAndReport(
-            response,
-            workspaceId,
-            "Sheet Configuration draft discard",
-            "sheetConfiguration.discardDraft",
-            (options) =>
-              workflowClient.enqueueSheetConfigurationDiscardDraft(
-                {
-                  workspaceId,
-                  expectedDraftVersion: state.draftVersion,
-                  expectedBaselineDigest: state.baselineDigest,
-                },
-                options,
-              ),
-          );
-        }),
-      ),
-  );
+          const changes = yield* Effect.fromResult(result);
+          if (changes === undefined)
+            return yield* reply("There is no Sheet Configuration draft to discard.");
+          const id = (yield* Ix.Interaction).id;
+          const content = [
+            `Server ${workspaceId} · Shared draft v${state.draftVersion} · Live → draft`,
+            changes,
+            "Discard draft removes all pending changes for everyone and invalidates draft candidates. Live settings and saved revisions stay unchanged.",
+            `Cancel and keep the draft: /sheet review action:discard cancel:true server:${workspaceId}`,
+            `Discard draft here within five minutes: /sheet review action:discard confirm:${id} server:${workspaceId}`,
+          ].join("\n");
+          if (content.length > 2000)
+            return yield* reply(
+              "The full diff is too long for Discord. Review and discard in SheetWeb. Nothing was discarded.",
+            );
+          const stale = "Review cancelled, replaced or expired. Nothing was discarded.";
+          if (!(yield* approvals.isReserved(key, owner))) return yield* reply(stale);
+          // Keep the reservation non-actionable while Discord delivers the review.
+          // Cancellation or a newer review can still take ownership during this wait.
+          const delivered = yield* reply(content);
+          if (!(yield* approvals.publish(key, owner, { id, ...checkpoint })))
+            return yield* reply(stale);
+          return delivered;
+        }
+        const id = yield* requireString(confirmation, "confirm");
+        yield* recheckAccess;
+        yield* approvals.consume(
+          key,
+          (current) => Equal.equals(current, { id, ...checkpoint }),
+          `Review changed or expired. Run /sheet review action:discard server:${workspaceId} again.`,
+        );
+        return yield* enqueueAndReport(
+          response,
+          workspaceId,
+          "Sheet Configuration draft discard",
+          "sheetConfiguration.discardDraft",
+          (options) =>
+            workflowClient.enqueueSheetConfigurationDiscardDraft(
+              {
+                workspaceId,
+                expectedDraftVersion: state.draftVersion,
+                expectedBaselineDigest: state.baselineDigest,
+              },
+              options,
+            ),
+        );
+      }),
+    );
 });
 
 type EditServer = { id: string; name: string };
@@ -3335,8 +3477,12 @@ type Correction = {
   preview: string;
 };
 
-const isolatedSource = (state: OwnedSheetConfigurationState, live: Correction["live"]) =>
-  !publicationBlocker(state.diagnostics) &&
+const isolatedSource = (
+  workspaceId: string,
+  state: OwnedSheetConfigurationState,
+  live: Correction["live"],
+) =>
+  !publicationBlocker(workspaceId, state.diagnostics) &&
   state.source.revisionId === state.activeRevisionId &&
   Equal.equals(live, normalizeConfiguration(live));
 
@@ -3348,7 +3494,7 @@ const optionalCorrectionTabs = (
   read.pipe(
     Effect.timeout(postWriteReadTimeout),
     Effect.map((tabs) =>
-      hasConfigurationErrors(configurationBindingDiagnostics(configuration, tabs))
+      hasConfigurationErrors(configurationPublicationDiagnostics(configuration, tabs))
         ? undefined
         : tabs,
     ),
@@ -3356,34 +3502,40 @@ const optionalCorrectionTabs = (
       Predicate.isTagged("WorkflowTransportUnavailable")(error) ||
       Cause.isTimeoutError(error) ||
       (isSheetCommandError(error) && error.metadataUnavailable)
-        ? Effect.succeed(undefined)
+        ? Effect.succeed("unavailable" as const)
         : Effect.fail(error),
     ),
   );
 
+const validCorrection = (
+  configuration: Correction["configuration"],
+  live: Correction["live"],
+  source: OwnedSheetConfigurationState["source"],
+) =>
+  !Equal.equals(configuration, live) &&
+  Schema.is(WebSheetConfiguration)(configuration) &&
+  scheduleTimeReferenceForDraft(configuration.event, source) !== undefined &&
+  sharedCells(configuration.teams).complete &&
+  !hasConfigurationErrors(validateDecodedWebSheetConfiguration(configuration));
+
 const checkedCorrection = Effect.fn("sheet.checkedCorrection")(function* (
+  workspaceId: string,
   state: OwnedSheetConfigurationState,
   live: Correction["live"],
   result: EditPreview,
   read: () => Effect.Effect<Tabs, unknown, Ix.Interaction>,
 ) {
-  if (!isolatedSource(state, live)) return;
+  if (!isolatedSource(workspaceId, state, live)) return;
   const configuration = combinedDraft(live, result);
-  if (
-    !configuration ||
-    Equal.equals(configuration, live) ||
-    !Schema.is(WebSheetConfiguration)(configuration) ||
-    !scheduleTimeReferenceForDraft(configuration.event, state.source) ||
-    !sharedCells(configuration.teams).complete ||
-    hasConfigurationErrors(validateDecodedWebSheetConfiguration(configuration))
-  )
-    return;
+  if (!configuration || !validCorrection(configuration, live, state.source)) return;
   const tabs = yield* optionalCorrectionTabs(read(), configuration);
+  if (Predicate.isString(tabs)) return tabs;
   if (!tabs) return;
   return { state, live, configuration, tabs, preview: result.preview };
 });
 
 type ReviewedEdit = {
+  tabRenamed?: boolean;
   correction?: Correction | undefined;
   entryPreview?: string | undefined;
   entrySheetId?: number | undefined;
@@ -3396,10 +3548,22 @@ type ReviewedEdit = {
   applyAll?: boolean;
   applyNow?: Approvals | undefined;
 };
+// confirmedReview copies the review for this invocation. Reconstruct the
+// original preview with its reviewed titles only after checking the fresh grid.
+// Publication still uses the independently reloaded metadata and exact snapshot.
+const reviewedTabs = (save: ReviewedEdit | undefined, tabs: Tabs) => {
+  if (!save?.applyNow || !save.correction) return tabs;
+  const change = tabChange(save.correction.tabs, tabs);
+  if (change === "changed") return undefined;
+  if (change === "renamed") save.tabRenamed = true;
+  return save.correction.tabs;
+};
+
 type RememberEdit = (
   server: EditServer,
   next: EditInput,
   review?: ReviewedEdit,
+  expiresAt?: number,
 ) => Effect.Effect<boolean>;
 
 type EditSession = {
@@ -3460,7 +3624,9 @@ const saveEditPreview = (
               },
               options,
             ),
-          [result.warning, "Live is unchanged. Check /sheet status."].filter(Boolean).join("\n"),
+          [result.warning, `Live is unchanged. Check /sheet status server:${workspaceId}.`]
+            .filter(Boolean)
+            .join("\n"),
         );
       }),
     ),
@@ -3484,7 +3650,7 @@ const saveEditPreview = (
           workflow,
           patch,
           "Save to draft",
-          "Live is unchanged. Check /sheet status for pending changes and diagnostics.",
+          `Live is unchanged. Check /sheet status server:${workspaceId} for pending changes and diagnostics.`,
         );
       }),
     ),
@@ -3506,6 +3672,9 @@ const sheetWebHandoff = "Review all changes in SheetWeb before publishing.";
 const resumeInstructions =
   "Use /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.";
 
+const previewBudget = (heading: string, actions = resumeInstructions) =>
+  2000 - heading.length - actions.length - 2;
+
 const formatPrivatePreview = (
   heading: string,
   result: EditPreview,
@@ -3515,11 +3684,11 @@ const formatPrivatePreview = (
   const save = review ? `Save to draft with /sheet edit save_to_draft:${review.id}.\n` : "";
   const actions =
     (review?.correction
-      ? `Checks passed for configuration and sheet bindings. Apply now with /sheet apply_now approval:${review.id} within five minutes.\n`
+      ? `Checks passed for configuration and sheet bindings. Apply now with /sheet review action:apply_now approval:${review.id} within five minutes.\n`
       : "") +
     save +
     resumeInstructions;
-  const budget = 2000 - heading.length - actions.length - 2;
+  const budget = previewBudget(heading, actions);
   // Drop whole optional details before sacrificing a link. Never slice a URL, A1 value or command.
   const variants =
     !review?.correction && "compact" in result
@@ -3551,7 +3720,9 @@ const sharedReview = (
     draftChanges(live, draft),
     warnings?.text,
     "Your proposal will replace the pending value. Save to draft stages only your correction.",
-    "Apply all changes with /sheet apply_all approval:" + review.id + " here within five minutes.",
+    "Apply all changes with /sheet review action:apply_all approval:" +
+      review.id +
+      " here within five minutes.",
   ]
     .filter(Boolean)
     .join("\n");
@@ -3578,6 +3749,37 @@ const fitPreview = (heading: string, result: EditPreview, link: string, review?:
   return content;
 };
 
+// Keep filters and an already resolved stable target for a fresh review.
+// Never let a number select a row from an undelivered or oversized list.
+const resumeWithoutChoices = (input: EditInput): EditInput =>
+  input.group === "teams" && input.field === "label"
+    ? { group: "teams", field: "label", page: input.page }
+    : { ...input, choice: undefined, choices: undefined };
+
+const deliverPreview = Effect.fn("sheet.deliverPreview")(function* (
+  server: EditServer,
+  next: EditInput,
+  remember: RememberEdit,
+  deliver: (content: string) => Effect.Effect<unknown, unknown>,
+  message: string,
+  fits: boolean,
+  expiresAt: number,
+  review?: ReviewedEdit,
+) {
+  const replaced = "This prompt was cancelled, replaced or expired. Nothing was saved.";
+  // The caller may cancel or replace the prompt while Discord is delivering.
+  // Only its current owner may publish a visible page or approval.
+  if (!(yield* remember(server, resumeWithoutChoices(next), undefined, expiresAt)))
+    return yield* deliver(replaced);
+  yield* deliver(message);
+  if (!fits) return;
+  if (
+    (yield* Clock.currentTimeMillis) >= expiresAt ||
+    !(yield* remember(server, next, review, expiresAt))
+  )
+    return yield* deliver(replaced);
+});
+
 const rememberPreview = (
   server: EditServer,
   state: OwnedSheetConfigurationState,
@@ -3585,6 +3787,7 @@ const rememberPreview = (
   draft: SheetConfigurationState["configuration"],
   result: EditPreview,
   remember: RememberEdit,
+  deliver: (content: string) => Effect.Effect<unknown, unknown>,
   stale: boolean,
   correction?: Correction,
 ) =>
@@ -3614,12 +3817,19 @@ const rememberPreview = (
       review && draft && formatted
         ? sharedReview(formatted, review, live, draft, result)
         : formatted?.content;
-    if (!(yield* remember(server, next, content ? review : undefined)))
-      return "This prompt was cancelled, replaced or expired. Nothing was saved.";
-    return (
+    const message =
       content ??
       "Preview too long. Nothing was saved. Use /sheet edit resume:true to narrow your selection or cancel:true to clear it." +
-        (draft ? "\n" + sheetWebHandoff : "")
+        (draft ? "\n" + sheetWebHandoff : "");
+    return yield* deliverPreview(
+      server,
+      next,
+      remember,
+      deliver,
+      message,
+      content !== undefined,
+      identity.expiresAt,
+      review,
     );
   });
 
@@ -3637,6 +3847,23 @@ const previewSource = (
 const hasEventOptions = (input: EditInput) =>
   [input.localStart, input.timeZone, input.currentZone].some(Predicate.isNotUndefined);
 
+const isNamedGroup = Schema.is(Schema.Literals(["teams", "runners"]));
+const addingSchedule = (input: EditInput, previous?: EditInput) => {
+  const group = input.group ?? previous?.group;
+  return (
+    (input.field ?? previous?.field) === "add" && (group === undefined || group === "schedules")
+  );
+};
+const previewScheduleCreation = Effect.fn("sheet.previewScheduleCreation")(function* (
+  source: typeof WebSheetConfiguration.Type,
+  tabs: Tabs,
+  input: EditInput,
+  previous?: EditInput,
+) {
+  const key =
+    previous?.field === "add" && previous.entryKey ? previous.entryKey : yield* Random.nextUUIDv4;
+  return addSchedulePreview(source, tabs, key, input, previous);
+});
 const isEventEdit = (input: EditInput, previous?: EditInput) =>
   (input.group ?? previous?.group) === "event" || hasEventOptions(input);
 
@@ -3741,18 +3968,24 @@ const namedPreviewInput = (
 };
 const needsEntryTabs = (next: EditInput) =>
   next.group === "teams" || next.retainedEdit?.group === "teams";
+const editingTeamLabel = (group: string, input: EditInput, previous?: EditInput) =>
+  group === "teams" && (input.field ?? previous?.field) === "label";
+
+const conflictingNamedOptions = (input: EditInput) =>
+  hasEventOptions(input) ||
+  [input.room, input.choice, input.page, input.day].some(Predicate.isNotUndefined);
 const previewNamedGroup = (
   group: string,
   input: EditInput,
   previous: EditInput | undefined,
   source: typeof WebSheetConfiguration.Type,
   describe: () => Effect.Effect<Tabs, unknown, Ix.Interaction>,
+  budget: number,
 ) =>
   Effect.gen(function* () {
-    if (
-      hasEventOptions(input) ||
-      [input.room, input.choice, input.page, input.day].some(Predicate.isNotUndefined)
-    )
+    if (editingTeamLabel(group, input, previous))
+      return teamLabelPreview(input, previous, source, yield* describe(), budget);
+    if (conflictingNamedOptions(input))
       return { next: previous ?? {}, preview: "Choose one configuration group." };
     const key = previous?.entryKey ?? (yield* Random.nextUUIDv4);
     const next = namedPreviewInput(group, input, previous, key);
@@ -3768,6 +4001,22 @@ type PublicationWorkflow = CheckWorkflow &
     | "observeRequest"
   >;
 
+// An external rejection may follow a committed operation. Keep the original
+// receipt and its status check rather than suggesting a second write.
+const publicationReceipt = <A extends { content: string }>(receipt: A, outcome: unknown) => {
+  const guidance = Match.value(metadataProblem(outcome)).pipe(
+    Match.when("sharing", () => sharingAdvice),
+    Match.when("unavailable", () => unavailableGuidance),
+    Match.orElse(() => ""),
+  );
+  return guidance
+    ? {
+        ...receipt,
+        content: receipt.content + "\n" + guidance + " Check request status before retrying.",
+      }
+    : receipt;
+};
+
 const observePublication = SheetWorkflowHttpRequestContext.asInteractionUser(
   (workflow: PublicationWorkflow, reference: typeof RequestRecord.Type.reference) =>
     workflow.observeRequest(reference).pipe(
@@ -3777,15 +4026,14 @@ const observePublication = SheetWorkflowHttpRequestContext.asInteractionUser(
       }),
       Effect.timeout("15 seconds"),
       Effect.catch((error) =>
-        Predicate.isTagged("WorkflowObservationUnauthorized")(error)
-          ? publicationError("Access lost.")
-          : Effect.succeed(Option.none()),
+        accessFailure(error) ? publicationError(denied) : Effect.succeed(Option.none()),
       ),
       Effect.map(Option.getOrUndefined),
     ),
 );
 
 const reviewedConfiguration = Effect.fn("sheet.reviewedConfiguration")(function* (
+  workspaceId: string,
   state: OwnedSheetConfigurationState,
   save: ReviewedEdit,
   result: EditPreview,
@@ -3798,7 +4046,7 @@ const reviewedConfiguration = Effect.fn("sheet.reviewedConfiguration")(function*
     result.preview !== save.preview
   )
     return yield* publicationError(stalePreview);
-  const blocker = publicationBlocker(state.diagnostics);
+  const blocker = publicationBlocker(workspaceId, state.diagnostics);
   if (blocker) return yield* publicationError(blocker);
   if (
     !scheduleTimeReferenceForDraft(configuration.event, state.source) ||
@@ -3806,7 +4054,7 @@ const reviewedConfiguration = Effect.fn("sheet.reviewedConfiguration")(function*
     !sharedCells(configuration.teams).complete
   )
     return yield* publicationError(
-      "Resolve configuration errors with /sheet check. Nothing was saved.",
+      `Resolve configuration errors with /sheet check server:${workspaceId}. Nothing was saved.`,
     );
   return configuration;
 });
@@ -3843,12 +4091,8 @@ const readWithAccessCheck = <A, E>(
       client.observeAuthorizationLoadWorkspaceCapabilities,
       workspaceId,
     );
-    if (
-      Result.isFailure(result) &&
-      (Predicate.isTagged("WorkflowInvocationUnauthorized")(result.failure) ||
-        Predicate.isTagged("WorkflowObservationUnauthorized")(result.failure))
-    )
-      return yield* publicationError("Access lost.");
+    if (Result.isFailure(result) && accessFailure(result.failure))
+      return yield* publicationError(denied);
     return result;
   });
 
@@ -3862,7 +4106,7 @@ const readForActivation = <A, E>(
     const result = yield* readWithAccessCheck(client, workflow, workspaceId, read);
     if (Result.isFailure(result) && Cause.isTimeoutError(result.failure))
       return yield* publicationError(
-        "Verification timed out. Activation was not submitted. Run /sheet review again.",
+        `Verification timed out. Activation was not submitted. Run /sheet review server:${workspaceId} with the saved revision_id again.`,
       );
     return yield* Effect.fromResult(result);
   });
@@ -3879,11 +4123,14 @@ const readAfterStaging = <A, E>(
     const error = result.failure;
     if (Cause.isTimeoutError(error))
       return yield* publicationError(
-        stagedReceipt(workspaceId, "Timed out verifying the saved draft. Retry /sheet check."),
+        stagedReceipt(
+          workspaceId,
+          `Timed out verifying the saved draft. Retry /sheet check server:${workspaceId}.`,
+        ),
       );
     const guidance = isSheetCommandError(error)
       ? error.message
-      : "Could not verify the saved configuration. Retry /sheet check.";
+      : `Could not verify the saved configuration. Retry /sheet check server:${workspaceId}.`;
     return yield* publicationError(stagedReceipt(workspaceId, guidance));
   });
 
@@ -3945,11 +4192,14 @@ const confirmPublication = Effect.fn("sheet.confirmPublication")(function* (
 ) {
   const isolated = save.applyNow && save.correction;
   const configuration =
-    isolated?.configuration ?? (yield* reviewedConfiguration(state, save, result));
+    isolated?.configuration ?? (yield* reviewedConfiguration(workspaceId, state, save, result));
   const tabs = yield* checkPublication(client, workflow, workspaceId, state, configuration);
-  if (isolated && !Equal.equals(tabs, isolated.tabs))
+  if (Predicate.isString(tabs)) {
+    const retained = isolated ? " " + (yield* retainProposal(consume)) : "";
+    return yield* publicationError(tabs + retained);
+  }
+  if (isolated && !reviewedTabs(save, tabs))
     return yield* publicationError(yield* retainProposal(consume));
-  if (Predicate.isString(tabs)) return yield* publicationError(tabs);
   if (!(yield* consume())) return yield* publicationError(stalePreview);
 
   return configuration;
@@ -4006,13 +4256,13 @@ const publishCombinedDraft = Effect.fn("sheet.publishCombinedDraft")(function* (
             }),
           ),
         ),
-    "Activation has not started. Check /sheet status.",
+    `Activation has not started. Check /sheet status server:${workspaceId}.`,
   );
   const stage = stageRef && (yield* observePublication(workflow, stageRef));
   const version = state.draftVersion + 1;
   yield* reauthorizePublication(client, workflow, workspaceId, stage);
   if (!completedVersion(stage, workspaceId, version))
-    return yield* response.editReply({ payload: stageReceipt });
+    return yield* response.editReply({ payload: publicationReceipt(stageReceipt, stage) });
   const current = yield* awaitStagedDraft(
     client,
     workflow,
@@ -4033,9 +4283,8 @@ const publishCombinedDraft = Effect.fn("sheet.publishCombinedDraft")(function* (
 });
 
 const stagedVerificationFailure = (tabs: Tabs | string, save: ReviewedEdit, now: number) => {
-  if (tabs === configurationChanged) return "Configuration changed.";
   if (Predicate.isString(tabs)) return tabs;
-  if (save.correction && !Equal.equals(tabs, save.correction.tabs)) return "Spreadsheet changed.";
+  if (!reviewedTabs(save, tabs)) return "Spreadsheet changed.";
   if (now >= save.expiresAt) return "Review expired.";
   return undefined;
 };
@@ -4101,7 +4350,12 @@ const saveReviewedDraft = Effect.fn("sheet.saveReviewedDraft")(function* (
     Effect.catchIf(Predicate.isTagged("WorkflowInputRejected"), () =>
       reauthorizePublication(client, workflow, workspaceId, undefined).pipe(
         Effect.andThen(
-          publicationError(stagedReceipt(workspaceId, "Revision save rejected. Run /sheet check.")),
+          publicationError(
+            stagedReceipt(
+              workspaceId,
+              `Revision save rejected. Run /sheet check server:${workspaceId}.`,
+            ),
+          ),
         ),
       ),
     ),
@@ -4109,7 +4363,7 @@ const saveReviewedDraft = Effect.fn("sheet.saveReviewedDraft")(function* (
   const saved = revisionRef && (yield* observePublication(workflow, revisionRef));
   yield* reauthorizePublication(client, workflow, workspaceId, saved);
   if (completedVersion(saved, workspaceId, version)?.revision?.revisionId !== revisionId)
-    return yield* response.editReply({ payload: receipt });
+    return yield* response.editReply({ payload: publicationReceipt(receipt, saved) });
   return yield* activateCombinedRevision(
     response,
     client,
@@ -4149,7 +4403,7 @@ const awaitSavedRevision = Effect.fn("sheet.awaitSavedRevision")(function* (
     return yield* stop(
       Cause.isTimeoutError(observed.failure)
         ? "Timed out waiting for the saved revision to appear."
-        : "Could not read the saved revision. Run /sheet review again.",
+        : `Could not read the saved revision. Check /sheet status server:${workspaceId} before reviewing again.`,
     );
   const candidate = observed.success;
   if (!matchesSnapshot(candidate, snapshot))
@@ -4238,10 +4492,12 @@ const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
   correction: Correction,
   approvals: Approvals,
   expiresAt: number,
+  renamed: boolean,
 ) {
   const reply = (content: string) =>
     response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
-  const partial = `${saved} ${viewChanges(workspaceId)}`;
+  const notice = renamed ? " " + renameNotice : "";
+  const partial = `${saved} ${viewChanges(workspaceId)}` + notice;
   const eligible = Effect.gen(function* () {
     const tabs = yield* checkPublication(
       client,
@@ -4251,7 +4507,10 @@ const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
       candidate,
       "saved",
     );
-    return Equal.equals(tabs, correction.tabs) && (yield* Clock.currentTimeMillis) < expiresAt;
+    if (Predicate.isString(tabs)) return tabs;
+    if (tabChange(correction.tabs, tabs) === "changed") return "Spreadsheet changed.";
+    if ((yield* Clock.currentTimeMillis) >= expiresAt) return "Review expired.";
+    return undefined;
   });
   const { receipt, result, failure } = yield* submitCorrectionActivation(
     workflow,
@@ -4264,34 +4523,65 @@ const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
   if (
     completedVersion(result, workspaceId, current.draftVersion + 1)?.activeRevisionId === revisionId
   ) {
-    const heading = `Now live on server ${workspaceId}: revision ${revisionId}. Applied your reviewed correction.`;
+    const heading =
+      `Now live on server ${workspaceId}: revision ${revisionId}. Applied your reviewed correction.` +
+      notice;
     const report = heading + "\nReviewed change:\n" + correction.preview;
     return yield* reply(report.length <= 2000 ? report : heading);
   }
   if (receipt)
-    return yield* response.editReply({ payload: { ...receipt, allowed_mentions: { parse: [] } } });
+    return yield* response.editReply({
+      payload: { ...publicationReceipt(receipt, result), allowed_mentions: { parse: [] } },
+    });
   const match = yield* readWithAccessCheck(
     client,
     workflow,
     workspaceId,
     matchingRevision(client, workspaceId, current, revisionId),
   );
-  if (Result.isFailure(match) || !(yield* eligible)) return yield* reply(partial + " " + failure);
-  const approval = (yield* Ix.Interaction).id;
-  const stored = yield* approvals.remember(
-    (yield* promptKey) + workspaceId,
-    { id: approval, revisionId, version: current.draftVersion, live: current.source.revisionId },
+  if (Result.isFailure(match)) return yield* reply(partial + " " + failure);
+  const stopped = yield* eligible;
+  if (stopped) return yield* reply(partial + " " + failure + " " + stopped);
+  return yield* deliverActivationRetry(
+    reply,
+    approvals,
+    workspaceId,
+    current,
+    revisionId,
     correction.tabs,
+    partial + " " + failure,
   );
-  if (!stored) return yield* reply(partial + " " + failure);
-  return yield* reply(
+});
+
+const deliverActivationRetry = Effect.fn("sheet.deliverActivationRetry")(function* (
+  reply: (content: string) => Effect.Effect<unknown, unknown>,
+  approvals: Approvals,
+  workspaceId: string,
+  current: OwnedSheetConfigurationState,
+  revisionId: string,
+  tabs: Tabs,
+  summary: string,
+) {
+  const approval = (yield* Ix.Interaction).id;
+  const key = (yield* promptKey) + workspaceId;
+  if (!(yield* approvals.isReserved(key, approval))) return yield* reply(summary);
+  const delivered = yield* reply(
     activationInstructions(
-      partial + " " + failure + " Retry activation within five minutes:",
+      summary + " Retry activation within five minutes:",
       revisionId,
       approval,
       workspaceId,
     ),
-  );
+  ).pipe(Effect.isSuccess);
+  if (
+    !delivered ||
+    !(yield* approvals.publish(
+      key,
+      { id: approval, revisionId, version: current.draftVersion, live: current.source.revisionId },
+      tabs,
+    ))
+  )
+    return yield* reply(summary);
 });
 
 const reauthorizePublication = Effect.fn("sheet.reauthorizePublication")(function* (
@@ -4300,7 +4590,7 @@ const reauthorizePublication = Effect.fn("sheet.reauthorizePublication")(functio
   workspaceId: typeof WorkspaceId.Type,
   outcome: Effect.Success<ReturnType<typeof observePublication>>,
 ) {
-  if (publicationFailure(outcome) === "revoked") return yield* publicationError("Access lost.");
+  if (publicationFailure(outcome) === "revoked") return yield* publicationError(denied);
   yield* requireSheetConfigurationManageAccess(
     workflow,
     client.observeAuthorizationLoadWorkspaceCapabilities,
@@ -4346,6 +4636,7 @@ const activateCombinedRevision = Effect.fn("sheet.activateCombinedRevision")(fun
       save.correction,
       save.applyNow,
       save.expiresAt,
+      save.tabRenamed === true,
     );
   return yield* enqueueAndReport(
     response,
@@ -4374,13 +4665,16 @@ const claimCorrection = (save: ReviewedEdit | undefined, consume: EditSession["c
       )
     : Effect.void;
 
+type CorrectionCheck = Correction | "unavailable" | undefined;
+const availableCorrection = (value: CorrectionCheck) =>
+  value === "unavailable" ? undefined : value;
 const recheckEdit = Effect.fn("sheet.recheckEdit")(function* (
   client: StatusClient,
   workflow: SheetConfigurationAuthorizationClient,
   workspaceId: typeof WorkspaceId.Type,
   state: OwnedSheetConfigurationState,
   save: ReviewedEdit | undefined,
-  correction: Correction | undefined,
+  correction: CorrectionCheck,
   retain: EditSession["consume"],
 ) {
   // Metadata reads can outlive a permission change.
@@ -4419,14 +4713,16 @@ const confirmEdit = Effect.fn("sheet.confirmEdit")(function* (
   result: EditPreview,
   previous: EditInput | undefined,
   consume: EditSession["consume"],
-  correction: Correction | undefined,
+  correction: CorrectionCheck,
   publication?: PublicationWorkflow,
 ) {
   const reply = (content: string) =>
     response.editReply({ payload: { content, allowed_mentions: { parse: [] } } });
   if (save.applyNow && !save.correction) return yield* reply(stalePreview);
   if (save.applyNow && !Equal.equals(save.correction, correction))
-    return yield* reply(yield* retainProposal(consume));
+    return yield* reply(
+      optionalCheckFeedback(yield* retainProposal(consume), correction === "unavailable"),
+    );
   if (!save.applyAll && !save.applyNow)
     return yield* saveEditPreview(
       response,
@@ -4450,6 +4746,13 @@ const confirmEdit = Effect.fn("sheet.confirmEdit")(function* (
     consume,
   );
 });
+
+const optionalCheckFeedback = (content: string, unavailable: boolean) => {
+  if (!unavailable) return content;
+  const guidance = unavailableGuidance + " Retry /sheet edit to verify before publishing.";
+  const message = guidance + "\n" + content;
+  return message.length <= 2000 ? message : content;
+};
 
 export const runSheetEdit = (
   target: Target,
@@ -4493,26 +4796,37 @@ export const runSheetEdit = (
           `Start a new setup in [SheetWeb](${yield* editorUrl(workspaceId)}). Nothing was created.`,
         );
       const read = yield* Effect.cached(
-        Effect.suspend(() => describe(workspaceId, source.spreadsheetId)),
+        Effect.suspend(() => describe(workspaceId, source.spreadsheetId)).pipe(
+          Effect.map((tabs) => (stale ? tabs : (reviewedTabs(save, tabs) ?? tabs))),
+        ),
       );
       const result = yield* Effect.gen(function* () {
         const group = input.group ?? previous?.group;
-        if (group === "teams" || group === "runners")
-          return yield* previewNamedGroup(group, input, previous, source, () => read);
+        if (isNamedGroup(group))
+          return yield* previewNamedGroup(
+            group,
+            input,
+            previous,
+            source,
+            () => read,
+            previewBudget(previewHeading(server, draft !== null, stale)),
+          );
         const conflict = editConflict(input, previous);
         if (conflict) return conflict;
         if (isEventEdit(input, previous))
           return eventPreview(input, previous, hourOne(source, state.source, draft !== null));
         const tabs = yield* read;
+        if (addingSchedule(input, previous))
+          return yield* previewScheduleCreation(source, tabs, input, previous);
         const liveTabs =
           live && live.spreadsheetId !== source.spreadsheetId
             ? yield* describe(workspaceId, live.spreadsheetId)
             : tabs;
-        return rangePreview(input, draft, live, tabs, liveTabs, previous);
+        return rangePreview(workspaceId, input, draft, live, tabs, liveTabs, previous);
       });
       const candidate =
         shouldCheckCorrection(publication, draft, save, stale) && live
-          ? yield* checkedCorrection(state, live, result, () => read)
+          ? yield* checkedCorrection(workspaceId, state, live, result, () => read)
           : undefined;
       const correction = yield* recheckEdit(
         client,
@@ -4521,11 +4835,19 @@ export const runSheetEdit = (
         state,
         save,
         candidate,
-        save ? consume : () => remember(server, result.next),
+        save ? consume : () => remember(server, resumeWithoutChoices(result.next)),
       );
       if (!save || stale)
-        return yield* reply(
-          yield* rememberPreview(server, state, live, draft, result, remember, stale, correction),
+        return yield* rememberPreview(
+          server,
+          state,
+          live,
+          draft,
+          result,
+          remember,
+          (content) => reply(optionalCheckFeedback(content, candidate === "unavailable")),
+          stale,
+          availableCorrection(correction),
         );
       return yield* confirmEdit(
         response,
@@ -4547,6 +4869,7 @@ type EditPrompt = {
   choice: string | undefined;
   serverId: string;
   input: EditInput;
+  expiresAt?: number | undefined;
   review?: ReviewedEdit | undefined;
 };
 const canResumePrompt = (
@@ -4566,8 +4889,9 @@ const makePrompts = Effect.gen(function* () {
   });
   // Serialize only ownership changes. Metadata reads must never block cancellation.
   const locked = (yield* Semaphore.make(1)).withPermits(1);
-  const current = (key: string) =>
-    Cache.getOption(prompts, key).pipe(Effect.map(Option.getOrUndefined));
+  // Check the original deadline under the ownership lock on both lookup
+  // and consumption. Metadata verification can outlive an approval.
+  const current = unexpiredSlot(prompts, (slot) => slot.prompt?.expiresAt);
   return (
     key: string,
     resume: boolean,
@@ -4597,6 +4921,12 @@ const makePrompts = Effect.gen(function* () {
                 if (!slot.prompt) return false;
                 slot.prompt = { ...slot.prompt, review: undefined };
               } else if (prompt === undefined) yield* Cache.invalidate(prompts, key);
+              // Publishing a delivered preview must not restart the reserved TTL.
+              else if (
+                prompt.expiresAt !== undefined &&
+                slot.prompt?.expiresAt === prompt.expiresAt
+              )
+                slot.prompt = prompt;
               else yield* Cache.set(prompts, key, { prompt, owner });
               return true;
             }),
@@ -4634,7 +4964,7 @@ const requestEditPrompt = (
 const promptInstructions = (saving: boolean, applyAll: boolean) => {
   const confirmation = applyAll
     ? "Review changed or expired. Use the latest private approval here within five minutes or start a new /sheet edit."
-    : "Use only the save_to_draft number from your latest private preview here within five minutes, or start a new /sheet edit.";
+    : "Preview unavailable or expired. Use only the save_to_draft number from your latest private preview here within five minutes, or start a new /sheet edit.";
   return saving
     ? confirmation
     : "To resume, omit server and use your latest private prompt here within five minutes. Otherwise start a new /sheet edit.";
@@ -4684,15 +5014,22 @@ const continueEdit =
       }
       const { previous, remember, consume } = request;
       const selected = previous?.choice ?? choice;
+      // Only a new edit without a server may prompt for a choice. A failed
+      // explicit selection or changed resume target must never fall back.
       const target = resolve(selected).pipe(
-        Effect.map((server) => (previous && previous.serverId !== server?.id ? undefined : server)),
+        Effect.filterOrFail((server) =>
+          previous
+            ? previous.serverId === server?.id
+            : selected === undefined || server !== undefined,
+        ),
+        Effect.mapError(() => new SheetCommandError({ message: denied })),
       );
       return yield* run(
         target,
         input,
         {
-          remember: (server, next, review) =>
-            remember({ choice: selected, serverId: server.id, input: next, review }),
+          remember: (server, next, review, expiresAt) =>
+            remember({ choice: selected, serverId: server.id, input: next, review, expiresAt }),
           consume,
         },
         previous?.input,
@@ -4700,79 +5037,38 @@ const continueEdit =
       );
     });
 
-const metadataAccessDenied = (result: unknown, mode: "check" | "publication" = "publication") =>
-  Match.value(result).pipe(
-    Match.when(
-      { _tag: "Failure", failure: { _tag: "Declared", error: { _tag: "AuthorizationRevoked" } } },
-      () => true,
-    ),
-    Match.when(
-      {
-        _tag: "Failure",
-        failure: {
-          _tag: "Declared",
-          error: { _tag: "ExternalOperationRejected", code: "AccessDenied" },
-        },
-      },
-      // Checks and history can still use stored configuration when Sheets denies access.
-      () => mode === "publication",
-    ),
-    Match.orElse(() => false),
-  );
-
-const makeEditSubCommand = (resolve: (value: string | undefined) => Target, approvals: Approvals) =>
+const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
   Effect.gen(function* () {
     const client = yield* SheetZeroClient;
     const workflow = yield* SheetWorkflowHttpClient;
-    const describe = SheetWorkflowHttpRequestContext.asInteractionUser(
-      (workspace: string, spreadsheet: string) =>
-        Effect.gen(function* () {
-          const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(workspace);
-          const spreadsheetId = yield* Schema.decodeUnknownEffect(SpreadsheetId)(spreadsheet);
-          const ref = yield* workflow.enqueueSheetsDescribe({
-            workspaceId,
-            spreadsheetId,
-            readPolicy: "fresh",
-          });
-          const { result, reference } = yield* terminalRunFromSubscription(
-            () =>
-              Stream.suspend(() => workflow.observeSheetsDescribe(ref)).pipe(
-                Stream.repeat(Schedule.spaced("500 millis")),
-              ),
-            workflowObservationTimeout,
-          );
-          if (metadataAccessDenied(result)) return yield* publicationError("Access lost.");
-          if (
-            result._tag !== "Success" ||
-            reference.invocationId !== ref.invocationId ||
-            result.value.recoveredPreview ||
-            result.value.workspaceId !== workspaceId ||
-            result.value.spreadsheetId !== spreadsheetId
-          )
-            return yield* Effect.fail(
-              new SheetCommandError({
-                message: "Could not verify schedule tabs. Retry /sheet edit.",
-                metadataUnavailable: true,
-              }),
-            );
-          return result.value.tabs;
+    const describe = Effect.fn("sheet.describeEdit")(function* (
+      workspace: string,
+      spreadsheet: string,
+    ) {
+      const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(workspace);
+      const metadata = yield* freshPublicationMetadata(workflow, workspaceId, spreadsheet, {
+        timeout: workflowObservationTimeout,
+      });
+      if (metadata === "revoked") return yield* publicationError(denied);
+      if (metadata && metadata !== "sharing") return metadata.tabs;
+      yield* requireSheetConfigurationManageAccess(
+        workflow,
+        client.observeAuthorizationLoadWorkspaceCapabilities,
+        workspaceId,
+      );
+      if (metadata === "sharing") return yield* publicationError(sharingGuidance);
+      return yield* Effect.fail(
+        new SheetCommandError({
+          message: unavailableGuidance + " Retry /sheet edit.",
+          metadataUnavailable: true,
         }),
-    );
+      );
+    });
     const edit = continueEdit(
       yield* makePrompts,
       resolve,
       (target, input, session, previous, save) =>
         runSheetEdit(target, client, workflow, describe, input, session, previous, save, workflow),
-    );
-    const applyAll = yield* CommandHelper.makeSubCommand(
-      (b) =>
-        b
-          .setName("apply_all")
-          .setDescription("Publish all reviewed changes")
-          .addStringOption((o) =>
-            o.setName("approval").setDescription("Private review number").setRequired(true),
-          ),
-      (c) => edit(undefined, {}, false, c.optionValue("approval"), true),
     );
     const command = yield* CommandHelper.makeSubCommand(
       (b) =>
@@ -4781,9 +5077,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target, appr
           .setDescription(
             "Privately preview Event, Users, team, runner or schedule changes or save them to the shared draft.",
           )
-          .addStringOption((o) =>
-            o.setName("server").setDescription("Choose a server").setAutocomplete(true),
-          )
+          .addStringOption(serverOption)
           .addStringOption((o) =>
             o
               .setName("group")
@@ -4833,14 +5127,17 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target, appr
               .setDescription("Continue your latest private edit prompt in this channel"),
           )
           .addIntegerOption((o) =>
-            o.setName("page").setMinValue(1).setDescription("Page of matching schedules"),
+            o
+              .setName("page")
+              .setMinValue(1)
+              .setDescription("Page of matching schedules or team labels"),
           )
           .addIntegerOption((o) =>
             o
               .setName("choice")
               .setMinValue(1)
               .setDescription(
-                "Schedule number from your latest private list. Use with resume:true",
+                "Schedule or team label number from your latest private list. Use with resume:true",
               ),
           )
           .addStringOption((o) =>
@@ -4866,22 +5163,28 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target, appr
             o
               .setName("field")
               .setDescription(
-                "Users or schedule field, or before/after/remove for teams and runners",
+                "Users or schedule field, add/move/remove schedules, team label or named entry actions",
               )
               .addChoices(
-                ...[...fields.literals, ...userFields.literals, ...namedActions.literals].map(
-                  (value) => ({
-                    name: value,
-                    value,
-                  }),
-                ),
+                ...[
+                  ...fields.literals,
+                  ...scheduleSettings.literals,
+                  ...userFields.literals,
+                  ...namedActions.literals,
+                  "add",
+                  "move",
+                  "label",
+                ].map((value) => ({
+                  name: value,
+                  value,
+                })),
               ),
           )
           .addStringOption((o) =>
             o
               .setName("range")
               .setDescription(
-                "Proposed range, e.g. 'Day Two'!D3:F5, or the other name for before/after",
+                "A1 range, encoding (none, regex, bold, underline), new field value or name for before/after",
               ),
           )
           .addStringOption((o) =>
@@ -4921,17 +5224,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target, appr
           Option.getOrUndefined(c.optionValueOptional("save_to_draft")),
         ),
     );
-    const applyNow = yield* CommandHelper.makeSubCommand(
-      (b) =>
-        b
-          .setName("apply_now")
-          .setDescription("Apply one correction")
-          .addStringOption((o) =>
-            o.setName("approval").setDescription("Preview number").setRequired(true),
-          ),
-      (c) => edit(undefined, {}, false, c.optionValue("approval"), false, approvals),
-    );
-    return { command, applyAll, applyNow };
+    return { command, edit };
   });
 
 export const makeSheetCommand = (resolve: (value: string | undefined) => Target) =>
@@ -4939,23 +5232,14 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
     const checkSubCommand = yield* makeCheckSubCommand;
     const connectSubCommand = yield* makeConnectSubCommand;
     const approvals = yield* makeApprovals;
-    const { command: edit, applyAll, applyNow } = yield* makeEditSubCommand(resolve, approvals);
+    const { command: edit, edit: continuePreview } = yield* makeEditSubCommand(resolve);
     const storage = yield* Unstorage;
     const statusSubCommand = yield* makeStatusSubCommand;
-    const listSubCommand = yield* makeListSubCommand;
     const exportSubCommand = yield* makeExportSubCommand;
     const importSubCommand = yield* makeImportSubCommand;
-    const setSubCommand = yield* makeSetSubCommand;
-    const scalarEditSubCommand = yield* makeScalarEditSubCommand;
-    const rangeEditSubCommand = yield* makeRangeEditSubCommand;
-    const entryEditSubCommand = yield* makeEntryEditSubCommand;
-    const saveSubCommand = yield* makeSaveSubCommand;
 
-    const reviewSubCommand = yield* makeReviewSubCommand(approvals);
-    const activateSubCommand = yield* makeActivateSubCommand(approvals);
-    const rollbackSubCommand = yield* makeRollbackSubCommand;
+    const reviewSubCommand = yield* makeReviewSubCommand(approvals, continuePreview);
     const historySubCommand = yield* makeHistorySubCommand;
-    const discardSubCommand = yield* makeDiscardSubCommand;
 
     return yield* CommandHelper.makeCommand(
       (builder) =>
@@ -4974,21 +5258,10 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
           .addSubcommand(() => checkSubCommand.data)
           .addSubcommand(() => connectSubCommand.data)
           .addSubcommand(() => statusSubCommand.data)
-          .addSubcommand(() => listSubCommand.data)
           .addSubcommand(() => exportSubCommand.data)
           .addSubcommand(() => importSubCommand.data)
-          .addSubcommand(() => setSubCommand.data)
-          .addSubcommand(() => scalarEditSubCommand.data)
-          .addSubcommand(() => rangeEditSubCommand.data)
-          .addSubcommand(() => entryEditSubCommand.data)
-          .addSubcommand(() => saveSubCommand.data)
           .addSubcommand(() => reviewSubCommand.data)
-          .addSubcommand(() => activateSubCommand.data)
-          .addSubcommand(() => rollbackSubCommand.data)
           .addSubcommand(() => historySubCommand.data)
-          .addSubcommand(() => discardSubCommand.data)
-          .addSubcommand(() => applyAll.data)
-          .addSubcommand(() => applyNow.data)
           .addSubcommand(() => edit.data),
       (command) =>
         command
@@ -4996,23 +5269,15 @@ export const makeSheetCommand = (resolve: (value: string | undefined) => Target)
             check: checkSubCommand.handler,
             connect: connectSubCommand.handler,
             edit: edit.handler,
-            apply_all: applyAll.handler,
-            apply_now: applyNow.handler,
             status: statusSubCommand.handler,
-            list: listSubCommand.handler,
             export: exportSubCommand.handler,
             import: importSubCommand.handler,
-            set: setSubCommand.handler,
-            edit_scalar: scalarEditSubCommand.handler,
-            edit_range: rangeEditSubCommand.handler,
-            edit_entry: entryEditSubCommand.handler,
-            save: saveSubCommand.handler,
             review: reviewSubCommand.handler,
-            activate: activateSubCommand.handler,
-            rollback: rollbackSubCommand.handler,
             history: historySubCommand.handler,
-            discard: discardSubCommand.handler,
           })
-          .pipe(Effect.provideService(Unstorage, storage)),
+          .pipe(
+            Effect.provideService(Unstorage, storage),
+            Effect.provideService(SheetServerResolver, resolve),
+          ),
     );
   });

@@ -350,6 +350,7 @@ export const unverifiedSheetBindingsMessage =
 export const SheetConfigurationDiagnosticCode = Schema.Literals([
   "InvalidSchema",
   "InvalidRange",
+  "GridDimensionMismatch",
   "MissingPairedRange",
   "DuplicateScheduleIdentity",
   "TooManyTeams",
@@ -401,13 +402,36 @@ const isUnverifiedBinding = Schema.is(
   }),
 );
 
+// Only row-count diagnostics emitted for grid-dependent pairs can be refreshed.
+// Ordinary InvalidRange errors (including closed ranges and width) require edits.
+export const isGridDimensionMismatch = Schema.is(
+  Schema.Struct({
+    severity: Schema.Literal("error"),
+    code: Schema.Literal("GridDimensionMismatch"),
+    path: Schema.String.check(
+      Schema.isPattern(
+        /^(?:users\.(?:userSheetNames|userNotes|monitors\.names)|schedules\[(?:0|[1-9]\d*)\]\.(?:fill|break|monitor|overfill|standby|note)Range)$/u,
+      ),
+    ),
+    message: Schema.NonEmptyString,
+  }),
+);
+
 // Return the diagnostics that may survive publication, or undefined if any block it.
 // Persistence must independently establish trusted verification for the same checkpoint.
-export const sheetPublicationDiagnostics = (value: unknown, verified: boolean) => {
+export const sheetPublicationDiagnostics = (
+  value: unknown,
+  verified: boolean,
+  gridVerified = false,
+) => {
   const decoded = decodeSheetDiagnostics(value);
   if (Option.isNone(decoded)) return undefined;
   const retained = verified
-    ? decoded.value.filter((diagnostic) => !isUnverifiedBinding(diagnostic))
+    ? decoded.value.filter(
+        (diagnostic) =>
+          !isUnverifiedBinding(diagnostic) &&
+          !(gridVerified && isGridDimensionMismatch(diagnostic)),
+      )
     : decoded.value;
   return retained.every(isLegacyVisibilityWarning) ? retained : undefined;
 };
@@ -826,3 +850,32 @@ export const configurationBindingDiagnostics = (
   }
   return diagnostics;
 };
+
+export const starterSheetConfiguration = (spreadsheetId: string): WebSheetConfiguration => {
+  const range = {
+    sheetId: 0,
+    startRow: 7,
+    endRow: "sheet-end",
+    startColumn: 0,
+    endColumn: 0,
+  } as const;
+  return {
+    schemaVersion: 1 as const,
+    spreadsheetId,
+    users: { userIds: range, userSheetNames: range },
+    teams: [],
+    schedules: [],
+    runners: [],
+    event: { startTimeEpochMs: 0 },
+  };
+};
+
+export const replacementProgressDiagnostic = (
+  approved: number,
+  total: number,
+): SheetConfigurationDiagnostic => ({
+  code: "Conflict",
+  severity: "error",
+  path: "spreadsheetId",
+  message: `Replacement review: ${approved} of ${total} approved. Resume with /sheet connect.`,
+});

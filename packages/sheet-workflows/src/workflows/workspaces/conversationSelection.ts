@@ -15,41 +15,7 @@ const maximumDiscordWorkspaceConversationCount =
 const maximumConversationPageCount = Math.ceil(
   maximumDiscordWorkspaceConversationCount / maximumBotCollectionPageSize,
 );
-const discordGuildTextConversationType = 0;
-const discordGuildAnnouncementConversationType = 5;
-
 type DiscordClient = { readonly platform: "discord"; readonly clientId: string };
-
-const isSendableConversation = ({ type, canSendMessages }: BotConversation): boolean =>
-  canSendMessages &&
-  (type === discordGuildTextConversationType || type === discordGuildAnnouncementConversationType);
-
-const conversationPosition = ({ position }: BotConversation): number =>
-  Predicate.isNumber(position) ? position : Number.MAX_SAFE_INTEGER;
-
-const byPositionThenId = (left: BotConversation, right: BotConversation): number => {
-  const positionDifference = conversationPosition(left) - conversationPosition(right);
-  if (positionDifference !== 0) return positionDifference;
-  return left.id < right.id ? -1 : left.id > right.id ? 1 : 0; // oxlint-disable-line no-nested-ternary -- inherited master site
-};
-
-export const selectWorkspaceConversation = (
-  conversations: ReadonlyArray<BotConversation>,
-  systemConversationId: string | undefined,
-  configuredConversationId?: string | null,
-): BotConversation | undefined => {
-  const sendable = conversations.filter(isSendableConversation).sort(byPositionThenId);
-  if (Predicate.isString(configuredConversationId)) {
-    return sendable.find(({ id }) => id === configuredConversationId);
-  }
-  if (Predicate.isNotUndefined(systemConversationId)) {
-    const systemConversation = sendable.find(({ id }) => id === systemConversationId);
-    if (Predicate.isNotUndefined(systemConversation)) return systemConversation;
-  }
-  const general = sendable.find(({ name }) => name?.toLowerCase() === "general");
-  if (Predicate.isNotUndefined(general)) return general;
-  return sendable[0];
-};
 
 const readConversationPage = <E>(
   cache: SheetBotHttpClient["cache"],

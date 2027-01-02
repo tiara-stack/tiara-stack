@@ -1,16 +1,20 @@
+import { vi } from "vitest";
 import { expect, it } from "@effect/vitest";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { WorkspaceId } from "sheet-workflow-contracts";
 import { Ix } from "dfx";
 import { InteractionResponse, InteractionToken } from "dfx-discord-utils/utils";
 import { ComponentType, MessageFlags } from "discord-api-types/v10";
-import { Clock, ConfigProvider, Effect, Layer, Option, Schema } from "effect";
+import { Clock, ConfigProvider, Deferred, Effect, Fiber, Layer, Option, Schema } from "effect";
 import { TestClock } from "effect/testing";
-import { interaction } from "./commandFixture";
+import { interaction, selectionDenied, Unauthorized } from "./commandFixture";
 import { roomValue } from "./context";
 import { ResponseReference } from "sheet-bot-api";
-import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
-import { enqueueKick } from "./kick";
+import {
+  WorkflowTransportUnavailable,
+  workflowInvocationIdFromString,
+} from "sheet-workflow-http-client";
+import { buildKickCommand, enqueueKick } from "./kick";
 import { makeKickHandler } from "./kickReview";
 
 const server = { id: "123456789012345680", name: "North" };
@@ -23,13 +27,23 @@ const room = {
   checkinConversationId: "300",
 };
 const fixture = Effect.gen(function* () {
+  const available: Effect.Effect<void, unknown> = Effect.void;
   const state = {
     allowed: true,
+    reject: false,
+    ambiguous: false,
+    revoked: false,
+    rejectDelivery: false,
     retry: undefined as string | undefined,
     requestedHour: undefined as number | undefined,
     deadlines: Array<number | undefined>(),
     configured: true,
     slowReceipt: true,
+    discovery: Effect.void,
+    receipt: available,
+    missing: false,
+    afterVerification: available,
+    previews: 0,
     members: ["800", "900"],
     room: { ...room },
     hour: 3,
@@ -39,12 +53,13 @@ const fixture = Effect.gen(function* () {
   const sends: unknown[] = [];
   const references: unknown[] = [];
   const responseReference = Schema.decodeUnknownSync(ResponseReference)("confirmation-response");
+  const storage = yield* Unstorage.pipe(Effect.provide(Unstorage.memoryLayer));
   const handler = yield* makeKickHandler({
     resolve: () => Effect.succeed(state.allowed ? server : undefined),
-    rooms: () => Effect.succeed([state.room]),
+    rooms: () => state.discovery.pipe(Effect.as([state.room])),
     recover: (number, matchesTarget) =>
       Effect.succeed(
-        number === "123"
+        number === "123" && !state.missing
           ? {
               invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174000"),
               report: {
@@ -64,11 +79,20 @@ const fixture = Effect.gen(function* () {
             }
           : undefined,
       ).pipe(
-        Effect.map((original) =>
-          original && matchesTarget(original.report) ? original : undefined,
+        Effect.flatMap((original) => state.receipt.pipe(Effect.as(original))),
+        Effect.flatMap((original) =>
+          original && matchesTarget(original.report)
+            ? state.afterVerification.pipe(Effect.as(original))
+            : Effect.succeed(undefined),
         ),
       ),
     review: (_, hour, recovery) => {
+      state.previews++;
+      if (state.revoked)
+        return Effect.fail({
+          _tag: "Declared",
+          error: { _tag: "AuthorizationRevoked", policy: "private" },
+        });
       if (recovery) state.deadlines.push(recovery.receiptDeadline);
       return state.configured
         ? Effect.succeed({
@@ -90,16 +114,26 @@ const fixture = Effect.gen(function* () {
           response,
           {
             enqueueMembersKick: (request) =>
-              Effect.sync(() => {
-                sends.push(request);
-                return {
-                  invocationId: workflowInvocationIdFromString(
-                    "123e4567-e89b-42d3-a456-426614174000",
-                  ),
-                  contractIdentity: "members.kick" as const,
-                  wireVersion: "1" as const,
-                };
-              }),
+              state.reject
+                ? Effect.fail(new Unauthorized({ message: "private" }))
+                : Effect.gen(function* () {
+                    sends.push(request);
+                    if (state.ambiguous)
+                      return yield* Effect.fail(
+                        new WorkflowTransportUnavailable({
+                          operation: "Enqueue",
+                          retryable: true,
+                          message: "ack lost",
+                        }),
+                      );
+                    return {
+                      invocationId: workflowInvocationIdFromString(
+                        "123e4567-e89b-42d3-a456-426614174000",
+                      ),
+                      contractIdentity: "members.kick" as const,
+                      wireVersion: "1" as const,
+                    };
+                  }),
           },
           {
             issueResponseReference: (request) =>
@@ -124,9 +158,11 @@ const fixture = Effect.gen(function* () {
         events.push(yield* Effect.promise(() => files[0]!.text()));
       }),
     editReply: ({ payload }) =>
-      Effect.sync(() => {
-        events.push(payload);
-      }),
+      state.rejectDelivery
+        ? Effect.fail(new Error("Discord rejected review"))
+        : Effect.sync(() => {
+            events.push(payload);
+          }),
   });
   const run = (button?: string, user = "400", local = false) =>
     (button
@@ -162,7 +198,7 @@ const fixture = Effect.gen(function* () {
         ConfigProvider.layer(ConfigProvider.fromUnknown({ SHEET_BOT_CLIENT_ID: "discord-main" })),
       ),
       Effect.provide(response),
-      Effect.provide(Unstorage.memoryLayer),
+      Effect.provideService(Unstorage, storage),
     );
   const buttons = () =>
     Schema.decodeUnknownSync(
@@ -172,8 +208,16 @@ const fixture = Effect.gen(function* () {
         ),
       }),
     )(events[1]).components[0]!.components.map((b) => b.custom_id);
-  return { state, events, sends, references, run, buttons };
+  return { state, events, sends, references, run, buttons, storage };
 });
+it.effect("registers bare /kick with optional targeting, hour and recovery", () =>
+  Effect.gen(function* () {
+    const { data } = yield* buildKickCommand(() => Effect.void);
+    expect(data.name).toBe("kick");
+    expect(data.options.map((o) => o.name).sort()).toEqual(["hour", "retry", "room", "server"]);
+    for (const option of data.options) expect(option).not.toMatchObject({ required: true });
+  }),
+);
 const ephemeral = { flags: MessageFlags.Ephemeral };
 it.effect("privately reviews North from South, then submits once for the reviewed members", () =>
   Effect.gen(function* () {
@@ -222,7 +266,7 @@ it.effect("privately reviews North from South, then submits once for the reviewe
         ephemeral,
         { content: expect.stringContaining("unavailable") },
         expect.objectContaining({
-          content: expect.stringContaining("Submitting lockdown request #123456789012345678"),
+          content: expect.stringContaining("Request #123456789012345678 · Server " + server.id),
         }),
       ]),
     );
@@ -275,7 +319,9 @@ for (const [reason, change] of Object.entries(changes)) {
       yield* change(review);
       yield* run(confirm);
       expect(events.at(-2)).toEqual(ephemeral);
-      expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("/kick manual") });
+      expect(events.at(-1)).toMatchObject({
+        content: reason === "access" ? selectionDenied : expect.stringContaining("/kick"),
+      });
       expect(sends).toEqual([]);
     }),
   );
@@ -289,6 +335,12 @@ it.effect("requires private confirmation even in the running room", () =>
     expect(sends).toEqual([]);
     yield* run(buttons()[0], "400", true);
     expect(events[2]).toEqual(ephemeral);
+    expect(events[3]).toMatchObject({
+      content: expect.stringContaining("Request #123456789012345678 · Server " + server.id),
+      components: [
+        { components: [{ label: "Check status", custom_id: "request:123456789012345678" }] },
+      ],
+    });
     expect(sends).toMatchObject([{ hour: 7, reviewed: { hour: 7 } }]);
   }),
 );
@@ -332,6 +384,10 @@ it.effect("privately reconfirms only outstanding safe members on the original re
     expect(state.deadlines).toEqual([started + 30_000, started + 34_000]);
     expect(sends[0]).not.toHaveProperty("recovery.receiptDeadline");
     expect(events[2]).toEqual(ephemeral);
+    expect(events[3]).toMatchObject({
+      content: expect.stringContaining("Request #123 · Server " + server.id),
+      components: [{ components: [{ label: "Check status", custom_id: "request:123" }] }],
+    });
     expect(sends).toMatchObject([
       {
         requestNumber: "123",
@@ -357,7 +413,7 @@ for (const reason of ["access", "role", "hour", "roster", "members"] as const) {
       yield* review.run(confirm);
       expect(review.events.slice(-2)).toEqual([
         ephemeral,
-        { content: expect.stringContaining("/kick manual") },
+        { content: reason === "access" ? selectionDenied : expect.stringContaining("/kick") },
       ]);
       expect(review.sends).toEqual([]);
       expect(review.references).toEqual([]);
@@ -386,7 +442,7 @@ it.effect("rejects a retry hour different from the original review before discov
     state.retry = "123";
     state.requestedHour = 4;
     yield* run();
-    expect(events).toEqual([ephemeral, { content: expect.stringContaining("/kick manual") }]);
+    expect(events).toEqual([ephemeral, { content: expect.stringContaining("/kick") }]);
     expect(state.deadlines).toEqual([]);
     expect(sends).toEqual([]);
   }),
@@ -398,8 +454,161 @@ it.effect("rejects a different running room before recovering a retry", () =>
     state.retry = "123";
     state.room.conversationId = "201";
     yield* run();
-    expect(events).toEqual([ephemeral, { content: expect.stringContaining("/kick manual") }]);
+    expect(events).toEqual([ephemeral, { content: expect.stringContaining("/kick") }]);
     expect(state.deadlines).toEqual([]);
+    expect(sends).toEqual([]);
+  }),
+);
+
+it.effect("does not accept a kick confirmation after failed preview delivery", () =>
+  Effect.gen(function* () {
+    const { state, run, events, sends, references } = yield* fixture;
+    state.rejectDelivery = true;
+    expect(yield* Effect.isFailure(run())).toBe(true);
+    state.rejectDelivery = false;
+    yield* run("kick-review:confirm:123456789012345678");
+    expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("unavailable") });
+    expect(sends).toEqual([]);
+    expect(references).toEqual([]);
+  }),
+);
+
+for (const stage of ["submission", "preview", "enqueue"]) {
+  it.effect("keeps a kick denial private at " + stage, () =>
+    Effect.gen(function* () {
+      const { run, state, events, sends, references, buttons, storage } = yield* fixture;
+      state.allowed = stage !== "submission";
+      yield* run();
+      if (state.allowed) {
+        state.revoked = stage === "preview";
+        state.reject = stage === "enqueue";
+        yield* run(buttons()[0]);
+      }
+      expect(events[stage === "submission" ? 0 : 2]).toEqual(ephemeral);
+      expect(events.at(-1)).toMatchObject({ content: selectionDenied });
+      expect(sends).toEqual([]);
+      expect(yield* Effect.promise(() => storage.getKeys("requests:400:"))).toEqual([]);
+      if (state.reject) expect(events.at(-1)).toEqual({ content: selectionDenied, components: [] });
+      else expect(references).toEqual([]);
+    }),
+  );
+}
+
+it.effect("does not review an inaccessible cleanup receipt", () =>
+  Effect.gen(function* () {
+    const { run, state, events, sends, references } = yield* fixture;
+    state.retry = "456";
+    yield* run();
+    expect(events).toEqual([ephemeral, { content: selectionDenied }]);
+    expect(state.deadlines).toEqual([]);
+    expect(references).toEqual([]);
+    expect(sends).toEqual([]);
+  }),
+);
+
+for (const phase of ["submission", "confirmation"]) {
+  for (const failure of ["error", "stall", "missing"]) {
+    it.effect("denies unverified retry receipts on " + phase + " after " + failure, () =>
+      Effect.gen(function* () {
+        const { state, run, buttons, events, references, sends } = yield* fixture;
+        state.retry = "123";
+        if (phase === "confirmation") yield* run();
+        const previews = state.previews;
+        const button = phase === "confirmation" ? buttons()[0] : undefined;
+        if (failure === "missing") state.missing = true;
+        if (failure === "error") state.receipt = Effect.fail(new Error("private storage failure"));
+        const discovered = yield* Deferred.make<void>();
+        if (failure === "stall") {
+          state.discovery = Deferred.await(discovered);
+          state.receipt = Effect.never;
+        }
+        const pending = yield* Effect.forkChild(run(button));
+        yield* TestClock.adjust("8 seconds");
+        yield* Deferred.succeed(discovered, undefined);
+        yield* TestClock.adjust("22 seconds");
+        yield* Fiber.join(pending);
+        expect(events.slice(-2)).toEqual([ephemeral, { content: selectionDenied }]);
+        expect(state.previews).toBe(previews);
+        expect(references).toEqual([]);
+        expect(sends).toEqual([]);
+      }),
+    );
+  }
+}
+it.effect("retains correction guidance when an owned receipt fails reconciliation", () =>
+  Effect.gen(function* () {
+    const { state, run, events, references, sends } = yield* fixture;
+    state.retry = "123";
+    state.afterVerification = Effect.fail(new Error("receipt service unavailable"));
+    yield* run();
+    expect(events).toEqual([ephemeral, { content: expect.stringContaining("/kick") }]);
+    expect(state.previews).toBe(0);
+    expect(references).toEqual([]);
+    expect(sends).toEqual([]);
+  }),
+);
+
+it.effect("keeps a bounded private cleanup receipt and direct lookup when indexing fails", () =>
+  Effect.gen(function* () {
+    const { state, run, buttons, events, sends, storage } = yield* fixture;
+    const index = vi
+      .spyOn(storage, "addOrderedMember")
+      .mockRejectedValueOnce(new Error("index unavailable"));
+    state.room.name = "@everyone <@123>\nRequest #999 " + "🎵".repeat(1500);
+    yield* run();
+    yield* run(buttons()[0]);
+    index.mockRestore();
+    const receipt = events.at(-1);
+    expect(events.at(-2)).toEqual(ephemeral);
+    expect(receipt).toMatchObject({
+      allowed_mentions: { parse: [] },
+      components: [
+        { components: [{ label: "Check status", custom_id: "request:123456789012345678" }] },
+      ],
+    });
+    const { content } = Schema.decodeUnknownSync(Schema.Struct({ content: Schema.String }))(
+      receipt,
+    );
+    expect(content.length).toBeLessThanOrEqual(2000);
+    expect(content).not.toMatch(/@everyone|<@123>|\nRequest #999/);
+    expect(content).toContain("Running <#200> · Role 700");
+    expect(content).toContain("Request #123456789012345678 · Server " + server.id);
+    expect(content).toContain("may be missing from My requests");
+    expect(sends).toHaveLength(1);
+  }),
+);
+
+it.effect("keeps the original private status control after a lost cleanup acknowledgement", () =>
+  Effect.gen(function* () {
+    const { state, run, buttons, events, sends, references } = yield* fixture;
+    state.ambiguous = true;
+    yield* run();
+    const [confirm] = buttons();
+    yield* run(confirm);
+    expect(events.slice(2)).toMatchObject([
+      ephemeral,
+      {
+        content: expect.stringMatching(
+          /Starting lockdown cleanup.*unconfirmed.*Room A.*Running <#200>.*Role 700.*Request #123456789012345678 · Server 123456789012345680/s,
+        ),
+        components: [
+          { components: [{ label: "Check status", custom_id: "request:123456789012345678" }] },
+        ],
+      },
+    ]);
+    yield* run(confirm);
+    expect(references).toHaveLength(1);
+    expect(sends).toHaveLength(1);
+  }),
+);
+it.effect("does not dispatch or leave a lookup if the private cleanup receipt fails", () =>
+  Effect.gen(function* () {
+    const { state, run, buttons, storage, sends, references } = yield* fixture;
+    yield* run();
+    state.rejectDelivery = true;
+    expect(yield* Effect.isFailure(run(buttons()[0]))).toBe(true);
+    expect(yield* Effect.promise(() => storage.getKeys("requests:400:"))).toEqual([]);
+    expect(references).toEqual([]);
     expect(sends).toEqual([]);
   }),
 );

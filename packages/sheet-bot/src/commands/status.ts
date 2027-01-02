@@ -1,5 +1,9 @@
 import { InteractionsRegistry } from "dfx/gateway";
-import { ApplicationIntegrationType, InteractionContextType } from "discord-api-types/v10";
+import {
+  ApplicationIntegrationType,
+  InteractionContextType,
+  MessageFlags,
+} from "discord-api-types/v10";
 import { Ix } from "dfx/index";
 import { Effect, Layer } from "effect";
 import {
@@ -20,26 +24,33 @@ import { makeResponseReferenceInput } from "../utils/commandHelpers";
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 
 const statusEnqueueRejectedMessage = "I couldn't start the service status check. Please try again.";
-const statusEnqueueUnauthorizedMessage =
-  "Only the application owner can start the service status check.";
 const statusEnqueuePendingMessage =
-  "The service status check is still processing. I'll update this message when it finishes.";
+  "I couldn't confirm the status check. The result may still appear in this channel.";
 export const makeStatusResponseReferenceInput = makeResponseReferenceInput;
 
 export const enqueueStatus = Effect.fn("status.enqueueWorkflow")(function* (
-  response: Pick<CommandInteractionResponseContext, "editReply">,
+  response: Pick<CommandInteractionResponseContext, "editReply" | "deferReply">,
   workflowClient: Pick<SheetWorkflowHttpClientShape, "enqueueServicesDeliverStatus">,
   capabilityStore: Pick<BotCapabilityStoreShape, "issueResponseReference">,
 ) {
+  if (!(yield* response.deferReply({ flags: MessageFlags.Ephemeral }))) return;
+  // Complete the private acknowledgement before the authorized public follow-up.
+  yield* response.editReply({
+    payload: {
+      content: "Checking bot readiness. The report will appear in this channel if authorized.",
+    },
+  });
   yield* enqueueSheetWorkflow({
     response,
     operation: "status",
-    capabilityStore,
+    capabilityStore: {
+      issueResponseReference: (input) =>
+        capabilityStore.issueResponseReference({ ...input, publicFollowUp: true }),
+    },
     makeInput: (responseReference) => ({ responseReference }),
     enqueue: workflowClient.enqueueServicesDeliverStatus,
     clientOwnsInvocationId: true,
     rejectedMessage: statusEnqueueRejectedMessage,
-    unauthorizedMessage: statusEnqueueUnauthorizedMessage,
     pendingMessage: statusEnqueuePendingMessage,
   });
 });
@@ -64,8 +75,6 @@ const makeStatusCommand = Effect.gen(function* () {
         ),
     Effect.fn("status")(function* () {
       const response = yield* InteractionResponse;
-      yield* response.deferReply();
-
       yield* enqueueStatus(response, workflowClient, capabilityStore);
     }),
   );

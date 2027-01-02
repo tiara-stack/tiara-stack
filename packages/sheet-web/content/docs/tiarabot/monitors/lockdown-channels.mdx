@@ -3,11 +3,11 @@ title: Set up lockdown channel permissions
 description: Apply or remove the Discord permission overwrites used by a running channel's lockdown role.
 ---
 
-Use these commands after the running channel has a **Lockdown role** configured in TiaraBot. You can confirm the role with `/channel list_config`.
+Use these commands after the running channel has a **Lockdown role** configured in TiaraBot. You can confirm the role with `/room status`.
 
 ## Apply lockdown permissions
 
-Run `/channel lockdown_setup` and select the running channel. TiaraBot replaces that channel's permission overwrites with:
+Run `/lockdown setup` and select the running channel. TiaraBot replaces that channel's permission overwrites with:
 
 | Role                         | Channel permissions                                                                                   |
 | ---------------------------- | ----------------------------------------------------------------------------------------------------- |
@@ -15,7 +15,7 @@ Run `/channel lockdown_setup` and select the running channel. TiaraBot replaces 
 | Each configured monitor role | View Channel, Read Message History, Send Messages, Use External Emojis, Manage Channels, Pin Messages |
 | Everyone else                | View Channel denied                                                                                   |
 
-The lockdown role is the channel-level role shown by `/channel list_config`. Monitor roles are the server-level roles registered with `/server add monitor_role`.
+The lockdown role is the channel-level role shown by `/room status`. Monitor roles are the server-level roles registered with `/server monitor add`.
 
 <Callout type="warn" title="Existing overwrites are replaced">
   Check the selected channel before running the command. Any member-specific or additional role
@@ -24,7 +24,7 @@ The lockdown role is the channel-level role shown by `/channel list_config`. Mon
 
 ## Remove lockdown permissions
 
-Run `/channel lockdown_undo` and select the channel to remove all of its permission overwrites. The channel then uses its inherited server and category permissions again, including the default visibility for `@everyone`.
+Run `/lockdown undo` and select the channel to remove all of its permission overwrites. The channel then uses its inherited server and category permissions again, including the default visibility for `@everyone`.
 
 Use undo when the channel no longer needs the lockdown visibility gate. It does not remove the Lockdown role from TiaraBot's saved channel configuration.
 

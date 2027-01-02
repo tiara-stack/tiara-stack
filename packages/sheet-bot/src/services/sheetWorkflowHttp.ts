@@ -182,7 +182,6 @@ export type WorkspacesFeatureFlagsSetAndDeliverEnqueueError = Effect.Error<
 
 export type ConversationsDeliverConfigEnqueue =
   SheetWorkflowHttpClients["conversations"]["deliverConfig"]["enqueue"];
-export type ConversationsDeliverConfigInput = Parameters<ConversationsDeliverConfigEnqueue>[0];
 // fallow-ignore-next-line unused-type
 export type ConversationsDeliverConfigEnqueueError = Effect.Error<
   ReturnType<ConversationsDeliverConfigEnqueue>

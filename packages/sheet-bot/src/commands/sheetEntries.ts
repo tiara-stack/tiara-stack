@@ -482,3 +482,163 @@ export const entryPreview = (
     sheetId: edit.sheetId ?? removal.sheetId,
   };
 };
+
+// Optional team labels cannot be used as the identity of an unnamed team.
+// Bind private numbers to the exact displayed entry and reject stale choices.
+const teamLabelKey = (source: WebSheetConfiguration, team: SheetTeamConfiguration) =>
+  JSON.stringify([source.spreadsheetId, team]);
+const teamLabelPrompt = { group: "teams", field: "label" } as const;
+const labelGuide = (page: number, count: number) =>
+  `Page ${page} of ${count}. Use /sheet edit resume:true page:… to switch pages. Choose a team on this page with resume:true choice:… and rename or range:unset.`;
+
+type LabelLine = { number: number; key: string; text: string };
+const teamLabelLine = (
+  team: SheetTeamConfiguration,
+  number: number,
+  tabs: Tabs,
+  available: number,
+) => {
+  const range = a1(team, team.userNames, tabs) ?? "invalid";
+  const line = (name: string) => `choice:${number} · ${name} · ${range}`;
+  const full = line(displayName(team));
+  if (full.length + 1 <= available || !team.name) return full;
+  // Escape a whole Unicode prefix, never slice rendered markup or the range.
+  return line(literalDraftText(Array.from(team.name).slice(0, 32).join("") + "…"));
+};
+const labelPages = (source: WebSheetConfiguration, tabs: Tabs, budget: number) => {
+  // Allow for the widest possible navigation line. Measure after escaping
+  // Discord markup so a line and its number always stay on the same page.
+  const count = source.teams.length;
+  const available = budget - labelGuide(count, count).length;
+  const pages: LabelLine[][] = [];
+  let lines: LabelLine[] = [];
+  let used = 0;
+  for (const [index, team] of source.teams.entries()) {
+    const number = index + 1;
+    const text = teamLabelLine(team, number, tabs, available);
+    const cost = text.length + 1;
+    if (cost > available) return;
+    if (used + cost > available) {
+      pages.push(lines);
+      lines = [];
+      used = 0;
+    }
+    lines.push({ number, key: teamLabelKey(source, team), text });
+    used += cost;
+  }
+  if (lines.length) pages.push(lines);
+  return pages;
+};
+
+const listTeamLabels = (
+  source: WebSheetConfiguration,
+  tabs: Tabs,
+  page: number,
+  budget: number,
+) => {
+  const prompt = (preview: string) => ({ next: teamLabelPrompt, preview });
+  if (!source.teams.length)
+    return prompt("No teams yet. Start /sheet edit group:teams with a name and mappings.");
+  const pages = labelPages(source, tabs, budget);
+  if (!pages) return prompt("A team label is too long to display. No team was selected.");
+  const lines = pages[page - 1];
+  if (!lines)
+    return prompt(`Choose a page from 1 to ${pages.length} with /sheet edit resume:true page:….`);
+  const choices = new Map(lines.map(({ number, key }) => [number, key]));
+  return {
+    next: { ...teamLabelPrompt, page, choices },
+    preview: [labelGuide(page, pages.length), ...lines.map((line) => line.text)].join("\n"),
+  };
+};
+
+const labelOptions = new Set(["group", "field", "choice", "range", "rename", "page"]);
+const labelRequestError = (input: EditInput) => {
+  if (Object.entries(input).some(([key, value]) => value !== undefined && !labelOptions.has(key)))
+    return "Use only a team choice with rename or range:unset.";
+  if (input.page === undefined) return;
+  if (input.choice !== undefined || input.rename !== undefined || input.range !== undefined)
+    return "Choose a page first, then use a choice shown on that page.";
+};
+export const teamLabelPreview = (
+  input: EditInput,
+  previous: EditInput | undefined,
+  source: WebSheetConfiguration,
+  tabs: Tabs,
+  budget: number,
+): ReturnType<typeof entryPreview> => {
+  const prior = previous?.field === "label" && previous.group === "teams" ? previous : undefined;
+  const error = labelRequestError(input);
+  if (error) return { next: teamLabelPrompt, preview: error };
+  const choice = input.choice ?? prior?.choice;
+  if (input.page !== undefined || choice === undefined)
+    return listTeamLabels(source, tabs, input.page ?? prior?.page ?? 1, budget);
+  const key = prior?.choices?.get(choice);
+  const matches = source.teams.filter((team) => teamLabelKey(source, team) === key);
+  const selected = matches[0];
+  if (!selected || matches.length !== 1)
+    return {
+      next: teamLabelPrompt,
+      preview:
+        "This choice is unavailable. Use /sheet edit resume:true page:1 to refresh the team list.",
+    };
+  const editing =
+    input.choice !== undefined || input.rename !== undefined || input.range !== undefined;
+  const next: EditInput = editing
+    ? {
+        group: "teams",
+        field: "label",
+        choices: prior?.choices,
+        page: prior?.page,
+        choice,
+        rename: input.rename,
+        range: input.range,
+      }
+    : (prior ?? {});
+  return reviewTeamLabel(next, source, tabs, selected);
+};
+const validLabel = (
+  next: EditInput,
+  teams: WebSheetConfiguration["teams"],
+  selected: SheetTeamConfiguration,
+) => {
+  if (next.range !== undefined) return next.range === "unset" && next.rename === undefined;
+  const name = next.rename?.trim();
+  return name && !hasName(teams, name, selected);
+};
+const reviewTeamLabel = (
+  next: EditInput,
+  source: WebSheetConfiguration,
+  tabs: Tabs,
+  selected: SheetTeamConfiguration,
+): ReturnType<typeof entryPreview> => {
+  const fail = (preview: string) => ({ next, preview });
+  if (!tabs.some((t) => t.sheetId === selected.sheetId))
+    return fail("Cannot verify the team tab. Nothing was changed.");
+  const name = next.rename?.trim();
+  if (!validLabel(next, source.teams, selected))
+    return fail("Choose a unique rename or range:unset.");
+  const { name: old, ...mapping } = selected;
+  if (old === name) return fail("No changes. Choose a different team label.");
+  const updated = name ? { ...mapping, name } : mapping;
+  if (!Schema.is(SheetTeamConfiguration)(updated))
+    return fail("Enter a valid team label of at most 256 characters.");
+  const teams = replace(source.teams, updated, selected);
+  const report = overlapReport(warningTeams(teams), tabs);
+  if (!report.complete) return fail(report.text);
+  const preview = [
+    name ? "Rename team" : "Clear team label",
+    describeTeam(selected, tabs),
+    "Proposed: " + describeTeam(updated, tabs),
+    "Mappings remain unchanged.",
+    report.text,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return {
+    next,
+    preview,
+    configuration: { ...source, teams },
+    sheetId: selected.sheetId,
+    warning: report.text,
+  };
+};

@@ -14,15 +14,15 @@ import {
   requestKey,
   retryClaimKey,
   RetryClaim,
-  queuedReceipt,
+  roomSubmissionPending,
+  startingRoomReceipt,
 } from "../utils/requestReceipt";
-import { MembersCache, Unstorage } from "dfx-discord-utils/discord/cache";
+import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { InteractionsRegistry } from "dfx/gateway";
 import { ApplicationIntegrationType, InteractionContextType } from "discord-api-types/v10";
 import { loadInteractionWorkspaceCapabilities } from "./sheet";
 import { makeTestHandler } from "./checkinTest";
 import { discordGatewayLayer } from "../discord/gateway";
-import { discordConfigLayer } from "../discord/config";
 import {
   CommandHelper,
   InteractionResponse,
@@ -42,7 +42,6 @@ import {
 import { discordApplicationLayer } from "../discord/application";
 import { makeResponseReferenceInput } from "../utils/commandHelpers";
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
-import { makeChannelNameAutocomplete } from "../utils/channelNameAutocomplete";
 import { registerGlobalAutocompleteLayer } from "../utils/registerGlobalCommandLayer";
 import {
   makeSavedMessageEditButtonDefinition,
@@ -54,13 +53,8 @@ type CheckinWorkflowInput = Omit<CheckinsOpenInput, "responseReference">;
 type CheckinTestAutoWorkflowInput = Omit<CheckinsTestAutoInput, "responseReference">;
 
 const checkinEnqueueRejectedMessage = "I couldn't start the check-in. Please try again.";
-const checkinEnqueueUnauthorizedMessage =
-  "You aren't allowed to start a check-in for that workspace.";
 const checkinTestAutoEnqueueRejectedMessage =
   "I couldn't start the auto check-in test. Please try again.";
-const checkinTestAutoEnqueueUnauthorizedMessage =
-  "You aren't allowed to test auto check-in for that workspace.";
-const checkinEnqueuePendingMessage = "Delivery unconfirmed. Check status on the original request.";
 const checkinTestAutoEnqueuePendingMessage =
   "The auto check-in test is still processing. I'll update this message when it finishes.";
 
@@ -112,7 +106,7 @@ export const enqueueCheckin = Effect.fn("checkin.enqueueWorkflow")(function* (
         });
     }
     // Publish before dispatch so a fast workflow summary always wins the edit race.
-    const receipt = yield* queuedReceipt(record, undefined, "starting");
+    const receipt = yield* startingRoomReceipt(record, input);
     if (!("components" in receipt))
       return yield* response.editReply({
         payload: { content: "Could not save the request. No check-in sent." },
@@ -131,14 +125,13 @@ export const enqueueCheckin = Effect.fn("checkin.enqueueWorkflow")(function* (
           return workflowClient.enqueueCheckinsOpen(request, { invocationId });
         }),
       report: (content) => {
-        if (content === checkinEnqueuePendingMessage) return Effect.void;
+        if (content === roomSubmissionPending) return Effect.void;
         dispatched = false;
         return response.editReply({ payload: { content, components: [] } });
       },
       clientOwnsInvocationId: true,
       rejectedMessage: checkinEnqueueRejectedMessage,
-      unauthorizedMessage: checkinEnqueueUnauthorizedMessage,
-      pendingMessage: checkinEnqueuePendingMessage,
+      pendingMessage: roomSubmissionPending,
     });
   }).pipe(Effect.ensuring(cleanup));
 });
@@ -165,7 +158,6 @@ export const enqueueCheckinTestAuto = Effect.fn("checkin.testAutoEnqueueWorkflow
     enqueue: workflowClient.enqueueCheckinsTestAuto,
     clientOwnsInvocationId: true,
     rejectedMessage: checkinTestAutoEnqueueRejectedMessage,
-    unauthorizedMessage: checkinTestAutoEnqueueUnauthorizedMessage,
     pendingMessage: checkinTestAutoEnqueuePendingMessage,
   });
 });
@@ -226,6 +218,7 @@ const makeManualSubCommand = Effect.gen(function* () {
           const { result } = yield* terminalRunFromSubscription(() =>
             zero.observeSchedulesLoadRooms(user.id, ref),
           );
+          if (result._tag === "Failure") return yield* Effect.fail(result.failure);
           if (
             result._tag !== "Success" ||
             result.value.workspaceId !== workspaceId ||
@@ -362,7 +355,6 @@ export const checkinCommandLayer = Layer.mergeAll(
       yield* registry.register(savedMessageModalBuilder);
     }),
   ),
-  registerGlobalAutocompleteLayer(makeChannelNameAutocomplete("checkin")),
   ...(["server", "room"] as const).map((key) =>
     registerGlobalAutocompleteLayer(
       checkinServices.pipe(Effect.map((svc) => roomAutocompleteDefinition(svc, key, "checkin"))),
@@ -374,7 +366,6 @@ export const checkinCommandLayer = Layer.mergeAll(
       discordGatewayLayer,
       discordApplicationLayer,
       targetingLayer,
-      MembersCache.layer.pipe(Layer.provide([prefixedUnstorageLayer, discordConfigLayer])),
       prefixedUnstorageLayer,
       BotCapabilityStore.layer.pipe(Layer.provide(prefixedUnstorageLayer)),
     ),
