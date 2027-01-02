@@ -1,3 +1,4 @@
+import { withPrivateDirectory } from "./private-api-candidate";
 import { NodeFileSystem, NodeHttpClient } from "@effect/platform-node";
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { createHash, randomUUID } from "node:crypto";
@@ -449,6 +450,10 @@ const previewWorkflowApiCandidateParent = (
       "candidate-parent-permissions",
     );
 
+    return yield* checkCandidateAncestors(fileSystem, parent);
+  });
+const checkCandidateAncestors = (fileSystem: FileSystem.FileSystem, parent: string) =>
+  Effect.gen(function* () {
     let ancestor = parent;
     while (true) {
       const hasNodeModules = yield* mapWorkflowApiSourceFileSystemError(
@@ -4226,6 +4231,54 @@ export const stagePreviewWorkflowApiCandidate = (
   trustedRuntimeArtifactAttestations?: PreviewWorkflowApiRuntimeArtifactAttestations,
   candidateLifecycle?: PreviewWorkflowApiCandidateLifecycle,
 ) =>
+  stageCandidateTree(
+    fileSystem,
+    checkout,
+    expectedRevision,
+    expectedSchemaArtifactDigest,
+    trustedRuntimeArtifactAttestations,
+    candidateLifecycle,
+  );
+
+const stagingDirectory = (
+  fileSystem: FileSystem.FileSystem,
+  root: string,
+  owned?: { readonly checkout: string },
+) =>
+  Effect.gen(function* () {
+    const candidateParent = owned
+      ? yield* checkCandidateAncestors(
+          fileSystem,
+          previewWorkflowApiCandidateParentForCheckout(root),
+        )
+      : yield* previewWorkflowApiCandidateParent(fileSystem, root);
+    if (owned && path.dirname(owned.checkout) !== candidateParent)
+      return yield* Effect.fail(
+        new PreviewWorkflowApiHostError({ reason: "workflow-checkout-unavailable" }),
+      );
+    return (
+      owned?.checkout ??
+      (yield* fileSystem
+        .makeTempDirectory({
+          directory: candidateParent,
+          prefix: previewWorkflowApiCandidatePrefix,
+        })
+        .pipe(
+          Effect.mapError(
+            () => new PreviewWorkflowApiHostError({ reason: "workflow-checkout-unavailable" }),
+          ),
+        ))
+    );
+  });
+const stageCandidateTree = (
+  fileSystem: FileSystem.FileSystem,
+  checkout: string,
+  expectedRevision: string,
+  expectedSchemaArtifactDigest: string,
+  trustedRuntimeArtifactAttestations?: PreviewWorkflowApiRuntimeArtifactAttestations,
+  candidateLifecycle?: PreviewWorkflowApiCandidateLifecycle,
+  owned?: { readonly checkout: string; readonly verify: Effect.Effect<void, Error> },
+) =>
   Effect.gen(function* () {
     const trustedAttestations = yield* previewWorkflowApiCopyTrustedRuntimeArtifactAttestations(
       trustedRuntimeArtifactAttestations,
@@ -4256,20 +4309,12 @@ export const stagePreviewWorkflowApiCandidate = (
     } = runtimeInputs;
     const virtualStoreDirMaxLength = modulesMetadata.virtualStoreDirMaxLength;
 
-    const candidateParent = yield* previewWorkflowApiCandidateParent(fileSystem, root);
-    const snapshotRoot = yield* fileSystem
-      .makeTempDirectory({
-        directory: candidateParent,
-        prefix: "tiara-workflow-api-candidate-",
-      })
-      .pipe(
-        Effect.mapError(
-          () => new PreviewWorkflowApiHostError({ reason: "workflow-checkout-unavailable" }),
-        ),
-      );
+    const snapshotRoot = yield* stagingDirectory(fileSystem, root, owned);
     const stage = Effect.gen(function* () {
       if (candidateLifecycle !== undefined) yield* candidateLifecycle.created(snapshotRoot, root);
+      if (owned) yield* owned.verify;
       yield* writePreviewWorkflowApiSourceTree(fileSystem, snapshotRoot, entries);
+      if (owned) yield* owned.verify;
       yield* copyPreviewWorkflowApiDependencyLinks(
         fileSystem,
         root,
@@ -4280,6 +4325,7 @@ export const stagePreviewWorkflowApiCandidate = (
         allowedPackageIds,
         virtualStoreDirMaxLength,
       );
+      if (owned) yield* owned.verify;
       const stagedIdentity = yield* verifyPreviewWorkflowApiCandidate(
         fileSystem,
         snapshotRoot,
@@ -4306,6 +4352,7 @@ export const stagePreviewWorkflowApiCandidate = (
         dependencyClosureDigest: stagedIdentity.dependencyClosureDigest,
       };
     }).pipe(Effect.mapError((error) => workflowApiStageError(error, "candidate-copy")));
+    if (owned) return yield* stage;
     const staged = yield* Effect.exit(stage);
     if (Exit.isFailure(staged))
       return yield* cleanupPreviewWorkflowApiCandidateAfterStageFailure(
@@ -4315,6 +4362,41 @@ export const stagePreviewWorkflowApiCandidate = (
         staged.cause,
       );
     return staged.value;
+  });
+
+// Private pre-launch boundary. No launch, owner journal or cleanup of historical candidates.
+export const withPrivateApiCandidate = <A, E, R>(
+  fs: FileSystem.FileSystem,
+  checkout: string,
+  revision: string,
+  schemaDigest: string,
+  attestations: PreviewWorkflowApiRuntimeArtifactAttestations | undefined,
+  use: (candidate: {
+    readonly checkout: string;
+    readonly revision: string;
+    readonly schemaArtifactDigest: string;
+    readonly dependencyClosureDigest: string;
+    readonly verify: Effect.Effect<void, Error>;
+    readonly discard: Effect.Effect<void, Error>;
+    readonly handoff: (guard: {
+      readonly current: (checkout: string) => boolean;
+    }) => Effect.Effect<void, Error>;
+  }) => Effect.Effect<A, E, R>,
+): Effect.Effect<A, E | Error, R> =>
+  Effect.gen(function* () {
+    const root = yield* fs.realPath(checkout);
+    if (root !== checkout)
+      return yield* Effect.fail(
+        new PreviewWorkflowApiHostError({ reason: "workflow-checkout-unavailable" }),
+      );
+    const trusted = yield* previewWorkflowApiCopyTrustedRuntimeArtifactAttestations(attestations);
+    return yield* withPrivateDirectory(
+      fs,
+      root,
+      (privateFs, owned) =>
+        stageCandidateTree(privateFs, root, revision, schemaDigest, trusted, undefined, owned),
+      use,
+    );
   });
 
 const header = (headers: Readonly<Record<string, string>>, name: string) => headers[name];
