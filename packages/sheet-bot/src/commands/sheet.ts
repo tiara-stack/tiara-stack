@@ -3506,6 +3506,7 @@ type RememberEdit = (
   server: EditServer,
   next: EditInput,
   review?: ReviewedEdit,
+  expiresAt?: number,
 ) => Effect.Effect<boolean>;
 
 type EditSession = {
@@ -3711,10 +3712,14 @@ const deliverPreview = Effect.fn("sheet.deliverPreview")(function* (
   const replaced = "This prompt was cancelled, replaced or expired. Nothing was saved.";
   // The caller may cancel or replace the prompt while Discord is delivering.
   // Only its current owner may publish a visible page or approval.
-  if (!(yield* remember(server, resumeWithoutChoices(next)))) return yield* deliver(replaced);
+  if (!(yield* remember(server, resumeWithoutChoices(next), undefined, expiresAt)))
+    return yield* deliver(replaced);
   yield* deliver(message);
   if (!fits) return;
-  if ((yield* Clock.currentTimeMillis) >= expiresAt || !(yield* remember(server, next, review)))
+  if (
+    (yield* Clock.currentTimeMillis) >= expiresAt ||
+    !(yield* remember(server, next, review, expiresAt))
+  )
     return yield* deliver(replaced);
 });
 
@@ -4788,6 +4793,7 @@ type EditPrompt = {
   choice: string | undefined;
   serverId: string;
   input: EditInput;
+  expiresAt?: number | undefined;
   review?: ReviewedEdit | undefined;
 };
 const canResumePrompt = (
@@ -4807,8 +4813,15 @@ const makePrompts = Effect.gen(function* () {
   });
   // Serialize only ownership changes. Metadata reads must never block cancellation.
   const locked = (yield* Semaphore.make(1)).withPermits(1);
+  // Check the original deadline under the ownership lock on both lookup
+  // and consumption. Metadata verification can outlive an approval.
   const current = (key: string) =>
-    Cache.getOption(prompts, key).pipe(Effect.map(Option.getOrUndefined));
+    Effect.gen(function* () {
+      const slot = Option.getOrUndefined(yield* Cache.getOption(prompts, key));
+      const deadline = slot?.prompt?.expiresAt;
+      if (deadline !== undefined && (yield* Clock.currentTimeMillis) >= deadline) return;
+      return slot;
+    });
   return (
     key: string,
     resume: boolean,
@@ -4838,6 +4851,12 @@ const makePrompts = Effect.gen(function* () {
                 if (!slot.prompt) return false;
                 slot.prompt = { ...slot.prompt, review: undefined };
               } else if (prompt === undefined) yield* Cache.invalidate(prompts, key);
+              // Publishing a delivered preview must not restart the reserved TTL.
+              else if (
+                prompt.expiresAt !== undefined &&
+                slot.prompt?.expiresAt === prompt.expiresAt
+              )
+                slot.prompt = prompt;
               else yield* Cache.set(prompts, key, { prompt, owner });
               return true;
             }),
@@ -4875,7 +4894,7 @@ const requestEditPrompt = (
 const promptInstructions = (saving: boolean, applyAll: boolean) => {
   const confirmation = applyAll
     ? "Review changed or expired. Use the latest private approval here within five minutes or start a new /sheet edit."
-    : "Use only the save_to_draft number from your latest private preview here within five minutes, or start a new /sheet edit.";
+    : "Preview unavailable or expired. Use only the save_to_draft number from your latest private preview here within five minutes, or start a new /sheet edit.";
   return saving
     ? confirmation
     : "To resume, omit server and use your latest private prompt here within five minutes. Otherwise start a new /sheet edit.";
@@ -4932,8 +4951,8 @@ const continueEdit =
         target,
         input,
         {
-          remember: (server, next, review) =>
-            remember({ choice: selected, serverId: server.id, input: next, review }),
+          remember: (server, next, review, expiresAt) =>
+            remember({ choice: selected, serverId: server.id, input: next, review, expiresAt }),
           consume,
         },
         previous?.input,

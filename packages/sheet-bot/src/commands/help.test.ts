@@ -135,8 +135,14 @@ it.live("links the opt-in announcement to the migration heading in TiaraDocs", (
         ),
       ),
     );
-    expect(monitor).toContain("/fillers room:Room A start_hour:8 end_hour:12");
-    expect(monitor).not.toContain("room:<running-channel>");
+    const fillers = monitor
+      .split("## List unique fillers across hours")[1]
+      ?.split("## Publish current openings")[0];
+    expect(fillers).toContain("/fillers room:Room A start_hour:8 end_hour:12");
+    expect(fillers).toContain("logical room name");
+    expect(fillers).toContain("no running channel");
+    expect(fillers).toContain("read-only");
+    expect(fillers).not.toMatch(/room:<running-channel>|choose[^.]*configured running channel/i);
     const migration = (guide: string) =>
       guide.split("## Command migration")[1]?.split("### Choose a destination")[0];
     expect(migration(quick)).toEqual(migration(source));

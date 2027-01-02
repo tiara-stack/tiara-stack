@@ -9718,3 +9718,79 @@ it.effect("does not publish an isolated correction after a failed private previe
     expect(yield* invoke("7003", [resume])).toContain("apply_now approval:7003");
   }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
 );
+
+const delayedEditReview = (action: "save" | "apply_all" | "apply_now") =>
+  Effect.gen(function* () {
+    const session = yield* scheduleDelivery;
+    const { invoke, start, delivery, h } = session;
+    const started = yield* Deferred.make<void>();
+    const delivered = yield* Deferred.make<void>();
+    if (action === "apply_all") h.advanceDraft();
+    delivery.next = Deferred.succeed(started, undefined).pipe(
+      Effect.andThen(Deferred.await(delivered)),
+    );
+    const pending = yield* invoke("7001", [
+      ...start,
+      fillOption,
+      action === "apply_now" ? isolated : correction,
+    ]).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    yield* TestClock.adjust("60 seconds");
+    yield* Deferred.succeed(delivered, undefined);
+    const review = yield* Fiber.join(pending);
+    expect(review).toContain(action === "save" ? "save_to_draft:7001" : action + " approval:7001");
+    expect(h.queued).toEqual([]);
+    return session;
+  });
+for (const [action, layer] of [
+  ["save", correctionLayer],
+  ["apply_all", competitionLayer],
+  ["apply_now", isolatedLayer],
+] as const) {
+  it.effect(action + " rejects expiry during the last metadata check before writing", () =>
+    Effect.gen(function* () {
+      const { invoke, h, started, release } = yield* delayedEditReview(action);
+      yield* TestClock.adjust("239 seconds");
+      h.blockNextSubmission = true;
+      const confirmation =
+        action === "save"
+          ? invoke("7002", [savePreview])
+          : invoke("7002", [applyAll], "original", action);
+      const waiting = yield* confirmation.pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      yield* TestClock.adjust("1 second");
+      yield* Deferred.succeed(release, undefined);
+      const result = yield* Fiber.join(waiting);
+      expect(result).toContain("expired");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(layer), Effect.provide(Unstorage.memoryLayer)),
+  );
+  for (const elapsed of [299, 300, 330]) {
+    it.effect(
+      action + " keeps the original deadline after 60s delivery at " + elapsed + " seconds",
+      () =>
+        Effect.gen(function* () {
+          const { invoke, h } = yield* delayedEditReview(action);
+          yield* TestClock.adjust((elapsed - 60) * 1000);
+          const result =
+            action === "save"
+              ? yield* invoke("7002", [savePreview])
+              : yield* invoke("7002", [applyAll], "original", action);
+          if (elapsed >= 300) {
+            expect(h.queued).toEqual([]);
+            expect(result).toContain("expired");
+            expect(result).not.toMatch(/queued|staged|Now live|activation started/);
+            return;
+          }
+          expect(h.queued).toHaveLength(action === "save" ? 1 : 3);
+          expect(result).toContain(
+            { save: "Save to draft queued", apply_all: "activation queued", apply_now: "Now live" }[
+              action
+            ],
+          );
+          yield* invoke("7003", [savePreview]);
+          expect(h.queued).toHaveLength(action === "save" ? 1 : 3);
+        }).pipe(Effect.provide(layer), Effect.provide(Unstorage.memoryLayer)),
+    );
+  }
+}
