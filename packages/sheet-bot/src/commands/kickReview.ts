@@ -28,6 +28,7 @@ type Request = {
   hour: number | undefined;
 };
 type ReviewRequest = Request & { previewIds?: readonly string[] };
+type ReviewAttempt = ReviewRequest & { verifyingReceipt: boolean };
 type Dependencies<R> = Pick<Effect.Success<typeof checkinServices>, "resolve"> & {
   rooms: (server: string) => Effect.Effect<readonly Room[], unknown>;
   recover?: (
@@ -50,20 +51,26 @@ const retry = "Check monitor access, the running room and the schedule, then rev
 const resolveCleanup =
   <R>(deps: Dependencies<R>) =>
   (request: ReviewRequest) =>
-    reviewWithAccess(deps.resolve(request.server), (server, deadline) =>
-      Effect.gen(function* () {
-        const resolved = yield* resolveReviewRoom(server, deps, request);
-        if (!resolved) return;
-        return yield* reviewRoom(
-          deps,
-          request,
-          server,
-          resolved.workspaceId,
-          resolved.room,
-          deadline,
-        );
-      }),
-    );
+    Effect.gen(function* () {
+      // The same deadline covers server discovery, receipt lookup and preview.
+      // Classify even an outer timeout using only this attempt's ownership check.
+      const attempt = { ...request, verifyingReceipt: false };
+      const result = yield* reviewWithAccess(deps.resolve(request.server), (server, deadline) =>
+        Effect.gen(function* () {
+          const resolved = yield* resolveReviewRoom(server, deps, request);
+          if (!resolved) return;
+          return yield* reviewRoom(
+            deps,
+            attempt,
+            server,
+            resolved.workspaceId,
+            resolved.room,
+            deadline,
+          );
+        }),
+      );
+      return attempt.verifyingReceipt ? undefined : result;
+    });
 
 const matchesCleanup = (reviewed: KickReview, room: Room, hour: number | undefined) =>
   reviewed.roleId === room.roleId &&
@@ -72,7 +79,7 @@ const matchesCleanup = (reviewed: KickReview, room: Room, hour: number | undefin
 
 const reviewRoom = <R>(
   deps: Dependencies<R>,
-  request: ReviewRequest,
+  request: ReviewAttempt,
   server: Parameters<typeof roomValue>[0],
   workspaceId: WorkspaceId,
   room: Room,
@@ -153,7 +160,7 @@ const matchesOriginalRequest = (
 
 const cleanupScope = <R>(
   deps: Dependencies<R>,
-  request: ReviewRequest,
+  request: ReviewAttempt,
   workspaceId: WorkspaceId,
   room: Room,
 ) =>
@@ -162,13 +169,15 @@ const cleanupScope = <R>(
     if (!deps.recover) return yield* Effect.fail(denied);
     // A mismatched target on the caller's own report permits correction.
     // A missing or foreign report proves no access to the request.
-    let mismatched = false;
+    request.verifyingReceipt = true;
+    let matches: boolean | undefined;
     const original = yield* deps.recover(request.retry, (report) => {
-      mismatched = !matchesOriginalRequest(report, workspaceId, room, request.hour);
-      return !mismatched;
+      request.verifyingReceipt = false;
+      matches = matchesOriginalRequest(report, workspaceId, room, request.hour);
+      return matches;
     });
-    if (mismatched) return;
-    if (!original) return yield* Effect.fail(denied);
+    if (matches === false) return;
+    if (!matches || !original) return yield* Effect.fail(denied);
     const { report, invocationId } = original;
     // A fresh receipt can make additional members safe, but the approval only
     // covers the members shown on the original confirmation screen.

@@ -4,7 +4,7 @@ import { WorkspaceId } from "sheet-workflow-contracts";
 import { Ix } from "dfx";
 import { InteractionResponse, InteractionToken } from "dfx-discord-utils/utils";
 import { ComponentType, MessageFlags } from "discord-api-types/v10";
-import { Clock, ConfigProvider, Effect, Layer, Option, Schema } from "effect";
+import { Clock, ConfigProvider, Deferred, Effect, Fiber, Layer, Option, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { interaction, selectionDenied, Unauthorized } from "./commandFixture";
 import { roomValue } from "./context";
@@ -23,6 +23,7 @@ const room = {
   checkinConversationId: "300",
 };
 const fixture = Effect.gen(function* () {
+  const available: Effect.Effect<void, unknown> = Effect.void;
   const state = {
     allowed: true,
     reject: false,
@@ -33,6 +34,11 @@ const fixture = Effect.gen(function* () {
     deadlines: Array<number | undefined>(),
     configured: true,
     slowReceipt: true,
+    discovery: Effect.void,
+    receipt: available,
+    missing: false,
+    afterVerification: available,
+    previews: 0,
     members: ["800", "900"],
     room: { ...room },
     hour: 3,
@@ -45,10 +51,10 @@ const fixture = Effect.gen(function* () {
   const storage = yield* Unstorage.pipe(Effect.provide(Unstorage.memoryLayer));
   const handler = yield* makeKickHandler({
     resolve: () => Effect.succeed(state.allowed ? server : undefined),
-    rooms: () => Effect.succeed([state.room]),
+    rooms: () => state.discovery.pipe(Effect.as([state.room])),
     recover: (number, matchesTarget) =>
       Effect.succeed(
-        number === "123"
+        number === "123" && !state.missing
           ? {
               invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174000"),
               report: {
@@ -68,11 +74,15 @@ const fixture = Effect.gen(function* () {
             }
           : undefined,
       ).pipe(
-        Effect.map((original) =>
-          original && matchesTarget(original.report) ? original : undefined,
+        Effect.flatMap((original) => state.receipt.pipe(Effect.as(original))),
+        Effect.flatMap((original) =>
+          original && matchesTarget(original.report)
+            ? state.afterVerification.pipe(Effect.as(original))
+            : Effect.succeed(undefined),
         ),
       ),
     review: (_, hour, recovery) => {
+      state.previews++;
       if (state.revoked)
         return Effect.fail({
           _tag: "Declared",
@@ -468,6 +478,48 @@ it.effect("does not review an inaccessible cleanup receipt", () =>
     yield* run();
     expect(events).toEqual([ephemeral, { content: selectionDenied }]);
     expect(state.deadlines).toEqual([]);
+    expect(references).toEqual([]);
+    expect(sends).toEqual([]);
+  }),
+);
+
+for (const phase of ["submission", "confirmation"]) {
+  for (const failure of ["error", "stall", "missing"]) {
+    it.effect("denies unverified retry receipts on " + phase + " after " + failure, () =>
+      Effect.gen(function* () {
+        const { state, run, buttons, events, references, sends } = yield* fixture;
+        state.retry = "123";
+        if (phase === "confirmation") yield* run();
+        const previews = state.previews;
+        const button = phase === "confirmation" ? buttons()[0] : undefined;
+        if (failure === "missing") state.missing = true;
+        if (failure === "error") state.receipt = Effect.fail(new Error("private storage failure"));
+        const discovered = yield* Deferred.make<void>();
+        if (failure === "stall") {
+          state.discovery = Deferred.await(discovered);
+          state.receipt = Effect.never;
+        }
+        const pending = yield* Effect.forkChild(run(button));
+        yield* TestClock.adjust("8 seconds");
+        yield* Deferred.succeed(discovered, undefined);
+        yield* TestClock.adjust("22 seconds");
+        yield* Fiber.join(pending);
+        expect(events.slice(-2)).toEqual([ephemeral, { content: selectionDenied }]);
+        expect(state.previews).toBe(previews);
+        expect(references).toEqual([]);
+        expect(sends).toEqual([]);
+      }),
+    );
+  }
+}
+it.effect("retains correction guidance when an owned receipt fails reconciliation", () =>
+  Effect.gen(function* () {
+    const { state, run, events, references, sends } = yield* fixture;
+    state.retry = "123";
+    state.afterVerification = Effect.fail(new Error("receipt service unavailable"));
+    yield* run();
+    expect(events).toEqual([ephemeral, { content: expect.stringContaining("/kick") }]);
+    expect(state.previews).toBe(0);
     expect(references).toEqual([]);
     expect(sends).toEqual([]);
   }),
