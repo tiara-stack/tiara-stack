@@ -411,7 +411,7 @@ const legacySupervisorRecordSchema = Schema.Struct({
   token: Schema.String.check(Schema.isMinLength(32)),
 });
 
-const processGroupLeaderStartedAt = (processId: number, processGroupId: number) =>
+export const processGroupLeaderStartedAt = (processId: number, processGroupId: number) =>
   Effect.tryPromise({
     try: () =>
       new Promise<number>((resolve, reject) =>
