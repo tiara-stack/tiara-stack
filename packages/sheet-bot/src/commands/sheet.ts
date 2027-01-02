@@ -106,6 +106,8 @@ import {
   type SheetWorkflowHttpClientShape,
 } from "../services";
 import {
+  accessFailure,
+  denied,
   decodeWorkflowWorkspaceId,
   requireString,
   resolveGuildId,
@@ -460,8 +462,6 @@ const saveConfigurationImport = (options: {
 
 // The user-facing error map preserves actionable messages while hiding provider details.
 const workflowErrorMessages = {
-  WorkflowInvocationUnauthorized:
-    "You aren't allowed to manage Sheet Configuration in that server.",
   WorkflowInputRejected: "The Sheet Configuration request was rejected as invalid.",
   WorkflowTransportUnavailable:
     "The Sheet Configuration request could not reach the workflow service. Try again.",
@@ -474,6 +474,7 @@ const isWorkflowError = (error: unknown): error is { readonly _tag: WorkflowErro
 
 const errorMessage = (error: unknown): string =>
   Match.value(error).pipe(
+    Match.when(accessFailure, () => denied),
     Match.when(isWorkflowError, ({ _tag }) => workflowErrorMessages[_tag]),
     Match.when(isSheetCommandError, ({ message }) => message),
     Match.when(isCommandHelperError, ({ message }) => message),
@@ -577,13 +578,9 @@ export const requireSheetConfigurationManageAccess = (
       workflowClient,
       observe,
       workspaceId,
-    );
+    ).pipe(Effect.mapError(() => new SheetCommandError({ message: denied })));
     if (capabilities.workspaceId !== workspaceId || !capabilities.capabilities.includes("manage")) {
-      return yield* Effect.fail(
-        new SheetCommandError({
-          message: "You aren't allowed to manage Sheet Configuration in that server.",
-        }),
-      );
+      return yield* Effect.fail(new SheetCommandError({ message: denied }));
     }
   });
 
@@ -716,7 +713,10 @@ const resolveWorkspace = Effect.fn("sheet.resolveWorkspace")(function* (
   server: Option.Option<string>,
 ) {
   if (Option.isNone(server) || isDiscordSnowflakeId(server.value))
-    return yield* resolveGuildId(server).pipe(Effect.flatMap(decodeWorkflowWorkspaceId));
+    return yield* resolveGuildId(server).pipe(
+      Effect.flatMap(decodeWorkflowWorkspaceId),
+      Effect.mapError(() => new SheetCommandError({ message: denied })),
+    );
   const resolver = yield* Effect.serviceOption(SheetServerResolver);
   const selection = Option.isSome(resolver)
     ? yield* resolver.value(server.value).pipe(Effect.catch(() => Effect.succeed(undefined)))
@@ -724,7 +724,7 @@ const resolveWorkspace = Effect.fn("sheet.resolveWorkspace")(function* (
   if (!selection)
     return yield* Effect.fail(
       new SheetCommandError({
-        message: "I couldn’t access that selection. Check your selection or permissions.",
+        message: denied,
       }),
     );
   return yield* decodeWorkflowWorkspaceId(selection.id);
@@ -1869,12 +1869,7 @@ const freshPublicationMetadata = (
   describeForCheck(workflow, workspaceId, file, options.historyRevisionId).pipe(
     Effect.timeout(options.timeout ?? Duration.seconds(20)),
     Effect.catch((error) =>
-      Effect.succeed(
-        Predicate.isTagged("WorkflowInvocationUnauthorized")(error) ||
-          Predicate.isTagged("WorkflowObservationUnauthorized")(error)
-          ? ("revoked" as const)
-          : undefined,
-      ),
+      Effect.succeed(accessFailure(error) ? ("revoked" as const) : undefined),
     ),
   );
 
@@ -2182,8 +2177,7 @@ export const runSheetCheck = (
       const diagnostics = localCheckDiagnostics(configuration, state.source, draft);
       const file = configuration.spreadsheetId;
       const metadata = yield* freshPublicationMetadata(workflow, workspaceId, file);
-      if (metadata === "revoked")
-        return yield* reply("Access lost. You aren't allowed to check this configuration.");
+      if (metadata === "revoked") return yield* reply(denied);
       yield* access;
       const current = yield* loadConfigurationState(client, workspaceId, "publication");
       yield* access;
@@ -2440,7 +2434,7 @@ const verifiedPublicationTabs = Effect.fn("sheet.verifiedPublicationTabs")(funct
   workspaceId: typeof WorkspaceId.Type,
   metadata: Effect.Success<ReturnType<typeof freshPublicationMetadata>>,
 ) {
-  if (metadata === "revoked") return yield* publicationError("Access lost.");
+  if (metadata === "revoked") return yield* publicationError(denied);
   yield* requireSheetConfigurationManageAccess(
     workflow,
     client.observeAuthorizationLoadWorkspaceCapabilities,
@@ -3213,7 +3207,7 @@ const makeHistorySubCommand = Effect.gen(function* () {
       // below before disclosing values or copying, and require metadata for restore.
       { historyRevisionId: row.revisionId },
     );
-    if (metadata === "revoked") return yield* publicationError("Access lost.");
+    if (metadata === "revoked") return yield* publicationError(denied);
     const current = yield* loadReviewedState(client, workspaceId, access);
     if (!Equal.equals(current, state)) return yield* publicationError(staleHistory(workspaceId));
     const bindings = historyBindings(workspaceId, revision, row, metadata);
@@ -4032,9 +4026,7 @@ const observePublication = SheetWorkflowHttpRequestContext.asInteractionUser(
       }),
       Effect.timeout("15 seconds"),
       Effect.catch((error) =>
-        Predicate.isTagged("WorkflowObservationUnauthorized")(error)
-          ? publicationError("Access lost.")
-          : Effect.succeed(Option.none()),
+        accessFailure(error) ? publicationError(denied) : Effect.succeed(Option.none()),
       ),
       Effect.map(Option.getOrUndefined),
     ),
@@ -4099,12 +4091,8 @@ const readWithAccessCheck = <A, E>(
       client.observeAuthorizationLoadWorkspaceCapabilities,
       workspaceId,
     );
-    if (
-      Result.isFailure(result) &&
-      (Predicate.isTagged("WorkflowInvocationUnauthorized")(result.failure) ||
-        Predicate.isTagged("WorkflowObservationUnauthorized")(result.failure))
-    )
-      return yield* publicationError("Access lost.");
+    if (Result.isFailure(result) && accessFailure(result.failure))
+      return yield* publicationError(denied);
     return result;
   });
 
@@ -4602,7 +4590,7 @@ const reauthorizePublication = Effect.fn("sheet.reauthorizePublication")(functio
   workspaceId: typeof WorkspaceId.Type,
   outcome: Effect.Success<ReturnType<typeof observePublication>>,
 ) {
-  if (publicationFailure(outcome) === "revoked") return yield* publicationError("Access lost.");
+  if (publicationFailure(outcome) === "revoked") return yield* publicationError(denied);
   yield* requireSheetConfigurationManageAccess(
     workflow,
     client.observeAuthorizationLoadWorkspaceCapabilities,
@@ -5054,7 +5042,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
       const metadata = yield* freshPublicationMetadata(workflow, workspaceId, spreadsheet, {
         timeout: workflowObservationTimeout,
       });
-      if (metadata === "revoked") return yield* publicationError("Access lost.");
+      if (metadata === "revoked") return yield* publicationError(denied);
       if (metadata && metadata !== "sharing") return metadata.tabs;
       yield* requireSheetConfigurationManageAccess(
         workflow,

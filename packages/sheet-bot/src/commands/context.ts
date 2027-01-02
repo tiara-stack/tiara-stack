@@ -1,3 +1,4 @@
+import { denied } from "../utils/commandHelpers";
 import { createHash } from "node:crypto";
 import { Discord, DiscordREST, Ix } from "dfx";
 import { DiscordApplication, DiscordLayer } from "dfx-discord-utils/discord";
@@ -38,7 +39,7 @@ export const invocationGuildId = (ix: Discord.APIInteraction) => ix.guild_id ?? 
 const contextCaller = (interaction: Discord.APIInteraction) =>
   interaction.member?.user ?? interaction.user;
 
-export const denied = "I couldn’t access that selection. Check your selection or permissions.";
+export { denied };
 
 const roomDetails = (room: Room | undefined, selected: boolean) =>
   room

@@ -27,7 +27,6 @@ import {
 } from "discord-api-types/v10";
 import {
   Context,
-  Data,
   Effect,
   Fiber,
   ConfigProvider,
@@ -55,7 +54,8 @@ import {
   SlotsOpen,
 } from "sheet-workflow-contracts";
 import { SheetWorkflowHttpClient, SheetZeroClient, BotCapabilityStore } from "../services";
-import { choiceValue, denied } from "./context";
+import { selectionDenied as denied, Unauthorized } from "./commandFixture";
+import { choiceValue } from "./context";
 import { makeScheduleCommand } from "./schedule";
 import { makeTeamCommand } from "./team";
 import { makeSlotButton } from "../messageComponents/buttons/slot";
@@ -70,9 +70,6 @@ const targetUserId = "123456789012345683";
 const responseReference = Schema.decodeUnknownSync(ResponseReference)("opaque-response-reference");
 const invocationId = workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174000");
 
-class Unauthorized extends Data.TaggedError("WorkflowInvocationUnauthorized")<{
-  message: string;
-}> {}
 class LookupFixture extends Context.Service<
   LookupFixture,
   {
@@ -97,7 +94,7 @@ const capabilities = {
   monitor: ["member", "monitor"],
   owner: ["app_owner"],
   manage: ["member", "manage"],
-  denied: ["member", "monitor"],
+  denied: ["member", "monitor", "manage"],
 } satisfies Record<Exclude<Access, "stalled">, string[]>;
 const unusedWorkflow = {
   enqueue: () => Effect.die("Unexpected workflow enqueue"),
@@ -381,6 +378,29 @@ const run = (
         const initial = yield* component.handle.pipe(
           Effect.provideService(Ix.Interaction, click),
           Effect.provideService(Ix.MessageComponentData, click.data),
+          Effect.provide(
+            Layer.mock(DiscordREST, {
+              httpClient: HttpClient.make(unexpected),
+              withFormData: () => unexpected,
+              withFiles: () => unexpected,
+              updateOriginalWebhookMessage: (_applicationId, _token, edit) =>
+                Effect.gen(function* () {
+                  replies.push(edit.payload);
+                  yield* Deferred.succeed(done, undefined);
+                  return {
+                    ...click.message,
+                    flags: MessageFlags.Ephemeral,
+                    components: [],
+                    author: {
+                      ...click.message.author,
+                      public_flags: 0,
+                      flags: 0,
+                      primary_guild: null,
+                    },
+                  };
+                }),
+            }),
+          ),
         );
         expect(initial).toMatchObject({ type: 5, data: { flags: MessageFlags.Ephemeral } });
         return yield* Deferred.await(done);
@@ -433,12 +453,9 @@ const list = (
 ): Options => [{ type: Type.Subcommand, name: "list", options: [day, ...options] }];
 const share = { type: Type.String, name: "visibility", value: "public" } as const;
 const userLookups = {
-  schedule: { args: [day], fields: { day: 2 }, subject: "schedule" },
-  team: { args: [], fields: {}, subject: "teams" },
-} satisfies Record<
-  "schedule" | "team",
-  { args: Options; fields: { day?: number }; subject: string }
->;
+  schedule: { args: [day], fields: { day: 2 } },
+  team: { args: [], fields: {} },
+} satisfies Record<"schedule" | "team", { args: Options; fields: { day?: number } }>;
 const privateReply = { flags: MessageFlags.Ephemeral };
 it.effect("looks up self and an explicit user privately across the selected server", () =>
   Effect.gen(function* () {
@@ -523,15 +540,19 @@ it.effect("removes the button in the invocation channel privately", () =>
 it.effect("opens a public slot button privately for the clicked message", () =>
   Effect.gen(function* () {
     expect((yield* run("open", [])).calls).toEqual([guildId, { messageId, responseReference }]);
+    expect(yield* run("open", [], "denied")).toEqual({
+      replies: [{ content: denied }],
+      calls: [guildId],
+    });
   }),
 );
 
-it.effect("privately offers a retry without sharing when monitor verification times out", () =>
+it.effect("denies privately without sharing when monitor verification times out", () =>
   Effect.gen(function* () {
     const lookup = yield* run("slot", list(share), "stalled").pipe(Effect.forkChild);
     yield* TestClock.adjust("2 seconds");
     expect(yield* Fiber.join(lookup)).toEqual({
-      replies: [privateReply, { content: expect.stringContaining("try again") }],
+      replies: [privateReply, { content: denied }],
       calls: [],
     });
   }),
@@ -587,15 +608,15 @@ it.effect("rejects remote and DM posts privately before issuing a reference", ()
   }),
 );
 
-it.effect("reports monitor permission failures privately without posting", () =>
+it.effect("keeps revoked slot and server actions private with no accepted submission", () =>
   Effect.gen(function* () {
-    expect(yield* run("slot", post(), "denied")).toEqual({
-      replies: [
-        privateReply,
-        { content: "You aren't allowed to publish a slot button in that workspace." },
-      ],
-      calls: [guildId],
-    });
+    for (const result of [
+      yield* run("slot", post(), "denied"),
+      yield* run("slot", [{ type: Type.Subcommand, name: "remove" }], "denied"),
+      yield* run("slot", list(), "denied"),
+      yield* run("server", [{ type: Type.Subcommand, name: "status" }], "denied"),
+    ])
+      expect(result).toEqual({ replies: [privateReply, { content: denied }], calls: [guildId] });
   }),
 );
 
@@ -613,9 +634,9 @@ it.effect("acknowledges missing server selections privately in DMs without enque
 it.effect("reports rejected other-user lookups privately in the selected server", () =>
   Effect.gen(function* () {
     for (const name of ["schedule", "team"] as const) {
-      const { args, subject } = userLookups[name];
+      const { args } = userLookups[name];
       expect(yield* run(name, [...args, user, server], "denied")).toEqual({
-        replies: [privateReply, { content: `You aren't allowed to view that user's ${subject}.` }],
+        replies: [privateReply, { content: denied }],
         calls: [otherGuildId],
       });
     }

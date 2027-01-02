@@ -357,7 +357,6 @@ const run = (svc: Services, action: Action) =>
       clientOwnsInvocationId: true,
       operation: "room configuration",
       rejectedMessage: "I couldn't complete the room request. Check your selections.",
-      unauthorizedMessage: denied,
       pendingMessage: "The room request is still processing.",
     };
     if (action === "status") {
@@ -572,7 +571,6 @@ export const makeLockdownCommand = (svc: LockdownServices) =>
               clientOwnsInvocationId: true,
               operation: "channel lockdown",
               rejectedMessage: "I couldn't update channel permissions.",
-              unauthorizedMessage: denied,
               pendingMessage: "The lockdown request is still processing.",
               makeInput: (responseReference): ConversationsSetLockdownInput => ({
                 workspaceId,

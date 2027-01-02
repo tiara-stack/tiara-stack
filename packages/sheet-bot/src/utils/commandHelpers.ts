@@ -1,9 +1,20 @@
-import { Effect, Option, Predicate, Schema, pipe } from "effect";
+import { Effect, Match, Option, Predicate, Schema, pipe } from "effect";
 import { Interaction, InteractionResponse } from "dfx-discord-utils/utils";
 import { MessageFlags } from "discord-api-types/v10";
 import type { NumberOptionBuilder, StringOptionBuilder } from "dfx-discord-utils/utils";
 import { interactionDeadlineEpochMs } from "./interactionDeadline";
 import * as Data from "effect/Data";
+
+export const denied = "I couldn’t access that selection. Check your selection or permissions.";
+
+export const accessFailure = (error: unknown) =>
+  Match.value(error).pipe(
+    Match.when({ _tag: "WorkflowObservationUnauthorized" }, () => true),
+    Match.when({ _tag: "WorkflowInvocationUnauthorized" }, () => true),
+    Match.when({ _tag: "AuthorizationRevoked" }, () => true),
+    Match.when({ _tag: "Declared", error: { _tag: "AuthorizationRevoked" } }, () => true),
+    Match.orElse(() => false),
+  );
 
 class SheetBotUtilsCommandHelpersError extends Data.TaggedError(
   "SheetBotUtilsCommandHelpersError",

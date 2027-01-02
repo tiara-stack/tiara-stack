@@ -1,3 +1,4 @@
+import { selectionDenied } from "./commandFixture";
 import { checkRoomArgument } from "./sheetCheck";
 import { literalDraftText } from "./sheetChanges";
 import { choiceValue } from "./context";
@@ -1036,7 +1037,7 @@ it.effect(
       ])
         expect(pending).toContain(part);
       const denied = yield* inspect("pending", { manage: false });
-      expect(denied).toContain("allowed");
+      expect(denied).toContain(selectionDenied);
       expect(denied).not.toContain("sheet");
       expect(denied).not.toContain(north);
     }),
@@ -1088,7 +1089,7 @@ it.effect("directs a manager to restore a changed legacy tab before importing", 
 it.effect("denies a manage result for a different server without reading North", () =>
   Effect.gen(function* () {
     const reply = yield* inspect("pending", { capabilityWorkspace: south });
-    expect(reply).toContain("allowed");
+    expect(reply).toContain(selectionDenied);
     expect(reply).not.toContain(north);
   }),
 );
@@ -1101,7 +1102,7 @@ it.effect("opens the selected grid privately without saving and checks access ag
     expect(grid).toContain("Nothing was saved");
     expect(grid).not.toContain("next-sheet");
     const denied = yield* inspect("pending", { manage: false, grid: true });
-    expect(denied).toContain("allowed");
+    expect(denied).toContain(selectionDenied);
     expect(denied).not.toContain(north);
     const legacy = yield* inspect("legacy", { grid: true });
     expect(legacy).toContain("sheetSection=overview");
@@ -1154,7 +1155,7 @@ it.effect("only queues a matching legacy revision with the current version and b
       } else {
         expect(queued).toEqual([]);
         expect(requests).toEqual([]);
-        expect(reply).toContain(manage ? "sheetSection=overview" : "allowed");
+        expect(reply).toContain(manage ? "sheetSection=overview" : selectionDenied);
         if (!manage) expect(reads).toEqual([]);
       }
     }
@@ -1297,7 +1298,7 @@ it.effect(
         expect(replies[index]).toEqual({ flags: MessageFlags.Ephemeral });
       expect(JSON.stringify(replies[1])).toBe(preview);
       expect(replies[5]).toEqual({
-        content: "You aren't allowed to manage Sheet Configuration in that server.",
+        content: selectionDenied,
       });
       expect(reads).toEqual([north, north, north, north]);
       expect(session.downloads).toBe(1);
@@ -1452,7 +1453,7 @@ it.effect("stops on cancellation, denied access, legacy sources and provider fai
       expect(result.reply).not.toContain("private details");
     }
     const revoked = yield* connect("preview", "empty", true, "revoked");
-    expect(revoked.reply).toContain("aren't allowed to manage Sheet Configuration");
+    expect(revoked.reply).toContain(selectionDenied);
     expect(revoked.reply).not.toContain("Tournament");
 
     const same = yield* connect("preview", "active", true, "ok", "live-sheet");
@@ -1477,7 +1478,7 @@ it.effect("checks access before disclosing either outcome of an active revision 
   Effect.gen(function* () {
     for (const id of ["live-sheet", "foreign"]) {
       const result = yield* connect("preview", "active", true, "lost-during-lookup", id);
-      expect(result.reply).toContain("aren't allowed");
+      expect(result.reply).toContain(selectionDenied);
       expect(result.reply).not.toMatch(/already|Existing setup|dashboard/);
     }
   }),
@@ -1604,10 +1605,10 @@ it.effect("privately previews a schedule from South and checks access again on r
     expect(yield* preview({}, "empty")).toContain("setup");
     expect(yield* preview(input, "legacy")).toContain("read-only");
     const denied = yield* preview(input, "pending", false);
-    expect(denied).toContain("allowed");
+    expect(denied).toContain(selectionDenied);
     expect(denied).not.toContain("Day Two");
     const revoked = yield* preview(input, "correction", true, true);
-    expect(revoked).toContain("allowed");
+    expect(revoked).toContain(selectionDenied);
     expect(revoked).not.toContain("Room A");
   }),
 );
@@ -2628,7 +2629,7 @@ it.effect("polls pending North tabs once more and stops /sheet edit on revoked a
     yield* TestClock.adjust("4 minutes");
     h.revoke();
     const denied = yield* invoke("123456789012345698", [resume]);
-    expect(denied).toContain("allowed");
+    expect(denied).toContain(selectionDenied);
     expect(denied).not.toContain("North");
     yield* TestClock.adjust("1 minute");
     expect(yield* invoke("123456789012345700", [resume])).toContain("start a new");
@@ -2888,7 +2889,7 @@ it.effect("stops checks for legacy sources and lost management access", () =>
   Effect.gen(function* () {
     for (const provider of ["forbidden", "revoked", "revoke-during-auth", "access-lost"]) {
       const result = yield* checkSheet("pending", provider);
-      expect(result.reply).toContain("aren't allowed");
+      expect(result.reply).toContain(selectionDenied);
       expect(result.reply).not.toContain("next-sheet");
       expect(result.reply).not.toContain(north);
       expect(result.reply).not.toContain("Readiness:");
@@ -3397,7 +3398,7 @@ for (const change of ["access", "expiry", "baseline"] as const) {
       yield* TestClock.adjust("2 seconds");
       const reply = yield* Fiber.join(applying);
       expect(reply).toContain(
-        { access: "allowed", expiry: "Review expired", baseline: "Draft changed" }[change],
+        { access: selectionDenied, expiry: "Review expired", baseline: "Draft changed" }[change],
       );
       expect(reply).not.toMatch(/C5:F16|D4:G15|userNotes/);
       expect(h.queued).toMatchObject([{ expectedDraftVersion: 5, configuration: merged }]);
@@ -3459,7 +3460,7 @@ for (const change of ["access", "expiry", "baseline", "checkpoint", "binding"] a
       const reply = yield* Fiber.join(applying);
       expect(reply).toContain(
         {
-          access: "allowed",
+          access: selectionDenied,
           expiry: "Review expired",
           baseline: "Configuration changed",
           checkpoint: "Configuration changed",
@@ -3531,7 +3532,7 @@ for (const scenario of [
         [applyAll],
         scenario === "caller" || scenario === "channel" ? scenario : "original",
       );
-      expect(reply).toMatch(/expired|allowed|changed/);
+      expect(reply).toMatch(/expired|access that selection|changed/);
       if (["baseline", "checkpoint"].includes(scenario)) expect(reply).toContain("C5:F16");
       else expect(reply).not.toMatch(/C5:F16|D4:G15|userNotes/);
       expect(h.queued).toEqual([]);
@@ -3602,7 +3603,7 @@ for (const users of [false, true]) {
         h.revoke();
         yield* Deferred.succeed(release, undefined);
         const denied = yield* Fiber.join(pending);
-        expect(denied).toContain("allowed");
+        expect(denied).toContain(selectionDenied);
         for (const detail of ["North", "Room A", "Day Two", north])
           expect(denied).not.toContain(detail);
         expect(h.queued).toEqual([]);
@@ -3723,7 +3724,7 @@ for (const action of ["save", "cancel", "revoked", "equivalent", "earlier", "inv
         } else if (action === "revoked") {
           h.revoke();
           const denied = yield* invoke("7002", [savePreview]);
-          expect(denied).toContain("allowed");
+          expect(denied).toContain(selectionDenied);
           expect(denied).not.toContain("1970");
         }
       }
@@ -4261,7 +4262,7 @@ it.effect("adds split mappings, edits tags and stops on access loss", () =>
     expect(replyContent(edit)).toContain('Tags ["red","gold"]');
     h.revoke();
     const denied = yield* invoke("7005", [{ ...savePreview, value: "7004" }]);
-    expect(denied).toContain("allowed");
+    expect(denied).toContain(selectionDenied);
     expect(denied).not.toMatch(/Blue|Navy|gold|Day Two/u);
     expect(h.queued).toHaveLength(1);
   }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
@@ -4717,7 +4718,7 @@ for (const scenario of [
         expect(yield* invoke("9903", approval)).toContain("expired");
         expect(h.queued).toHaveLength(1);
       } else {
-        expect(result).toMatch(/expired|allowed|bindings changed|unverified/);
+        expect(result).toMatch(/expired|access that selection|bindings changed|unverified/);
         expect(result).not.toContain("next-sheet");
         expect(h.queued).toEqual([]);
       }
@@ -4756,7 +4757,7 @@ for (const scenario of ["unverified", "changed tab", "lost access"] as const) {
       if (scenario === "lost access") h.revoke();
       yield* Deferred.succeed(release, undefined);
       const result = yield* Fiber.join(saving);
-      expect(result).toMatch(/allowed|unverified|bindings changed/);
+      expect(result).toMatch(/access that selection|unverified|bindings changed/);
       expect(result).not.toContain("next-sheet");
       expect(requests).toEqual([
         { workspaceId: north, spreadsheetId: "next-sheet", readPolicy: "fresh" },
@@ -4852,7 +4853,7 @@ it.effect("reviews lost team mappings, cancels and checks access again on remova
     yield* invoke("7004", options);
     h.revoke();
     const denied = yield* invoke("7005", [{ ...savePreview, value: "7004" }]);
-    expect(denied).toContain("allowed");
+    expect(denied).toContain(selectionDenied);
     expect(denied).not.toMatch(/Blue|B8:B|Day Two/u);
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(namedLayer), Effect.provide(Unstorage.memoryLayer)),
@@ -5196,7 +5197,7 @@ const checkActivationResult = Effect.fnUntraced(function* (
   } else if (outcome === "revoked") {
     expect(result).not.toContain(revisionId);
     expect(result).not.toContain("r1");
-    expect(result).toContain("allowed");
+    expect(result).toContain(selectionDenied);
   } else if (outcome === "unknown" || outcome === "external") {
     expect(result).toContain("Request #7003");
     expect(result).toContain("/requests");
@@ -5293,7 +5294,7 @@ for (const outcome of [
         expect(result).not.toContain("/sheet review action:activate");
         if (outcome === "access-lost") {
           expect(result).not.toContain(revisionId);
-          expect(result).toContain("allowed");
+          expect(result).toContain(selectionDenied);
         } else {
           expect(result).toContain("Saved revision " + revisionId);
           expect(result).toContain("Previous live revision: r1");
@@ -5405,7 +5406,7 @@ for (const [group, options, detail] of [
         expect(preview).not.toMatch(/apply_now|private provider failure/);
         expect(h.queued).toEqual([]);
         if (scenario === "stalls during access loss") {
-          expect(preview).toContain("allowed");
+          expect(preview).toContain(selectionDenied);
           expect(preview).not.toContain(detail);
           expect(preview).not.toContain("save_to_draft");
           return;
@@ -5446,7 +5447,7 @@ for (const denial of ["workspace", "spreadsheet"]) {
         namedOption("name", "Kai"),
         namedOption("hours", "8-10"),
       ]);
-      expect(result).toContain(denial === "workspace" ? "Access lost" : "Google Sheets sharing");
+      expect(result).toContain(denial === "workspace" ? selectionDenied : "Google Sheets sharing");
       expect(result).not.toMatch(/Kai|apply_now|save_to_draft|private details/);
       expect(yield* invoke("7002", [savePreview])).toContain("start a new");
       expect(h.queued).toEqual([]);
@@ -5501,7 +5502,7 @@ for (const change of ["cancel", "replace", "revoke"]) {
       expect(next).not.toContain(isolated.value);
       if (change === "replace") expect(next).toContain(replacement.value);
       if (change === "cancel") expect(next).toContain("start a new");
-      if (change === "revoke") expect(stopped).toContain("allowed");
+      if (change === "revoke") expect(stopped).toContain(selectionDenied);
       expect(h.queued).toEqual([]);
     }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
   );
@@ -5558,7 +5559,7 @@ for (const revoke of [false, true]) {
         const preview = yield* Fiber.join(pending);
         expect(preview).not.toContain("apply_now");
         if (revoke) {
-          expect(preview).toContain("allowed");
+          expect(preview).toContain(selectionDenied);
           expect(preview).not.toMatch(/1440 minutes|save_to_draft|resume:true/);
           h.restoreAccess();
         } else {
@@ -5678,7 +5679,7 @@ for (const race of ["cancel", "replace", "expiry", "access loss"]) {
       const stopped = yield* Fiber.join(applying);
       expect(stopped).not.toContain("resume:true");
       expect(stopped).not.toContain(isolated.value);
-      if (race === "access loss") expect(stopped).toContain("allowed");
+      if (race === "access loss") expect(stopped).toContain(selectionDenied);
       const next = yield* invoke("7004", [resume]);
       if (race === "replace") expect(next).toContain(replacement.value);
       else expect(next).not.toContain(isolated.value);
@@ -5730,7 +5731,7 @@ for (const loss of ["before", "during", "metadata"]) {
         yield* Deferred.succeed(release, undefined);
       }
       const denied = yield* Fiber.join(pending);
-      expect(denied).toMatch(/Access lost|allowed/);
+      expect(denied).toContain(selectionDenied);
       expect(denied).not.toContain(revisionId);
       h.restoreAccess();
       h.metadataDenial = "";
@@ -5749,7 +5750,7 @@ it.effect("preserves a replacement review when an activation retry loses access"
     expect(yield* invoke("7011", review, "original", "review")).toContain("approval:7011");
     h.metadataDenial = "workspace";
     yield* Deferred.succeed(release, undefined);
-    expect(yield* Fiber.join(pending)).toContain("Access lost");
+    expect(yield* Fiber.join(pending)).toContain(selectionDenied);
     h.metadataDenial = "";
     expect(yield* invoke("7012", retry)).toContain("expired");
     expect(h.queued).toHaveLength(3);
@@ -5826,7 +5827,7 @@ for (const failure of [
       yield* Deferred.succeed(release, undefined);
       const result = yield* Fiber.join(pending);
       if (["revoked", "workspace"].includes(failure)) {
-        expect(result).toMatch(/allowed|Access lost/);
+        expect(result).toContain(selectionDenied);
         expect(result).not.toMatch(/Draft staged|r1|sheet status|Day Two|private details/);
       } else {
         expectStagedStop(result);
@@ -5850,7 +5851,7 @@ for (const [code, guidance] of [
   ["InvalidRange", "Resolve configuration errors"],
   ["InvalidSchema", "Resolve configuration errors"],
   ["Conflict", "Resume with /sheet connect"],
-  ["revoked", "allowed"],
+  ["revoked", selectionDenied],
 ] as const) {
   it.effect(
     "reports a confirmed stage with stored " + code + " diagnostics and no further writes",
@@ -5912,7 +5913,7 @@ for (const outcome of [
       expect(h.simulation.activationAttempts).toBe(1);
       expect(response).not.toContain("private details");
       if (outcome === "reject-revoked") {
-        expect(response).toContain("allowed");
+        expect(response).toContain(selectionDenied);
         expect(response).not.toContain(revisionId);
         expect(response).not.toMatch(/r1|View changes|approval:/);
         return;
@@ -5970,7 +5971,7 @@ for (const outcome of ["failed", "reject"]) {
               /private read error|Retry activation|approval:|\/sheet review action:activate/,
             );
             if (revoked) {
-              expect(reply).toContain("allowed");
+              expect(reply).toContain(selectionDenied);
               expect(reply).not.toContain(revision);
               expect(reply).not.toMatch(/r1|View changes|Saved revision/);
             } else {
@@ -6029,7 +6030,7 @@ for (const fault of [
       const revisionId = h.getRevision()!;
       expect(revisionId).toBeDefined();
       if (h.simulation.revokeOnFailedRead) {
-        expect(reply).toContain("allowed");
+        expect(reply).toContain(selectionDenied);
         expect(reply).not.toContain(revisionId);
         expect(reply).not.toMatch(/Saved revision|r1|View changes|private read error/);
       } else expectSavedStop(reply, revisionId);
@@ -6211,7 +6212,7 @@ for (const read of ["revision", "configuration", "metadata"]) {
           expect(applying.pollUnsafe()).toBeDefined();
           const reply = yield* Fiber.join(applying);
           if (revoke) {
-            expect(reply).toContain("allowed");
+            expect(reply).toContain(selectionDenied);
             expect(reply).not.toMatch(/Draft staged|sheet status|Day Two|r1/);
           } else {
             expectStagedStop(reply);
@@ -6273,7 +6274,7 @@ for (const [index, read] of [
           expect(pending.pollUnsafe()).toBeDefined();
           const reply = yield* Fiber.join(pending);
           if (revoke) {
-            expect(reply).toContain("allowed");
+            expect(reply).toContain(selectionDenied);
             expect(reply).not.toContain(revisionId);
             expect(reply).not.toMatch(/review again|sheet status|Day Two|r1/);
           } else {
@@ -6371,7 +6372,7 @@ for (const scenario of [
           { workspaceId: north, expectedDraftVersion: 4, expectedBaselineDigest: null },
         ]);
       } else {
-        expect(reply).toMatch(/expired|allowed/);
+        expect(reply).toMatch(/expired|access that selection/);
         expect(reply).not.toContain("next-sheet");
         expect(h.queued).toEqual([]);
       }
@@ -6475,7 +6476,7 @@ it.effect("denies discard privately when access is revoked during confirmation",
     h.revoke();
     yield* Deferred.succeed(release, undefined);
     const denial = yield* Fiber.join(confirming);
-    expect(denial).toContain("aren't allowed");
+    expect(denial).toContain(selectionDenied);
     expect(denial).not.toMatch(/next-sheet|live-sheet|confirm:|queued|Shared draft/);
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
@@ -6618,7 +6619,7 @@ for (const mode of ["needs-review", "chapter"] as const) {
       h.revoke();
       yield* Deferred.succeed(release, undefined);
       const denial = yield* Fiber.join(review);
-      expect(denial).toContain("aren't allowed");
+      expect(denial).toContain(selectionDenied);
       expect(denial).not.toMatch(/legacy|import|SheetWeb|private-baseline|draft|confirm:|queued/i);
       expect(h.queued).toEqual([]);
     }).pipe(
@@ -6945,7 +6946,7 @@ it.effect("warns about an incomplete draft and stops private export after revoca
     const options = [transferServer, { ...transferServer, name: "source", value: "draft" }];
     expect(yield* invoke("100", options)).toContain("incomplete draft");
     h.revoke();
-    expect(yield* invoke("101", options)).toContain("aren't allowed");
+    expect(yield* invoke("101", options)).toContain(selectionDenied);
     expect(files).toHaveLength(1);
   }).pipe(
     Effect.provide(Layer.sync(Harness, () => makeHarness("invalid", true, north))),
@@ -7413,7 +7414,7 @@ for (const [change, expected] of [
     "file",
     `Restore disabled. Could not verify the spreadsheet or confirm this revision was previously live. Copy to draft for repair. If this saved revision matches the current draft, use \`/sheet review revision_id:saved server:${north}\``,
   ],
-  ["access", "You aren't allowed to manage Sheet Configuration in that server."],
+  ["access", selectionDenied],
 ] as const) {
   it.effect("rejects retained revision approval after " + change, () =>
     Effect.gen(function* () {
@@ -7629,7 +7630,7 @@ it.effect(
         yield* invoke("101", historyAction("copy", "100")),
         yield* invoke("102", historyOptions),
       ]) {
-        expect(reply).toContain("Access lost");
+        expect(reply).toContain(selectionDenied);
         expect(reply).not.toMatch(/next-sheet|live-sheet|r1|approval:|draft|saved|private details/);
       }
       expect(files).toEqual([]);
@@ -7648,7 +7649,7 @@ it.effect("rechecks workspace access after Sheets denies a history copy", () =>
     h.revoke();
     yield* Deferred.succeed(release, undefined);
     const reply = yield* Fiber.join(copy);
-    expect(reply).toContain("aren't allowed");
+    expect(reply).toContain(selectionDenied);
     expect(reply).not.toMatch(/next-sheet|live-sheet|r1|approval:|draft|saved|private details/);
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(historyLayer)),
@@ -7673,7 +7674,7 @@ it.effect("withholds history when workspace verification times out after a Sheet
     const comparing = yield* invoke("100", historyOptions).pipe(Effect.forkChild);
     yield* TestClock.adjust("61 seconds");
     const reply = yield* Fiber.join(comparing);
-    expect(reply).toContain("permission check timed out");
+    expect(reply).toContain(selectionDenied);
     expect(reply).not.toMatch(/next-sheet|live-sheet|r1|approval:|draft|saved|private details/);
     expect(files).toEqual([]);
     expect(h.queued).toEqual([]);
@@ -7689,7 +7690,7 @@ it.effect("hides retained revision details when access ends during spreadsheet v
     h.revoke();
     yield* Deferred.succeed(release, undefined);
     const denial = yield* Fiber.join(comparing);
-    expect(denial).toContain("aren't allowed");
+    expect(denial).toContain(selectionDenied);
     expect(denial).not.toMatch(/next-sheet|live-sheet|r1|approval:|draft|saved/);
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(historyLayer)),
@@ -8133,7 +8134,7 @@ it.effect("rechecks a selected server after a JSON preview before accepting the 
     expect(preview).toContain("/sheet import server:" + north + " approval:301");
     h.revoke();
     const denied = yield* invoke("302", transferAction("replace", "301", selected));
-    expect(denied).toContain("allowed");
+    expect(denied).toContain(selectionDenied);
     expect(denied).not.toMatch(/live-sheet|proposal.json|next-sheet/);
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(transferLayer)),
@@ -8262,7 +8263,9 @@ it.effect("checks current management rights before cancelling a known ticket", (
     });
     yield* invoke("500", connectInput("replacement"));
     h.revoke();
-    expect(yield* invoke("501", connectInput("replacement", "cancel", "500"))).toContain("allowed");
+    expect(yield* invoke("501", connectInput("replacement", "cancel", "500"))).toContain(
+      selectionDenied,
+    );
     expect(handoff.cancelled()).toBe(false);
   }).pipe(
     Effect.provide(replacementLayer()),
@@ -8398,7 +8401,7 @@ it.effect(
       expect(denied).not.toMatch(/private details|temporarily unavailable/);
       h.metadataDenial = "workspace";
       const revoked = yield* invoke("8233", focusedFill);
-      expect(revoked).toContain("Access lost");
+      expect(revoked).toContain(selectionDenied);
       expect(revoked).not.toMatch(/sharing|private details|users\.|Workspace |Focused check/);
       expect(requests).toHaveLength(5);
       expect(h.queued).toEqual([]);
@@ -8424,7 +8427,7 @@ for (const change of ["checkpoint", "revocation"] as const) {
         expect(result).toContain("Focused result: blocked");
         expect(result).toContain("/sheet check server:" + north + " focus:fill day:2 room:Room A");
       } else {
-        expect(result).toContain("aren't allowed");
+        expect(result).toContain(selectionDenied);
         expect(result).not.toMatch(/Room A|next-sheet|Draft v|Focused result|Workspace/);
       }
       expect(h.queued).toEqual([]);
@@ -8465,7 +8468,7 @@ it.effect(
     Effect.gen(function* () {
       const { invoke, h } = yield* sheetCommandHarness("check");
       const reply = yield* invoke("8270", focusedFill);
-      expect(reply).toContain("aren't allowed");
+      expect(reply).toContain(selectionDenied);
       expect(reply).not.toMatch(/Room A|next-sheet|Draft v|Focused result|Workspace/);
       expect(h.queued).toEqual([]);
     }).pipe(
@@ -8710,7 +8713,7 @@ it.effect("does not consume or expose rename notices on stale, unavailable or re
     h.metadataFailure = false;
     h.metadataDenial = "workspace";
     const denied = yield* invoke("8833", focusedFill);
-    expect(denied).toContain("Access lost");
+    expect(denied).toContain(selectionDenied);
     expect(denied).not.toMatch(/Tab renamed|Private renamed|live-sheet/);
     h.metadataDenial = "";
     expect(yield* invoke("8834", focusedFill)).toContain("Tab renamed. Same tab ID: 0");
@@ -8888,7 +8891,7 @@ it.effect("never guesses a room from a key, broadens a missing match or bypasses
     ).toContain("No schedules match");
     h.revoke();
     const revoked = yield* invoke("8865", options);
-    expect(revoked).toContain("allowed");
+    expect(revoked).toContain(selectionDenied);
     expect(revoked).not.toContain(key.value);
     expect(requests).toHaveLength(1);
     expect(h.queued).toEqual([]);
@@ -9091,13 +9094,13 @@ for (const action of ["edit", "save", "review"] as const) {
         const result = yield* Fiber.join(pending);
         if (scenario === "spreadsheet") {
           expect(result).toContain("Google Sheets sharing");
-          expect(result).not.toContain("Access lost");
+          expect(result).not.toContain(selectionDenied);
         } else if (scenario === "outage") {
           expect(result).toContain("temporarily unavailable");
           expect(result).toMatch(/retry/i);
-          expect(result).not.toMatch(/sharing|Access lost/);
+          expect(result).not.toMatch(/sharing|access that selection/);
         } else {
-          expect(result).toMatch(/Access lost|allowed/);
+          expect(result).toContain(selectionDenied);
           expect(result).not.toMatch(/sharing|Room A|next-sheet|live-sheet|server:|Day Two/);
         }
         expect(result).not.toMatch(/private details|private provider failure|approval:|queued/);
@@ -9115,7 +9118,7 @@ for (const phase of [2, 4]) {
       h.denyAtSubmission = h.metadata.submissions + phase;
       const result = yield* invoke("7002", [applyNow], "original", "apply_now");
       expect(result).toContain("Google Sheets sharing");
-      expect(result).not.toMatch(/Access lost|private details/);
+      expect(result).not.toMatch(/access that selection|private details/);
       expect(result).toContain(phase === 2 ? "resume:true" : "Saved revision");
       expect(h.queued).toHaveLength(phase === 2 ? 0 : 2);
     }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
@@ -9150,7 +9153,7 @@ it.effect("rechecks sharing after a failed activation without offering an unveri
     const result = yield* invoke("7002", [applyNow], "original", "apply_now");
     expect(result).toContain("Saved revision");
     expect(result).toContain("Google Sheets sharing");
-    expect(result).not.toMatch(/action:activate|private details|Access lost/);
+    expect(result).not.toMatch(/action:activate|private details|access that selection/);
     expect(h.queued).toHaveLength(3);
   }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
 );

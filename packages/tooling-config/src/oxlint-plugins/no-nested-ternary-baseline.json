@@ -5,9 +5,9 @@
     "scope": ["packages/**/*", "deploy/**/*", ".github/**/*", "root vite.config.ts"],
     "siteCount": 198,
     "customPolicySiteCount": 0,
-    "builtinBaselineLines": 739,
+    "builtinBaselineLines": 738,
     "builtinBaselineCounts": {
-      "typescript/no-unsafe-type-assertion": 688,
+      "typescript/no-unsafe-type-assertion": 687,
       "typescript/restrict-template-expressions": 51
     },
     "builtinSiteIdentity": "SHA-256 of rule, enclosing named AST anchors, anonymous callback labels when present, structural AST path, and parser AST shape. Callback identity does not depend on the top-level statement ordinal, so unrelated module declarations do not relocate a site.",
@@ -4518,13 +4518,6 @@
         "rule": "typescript/no-unsafe-type-assertion",
         "site": "d3bde9631366dd47e5fdb75c9d5c8948d513ef561a310767e6cceb3542a49462",
         "source": "  ({ user: { id: userId } }) as APIInteraction;"
-      }
-    ],
-    "packages/sheet-bot/src/commands/status.test.ts": [
-      {
-        "rule": "typescript/no-unsafe-type-assertion",
-        "site": "10382c3bc9dd36269a3067af031cbd5e2952f55f31b0537282d46850b5b34f4f",
-        "source": "  ({"
       }
     ],
     "packages/typhoon-core/src/error/schema/schemaIssue.ts": [

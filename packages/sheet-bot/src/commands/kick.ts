@@ -9,7 +9,7 @@ import {
 import { Interaction } from "dfx-discord-utils";
 import { Ix } from "dfx";
 import { InteractionsRegistry } from "dfx/gateway";
-import { denied, targetingLayer } from "./context";
+import { targetingLayer } from "./context";
 import {
   runningRoomOption,
   checkinServices,
@@ -115,7 +115,6 @@ export const enqueueKick = Effect.fn("kick.enqueueWorkflow")(function* (
       }),
     clientOwnsInvocationId: true,
     rejectedMessage: kickEnqueueRejectedMessage,
-    unauthorizedMessage: denied,
     pendingMessage: roomSubmissionPending,
   });
 });

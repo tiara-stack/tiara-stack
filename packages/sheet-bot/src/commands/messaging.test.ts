@@ -1,7 +1,7 @@
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { expect, it } from "@effect/vitest";
 import { TestClock } from "effect/testing";
-import { interaction as commandInteraction } from "./commandFixture";
+import { interaction as commandInteraction, Unauthorized, selectionDenied } from "./commandFixture";
 import { Ix } from "dfx";
 import { handlers } from "dfx/Interactions/handlers";
 import type { APIApplicationCommandAutocompleteInteraction } from "dfx/types";
@@ -24,7 +24,6 @@ import {
 } from "discord-api-types/v10";
 import {
   Context,
-  Data,
   Effect,
   Fiber,
   ConfigProvider,
@@ -44,10 +43,6 @@ import {
 import { buildFeatureFlagCommand, makeFeatureReview } from "./featureFlags";
 import { makePreferenceCommand } from "./preference";
 
-class Unauthorized extends Data.TaggedError("WorkflowInvocationUnauthorized")<{
-  message: string;
-}> {}
-const selectionDenied = "I couldn’t access that selection. Check your selection or permissions.";
 const guild = "123456789012345680";
 const otherUserId = "123456789012345684";
 const targetGuildId = "123456789012345682";
@@ -90,7 +85,7 @@ const makeHarness = (
   const capture = <const Identity extends string>(contractIdentity: Identity, input: unknown) =>
     Effect.gen(function* () {
       const actor = Option.getOrThrow(yield* Effect.serviceOption(SheetWorkflowHttpRequestContext));
-      if (name === "feature" && (actor.discordUserId !== ownerUserId || enqueueAccess.revoked))
+      if (enqueueAccess.revoked || (name === "feature" && actor.discordUserId !== ownerUserId))
         return yield* Effect.fail(new Unauthorized({ message: "Owner required" }));
       calls.push({ actor, input, contractIdentity });
       if (name === "dm") yield* Deferred.succeed(done, undefined);
@@ -146,6 +141,7 @@ const run = (
   name: "feature" | "dm",
   userId: string,
   options: NonNullable<APIChatInputApplicationCommandInteraction["data"]["options"]>,
+  revoked = false,
 ) =>
   Effect.gen(function* () {
     const interaction: APIChatInputApplicationCommandInteraction = {
@@ -178,7 +174,8 @@ const run = (
     };
     const done = yield* Deferred.make<void>();
     return yield* Effect.gen(function* () {
-      const { calls, replies, services, response } = yield* Harness;
+      const { calls, replies, services, response, enqueueAccess } = yield* Harness;
+      enqueueAccess.revoked = revoked;
       const command = yield* Effect.gen(function* () {
         return yield* commands[name];
       }).pipe(Effect.provide(services));
@@ -769,5 +766,28 @@ it.effect("keeps a feature enqueue denial private and consumes the rejected appr
     enqueueAccess.revoked = false;
     yield* invoke(confirm);
     expect(calls).toEqual([]);
+  }),
+);
+
+it.effect("keeps a denied preference update private without changing the setting", () =>
+  Effect.gen(function* () {
+    const result = yield* run(
+      "dm",
+      ownerUserId,
+      [
+        {
+          type: Type.SubcommandGroup,
+          name: "monitor",
+          options: [{ type: Type.Subcommand, name: "disable", options: [platform] }],
+        },
+      ],
+      true,
+    );
+    expect(result.replies).toEqual([
+      { flags: MessageFlags.Ephemeral },
+      { content: selectionDenied },
+    ]);
+    expect(result.calls).toHaveLength(1);
+    expect(result.calls[0]).toMatchObject({ permittedOperations: ["respond"] });
   }),
 );

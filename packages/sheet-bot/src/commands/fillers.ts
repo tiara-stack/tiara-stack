@@ -29,7 +29,6 @@ import {
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 
 const fillersEnqueueRejectedMessage = "I couldn't start the filler lookup. Please try again.";
-const fillersEnqueueUnauthorizedMessage = "You aren't allowed to view fillers in that workspace.";
 const fillersEnqueuePendingMessage =
   "The filler lookup is still processing. I'll update this message when it finishes.";
 
@@ -50,7 +49,6 @@ export const enqueueChannelFillers = Effect.fn("fillers.enqueueWorkflow")(functi
     enqueue: workflowClient.enqueueSchedulesDeliverChannelFillers,
     clientOwnsInvocationId: true,
     rejectedMessage: fillersEnqueueRejectedMessage,
-    unauthorizedMessage: fillersEnqueueUnauthorizedMessage,
     pendingMessage: fillersEnqueuePendingMessage,
   });
 });

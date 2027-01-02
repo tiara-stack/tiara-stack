@@ -1,3 +1,4 @@
+import { denied } from "../utils/commandHelpers";
 import { makeKickProgress, observeWithKickAttempts } from "../utils/kickAttempts";
 import { Ix } from "dfx";
 import { Interaction } from "dfx-discord-utils";
@@ -48,7 +49,7 @@ const decodeRequestNumber = Schema.decodeUnknownEffect(
 );
 const replyTimeoutMs = 15_000;
 const observationTimeoutMs = 10_000;
-const denial = { content: "This request is unavailable." };
+const denial = { content: denied };
 const revisionDetails = (value: {
   workspaceId: string;
   revision?: { revisionId: string };

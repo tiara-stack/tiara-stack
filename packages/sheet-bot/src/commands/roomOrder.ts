@@ -52,7 +52,6 @@ export const enqueueRoomOrder = Effect.fn("roomOrder.enqueueWorkflow")(function*
     enqueue: workflowClient.enqueueRoomOrdersCreate,
     clientOwnsInvocationId: true,
     rejectedMessage: roomOrderEnqueueRejectedMessage,
-    unauthorizedMessage: denied,
     pendingMessage: roomOrderEnqueuePendingMessage,
   });
 });

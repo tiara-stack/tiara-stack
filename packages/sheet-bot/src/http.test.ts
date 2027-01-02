@@ -10,6 +10,7 @@ import {
   type WorkflowInvocationId,
   workflowInvocationIdFromString,
 } from "sheet-workflow-http-client";
+import { enqueueStatus } from "./commands/status";
 import { enqueueSlotList } from "./commands/slot";
 import { enqueueKick } from "./commands/kick";
 import { makeKickHandler } from "./commands/kickReview";
@@ -29,6 +30,7 @@ import {
 } from "sheet-bot-api";
 import {
   MembersKick,
+  ServicesDeliverStatus,
   SlotsDeliverList,
   WorkspaceId,
   type MembersKickInput,
@@ -361,6 +363,75 @@ it.effect("anchors a confirmed test in a public follow-up and returns its receip
       ),
     ),
   ),
+);
+
+it.effect(
+  "shares only the authorized readiness result after the private status acknowledgement",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* makeBotCapabilityStore;
+      const events: unknown[] = [];
+      const invoke = interaction("channel-1", "400", "status");
+      const http = yield* makeDeliveryHttpClient(
+        Layer.mock(DiscordREST, {
+          ...noDiscordRequests,
+          executeWebhook: (app, token, options) =>
+            Effect.sync(() => {
+              events.push([app, token, options?.payload?.content, options?.payload?.flags]);
+              return webhookReceipt(0);
+            }),
+        }),
+        store,
+      );
+      yield* enqueueStatus(
+        {
+          deferReply: (flags) =>
+            Effect.sync(() => {
+              events.push(flags);
+              return true;
+            }),
+          editReply: ({ payload }) =>
+            Effect.sync(() => {
+              events.push(payload.content);
+            }),
+        },
+        {
+          enqueueServicesDeliverStatus: ({ responseReference }) =>
+            Effect.gen(function* () {
+              const payload = {
+                responseReference,
+                deliveryKey: Schema.decodeUnknownSync(DeliveryKey)("status-public"),
+                message: { content: "Ready" },
+              };
+              const receipt = yield* http.delivery.respond({ payload }).pipe(Effect.orDie);
+              expect(yield* http.delivery.respond({ payload }).pipe(Effect.orDie)).toEqual(receipt);
+              return {
+                invocationId: workflowInvocationIdFromString(
+                  "123e4567-e89b-42d3-a456-426614174000",
+                ),
+                contractIdentity: ServicesDeliverStatus.identity,
+                wireVersion: ServicesDeliverStatus.wireVersion,
+              };
+            }),
+        },
+        store,
+      ).pipe(provideInteractionToken, Effect.provideService(Ix.Interaction, invoke));
+      expect(events).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        expect.stringContaining("if authorized"),
+        [invoke.application_id, invoke.token, "Ready", undefined],
+      ]);
+    }).pipe(
+      Effect.provide(Unstorage.memoryLayer),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            SHEET_BOT_CAPABILITY_ENCRYPTION_SECRET: "test-sheet-bot-capability-encryption-secret",
+            SHEET_BOT_CLIENT_ID: client.clientId,
+          }),
+        ),
+      ),
+    ),
 );
 
 it.effect(

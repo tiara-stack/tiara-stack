@@ -6,7 +6,7 @@ import { makeWorkflowInvocationId, type WorkflowInvocationId } from "sheet-workf
 import { config } from "../config";
 import type { BotCapabilityStoreShape } from "../services";
 import { SheetWorkflowHttpRequestContext } from "../services";
-import { makeResponseReferenceInput } from "./commandHelpers";
+import { accessFailure, denied, makeResponseReferenceInput } from "./commandHelpers";
 
 const responseReferenceIssueTimeout = Duration.seconds(5);
 
@@ -25,7 +25,6 @@ export interface EnqueueSheetWorkflowOptions<Input, EnqueueError> {
   readonly enqueue: WorkflowEnqueuer<Input, EnqueueError>;
   readonly clientOwnsInvocationId?: boolean;
   readonly rejectedMessage: string;
-  readonly unauthorizedMessage: string;
   readonly pendingMessage: string;
   readonly report?: WorkflowFailureReporter;
 }
@@ -44,17 +43,10 @@ const reportDefinitiveEnqueueFailure = (
   report: WorkflowFailureReporter,
   operation: string,
   rejectedMessage: string,
-  unauthorizedMessage: string,
   error: unknown,
 ) =>
   Effect.gen(function* () {
-    yield* reportFailure(
-      report,
-      operation,
-      Predicate.isTagged("WorkflowInvocationUnauthorized")(error)
-        ? unauthorizedMessage
-        : rejectedMessage,
-    );
+    yield* reportFailure(report, operation, accessFailure(error) ? denied : rejectedMessage);
     yield* Effect.logWarning(`${operation} workflow enqueue was rejected`, {
       error,
     });
@@ -141,7 +133,6 @@ export const enqueueSheetWorkflow = <Input, EnqueueError>(
               report,
               options.operation,
               options.rejectedMessage,
-              options.unauthorizedMessage,
               error,
             ),
       ),

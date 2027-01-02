@@ -1,5 +1,5 @@
 import { Interaction } from "dfx-discord-utils";
-import { denied, targetingLayer } from "./context";
+import { targetingLayer } from "./context";
 import { runningRoomOption, checkinServices, roomAutocompleteDefinition } from "./room";
 import { makeRoomPicker } from "./scheduleRooms";
 import { currentCheckinTarget, makeSendHandler } from "./checkinSend";
@@ -131,7 +131,6 @@ export const enqueueCheckin = Effect.fn("checkin.enqueueWorkflow")(function* (
       },
       clientOwnsInvocationId: true,
       rejectedMessage: checkinEnqueueRejectedMessage,
-      unauthorizedMessage: denied,
       pendingMessage: roomSubmissionPending,
     });
   }).pipe(Effect.ensuring(cleanup));
@@ -159,7 +158,6 @@ export const enqueueCheckinTestAuto = Effect.fn("checkin.testAutoEnqueueWorkflow
     enqueue: workflowClient.enqueueCheckinsTestAuto,
     clientOwnsInvocationId: true,
     rejectedMessage: checkinTestAutoEnqueueRejectedMessage,
-    unauthorizedMessage: denied,
     pendingMessage: checkinTestAutoEnqueuePendingMessage,
   });
 });

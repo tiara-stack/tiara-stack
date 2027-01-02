@@ -31,7 +31,6 @@ import {
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 
 const screenshotEnqueueRejectedMessage = "I couldn't start the screenshot. Please try again.";
-const screenshotEnqueueUnauthorizedMessage = "You aren't allowed to capture screenshots.";
 const screenshotEnqueuePendingMessage =
   "The screenshot is still processing. I'll update this message when it finishes.";
 export const enqueueScreenshot = Effect.fn("screenshot.enqueueWorkflow")(function* (
@@ -49,7 +48,6 @@ export const enqueueScreenshot = Effect.fn("screenshot.enqueueWorkflow")(functio
     enqueue: workflowClient.enqueueScreenshotsCaptureAndDeliver,
     clientOwnsInvocationId: true,
     rejectedMessage: screenshotEnqueueRejectedMessage,
-    unauthorizedMessage: screenshotEnqueueUnauthorizedMessage,
     pendingMessage: screenshotEnqueuePendingMessage,
   });
 });

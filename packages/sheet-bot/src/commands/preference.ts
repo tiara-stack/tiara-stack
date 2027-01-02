@@ -31,7 +31,6 @@ const decodeWorkflowPlatform = (value: string) =>
   Schema.decodeUnknownEffect(NotificationPlatform)(value);
 
 const preferenceRejectedMessage = "I couldn't update your preferences. Please try again.";
-const preferenceUnauthorizedMessage = "You aren't allowed to manage these preferences.";
 const preferencePendingMessage =
   "Your preference update is still processing. I'll update this message when it finishes.";
 
@@ -93,7 +92,6 @@ export const enqueuePreferenceStatus = Effect.fn("preference.enqueueStatus")(fun
     enqueue: workflowClient.enqueuePreferencesDeliverStatus,
     clientOwnsInvocationId: true,
     rejectedMessage: preferenceRejectedMessage,
-    unauthorizedMessage: preferenceUnauthorizedMessage,
     pendingMessage: preferencePendingMessage,
   });
 });
@@ -160,7 +158,6 @@ const makeEnableSubCommand = (kind: PreferenceDmKind) =>
           enqueue: workflowClient.enqueuePreferencesUpdateAndDeliver,
           clientOwnsInvocationId: true,
           rejectedMessage: preferenceRejectedMessage,
-          unauthorizedMessage: preferenceUnauthorizedMessage,
           pendingMessage: preferencePendingMessage,
         });
       }),
@@ -199,7 +196,6 @@ const makeDisableSubCommand = (kind: PreferenceDmKind) =>
           enqueue: workflowClient.enqueuePreferencesUpdateAndDeliver,
           clientOwnsInvocationId: true,
           rejectedMessage: preferenceRejectedMessage,
-          unauthorizedMessage: preferenceUnauthorizedMessage,
           pendingMessage: preferencePendingMessage,
         });
       }),
@@ -270,7 +266,6 @@ const makeClientSubCommand = Effect.gen(function* () {
         enqueue: workflowClient.enqueuePreferencesUpdateAndDeliver,
         clientOwnsInvocationId: true,
         rejectedMessage: preferenceRejectedMessage,
-        unauthorizedMessage: preferenceUnauthorizedMessage,
         pendingMessage: preferencePendingMessage,
       });
     }),

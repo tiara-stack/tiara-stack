@@ -63,7 +63,6 @@ const makeServerWorkflowOptions = (services: ServerServices, workspaceId: Worksp
       capabilityStore: services.capabilityStore,
       clientOwnsInvocationId: true,
       rejectedMessage: "I couldn't update the server configuration. Please try again.",
-      unauthorizedMessage: "You aren't allowed to manage that server.",
       pendingMessage:
         "The server configuration request is still processing. I'll update this message when it finishes.",
     };

@@ -23,7 +23,6 @@ import {
 import { discordApplicationLayer } from "../../discord/application";
 import { enqueueSheetWorkflow } from "@/utils/sheetWorkflowMigration";
 const slotButtonEnqueueRejectedMessage = "I couldn't open those slots. Please try again.";
-const slotButtonEnqueueUnauthorizedMessage = "You aren't allowed to open slots from this message.";
 const slotButtonEnqueuePendingMessage =
   "The slot list is still processing. I'll update this message when it finishes.";
 const getInteractionMessageId = Effect.gen(function* () {
@@ -62,7 +61,6 @@ const enqueueSlotOpenButton = Effect.fn("slotButton.enqueueWorkflow")(function* 
     enqueue: workflowClient.enqueueSlotsOpen,
     clientOwnsInvocationId: true,
     rejectedMessage: slotButtonEnqueueRejectedMessage,
-    unauthorizedMessage: slotButtonEnqueueUnauthorizedMessage,
     pendingMessage: slotButtonEnqueuePendingMessage,
   });
 });

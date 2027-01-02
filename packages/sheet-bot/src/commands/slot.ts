@@ -42,12 +42,8 @@ type SlotRemoveButtonWorkflowInput = Omit<SlotsRemoveButtonInput, "responseRefer
 const slotListEnqueueRejectedMessage = "I couldn't start the slot list. Please try again.";
 const slotPublishButtonEnqueueRejectedMessage =
   "I couldn't publish the slot button. Please try again.";
-const slotPublishButtonEnqueueUnauthorizedMessage =
-  "You aren't allowed to publish a slot button in that workspace.";
 const slotRemoveButtonEnqueueRejectedMessage =
   "I couldn't remove the slot button. Please try again.";
-const slotRemoveButtonEnqueueUnauthorizedMessage =
-  "You aren't allowed to remove the slot button in that workspace.";
 const slotEnqueuePendingMessage =
   "The slot request is still processing. I'll update this message when it finishes.";
 
@@ -80,7 +76,6 @@ export const enqueueSlotList = Effect.fn("slot.enqueueListWorkflow")(function* (
     enqueue: workflowClient.enqueueSlotsDeliverList,
     clientOwnsInvocationId: true,
     rejectedMessage: slotListEnqueueRejectedMessage,
-    unauthorizedMessage: denied,
     pendingMessage: slotEnqueuePendingMessage,
   });
 });
@@ -100,7 +95,6 @@ export const enqueueSlotButton = Effect.fn("slot.enqueueButtonWorkflow")(functio
     enqueue: workflowClient.enqueueSlotsPublishButton,
     clientOwnsInvocationId: true,
     rejectedMessage: slotPublishButtonEnqueueRejectedMessage,
-    unauthorizedMessage: slotPublishButtonEnqueueUnauthorizedMessage,
     pendingMessage: slotEnqueuePendingMessage,
   });
 });
@@ -120,7 +114,6 @@ export const enqueueSlotButtonRemoval = Effect.fn("slot.enqueueButtonRemovalWork
     enqueue: workflowClient.enqueueSlotsRemoveButton,
     clientOwnsInvocationId: true,
     rejectedMessage: slotRemoveButtonEnqueueRejectedMessage,
-    unauthorizedMessage: slotRemoveButtonEnqueueUnauthorizedMessage,
     pendingMessage: slotEnqueuePendingMessage,
   });
 });
@@ -131,8 +124,6 @@ const messageTypes = {
   private: "ephemeral",
 } satisfies Record<typeof slotVisibility.Type, SlotListWorkflowInput["messageType"]>;
 
-const listDenial = (timedOut: boolean) =>
-  timedOut ? "I couldn’t verify your monitor access. Please try again or choose private." : denied;
 const listTarget = Effect.fn("slot.listTarget")(function* (
   resolve: ServerResolver,
   server: Option.Option<string>,
@@ -141,17 +132,12 @@ const listTarget = Effect.fn("slot.listTarget")(function* (
   const response = yield* InteractionResponse;
   const shared = visibility === "public";
   if (!(yield* response.deferReply({ flags: MessageFlags.Ephemeral }))) return;
-  const lookup = resolve(server, shared ? "monitor" : "member").pipe(
+  const lookup = resolve(server, shared ? "monitor" : "member");
+  const workspaceId = yield* (shared ? lookup.pipe(Effect.timeout("2 seconds")) : lookup).pipe(
     Effect.catch(() => Effect.succeed(undefined)),
   );
-  const workspaceId = yield* shared
-    ? lookup.pipe(
-        Effect.timeoutOrElse({ duration: "2 seconds", orElse: () => Effect.succeed(null) }),
-      )
-    : lookup;
   if (!workspaceId || (shared && invocationGuildId(yield* Ix.Interaction) !== workspaceId)) {
-    const content = listDenial(workspaceId === null);
-    yield* response.editReply({ payload: { content } });
+    yield* response.editReply({ payload: { content: denied } });
     return;
   }
   return { response, workspaceId };

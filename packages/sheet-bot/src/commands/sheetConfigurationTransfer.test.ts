@@ -1,3 +1,4 @@
+import { selectionDenied } from "./commandFixture";
 import { describe, expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
 import type { APIInteraction } from "dfx/types";
@@ -145,7 +146,7 @@ describe("Sheet Configuration attachment transport", () => {
       if (Exit.isFailure(exit)) {
         expect(Cause.squash(exit.cause)).toMatchObject({
           _tag: "SheetCommandError",
-          message: "Could not verify Sheet Configuration access. Try again.",
+          message: selectionDenied,
         });
       }
     }),
@@ -183,7 +184,7 @@ describe("Sheet Configuration attachment transport", () => {
       if (Exit.isFailure(timedOut)) {
         expect(Cause.squash(timedOut.cause)).toMatchObject({
           _tag: "SheetCommandError",
-          message: "The Sheet Configuration permission check timed out.",
+          message: selectionDenied,
         });
       }
     }),

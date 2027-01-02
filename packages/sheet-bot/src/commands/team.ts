@@ -17,7 +17,6 @@ import {
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 
 const teamRejectedMessage = "I couldn't load the team list. Please try again.";
-const teamUnauthorizedMessage = "You aren't allowed to view that user's teams.";
 const teamPendingMessage =
   "The team list is still processing. I'll update this message when it finishes.";
 
@@ -63,7 +62,6 @@ export const makeTeamCommand = Effect.gen(function* () {
         enqueue: workflowClient.enqueueTeamsDeliverList,
         clientOwnsInvocationId: true,
         rejectedMessage: teamRejectedMessage,
-        unauthorizedMessage: teamUnauthorizedMessage,
         pendingMessage: teamPendingMessage,
       });
     }),

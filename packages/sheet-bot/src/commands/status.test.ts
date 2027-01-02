@@ -1,3 +1,4 @@
+import { Unauthorized, selectionDenied } from "./commandFixture";
 import { describe, expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
 import type { APIChatInputApplicationCommandInteraction } from "dfx/types";
@@ -7,6 +8,7 @@ import {
   ChannelType,
   InteractionType,
   Locale,
+  MessageFlags,
 } from "discord-api-types/v10";
 import { ConfigProvider, Effect, Layer, Schema } from "effect";
 import { ResponseReference } from "sheet-bot-api/references";
@@ -57,21 +59,28 @@ const testLayer = Layer.mergeAll(
   ConfigProvider.layer(ConfigProvider.fromUnknown({ SHEET_BOT_CLIENT_ID: "discord-main" })),
 );
 
-const makeResponse = (messages: Array<string | undefined>) =>
-  ({
-    editReply: ({ payload }: { readonly payload: { readonly content?: string } }) => {
-      messages.push(payload.content);
-      return Effect.void;
-    },
-  }) /* oxlint-disable typescript/no-unsafe-type-assertion -- inherited master site */ as Pick<
-    CommandInteractionResponseContext,
-    "editReply"
-  > /* oxlint-enable typescript/no-unsafe-type-assertion -- inherited master site */;
+const makeResponse = (
+  events: unknown[],
+): Pick<CommandInteractionResponseContext, "editReply" | "deferReply"> => ({
+  deferReply: (flags) =>
+    Effect.sync(() => {
+      events.push(flags);
+      return true;
+    }),
+  editReply: ({ payload }) =>
+    Effect.sync(() => {
+      events.push(payload);
+    }),
+});
+const privateStart = [
+  { flags: MessageFlags.Ephemeral },
+  { content: expect.stringContaining("if authorized") },
+];
 
 describe("status command protected enqueue path", () => {
   it.effect("passes the interaction response through the bot client interface", () =>
     Effect.gen(function* () {
-      const messages: Array<string | undefined> = [];
+      const messages: unknown[] = [];
       const calls: Array<{
         readonly input: ServicesDeliverStatusInput;
         readonly clientSuppliedInvocationId:
@@ -92,7 +101,10 @@ describe("status command protected enqueue path", () => {
         },
       };
       const capabilityStore: Pick<BotCapabilityStoreShape, "issueResponseReference"> = {
-        issueResponseReference: () => Effect.succeed(responseReference),
+        issueResponseReference: (input) => {
+          expect(input.publicFollowUp).toBe(true);
+          return Effect.succeed(responseReference);
+        },
       };
 
       yield* enqueueStatus(makeResponse(messages), workflowClient, capabilityStore).pipe(
@@ -103,7 +115,21 @@ describe("status command protected enqueue path", () => {
       expect(calls).toHaveLength(1);
       expect(calls[0]?.input).toEqual({ responseReference });
       expect(calls[0]?.clientSuppliedInvocationId).toBeUndefined();
-      expect(messages).toEqual([]);
+      expect(messages).toEqual(privateStart);
     }),
   );
 });
+
+it.effect("reports an owner denial privately without publishing status", () =>
+  Effect.gen(function* () {
+    const events: unknown[] = [];
+    yield* enqueueStatus(
+      makeResponse(events),
+      {
+        enqueueServicesDeliverStatus: () => Effect.fail(new Unauthorized({ message: "private" })),
+      },
+      { issueResponseReference: () => Effect.succeed(responseReference) },
+    ).pipe(Effect.provide(testLayer), Effect.provideService(Ix.Interaction, interaction));
+    expect(events).toEqual([...privateStart, { content: selectionDenied }]);
+  }),
+);

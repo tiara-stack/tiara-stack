@@ -24,7 +24,6 @@ import {
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 
 const scheduleEnqueueRejectedMessage = "I couldn't start the schedule lookup. Please try again.";
-const scheduleEnqueueUnauthorizedMessage = "You aren't allowed to view that user's schedule.";
 const scheduleEnqueuePendingMessage =
   "The schedule lookup is still processing. I'll update this message when it finishes.";
 type ScheduleWorkflowInput = Omit<SchedulesDeliverUserScheduleInput, "responseReference">;
@@ -46,7 +45,6 @@ export const enqueueSchedule = Effect.fn("schedule.enqueueWorkflow")(function* (
     enqueue: workflowClient.enqueueSchedulesDeliverUserSchedule,
     clientOwnsInvocationId: true,
     rejectedMessage: scheduleEnqueueRejectedMessage,
-    unauthorizedMessage: scheduleEnqueueUnauthorizedMessage,
     pendingMessage: scheduleEnqueuePendingMessage,
   });
 });

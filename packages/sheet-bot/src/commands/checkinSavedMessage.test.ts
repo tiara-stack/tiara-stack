@@ -1,3 +1,4 @@
+import { selectionDenied } from "./commandFixture";
 import { DiscordREST, Ix } from "dfx";
 import { ModalSubmitData } from "dfx/Interactions/context";
 import { CommandHelper as DfxCommandHelper } from "dfx/Interactions/commandHelper";
@@ -655,16 +656,14 @@ describe("saved check-in message command", () => {
         const before = enqueueCount;
         events.length = 0;
         yield* submit(modalData, saved.binding, failure);
-        const reason = Match.value(failure).pipe(
+        const content = Match.value(failure).pipe(
           Match.tagsExhaustive({
-            AuthorizationRevoked: () => "The check-in message workflow failed. Try again.",
-            CheckinMessageConflict: ({ message }) => message,
+            AuthorizationRevoked: () => selectionDenied,
+            CheckinMessageConflict: ({ message }) =>
+              `Could not save the check-in message: ${message}\nYour draft was preserved for review:\nhello`,
           }),
         );
-        expect(events).toEqual([
-          String(MessageFlags.Ephemeral),
-          `Could not save the check-in message: ${reason}\nYour draft was preserved for review:\nhello`,
-        ]);
+        expect(events).toEqual([String(MessageFlags.Ephemeral), content]);
         expect(enqueueCount).toBe(before + 1);
       }
       expect(enqueueCount).toBe(5);

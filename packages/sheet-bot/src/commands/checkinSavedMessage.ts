@@ -1,3 +1,4 @@
+import { accessFailure } from "../utils/commandHelpers";
 import { Discord, Ix } from "dfx/index";
 import { ModalSubmitData } from "dfx/Interactions/context";
 import { Interaction } from "dfx-discord-utils";
@@ -219,6 +220,8 @@ const runValue = <Run extends TerminalWorkflowRun>(
   }
   if (run.result._tag === "Failure" && Predicate.hasProperty(run.result, "failure")) {
     const failure = run.result.failure;
+    if (accessFailure(failure))
+      return Effect.fail(new CheckinSavedMessageCommandError({ message: denied }));
     if (Predicate.hasProperty(failure, "error")) {
       return Effect.fail(
         new CheckinSavedMessageCommandError({
@@ -510,10 +513,12 @@ export const makeSavedMessageModalOperation = (client: SavedMessageModalClient) 
       const error = Cause.findErrorOption(savedExit.cause);
       const message = Option.match(error, {
         onNone: () => "I couldn't save that check-in message. Try again.",
-        onSome: (value) => workflowFailureMessage(value),
+        onSome: (value) => (accessFailure(value) ? denied : workflowFailureMessage(value)),
       });
       yield* response.editReply({
-        payload: { content: draftPreservationMessage(message, draft) },
+        payload: {
+          content: message === denied ? denied : draftPreservationMessage(message, draft),
+        },
       });
       return;
     }
@@ -530,7 +535,7 @@ export const makeSavedMessageModalOperation = (client: SavedMessageModalClient) 
         const error = Cause.findErrorOption(cause);
         const message = Option.match(error, {
           onNone: () => "I couldn't save that check-in message. Try again.",
-          onSome: (value) => workflowFailureMessage(value),
+          onSome: (value) => (accessFailure(value) ? denied : workflowFailureMessage(value)),
         });
         yield* response.editReply({ payload: { content: message } });
       }),

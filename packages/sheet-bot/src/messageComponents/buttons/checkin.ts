@@ -1,4 +1,3 @@
-import { denied } from "../../commands/context";
 import { InteractionsRegistry } from "dfx/gateway";
 import { Ix } from "dfx/index";
 import { ButtonStyle, MessageFlags } from "discord-api-types/v10";
@@ -69,7 +68,6 @@ const enqueueCheckinButton = Effect.fn("checkinButton.enqueueWorkflow")(function
     enqueue: workflowClient.enqueueCheckinsRespond,
     clientOwnsInvocationId: true,
     rejectedMessage: checkinButtonEnqueueRejectedMessage,
-    unauthorizedMessage: denied,
     pendingMessage: checkinButtonEnqueuePendingMessage,
   });
 });

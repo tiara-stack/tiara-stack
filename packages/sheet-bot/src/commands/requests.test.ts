@@ -114,7 +114,7 @@ const expectUnavailable = (
   Effect.gen(function* () {
     expect(yield* lookup(handlers, number)).toEqual([
       { flags: MessageFlags.Ephemeral },
-      { content: "This request is unavailable." },
+      { content: selectionDenied },
     ]);
   });
 
@@ -218,10 +218,7 @@ it.effect(
       yield* queuedReceipt(activation).pipe(Effect.provideService(Ix.Interaction, original));
       const title = "Request #123456789012345678 · Server 100\nSheet Configuration activation · ";
       for (const [failure, content] of [
-        [
-          { _tag: "Declared", error: { _tag: "AuthorizationRevoked" } },
-          "This request is unavailable.",
-        ],
+        [{ _tag: "Declared", error: { _tag: "AuthorizationRevoked" } }, selectionDenied],
         [
           { _tag: "Declared", error: { _tag: "DeliveryRejected" } },
           title + "Delivery failed. Check the server before repeating any changes.",
@@ -316,7 +313,7 @@ it.effect(
       allowed = false;
       yield* check("400", original.id);
       const privateReply = { flags: MessageFlags.Ephemeral };
-      const denial = { content: "This request is unavailable." };
+      const denial = { content: selectionDenied };
       expect(events).toEqual([
         privateReply,
         expect.objectContaining({
@@ -594,7 +591,7 @@ it.effect("lists only recent accessible work and rechecks access on selection", 
         })),
       },
       ephemeral,
-      { content: "This request is unavailable." },
+      { content: selectionDenied },
       ephemeral,
       { content: "No recent requests available." },
     ]);
@@ -685,10 +682,7 @@ it.effect("denies failed and timed-out index pages privately without workflow ef
         );
       if (stalled) yield* TestClock.adjust("16 seconds");
       yield* Fiber.join(fiber);
-      expect(events).toEqual([
-        { flags: MessageFlags.Ephemeral },
-        { content: "This request is unavailable." },
-      ]);
+      expect(events).toEqual([{ flags: MessageFlags.Ephemeral }, { content: selectionDenied }]);
     }
   }).pipe(Effect.provide(Unstorage.memoryLayer)),
 );
@@ -742,7 +736,7 @@ for (const scenario of [
         {
           content:
             scenario === "read failure" || scenario === "access failure"
-              ? "This request is unavailable."
+              ? selectionDenied
               : "No recent requests available.",
         },
       ]);

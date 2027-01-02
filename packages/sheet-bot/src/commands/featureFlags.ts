@@ -32,7 +32,7 @@ import {
   InteractionResponse,
   type CommandInteractionResponseContext,
 } from "dfx-discord-utils/utils";
-import { Effect, Layer, Option, Predicate, Schema } from "effect";
+import { Effect, Layer, Option, Schema } from "effect";
 import { FeatureFlagName, WorkspaceId } from "sheet-workflow-contracts/values";
 import {
   SheetWorkflowHttpClient,
@@ -40,7 +40,7 @@ import {
   type SheetWorkflowHttpClientShape,
   type WorkspacesFeatureFlagsSetAndDeliverInput,
 } from "../services";
-import { requireString } from "../utils/commandHelpers";
+import { accessFailure, requireString } from "../utils/commandHelpers";
 import { registerGlobalCommandLayer } from "../utils/registerGlobalCommandLayer";
 
 const featureFlagRejectedMessage = "I couldn't update the feature flag. Please try again.";
@@ -64,9 +64,7 @@ export const enqueueFeatureFlag = Effect.fn("featureFlag.enqueueWorkflow")(funct
     Effect.map((receipt) => ({ ...receipt, allowed_mentions: { parse: [] } })),
     Effect.catch((error) =>
       Effect.succeed({
-        content: Predicate.isTagged("WorkflowInvocationUnauthorized")(error)
-          ? denied
-          : featureFlagRejectedMessage,
+        content: accessFailure(error) ? denied : featureFlagRejectedMessage,
       }),
     ),
   );

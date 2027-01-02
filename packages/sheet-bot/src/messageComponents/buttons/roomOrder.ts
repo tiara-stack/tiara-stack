@@ -1,4 +1,3 @@
-import { denied } from "../../commands/context";
 import { InteractionsRegistry } from "dfx/gateway";
 import { MessageFlags } from "discord-api-types/v10";
 import { Ix } from "dfx/index";
@@ -159,7 +158,6 @@ const runRoomOrderButtonWorkflow = Effect.fn("roomOrderButton.enqueueWorkflow")(
         ? Effect.die("Room-order enqueue requires a stable invocation ID")
         : enqueueReplacement(responseReference, options.invocationId),
     rejectedMessage: roomOrderButtonRejectedMessage,
-    unauthorizedMessage: denied,
     pendingMessage: roomOrderButtonPendingMessage,
     report: (content) => reportButtonFailure(response, content),
   });

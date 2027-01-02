@@ -16,7 +16,7 @@ import {
   resolveServer,
   choiceValue,
 } from "./context";
-import { isDiscordSnowflakeId } from "../utils/commandHelpers";
+import { denied, isDiscordSnowflakeId } from "../utils/commandHelpers";
 import { loadInteractionWorkspaceCapabilities } from "./sheet";
 
 type Room = {
@@ -149,7 +149,6 @@ type Pending<P> = {
 };
 
 const lookupCaller = (ix: Discord.APIInteraction) => ix.member?.user?.id ?? ix.user?.id;
-const denied = "I couldn’t access that selection. Check your selection or permissions.";
 
 // Only explicit Discord rejections prove the edit did not publish. A timeout,
 // transport failure or unreadable response can follow a successful edit.

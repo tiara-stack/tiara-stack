@@ -37,7 +37,7 @@ import {
   Schema,
 } from "effect";
 import { WorkspaceId } from "sheet-workflow-contracts/values";
-import { interaction } from "./commandFixture";
+import { interaction, Unauthorized } from "./commandFixture";
 import { ResponseReference } from "sheet-bot-api";
 import { SheetWorkflowHttpClient, SheetZeroClient } from "../services";
 import {
@@ -419,9 +419,11 @@ const recordReplies = (events: unknown[]) =>
       }),
   });
 
-for (const command of ["screenshot", "fillers"] as const) {
+for (const { command, revoked } of (["screenshot", "fillers"] as const).flatMap((command) =>
+  [false, true].map((revoked) => ({ command, revoked })),
+)) {
   it.effect(
-    `routes the registered ${command} picker only to the authorized follow-up’s private response`,
+    `routes the registered ${command} picker only to the authorized follow-up’s private response · revoked=${revoked}`,
     () =>
       Effect.gen(function* () {
         const { events, issued } = yield* LookupTranscript;
@@ -445,13 +447,15 @@ for (const command of ["screenshot", "fillers"] as const) {
             readonly wireVersion: Version;
           }) =>
           (payload: unknown) =>
-            Deferred.succeed(enqueued, payload).pipe(
-              Effect.as({
-                invocationId,
-                contractIdentity: contract.identity,
-                wireVersion: contract.wireVersion,
-              }),
-            );
+            revoked
+              ? Effect.fail(new Unauthorized({ message: "private policy" }))
+              : Deferred.succeed(enqueued, payload).pipe(
+                  Effect.as({
+                    invocationId,
+                    contractIdentity: contract.identity,
+                    wireVersion: contract.wireVersion,
+                  }),
+                );
         const workflow = {
           enqueueScreenshotsCaptureAndDeliver: recordEnqueue(ScreenshotsCaptureAndDeliver),
           enqueueSchedulesDeliverChannelFillers: recordEnqueue(SchedulesDeliverChannelFillers),
@@ -501,6 +505,18 @@ for (const command of ["screenshot", "fillers"] as const) {
         expect(events.slice(-2)).toEqual([privateReply, deniedReply]);
         expect(issued).toEqual([]);
         expect(yield* Deferred.isDone(enqueued)).toBe(false);
+        if (revoked) {
+          yield* handler.select.pipe(
+            provideInteractionToken,
+            Effect.provideService(Ix.Interaction, click),
+            Effect.provideService(Ix.MessageComponentData, click.data),
+            Effect.provide(recordReplies(events)),
+          );
+          expect(events.slice(-2)).toEqual([privateReply, deniedReply]);
+          expect(issued).toHaveLength(1);
+          expect(yield* Deferred.isDone(enqueued)).toBe(false);
+          return;
+        }
         const initial = yield* picker.handle.pipe(
           Effect.provideService(Ix.Interaction, click),
           Effect.provideService(Ix.MessageComponentData, click.data),

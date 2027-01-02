@@ -1,8 +1,9 @@
+import { accessFailure } from "../utils/commandHelpers";
 import { Ix } from "dfx";
 import { InteractionResponse } from "dfx-discord-utils/utils";
 import { ButtonStyle, ComponentType, MessageFlags } from "discord-api-types/v10";
 import { WorkspaceId } from "sheet-workflow-contracts";
-import { Schema, Cache, Clock, Duration, Effect, Equal, Match, Option, Ref } from "effect";
+import { Schema, Cache, Clock, Duration, Effect, Equal, Option, Ref } from "effect";
 import { denied, roomValue } from "./context";
 
 export const reviewButtons = (prefix: string, id: string) => ({
@@ -61,15 +62,6 @@ export const beginRoomReview = Effect.gen(function* () {
   return { response, ix, user: caller(ix) };
 });
 
-const accessFailure = (error: unknown) =>
-  Match.value(error).pipe(
-    Match.when(denied, () => true),
-    Match.when({ _tag: "WorkflowInvocationUnauthorized" }, () => true),
-    Match.when({ _tag: "AuthorizationRevoked" }, () => true),
-    Match.when({ _tag: "Declared", error: { _tag: "AuthorizationRevoked" } }, () => true),
-    Match.orElse(() => false),
-  );
-
 // Undefined means access was never established or was revoked. Null means
 // the authorized caller needs to correct the target or retry the operation.
 export const reviewWithAccess = <A, T>(
@@ -89,7 +81,9 @@ export const reviewWithAccess = <A, T>(
     return yield* review(authorized, deadline).pipe(
       Effect.timeout(remaining),
       Effect.map((target) => target ?? null),
-      Effect.catch((error) => Effect.succeed(accessFailure(error) ? undefined : null)),
+      Effect.catch((error) =>
+        Effect.succeed(error === denied || accessFailure(error) ? undefined : null),
+      ),
     );
   }).pipe(Effect.catch(() => Effect.succeed(undefined)));
 
