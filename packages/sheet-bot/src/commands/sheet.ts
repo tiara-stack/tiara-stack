@@ -977,7 +977,13 @@ const sendExport = Effect.fn("sheet.sendExport")(function* (
   revision?: string | null,
 ) {
   const label = exportLabels[source];
-  if (!configuration) return yield* publicationError(label + " unavailable. No file was exported.");
+  if (!configuration) {
+    const offer =
+      source === "live" && state.configuration
+        ? ` To export the draft, run /sheet export source:draft server:${workspaceId}`
+        : "";
+    return yield* publicationError(label + " unavailable. No file was exported." + offer);
+  }
   const incomplete =
     source === "draft" &&
     (hasConfigurationErrors(state.diagnostics) ||

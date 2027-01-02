@@ -6766,6 +6766,58 @@ it.effect("shows work saved during the initial download and requires Replace dra
   ),
 );
 
+it.effect("offers the initial draft privately and exports only after explicit selection", () =>
+  Effect.gen(function* () {
+    const { invoke, files, h } = yield* sheetCommandHarness("export");
+    const reply = yield* invoke("100", [namedOption("server", "north-choice")]);
+    expect(reply).toContain("Live unavailable. No file was exported.");
+    const [, source, server] = /\/sheet export source:(draft) server:(\d+)/.exec(reply) ?? [];
+    if (!source || !server) return yield* Effect.die("Missing targeted Draft export command");
+    expect(server).toBe(north);
+    expect(files).toEqual([]);
+    expect(h.queued).toEqual([]);
+
+    const receipt = yield* invoke("101", [
+      namedOption("source", source),
+      namedOption("server", server),
+    ]);
+    expect(receipt).toContain("Draft v4 · Workspace " + north);
+    expect(receipt).toContain("Warning: incomplete draft");
+    expect(files).toHaveLength(1);
+    const [file] = files;
+    if (!file) return yield* Effect.die("Missing Draft export");
+    expect(file.name).toBe("sheet-" + north + "-draft-v4.json");
+    expect(JSON.parse(yield* Effect.promise(() => file.text()))).toEqual({
+      ...portable,
+      configuration: { ...live, spreadsheetId: "next-sheet" },
+    });
+    expect(h.reads).not.toContain(south);
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("initial", true, [north, south]))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect("offers no draft when neither export source exists", () =>
+  Effect.gen(function* () {
+    const { invoke, files, h } = yield* sheetCommandHarness("export");
+    for (const source of ["live", "draft"]) {
+      const reply = yield* invoke(source === "live" ? "100" : "101", [
+        transferServer,
+        namedOption("source", source),
+      ]);
+      expect(reply).toContain("unavailable. No file was exported.");
+      expect(reply).not.toContain("source:draft");
+    }
+    expect(files).toEqual([]);
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("empty", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
 it.effect("exports Live privately by default and never substitutes a missing revision", () =>
   Effect.gen(function* () {
     const { invoke, files, h } = yield* sheetCommandHarness("export");
@@ -6775,13 +6827,13 @@ it.effect("exports Live privately by default and never substitutes a missing rev
     if (!file) return yield* Effect.die("Missing Live file");
     expect(JSON.parse(yield* Effect.promise(() => file.text()))).toEqual(portable);
     const previous = { ...transferServer, name: "source", value: "previous" };
-    expect(
-      yield* invoke("101", [
-        transferServer,
-        previous,
-        { ...transferServer, name: "revision_id", value: "unknown" },
-      ]),
-    ).toContain("unavailable");
+    const missing = yield* invoke("101", [
+      transferServer,
+      previous,
+      { ...transferServer, name: "revision_id", value: "unknown" },
+    ]);
+    expect(missing).toContain("Previous revision unavailable. No file was exported.");
+    expect(missing).not.toContain("source:draft");
     expect(files).toHaveLength(1);
     expect(
       yield* invoke("102", [

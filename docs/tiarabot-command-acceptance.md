@@ -17,6 +17,8 @@ The ten TIA-375 journeys have simulation coverage. Each row combines focused cas
 
 Across all five edit groups, rejected private replies left no usable approval. Schedule tests rejected choices from failed and oversized lists, resumed with a fresh page and saved only the selected entry. Delayed replies could not override cancellation, expiry or a newer prompt.
 
+With only an initial draft available, the private Live export reply offered a Draft command for the selected server and attached nothing. Following that command returned one JSON file, identified the server and draft version, warned about incomplete setup and made no writes. Missing historical revisions and empty workspaces offered no substitute.
+
 Import reviews showed the escaped upload name inline or in the private report. Changed names or bytes required a new preview. Failed attachment delivery, cancellation, replacement and expiry blocked submission. Activation and retry approvals stayed unavailable until delivery. A failed retry prompt preserved the saved revision receipt without granting activation. Connection, kick and check-in tests also covered undelivered reviews.
 
 Private check-in and kick receipts showed the request number, server, reviewed room, running channel, hour and Check status button. Check-ins named the delivery channel and kick showed the role. A lost acknowledgement left the status button available without a second dispatch. Kick retries kept the original request number. A failed index write preserved the warning and direct lookup. Feature receipts identified the flag and announcement destination.
