@@ -256,7 +256,13 @@ export const resolveApiCredentials = (input: unknown, deps: Dependencies) => {
         const active = yield* load(readCurrent);
         if (fingerprint(active) !== key) return yield* fail();
         const time = yield* check();
-        if (!usable(material, s, time) || fingerprint(material) !== key) return yield* fail();
+        // Journal and grant readers are independent. Recheck the grant after
+        // the journal wait, without claiming an atomic snapshot across them.
+        if (!usable(material, s, time)) return yield* fail();
+        const latest = yield* load(readCurrent);
+        if (fingerprint(latest) !== key) return yield* fail();
+        if (!usable(material, s, yield* clock()) || fingerprint(material) !== key)
+          return yield* fail();
       }).pipe(Effect.timeout("5 seconds"), Effect.mapError(deny));
     yield* assertUsable();
     return { credentials: Redacted.make(material.credentials), assertUsable };

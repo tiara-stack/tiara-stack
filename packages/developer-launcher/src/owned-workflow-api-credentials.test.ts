@@ -272,13 +272,13 @@ it.effect("resolves a pinned role and rechecks immediately before use", () =>
     f.input.expected.session.owner = "changed";
     f.input.references["workflow-database"] = "changed";
     const resolved = yield* operation;
-    expect(f.events).toEqual(["inspect", "read", "inspect", "current", "inspect"]);
+    expect(f.events).toEqual(["inspect", "read", "inspect", "current", "inspect", "current"]);
     expect(JSON.stringify(resolved)).not.toContain("private-value");
     expect(
       Redacted.value(Redacted.value(resolved.credentials).oauthClientSecret) === "private-value",
     ).toBe(true);
     yield* resolved.assertUsable();
-    expect(f.events.slice(5)).toEqual(["inspect", "current", "inspect"]);
+    expect(f.events.slice(6)).toEqual(["inspect", "current", "inspect", "current"]);
   }),
 );
 it.effect("refuses drift before material access", () =>
@@ -604,7 +604,7 @@ it.effect("keeps original callbacks during a wait and honors live grant rotation
     yield* resolved.assertUsable();
     f.state.grant.version++;
     expect(yield* Effect.isFailure(resolved.assertUsable())).toBe(true);
-    expect(f.events).toEqual(["read", "current", "current", "current"]);
+    expect(f.events).toEqual(["read", "current", "current", "current", "current", "current"]);
   }),
 );
 it.effect("preserves interrupted and defective effects returned by the current reader", () =>
@@ -623,6 +623,77 @@ it.effect("preserves interrupted and defective effects returned by the current r
         expect(Cause.hasInterruptsOnly(exit.cause)).toBe(outcome === Effect.interrupt);
         expect(Cause.hasDies(exit.cause)).toBe(outcome !== Effect.interrupt);
       }
+    }
+  }),
+);
+
+for (const phase of ["resolution", "pre-use"])
+  it.effect("checks rotation during final inspection at " + phase, () =>
+    Effect.gen(function* () {
+      for (const rotate of [false, true]) {
+        const f = fixture();
+        const entered = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        let checks = 0;
+        const operation = f.resolve({
+          ...f.deps,
+          inspect: () =>
+            Effect.gen(function* () {
+              f.events.push("inspect");
+              if (++checks === (phase === "resolution" ? 3 : 5)) {
+                yield* Deferred.succeed(entered, undefined);
+                yield* Deferred.await(resume);
+              }
+              return f.state.observation;
+            }),
+        });
+        const check =
+          phase === "resolution"
+            ? operation.pipe(Effect.asVoid)
+            : (yield* operation).assertUsable();
+        const fiber = yield* Effect.forkChild(check);
+        yield* Deferred.await(entered);
+        expect(f.events.slice(-3)).toEqual(["inspect", "current", "inspect"]);
+        if (rotate) f.state.grant.version++;
+        yield* Deferred.succeed(resume, undefined);
+        const exit = yield* Fiber.await(fiber);
+        expect(exit._tag).toBe(rotate ? "Failure" : "Success");
+        if (exit._tag === "Failure") {
+          expect(exit.cause.reasons).toMatchObject([
+            { _tag: "Fail", error: { _tag: "OwnedApiCredentialUnproved" } },
+          ]);
+          expect(Cause.pretty(exit.cause)).not.toContain("private-");
+        }
+      }
+    }),
+  );
+
+it.effect("checks journal drift across the first current read and expiry across the last", () =>
+  Effect.gen(function* () {
+    for (const phase of ["journal", "expiry", "interrupt", "timeout"]) {
+      const f = fixture();
+      let reads = 0;
+      const operation = f.resolve({
+        ...f.deps,
+        readCurrent: () =>
+          Effect.gen(function* () {
+            reads++;
+            if (phase === "journal") f.state.observation.eligible = false;
+            if (reads === 2) {
+              if (phase === "interrupt") return yield* Effect.interrupt;
+              if (phase === "timeout") return yield* Effect.never;
+              f.state.time = 16000;
+            }
+            return f.state.grant;
+          }),
+      });
+      const fiber = yield* Effect.forkChild(operation);
+      if (phase === "timeout") yield* TestClock.adjust("5 seconds");
+      const exit = yield* Fiber.await(fiber);
+      expect(reads).toBe(phase === "journal" ? 1 : 2);
+      if (exit._tag === "Success") return yield* Effect.die("unexpected authorization");
+      expect(Cause.hasInterruptsOnly(exit.cause)).toBe(phase === "interrupt");
+      expect(Cause.pretty(exit.cause)).not.toContain("private-");
     }
   }),
 );
