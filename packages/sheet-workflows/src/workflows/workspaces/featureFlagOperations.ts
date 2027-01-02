@@ -199,10 +199,48 @@ export const workspaceFeatureFlagWorkflowOperationsLayer = Layer.effect(
           : null;
       });
 
+    // Cache reads map provider errors before they reach the workflow. Only
+    // suppress the same terminal outcomes as sendMessage after the flag commits.
+    const postCommitDestination = (input: WorkspacesFeatureFlagsSetAndDeliverInput) =>
+      currentDestination(input).pipe(
+        Effect.catchIf(
+          (error) =>
+            Match.value(error).pipe(
+              Match.tag("ResourceNotFound", () => true),
+              Match.tag("InvalidRequest", ({ code }) => code === "ProviderRequestRejected"),
+              Match.tag("WorkspaceFeatureFlagWorkflowOperationsError", ({ cause }) =>
+                Predicate.isTagged("BotResponseExpired")(cause),
+              ),
+              Match.orElse(() => false),
+            ),
+          () => Effect.succeed(null),
+        ),
+      );
+
     const setDesiredState: WorkspaceFeatureFlagWorkflowOperations["Service"]["setDesiredState"] = (
       input,
     ) =>
       Effect.gen(function* () {
+        const flagName = normalizeWorkspaceFeatureFlagName(input.flagName);
+        const initial = yield* loadFeatureFlag(
+          persistence,
+          input.workspaceId,
+          flagName,
+          `${setOperation}.load`,
+        );
+        const committed = {
+          workspaceId: input.workspaceId,
+          flagName,
+          enabled: input.enabled,
+          committedReference: makeWorkspaceFeatureFlagCommittedReference(
+            clientId,
+            input.workspaceId,
+            flagName,
+          ),
+        };
+        // A previous attempt may have committed but lost its final read.
+        // Reconcile that write before checking whether a new one is permitted.
+        if (desiredStateMatches(input.enabled, initial)) return committed;
         if (
           !input.responseReference &&
           input.reviewedConversationId &&
@@ -215,43 +253,34 @@ export const workspaceFeatureFlagWorkflowOperationsLayer = Layer.effect(
             ),
           );
         }
-        const flagName = normalizeWorkspaceFeatureFlagName(input.flagName);
-        const initial = yield* loadFeatureFlag(
-          persistence,
-          input.workspaceId,
-          flagName,
-          `${setOperation}.load`,
+        const mutation = (
+          input.enabled
+            ? persistence.workspaces.addWorkspaceFeatureFlag
+            : persistence.workspaces.removeWorkspaceFeatureFlag
+        )({ workspaceId: input.workspaceId, flagName }).pipe(
+          Effect.timeout("30 seconds"),
+          Effect.mapError((cause) => operationError(setOperation, cause)),
         );
-        if (!desiredStateMatches(input.enabled, initial)) {
-          const mutation = (
-            input.enabled
-              ? persistence.workspaces.addWorkspaceFeatureFlag
-              : persistence.workspaces.removeWorkspaceFeatureFlag
-          )({ workspaceId: input.workspaceId, flagName }).pipe(
-            Effect.timeout("30 seconds"),
-            Effect.mapError((cause) => operationError(setOperation, cause)),
-          );
-          yield* mutation.pipe(
-            Effect.catchCause((mutationCause) =>
-              Cause.hasInterrupts(mutationCause)
-                ? Effect.failCause(mutationCause)
-                : Effect.uninterruptible(
-                    loadFeatureFlag(
-                      persistence,
-                      input.workspaceId,
-                      flagName,
-                      `${setOperation}.reconcile`,
-                    ).pipe(
-                      Effect.flatMap((current) =>
-                        desiredStateMatches(input.enabled, current)
-                          ? Effect.void
-                          : Effect.failCause(mutationCause),
-                      ),
+        yield* mutation.pipe(
+          Effect.catchCause((mutationCause) =>
+            Cause.hasInterrupts(mutationCause)
+              ? Effect.failCause(mutationCause)
+              : Effect.uninterruptible(
+                  loadFeatureFlag(
+                    persistence,
+                    input.workspaceId,
+                    flagName,
+                    `${setOperation}.reconcile`,
+                  ).pipe(
+                    Effect.flatMap((current) =>
+                      desiredStateMatches(input.enabled, current)
+                        ? Effect.void
+                        : Effect.failCause(mutationCause),
                     ),
                   ),
-            ),
-          );
-        }
+                ),
+          ),
+        );
         const current = yield* loadFeatureFlag(
           persistence,
           input.workspaceId,
@@ -263,16 +292,7 @@ export const workspaceFeatureFlagWorkflowOperationsLayer = Layer.effect(
             operationError(setOperation, "The authoritative feature-flag state conflicts"),
           );
         }
-        return {
-          workspaceId: input.workspaceId,
-          flagName,
-          enabled: input.enabled,
-          committedReference: makeWorkspaceFeatureFlagCommittedReference(
-            clientId,
-            input.workspaceId,
-            flagName,
-          ),
-        };
+        return committed;
       });
 
     const selectAnnouncementConversation: WorkspaceFeatureFlagWorkflowOperations["Service"]["selectAnnouncementConversation"] =
@@ -287,7 +307,7 @@ export const workspaceFeatureFlagWorkflowOperationsLayer = Layer.effect(
               ),
             );
           }
-          return yield* currentDestination(input);
+          return yield* postCommitDestination(input);
         });
 
     const respond: WorkspaceFeatureFlagWorkflowOperations["Service"]["respond"] = (
@@ -359,7 +379,7 @@ export const workspaceFeatureFlagWorkflowOperationsLayer = Layer.effect(
         }
         // An action retry may run long after the selection checkpoint. Never
         // substitute another channel, even after the flag has been committed.
-        const current = yield* currentDestination(input);
+        const current = yield* postCommitDestination(input);
         if (!current || !sameConversationReference(conversation, current)) return null;
         return yield* delivery
           .get()
