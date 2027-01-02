@@ -9,7 +9,7 @@ import {
 import { Interaction } from "dfx-discord-utils";
 import { Ix } from "dfx";
 import { InteractionsRegistry } from "dfx/gateway";
-import { targetingLayer } from "./context";
+import { denied, targetingLayer } from "./context";
 import {
   runningRoomOption,
   checkinServices,
@@ -45,7 +45,6 @@ import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 import { registerGlobalAutocompleteLayer } from "../utils/registerGlobalCommandLayer";
 
 const kickEnqueueRejectedMessage = "I couldn't start member cleanup. Please try again.";
-const kickEnqueueUnauthorizedMessage = "You aren't allowed to run member cleanup.";
 const kickEnqueuePendingMessage =
   "Member cleanup is still processing. I'll update this message when it finishes.";
 export const enqueueKick = Effect.fn("kick.enqueueWorkflow")(function* (
@@ -60,12 +59,13 @@ export const enqueueKick = Effect.fn("kick.enqueueWorkflow")(function* (
   const storage = yield* Unstorage;
   const owner = yield* Interaction.user();
   const recovery = input.recovery;
+  const record = {
+    workspaceId: input.workspaceId,
+    operation: "Lockdown cleanup",
+    reference: { invocationId, contractIdentity: "members.kick", wireVersion: "1" },
+  } as const;
   if (!recovery) {
-    const receipt = yield* queuedReceipt({
-      workspaceId: input.workspaceId,
-      operation: "Lockdown cleanup",
-      reference: { invocationId, contractIdentity: "members.kick", wireVersion: "1" },
-    });
+    const receipt = yield* queuedReceipt(record);
     if (!receipt.components)
       return yield* response.editReply({
         payload: { content: "Could not save the cleanup request. No roles removed." },
@@ -107,9 +107,18 @@ export const enqueueKick = Effect.fn("kick.enqueueWorkflow")(function* (
         ),
       );
     },
+    report: (content) =>
+      Effect.gen(function* () {
+        if (content !== denied || recovery)
+          return yield* response.editReply({ payload: { content } });
+        yield* Effect.tryPromise(() =>
+          storage.compareAndRemoveItem(requestKey(owner.id, confirmation), record),
+        ).pipe(Effect.ignore({ log: true }));
+        yield* response.editReply({ payload: { content, components: [] } });
+      }),
     clientOwnsInvocationId: true,
     rejectedMessage: kickEnqueueRejectedMessage,
-    unauthorizedMessage: kickEnqueueUnauthorizedMessage,
+    unauthorizedMessage: denied,
     pendingMessage: kickEnqueuePendingMessage + " Request #" + requestNumber,
   });
 });
@@ -183,6 +192,7 @@ const makeKickCommand = Effect.gen(function* () {
           const { result } = yield* terminalRunFromSubscription(() =>
             zero.observeMembersKick(user.id, ref),
           );
+          if (result._tag === "Failure") return yield* Effect.fail(result.failure);
           if (
             result._tag !== "Success" ||
             result.value.workspaceId !== target.workspaceId ||

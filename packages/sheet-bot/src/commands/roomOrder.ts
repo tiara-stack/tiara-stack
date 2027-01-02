@@ -23,6 +23,7 @@ import {
 } from "../utils/registerGlobalCommandLayer";
 import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 import {
+  denied,
   commandOption,
   contextAutocompleteDefinition,
   makeReads,
@@ -30,10 +31,10 @@ import {
   roomValue,
   targetingLayer,
 } from "./context";
+import { reviewWithAccess } from "./roomConfirmation";
 import { loadInteractionWorkspaceCapabilities } from "./sheet";
 
 const roomOrderEnqueueRejectedMessage = "I couldn't start the room order. Please try again.";
-const roomOrderEnqueueUnauthorizedMessage = "You aren't allowed to create a room order.";
 const roomOrderEnqueuePendingMessage =
   "The room order is still processing. I'll update this message when it finishes.";
 export const enqueueRoomOrder = Effect.fn("roomOrder.enqueueWorkflow")(function* (
@@ -51,7 +52,7 @@ export const enqueueRoomOrder = Effect.fn("roomOrder.enqueueWorkflow")(function*
     enqueue: workflowClient.enqueueRoomOrdersCreate,
     clientOwnsInvocationId: true,
     rejectedMessage: roomOrderEnqueueRejectedMessage,
-    unauthorizedMessage: roomOrderEnqueueUnauthorizedMessage,
+    unauthorizedMessage: denied,
     pendingMessage: roomOrderEnqueuePendingMessage,
   });
 });
@@ -62,7 +63,7 @@ export const requireOrderMonitor = (
 ) =>
   result.workspaceId === server && result.capabilities.includes("monitor")
     ? Effect.void
-    : Effect.fail(new Error(roomOrderEnqueueUnauthorizedMessage));
+    : Effect.fail(new Error(denied));
 
 const reads = Effect.gen(function* () {
   const base = yield* makeReads;
@@ -118,33 +119,32 @@ export const orderHandler = <R>(deps: {
     yield* response.deferReply({ flags: MessageFlags.Ephemeral });
     const ix = yield* Ix.Interaction;
     const option = (name: string) => commandOption(ix, name);
-    const input = yield* Effect.gen(function* () {
-      const server = yield* deps.resolve(option("server"));
-      if (!server) return;
-      const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(server.id);
-      const room = selectOrderRoom(server, yield* deps.rooms(server.id), ix, option("room"));
-      const overrides = orderOptions(option("hour"), option("healers"));
-      if (
-        !overrides ||
-        !room?.name?.trim() ||
-        !(yield* deps.channels(server.id)).has(room.conversationId)
-      )
-        return;
-      return {
-        workspaceId,
-        conversationId: room.conversationId,
-        conversationName: room.name.trim(),
-        ...overrides,
-      };
-    }).pipe(
-      Effect.timeout("30 seconds"),
-      Effect.catch(() => Effect.succeed(undefined)),
+    const input = yield* reviewWithAccess(deps.resolve(option("server")), (server) =>
+      Effect.gen(function* () {
+        const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(server.id);
+        const room = selectOrderRoom(server, yield* deps.rooms(server.id), ix, option("room"));
+        const overrides = orderOptions(option("hour"), option("healers"));
+        if (
+          !overrides ||
+          !room?.name?.trim() ||
+          !(yield* deps.channels(server.id)).has(room.conversationId)
+        )
+          return;
+        return {
+          workspaceId,
+          conversationId: room.conversationId,
+          conversationName: room.name.trim(),
+          ...overrides,
+        };
+      }),
     );
     if (!input)
       return yield* response.editReply({
         payload: {
           content:
-            "Check monitor access and select a running room in the chosen server with /order.",
+            input === undefined
+              ? denied
+              : "Check monitor access and select a running room in the chosen server with /order.",
         },
       });
     return yield* deps.submit(input);

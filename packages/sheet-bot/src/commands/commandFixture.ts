@@ -1,3 +1,4 @@
+import { Data } from "effect";
 import type { APIChatInputApplicationCommandInteraction } from "dfx/types";
 import {
   ApplicationCommandType,
@@ -41,3 +42,9 @@ export const interaction = (
   authorizing_integration_owners: {},
   attachment_size_limit: 8_000_000,
 });
+
+export const selectionDenied =
+  "I couldn’t access that selection. Check your selection or permissions.";
+export class Unauthorized extends Data.TaggedError("WorkflowInvocationUnauthorized")<{
+  message: string;
+}> {}

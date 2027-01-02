@@ -5,8 +5,10 @@ import {
   WorkspaceId,
   type CheckinsTestAutoInput,
 } from "sheet-workflow-contracts";
+import { denied } from "./context";
 import type { checkinServices } from "./room";
 import {
+  reviewWithAccess,
   reviewButtons,
   beginRoomReview,
   makeRoomConfirmation,
@@ -35,41 +37,43 @@ const matchesReviewLocation = (input: Input, ix: typeof Ix.Interaction.Service) 
 
 export const makeTestHandler = <R>(deps: Dependencies<R>) =>
   Effect.gen(function* () {
+    const accessForTest = Effect.gen(function* () {
+      const ix = yield* Ix.Interaction;
+      const guild = ix.guild_id ?? ix.guild?.id;
+      if (!guild || !ix.channel_id) return;
+      const access = yield* deps.capabilities(guild);
+      if (access.workspaceId !== guild || !access.capabilities.includes("manage")) return;
+      const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(guild);
+      return { workspaceId, guild, anchorConversationId: ix.channel_id };
+    });
     const resolve = (hour: number | undefined) =>
-      Effect.gen(function* () {
-        const ix = yield* Ix.Interaction;
-        const guild = ix.guild_id ?? ix.guild?.id;
-        if (!guild || !ix.channel_id) return;
-        const access = yield* deps.capabilities(guild);
-        if (access.workspaceId !== guild || !access.capabilities.includes("manage")) return;
-        const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(guild);
-        const monitor = yield* deps.monitor(guild);
-        const reviewedRoutes = (yield* deps.rooms(guild))
-          .flatMap((room) =>
-            room.workspaceId === guild && room.running && room.name
-              ? [
-                  {
-                    conversationName: room.name,
-                    runningConversationId: room.conversationId,
-                    checkinConversationId: room.checkinConversationId ?? room.conversationId,
-                    monitorConversationId: monitor ?? room.conversationId,
-                  },
-                ]
-              : [],
-          )
-          .sort((a, b) => a.runningConversationId.localeCompare(b.runningConversationId));
-        if (!reviewedRoutes.length) return;
-        return {
-          input: {
-            workspaceId,
-            reviewedRoutes,
-            anchorConversationId: ix.channel_id,
-            ...(hour === undefined ? {} : { hour }),
-          },
-        };
-      }).pipe(
-        Effect.timeout("30 seconds"),
-        Effect.catch(() => Effect.succeed(undefined)),
+      reviewWithAccess(accessForTest, ({ workspaceId, guild, anchorConversationId }) =>
+        Effect.gen(function* () {
+          const monitor = yield* deps.monitor(guild);
+          const reviewedRoutes = (yield* deps.rooms(guild))
+            .flatMap((room) =>
+              room.workspaceId === guild && room.running && room.name
+                ? [
+                    {
+                      conversationName: room.name,
+                      runningConversationId: room.conversationId,
+                      checkinConversationId: room.checkinConversationId ?? room.conversationId,
+                      monitorConversationId: monitor ?? room.conversationId,
+                    },
+                  ]
+                : [],
+            )
+            .sort((a, b) => a.runningConversationId.localeCompare(b.runningConversationId));
+          if (!reviewedRoutes.length) return;
+          return {
+            input: {
+              workspaceId,
+              reviewedRoutes,
+              anchorConversationId,
+              ...(hour === undefined ? {} : { hour }),
+            },
+          };
+        }),
       );
     const { deliver, select } = yield* makeRoomConfirmation({
       prefix,
@@ -84,7 +88,8 @@ export const makeTestHandler = <R>(deps: Dependencies<R>) =>
       Effect.gen(function* () {
         const { ix, user, response } = yield* beginRoomReview;
         const target = yield* resolve(hour);
-        if (!target || !user) return yield* reply(retry);
+        if (!user || target === undefined) return yield* reply(denied);
+        if (!target) return yield* reply(retry);
         const routes = target.input.reviewedRoutes.map(
           (route) =>
             `Check-in <#${route.checkinConversationId}> · monitor <#${route.monitorConversationId}> · running <#${route.runningConversationId}> (if applicable)`,

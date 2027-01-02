@@ -1,5 +1,5 @@
 import { Interaction } from "dfx-discord-utils";
-import { targetingLayer } from "./context";
+import { denied, targetingLayer } from "./context";
 import { runningRoomOption, checkinServices, roomAutocompleteDefinition } from "./room";
 import { makeRoomPicker } from "./scheduleRooms";
 import { currentCheckinTarget, makeSendHandler } from "./checkinSend";
@@ -52,12 +52,8 @@ type CheckinWorkflowInput = Omit<CheckinsOpenInput, "responseReference">;
 type CheckinTestAutoWorkflowInput = Omit<CheckinsTestAutoInput, "responseReference">;
 
 const checkinEnqueueRejectedMessage = "I couldn't start the check-in. Please try again.";
-const checkinEnqueueUnauthorizedMessage =
-  "You aren't allowed to start a check-in for that workspace.";
 const checkinTestAutoEnqueueRejectedMessage =
   "I couldn't start the auto check-in test. Please try again.";
-const checkinTestAutoEnqueueUnauthorizedMessage =
-  "You aren't allowed to test auto check-in for that workspace.";
 const checkinEnqueuePendingMessage = "Delivery unconfirmed. Check status on the original request.";
 const checkinTestAutoEnqueuePendingMessage =
   "The auto check-in test is still processing. I'll update this message when it finishes.";
@@ -135,7 +131,7 @@ export const enqueueCheckin = Effect.fn("checkin.enqueueWorkflow")(function* (
       },
       clientOwnsInvocationId: true,
       rejectedMessage: checkinEnqueueRejectedMessage,
-      unauthorizedMessage: checkinEnqueueUnauthorizedMessage,
+      unauthorizedMessage: denied,
       pendingMessage: checkinEnqueuePendingMessage,
     });
   }).pipe(Effect.ensuring(cleanup));
@@ -163,7 +159,7 @@ export const enqueueCheckinTestAuto = Effect.fn("checkin.testAutoEnqueueWorkflow
     enqueue: workflowClient.enqueueCheckinsTestAuto,
     clientOwnsInvocationId: true,
     rejectedMessage: checkinTestAutoEnqueueRejectedMessage,
-    unauthorizedMessage: checkinTestAutoEnqueueUnauthorizedMessage,
+    unauthorizedMessage: denied,
     pendingMessage: checkinTestAutoEnqueuePendingMessage,
   });
 });
@@ -224,6 +220,7 @@ const makeManualSubCommand = Effect.gen(function* () {
           const { result } = yield* terminalRunFromSubscription(() =>
             zero.observeSchedulesLoadRooms(user.id, ref),
           );
+          if (result._tag === "Failure") return yield* Effect.fail(result.failure);
           if (
             result._tag !== "Success" ||
             result.value.workspaceId !== workspaceId ||

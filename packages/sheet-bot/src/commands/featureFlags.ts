@@ -156,7 +156,6 @@ export const makeFeatureReview = (targeting: FeatureTarget) =>
     const { deliver, select } = yield* makeRoomConfirmation({
       prefix,
       command: "/feature",
-      denied,
       cancelled: "Cancelled. No feature change submitted.",
       retry:
         "Access or the announcement destination changed, or the review expired. Run /feature again.",

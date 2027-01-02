@@ -1,3 +1,4 @@
+import { denied } from "../../commands/context";
 import { InteractionsRegistry } from "dfx/gateway";
 import { MessageFlags } from "discord-api-types/v10";
 import { Ix } from "dfx/index";
@@ -29,7 +30,6 @@ const roomOrderButtonPendingMessage =
   "The room-order action is still processing. I'll update this message when it finishes.";
 const roomOrderButtonRejectedMessage =
   "I couldn't complete the room-order action. Please try again.";
-const roomOrderButtonUnauthorizedMessage = "You aren't allowed to manage this room order.";
 type RoomOrderButtonResponse = Pick<
   MessageComponentInteractionResponseContext,
   "editReply" | "followUp" | "getAcknowledgementState"
@@ -159,7 +159,7 @@ const runRoomOrderButtonWorkflow = Effect.fn("roomOrderButton.enqueueWorkflow")(
         ? Effect.die("Room-order enqueue requires a stable invocation ID")
         : enqueueReplacement(responseReference, options.invocationId),
     rejectedMessage: roomOrderButtonRejectedMessage,
-    unauthorizedMessage: roomOrderButtonUnauthorizedMessage,
+    unauthorizedMessage: denied,
     pendingMessage: roomOrderButtonPendingMessage,
     report: (content) => reportButtonFailure(response, content),
   });

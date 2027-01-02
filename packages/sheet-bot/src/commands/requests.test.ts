@@ -34,7 +34,7 @@ import {
   makeSheetWorkflowHttpClientShape,
 } from "../services";
 import { queuedReceipt, requestIndexKey, requestKey, retryClaimKey } from "../utils/requestReceipt";
-import { interaction } from "./commandFixture";
+import { interaction, selectionDenied } from "./commandFixture";
 import { BotDependencyUnavailable, ResponseReference, DeliveryKey } from "sheet-bot-api";
 import { makeKickProgress, recordKickAttempt } from "../utils/kickAttempts";
 import type { Outcome } from "../utils/requestObservation";
@@ -1505,7 +1505,7 @@ for (const ambiguous of [false, true]) {
           ),
         ).toMatchObject({ report: { failedMemberIds: ambiguous ? [] : ["900"] } });
         expect(replies).toMatchObject([
-          { content: expect.stringContaining(ambiguous ? "processing" : "aren't allowed") },
+          { content: ambiguous ? expect.stringContaining("processing") : selectionDenied },
         ]);
       }).pipe(Effect.provide(Unstorage.memoryLayer)),
   );

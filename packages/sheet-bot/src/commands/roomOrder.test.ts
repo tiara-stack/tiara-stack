@@ -20,7 +20,7 @@ import {
   type APIMessageComponentInteraction,
 } from "discord-api-types/v10";
 import { Effect, Layer, Schema, ConfigProvider } from "effect";
-import { interaction } from "./commandFixture";
+import { interaction, selectionDenied, Unauthorized } from "./commandFixture";
 import { roomValue } from "./context";
 import { orderHandler, requireOrderMonitor } from "./roomOrder";
 
@@ -98,20 +98,21 @@ it.effect(
         yield* run("500"),
         yield* run("200", roomValue(server, { ...room, name: "Old" })),
         yield* run("200", roomValue({ ...server, id: "other" }, room)),
+      ]) {
+        expect(result).toEqual([deferred, { content: expect.stringContaining("/order") }]);
+      }
+      for (const result of [
         yield* run("200", undefined, { workspaceId: server.id, capabilities: ["manage"] }),
         yield* run("200", undefined, { workspaceId: "other", capabilities: ["monitor"] }),
       ]) {
-        expect(result).toEqual([
-          deferred,
-          { content: expect.stringContaining("Check monitor access") },
-        ]);
+        expect(result).toEqual([deferred, { content: selectionDenied }]);
       }
     }),
 );
 
 const reference = Schema.decodeUnknownSync(ResponseReference)("order-reference");
 const draft = "Monis: Luka\n" + orderReviewLine(server.id, "200");
-const click = (action: "next" | "send", content: string) =>
+const click = (action: "next" | "send", content: string, revoked = false) =>
   Effect.gen(function* () {
     const events: unknown[] = [];
     const original = interaction("500", "400", "order");
@@ -148,14 +149,18 @@ const click = (action: "next" | "send", content: string) =>
     const record =
       <I extends string, V extends string>(contract: { identity: I; wireVersion: V }) =>
       (payload: unknown) =>
-        Effect.sync(() => {
-          events.push(payload);
-          return {
-            invocationId: workflowInvocationIdFromString("123e4567-e89b-42d3-a456-426614174000"),
-            contractIdentity: contract.identity,
-            wireVersion: contract.wireVersion,
-          };
-        });
+        revoked
+          ? Effect.fail(new Unauthorized({ message: "private" }))
+          : Effect.sync(() => {
+              events.push(payload);
+              return {
+                invocationId: workflowInvocationIdFromString(
+                  "123e4567-e89b-42d3-a456-426614174000",
+                ),
+                contractIdentity: contract.identity,
+                wireVersion: contract.wireVersion,
+              };
+            });
     const acknowledge = (kind: string, flags: unknown) =>
       Effect.sync(() => {
         events.push([kind, flags]);
@@ -175,6 +180,13 @@ const click = (action: "next" | "send", content: string) =>
         Layer.mergeAll(
           ConfigProvider.layer(ConfigProvider.fromUnknown({ SHEET_BOT_CLIENT_ID: "discord-main" })),
           Layer.mock(MessageComponentInteractionResponse, {
+            getAcknowledgementState: Effect.succeed<"deferred-update" | "deferred-reply">(
+              action === "next" ? "deferred-update" : "deferred-reply",
+            ),
+            followUp: (payload) =>
+              Effect.sync(() => {
+                events.push(payload);
+              }),
             deferReply: (flags) => acknowledge("reply", flags),
             deferUpdate: (flags) => acknowledge("update", flags),
             editReply: ({ payload }) =>
@@ -216,6 +228,19 @@ it.effect("updates the original private draft and confirms Send for the selected
     expect(yield* click("next", "(tentative)\nMonis: Luka")).toMatchObject([
       ["reply", deferred],
       { workspaceId: "100", direction: "next" },
+    ]);
+  }),
+);
+
+it.effect("keeps revoked order navigation and confirmation private", () =>
+  Effect.gen(function* () {
+    expect(yield* click("next", draft, true)).toEqual([
+      ["update", deferred],
+      { content: selectionDenied, ...deferred },
+    ]);
+    expect(yield* click("send", draft, true)).toEqual([
+      ["reply", deferred],
+      { content: selectionDenied },
     ]);
   }),
 );

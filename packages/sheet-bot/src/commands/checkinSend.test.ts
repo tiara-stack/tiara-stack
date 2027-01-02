@@ -4,7 +4,7 @@ import { InteractionResponse } from "dfx-discord-utils/utils";
 import { ComponentType, MessageFlags } from "discord-api-types/v10";
 import { Deferred, Effect, Fiber, Layer, Option, Schema } from "effect";
 import { TestClock } from "effect/testing";
-import { interaction } from "./commandFixture";
+import { interaction, selectionDenied, Unauthorized } from "./commandFixture";
 import { choiceValue, roomValue } from "./context";
 import { currentCheckinTarget, makeSendHandler } from "./checkinSend";
 
@@ -20,6 +20,7 @@ const room = {
 const fixture = Effect.gen(function* () {
   const state = {
     allowed: true,
+    revoked: false,
     delay: Effect.void,
     configured: true,
     missingChannel: "",
@@ -57,8 +58,9 @@ const fixture = Effect.gen(function* () {
           { id: "300", name: "arrival" },
         ].filter((channel) => channel.id !== state.missingChannel),
       ),
-    review: (_, id, hour) =>
-      state.configured
+    review: (_, id, hour) => {
+      if (state.revoked) return Effect.fail(new Unauthorized({ message: "private" }));
+      return state.configured
         ? Effect.succeed({
             room: state.room.name,
             runningConversationId: id,
@@ -69,7 +71,8 @@ const fixture = Effect.gen(function* () {
             hour: hour ?? state.hour,
             roster: state.roster,
           })
-        : Effect.fail(new Error("unconfigured")),
+        : Effect.fail(new Error("unconfigured"));
+    },
     send: (input) => Effect.sync(() => sends.push(input)),
   });
   const response = Layer.mock(InteractionResponse, {
@@ -163,6 +166,7 @@ for (const reason of [
   "roster",
   "configuration",
 ] as const) {
+  const content = reason === "access" ? selectionDenied : expect.stringContaining("/checkin send");
   it.effect(`prevents submission after ${reason} changes or invalidates the review`, () =>
     Effect.gen(function* () {
       const { state, events, sends, run, buttons } = yield* fixture;
@@ -181,7 +185,9 @@ for (const reason of [
       if (reason === "configuration") state.configured = false;
       yield* run(confirm);
       expect(events.at(-2)).toEqual(ephemeral);
-      expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("/checkin send") });
+      expect(events.at(-1)).toMatchObject({
+        content,
+      });
       expect(sends).toEqual([]);
     }),
   );
@@ -204,8 +210,8 @@ it.effect("withholds the preview without monitor access or operational configura
     state.allowed = true;
     state.configured = false;
     yield* run();
-    const denied = { content: expect.stringContaining("Check monitor access") };
-    expect(events).toEqual([ephemeral, denied, ephemeral, denied]);
+    const retry = { content: expect.stringContaining("/checkin send") };
+    expect(events).toEqual([ephemeral, { content: selectionDenied }, ephemeral, retry]);
     expect(sends).toEqual([]);
   }),
 );
@@ -233,7 +239,7 @@ it.effect("requires fresh confirmation even for a local Retry and rechecks monit
     expect(sends).toEqual([]);
     state.allowed = false;
     yield* run(buttons()[0], "400", true);
-    expect(events.at(-1)).toEqual({ content: expect.stringContaining("monitor access") });
+    expect(events.at(-1)).toEqual({ content: selectionDenied });
     expect(sends).toEqual([]);
   }),
 );
@@ -256,5 +262,15 @@ it.effect("keeps remote check-in confirmation disabled until the private review 
     yield* Fiber.join(pending);
     yield* run(confirm);
     expect(sends).toHaveLength(1);
+  }),
+);
+
+it.effect("denies loss of monitor access during the local preview without dispatch", () =>
+  Effect.gen(function* () {
+    const { run, state, events, sends } = yield* fixture;
+    state.revoked = true;
+    yield* run(undefined, "400", true);
+    expect(events).toEqual([ephemeral, { content: selectionDenied }]);
+    expect(sends).toEqual([]);
   }),
 );

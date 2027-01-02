@@ -2,9 +2,8 @@ import { Ix } from "dfx";
 import { InteractionResponse } from "dfx-discord-utils/utils";
 import { ButtonStyle, ComponentType, MessageFlags } from "discord-api-types/v10";
 import { WorkspaceId } from "sheet-workflow-contracts";
-import type { checkinServices } from "./room";
-import { Schema, Cache, Clock, Duration, Effect, Equal, Option, Ref } from "effect";
-import { roomValue } from "./context";
+import { Schema, Cache, Clock, Duration, Effect, Equal, Match, Option, Ref } from "effect";
+import { denied, roomValue } from "./context";
 
 export const reviewButtons = (prefix: string, id: string) => ({
   type: ComponentType.ActionRow as const,
@@ -62,16 +61,50 @@ export const beginRoomReview = Effect.gen(function* () {
   return { response, ix, user: caller(ix) };
 });
 
+const accessFailure = (error: unknown) =>
+  Match.value(error).pipe(
+    Match.when(denied, () => true),
+    Match.when({ _tag: "WorkflowInvocationUnauthorized" }, () => true),
+    Match.when({ _tag: "AuthorizationRevoked" }, () => true),
+    Match.when({ _tag: "Declared", error: { _tag: "AuthorizationRevoked" } }, () => true),
+    Match.orElse(() => false),
+  );
+
+// Undefined means access was never established or was revoked. Null means
+// the authorized caller needs to correct the target or retry the operation.
+export const reviewWithAccess = <A, T>(
+  access: Effect.Effect<A | undefined, unknown, Ix.Interaction>,
+  review: (
+    authorized: A,
+    deadline: number,
+  ) => Effect.Effect<T | undefined, unknown, Ix.Interaction>,
+) =>
+  Effect.gen(function* () {
+    if (!caller(yield* Ix.Interaction)) return;
+    const deadline = (yield* Clock.currentTimeMillis) + 30_000;
+    const authorized = yield* access.pipe(Effect.timeout("30 seconds"));
+    if (!authorized) return;
+    const remaining = deadline - (yield* Clock.currentTimeMillis);
+    if (remaining <= 0) return null;
+    return yield* review(authorized, deadline).pipe(
+      Effect.timeout(remaining),
+      Effect.map((target) => target ?? null),
+      Effect.catch((error) => Effect.succeed(accessFailure(error) ? undefined : null)),
+    );
+  }).pipe(Effect.catch(() => Effect.succeed(undefined)));
+
+export const rejectReview = (target: null | undefined, retry: string) =>
+  reply(target === undefined ? denied : retry);
+
 export const resolveReviewRoom = (
-  deps: Pick<Effect.Success<typeof checkinServices>, "resolve"> & {
+  server: Parameters<typeof roomValue>[0],
+  deps: {
     rooms: (id: string) => Effect.Effect<readonly Room[], unknown>;
   },
   request: { server: unknown; room: unknown },
 ) =>
   Effect.gen(function* () {
     const ix = yield* Ix.Interaction;
-    const server = yield* deps.resolve(request.server);
-    if (!server) return;
     const workspaceId = yield* Schema.decodeUnknownEffect(WorkspaceId)(server.id);
     const local = (ix.guild_id ?? ix.guild?.id) === server.id;
     const room = selectRoom(
@@ -89,7 +122,6 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
   command: string;
   cancelled: string;
   retry: string;
-  denied?: string;
   resolve: (request: Request) => Effect.Effect<unknown, unknown, Ix.Interaction>;
   matchesLocation?: (input: Input, ix: typeof Ix.Interaction.Service) => boolean;
   send: (input: Input) => Effect.Effect<unknown, unknown, R>;
@@ -144,7 +176,7 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
     const rejection = (entry: Pending) =>
       Effect.gen(function* () {
         const current = yield* options.resolve(entry.request);
-        if (current === undefined) return options.denied ?? options.retry;
+        if (current === undefined) return denied;
         if (
           !Equal.equals(current, entry.target) ||
           (yield* Clock.currentTimeMillis) >= entry.expires

@@ -1,6 +1,6 @@
 import { Ix } from "dfx";
 import { ButtonStyle, ComponentType } from "discord-api-types/v10";
-import { Clock, Effect, Equal, Option, Predicate } from "effect";
+import { Effect, Equal, Option, Predicate } from "effect";
 import {
   type KickRecovery,
   type KickReport,
@@ -8,13 +8,15 @@ import {
   type KickReview,
   type MembersKickInput,
 } from "sheet-workflow-contracts";
-import { roomValue } from "./context";
+import { denied, roomValue } from "./context";
 import type { checkinServices } from "./room";
 
 import {
   beginRoomReview,
   reply,
   type Room,
+  rejectReview,
+  reviewWithAccess,
   resolveReviewRoom,
   makeRoomConfirmation,
 } from "./roomConfirmation";
@@ -45,19 +47,22 @@ type Dependencies<R> = Pick<Effect.Success<typeof checkinServices>, "resolve"> &
 };
 const prefix = "kick-review:";
 const retry = "Check monitor access, the running room and the schedule, then review /kick again.";
-const reviewTimeoutMs = 30_000;
 const resolveCleanup =
   <R>(deps: Dependencies<R>) =>
   (request: ReviewRequest) =>
-    Effect.gen(function* () {
-      const deadline = (yield* Clock.currentTimeMillis) + reviewTimeoutMs;
-      const resolved = yield* resolveReviewRoom(deps, request);
-      if (!resolved) return;
-      const { server, workspaceId, room } = resolved;
-      return yield* reviewRoom(deps, request, server, workspaceId, room, deadline);
-    }).pipe(
-      Effect.timeout(reviewTimeoutMs),
-      Effect.catch(() => Effect.succeed(undefined)),
+    reviewWithAccess(deps.resolve(request.server), (server, deadline) =>
+      Effect.gen(function* () {
+        const resolved = yield* resolveReviewRoom(server, deps, request);
+        if (!resolved) return;
+        return yield* reviewRoom(
+          deps,
+          request,
+          server,
+          resolved.workspaceId,
+          resolved.room,
+          deadline,
+        );
+      }),
     );
 
 const matchesCleanup = (reviewed: KickReview, room: Room, hour: number | undefined) =>
@@ -154,11 +159,16 @@ const cleanupScope = <R>(
 ) =>
   Effect.gen(function* () {
     if (!request.retry) return { hour: request.hour, report: undefined, recovery: undefined };
-    if (!deps.recover) return;
-    const original = yield* deps.recover(request.retry, (report) =>
-      matchesOriginalRequest(report, workspaceId, room, request.hour),
-    );
-    if (!original) return;
+    if (!deps.recover) return yield* Effect.fail(denied);
+    // A mismatched target on the caller's own report permits correction.
+    // A missing or foreign report proves no access to the request.
+    let mismatched = false;
+    const original = yield* deps.recover(request.retry, (report) => {
+      mismatched = !matchesOriginalRequest(report, workspaceId, room, request.hour);
+      return !mismatched;
+    });
+    if (mismatched) return;
+    if (!original) return yield* Effect.fail(denied);
     const { report, invocationId } = original;
     // A fresh receipt can make additional members safe, but the approval only
     // covers the members shown on the original confirmation screen.
@@ -219,9 +229,9 @@ export const makeKickHandler = <R>(deps: Dependencies<R>) =>
     const submit = Effect.fn("kick.review")(function* (command: Command) {
       const { response, ix, user } = yield* beginRoomReview;
       const request = parseRequest(command);
-      if (!user || !request) return yield* reply(retry);
+      if (!user || !request) return yield* reply(denied);
       const target = yield* resolve(request);
-      if (!target) return yield* reply(retry);
+      if (!target) return yield* rejectReview(target, retry);
       if (target.notice !== undefined) return yield* reply(target.notice);
       const members = target.input.reviewed.memberIds.map((id) => "<@" + id + ">").join(" ");
       const content =

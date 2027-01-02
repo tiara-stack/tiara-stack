@@ -6,7 +6,7 @@ import { InteractionResponse, InteractionToken } from "dfx-discord-utils/utils";
 import { ComponentType, MessageFlags } from "discord-api-types/v10";
 import { Clock, ConfigProvider, Effect, Layer, Option, Schema } from "effect";
 import { TestClock } from "effect/testing";
-import { interaction } from "./commandFixture";
+import { interaction, selectionDenied, Unauthorized } from "./commandFixture";
 import { roomValue } from "./context";
 import { ResponseReference } from "sheet-bot-api";
 import { workflowInvocationIdFromString } from "sheet-workflow-http-client";
@@ -25,6 +25,8 @@ const room = {
 const fixture = Effect.gen(function* () {
   const state = {
     allowed: true,
+    reject: false,
+    revoked: false,
     rejectDelivery: false,
     retry: undefined as string | undefined,
     requestedHour: undefined as number | undefined,
@@ -40,6 +42,7 @@ const fixture = Effect.gen(function* () {
   const sends: unknown[] = [];
   const references: unknown[] = [];
   const responseReference = Schema.decodeUnknownSync(ResponseReference)("confirmation-response");
+  const storage = yield* Unstorage.pipe(Effect.provide(Unstorage.memoryLayer));
   const handler = yield* makeKickHandler({
     resolve: () => Effect.succeed(state.allowed ? server : undefined),
     rooms: () => Effect.succeed([state.room]),
@@ -70,6 +73,11 @@ const fixture = Effect.gen(function* () {
         ),
       ),
     review: (_, hour, recovery) => {
+      if (state.revoked)
+        return Effect.fail({
+          _tag: "Declared",
+          error: { _tag: "AuthorizationRevoked", policy: "private" },
+        });
       if (recovery) state.deadlines.push(recovery.receiptDeadline);
       return state.configured
         ? Effect.succeed({
@@ -91,16 +99,18 @@ const fixture = Effect.gen(function* () {
           response,
           {
             enqueueMembersKick: (request) =>
-              Effect.sync(() => {
-                sends.push(request);
-                return {
-                  invocationId: workflowInvocationIdFromString(
-                    "123e4567-e89b-42d3-a456-426614174000",
-                  ),
-                  contractIdentity: "members.kick" as const,
-                  wireVersion: "1" as const,
-                };
-              }),
+              state.reject
+                ? Effect.fail(new Unauthorized({ message: "private" }))
+                : Effect.sync(() => {
+                    sends.push(request);
+                    return {
+                      invocationId: workflowInvocationIdFromString(
+                        "123e4567-e89b-42d3-a456-426614174000",
+                      ),
+                      contractIdentity: "members.kick" as const,
+                      wireVersion: "1" as const,
+                    };
+                  }),
           },
           {
             issueResponseReference: (request) =>
@@ -165,7 +175,7 @@ const fixture = Effect.gen(function* () {
         ConfigProvider.layer(ConfigProvider.fromUnknown({ SHEET_BOT_CLIENT_ID: "discord-main" })),
       ),
       Effect.provide(response),
-      Effect.provide(Unstorage.memoryLayer),
+      Effect.provideService(Unstorage, storage),
     );
   const buttons = () =>
     Schema.decodeUnknownSync(
@@ -175,7 +185,7 @@ const fixture = Effect.gen(function* () {
         ),
       }),
     )(events[1]).components[0]!.components.map((b) => b.custom_id);
-  return { state, events, sends, references, run, buttons };
+  return { state, events, sends, references, run, buttons, storage };
 });
 it.effect("registers bare /kick with optional targeting, hour and recovery", () =>
   Effect.gen(function* () {
@@ -286,7 +296,9 @@ for (const [reason, change] of Object.entries(changes)) {
       yield* change(review);
       yield* run(confirm);
       expect(events.at(-2)).toEqual(ephemeral);
-      expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("/kick") });
+      expect(events.at(-1)).toMatchObject({
+        content: reason === "access" ? selectionDenied : expect.stringContaining("/kick"),
+      });
       expect(sends).toEqual([]);
     }),
   );
@@ -368,7 +380,7 @@ for (const reason of ["access", "role", "hour", "roster", "members"] as const) {
       yield* review.run(confirm);
       expect(review.events.slice(-2)).toEqual([
         ephemeral,
-        { content: expect.stringContaining("/kick") },
+        { content: reason === "access" ? selectionDenied : expect.stringContaining("/kick") },
       ]);
       expect(review.sends).toEqual([]);
       expect(review.references).toEqual([]);
@@ -425,5 +437,38 @@ it.effect("does not accept a kick confirmation after failed preview delivery", (
     expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("unavailable") });
     expect(sends).toEqual([]);
     expect(references).toEqual([]);
+  }),
+);
+
+for (const stage of ["submission", "preview", "enqueue"]) {
+  it.effect("keeps a kick denial private at " + stage, () =>
+    Effect.gen(function* () {
+      const { run, state, events, sends, references, buttons, storage } = yield* fixture;
+      state.allowed = stage !== "submission";
+      yield* run();
+      if (state.allowed) {
+        state.revoked = stage === "preview";
+        state.reject = stage === "enqueue";
+        yield* run(buttons()[0]);
+      }
+      expect(events[stage === "submission" ? 0 : 2]).toEqual(ephemeral);
+      expect(events.at(-1)).toMatchObject({ content: selectionDenied });
+      expect(sends).toEqual([]);
+      expect(yield* Effect.promise(() => storage.getKeys("requests:400:"))).toEqual([]);
+      if (state.reject) expect(events.at(-1)).toEqual({ content: selectionDenied, components: [] });
+      else expect(references).toEqual([]);
+    }),
+  );
+}
+
+it.effect("does not review an inaccessible cleanup receipt", () =>
+  Effect.gen(function* () {
+    const { run, state, events, sends, references } = yield* fixture;
+    state.retry = "456";
+    yield* run();
+    expect(events).toEqual([ephemeral, { content: selectionDenied }]);
+    expect(state.deadlines).toEqual([]);
+    expect(references).toEqual([]);
+    expect(sends).toEqual([]);
   }),
 );
