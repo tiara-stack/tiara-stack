@@ -1745,12 +1745,12 @@ const simulatePublicationRead =
 const CommandTranscript = Context.Service<{
   requests: SheetsDescribeInput[];
   files: File[];
-  delivery: { next: Effect.Effect<void, unknown>; attempts: string[] };
+  delivery: { next: Effect.Effect<void, unknown>; attempts: string[]; edits: Map<string, string> };
 }>("test/sheetCommandTranscript");
 const commandTranscriptLayer = Layer.sync(CommandTranscript, () => ({
   requests: [],
   files: [],
-  delivery: { next: Effect.void, attempts: [] },
+  delivery: { next: Effect.void, attempts: [], edits: new Map() },
 }));
 const simulatedActivationFailure = (h: ReturnType<typeof makeHarness>) => {
   if (h.simulation.providerCode)
@@ -2087,6 +2087,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
         return next.pipe(
           Effect.andThen(() => {
             files.push(...sent);
+            delivery.edits.set(id, JSON.stringify(reply.payload));
             return destination.response.editReply(reply);
           }),
         );
@@ -9585,4 +9586,135 @@ it.effect(
       Effect.provide(Layer.sync(Harness, () => makeHarness("all-long-labels", true, north, []))),
       Effect.provide(Unstorage.memoryLayer),
     ),
+);
+
+const scheduleDelivery = Effect.gen(function* () {
+  const session = yield* sheetCommandHarness("edit");
+  session.h.metadata.observations = 1;
+  return session;
+});
+const pagedScheduleLayer = Layer.sync(Harness, () => makeHarness("paged", true, north));
+const chooseSchedule = (number: number) => ({ ...firstChoice, value: number });
+const failedEditDelivery = Effect.fail(new Error("Discord rejected the edit preview"));
+for (const issue of ["failed", "oversized"] as const) {
+  it.effect(
+    "rejects numbers from a " + issue + " schedule page and allows a fresh private selection",
+    () =>
+      Effect.gen(function* () {
+        const { invoke, start, resume, h, delivery } = yield* scheduleDelivery;
+        if (issue === "oversized") h.tabName = "Day" + "\u2028".repeat(95);
+        else delivery.next = failedEditDelivery;
+        const hidden = yield* invoke("8100", start);
+        expect(hidden).toContain(issue === "oversized" ? "Preview too long" : "couldn't complete");
+        expect(hidden).not.toContain("choice:1");
+        h.tabName = "Day Two";
+        const guess = yield* invoke("8101", [resume, firstChoice, fillOption, correction]);
+        expect(guess).toContain("unavailable");
+        expect(guess).not.toContain("save_to_draft:");
+        const visible = yield* invoke("8102", [resume, labelPage(2)]);
+        expect(visible).toContain("choice:6");
+        expect(visible).not.toContain("choice:1");
+        const review = yield* invoke("7001", [resume, chooseSchedule(6), fillOption, correction]);
+        expect(review).toContain("Day 6");
+        expect(review).toContain("save_to_draft:7001");
+        expect(h.queued).toEqual([]);
+        yield* invoke("7002", [savePreview]);
+        expect(h.queued).toMatchObject([{ edit: { entryId: "5", path: "schedules.fillRange" } }]);
+      }).pipe(Effect.provide(pagedScheduleLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+for (const [group, options, layer] of [
+  ["schedules", [fillOption, correction], correctionLayer],
+  ["users", [namedOption("field", "notes"), namedOption("range", "unset")], usersLayer],
+  ["event", eventCorrection, correctionLayer],
+  ["teams", [namedOption("name", "Blue"), namedOption("rename", "New")], namedLayer],
+  ["runners", [namedOption("name", "New"), namedOption("hours", "1-4")], correctionLayer],
+] as const) {
+  it.effect("rejects an undelivered " + group + " approval and lets the caller review again", () =>
+    Effect.gen(function* () {
+      const { invoke, start, resume, h, delivery } = yield* scheduleDelivery;
+      delivery.next = failedEditDelivery;
+      const failed = yield* invoke("7001", [start[0]!, namedOption("group", group), ...options]);
+      expect(failed).toContain("couldn't complete");
+      expect(yield* invoke("7002", [savePreview])).not.toContain("queued");
+      expect(yield* invoke("7003", [applyAll])).not.toContain("queued");
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("7004", [resume])).toContain("save_to_draft:7004");
+    }).pipe(Effect.provide(layer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const outcome of ["delivered", "cancelled", "superseded", "expired"] as const) {
+  it.effect("keeps delayed schedule approval reserved until " + outcome, () =>
+    Effect.gen(function* () {
+      const { invoke, start, h, delivery, started, release } = yield* scheduleDelivery;
+      delivery.next = Deferred.succeed(started, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+      );
+      const delayed = yield* invoke("7001", [...start, fillOption, correction]).pipe(
+        Effect.forkChild,
+      );
+      yield* Deferred.await(started);
+      expect(yield* invoke("7100", [savePreview])).not.toContain("queued");
+      expect(h.queued).toEqual([]);
+      if (outcome === "cancelled")
+        yield* invoke("7101", [{ type: Kind.Boolean, name: "cancel", value: true }]);
+      if (outcome === "superseded")
+        expect(yield* invoke("7102", [...start, fillOption, correction])).toContain(
+          "save_to_draft:7102",
+        );
+      if (outcome === "expired") yield* TestClock.adjust("5 minutes");
+      yield* Deferred.succeed(release, undefined);
+      const result = yield* Fiber.join(delayed);
+      if (outcome === "delivered") {
+        expect(result).toContain("save_to_draft:7001");
+        yield* invoke("7103", [savePreview]);
+        expect(h.queued).toHaveLength(1);
+        return;
+      }
+      // The command can return its first response while the final private edit is still in flight.
+      yield* TestClock.adjust("1 millis");
+      expect(delivery.edits.get("7001")).toContain("cancelled, replaced or expired");
+      expect(delivery.edits.get("7001")).not.toContain("save_to_draft:");
+      yield* invoke("7104", [savePreview]);
+      expect(h.queued).toEqual([]);
+      if (outcome === "superseded") {
+        yield* invoke("7105", [{ ...savePreview, value: "7102" }]);
+        expect(h.queued).toHaveLength(1);
+      }
+    }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("does not activate a delayed schedule page or let it replace a newer list", () =>
+  Effect.gen(function* () {
+    const { invoke, start, resume, h, delivery, started, release } = yield* scheduleDelivery;
+    delivery.next = Deferred.succeed(started, undefined).pipe(
+      Effect.andThen(Deferred.await(release)),
+    );
+    const delayed = yield* invoke("8200", start).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    expect(yield* invoke("8201", [resume, firstChoice, fillOption, correction])).toContain(
+      "unavailable",
+    );
+    expect(yield* invoke("8202", [resume, labelPage(2)])).toContain("choice:6");
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(delayed);
+    yield* TestClock.adjust("1 millis");
+    expect(delivery.edits.get("8200")).toContain("replaced");
+    expect(yield* invoke("8203", [resume, firstChoice])).toContain("unavailable");
+    expect(yield* invoke("8204", [resume, chooseSchedule(6)])).toContain("Day 6");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(pagedScheduleLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("does not publish an isolated correction after a failed private preview", () =>
+  Effect.gen(function* () {
+    const { invoke, start, resume, h, delivery } = yield* scheduleDelivery;
+    delivery.next = failedEditDelivery;
+    expect(yield* invoke("7001", [...start, fillOption, isolated])).toContain("couldn't complete");
+    expect(yield* invoke("7002", [applyNow], "original", "apply_now")).not.toContain("Now live");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("7003", [resume])).toContain("apply_now approval:7003");
+  }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
 );

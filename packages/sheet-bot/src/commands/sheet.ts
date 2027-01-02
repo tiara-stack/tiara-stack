@@ -3691,6 +3691,13 @@ const fitPreview = (heading: string, result: EditPreview, link: string, review?:
   return content;
 };
 
+// Keep filters and an already resolved stable target for a fresh review.
+// Never let a number select a row from an undelivered or oversized list.
+const resumeWithoutChoices = (input: EditInput): EditInput =>
+  input.group === "teams" && input.field === "label"
+    ? { group: "teams", field: "label", page: input.page }
+    : { ...input, choice: undefined, choices: undefined };
+
 const deliverPreview = Effect.fn("sheet.deliverPreview")(function* (
   server: EditServer,
   next: EditInput,
@@ -3698,20 +3705,17 @@ const deliverPreview = Effect.fn("sheet.deliverPreview")(function* (
   deliver: (content: string) => Effect.Effect<unknown, unknown>,
   message: string,
   fits: boolean,
+  expiresAt: number,
   review?: ReviewedEdit,
 ) {
   const replaced = "This prompt was cancelled, replaced or expired. Nothing was saved.";
-  if (next.group === "teams" && next.field === "label") {
-    // Reserve the prompt without choices or approval while Discord delivers
-    // this page. A cancelled or superseded delivery cannot publish its keys.
-    if (!(yield* remember(server, { group: "teams", field: "label" })))
-      return yield* deliver(replaced);
-    yield* deliver(message);
-    if (fits && !(yield* remember(server, next, review))) return yield* deliver(replaced);
-    return;
-  }
-  if (!(yield* remember(server, next, fits ? review : undefined))) return yield* deliver(replaced);
-  return yield* deliver(message);
+  // The caller may cancel or replace the prompt while Discord is delivering.
+  // Only its current owner may publish a visible page or approval.
+  if (!(yield* remember(server, resumeWithoutChoices(next)))) return yield* deliver(replaced);
+  yield* deliver(message);
+  if (!fits) return;
+  if ((yield* Clock.currentTimeMillis) >= expiresAt || !(yield* remember(server, next, review)))
+    return yield* deliver(replaced);
 });
 
 const rememberPreview = (
@@ -3762,6 +3766,7 @@ const rememberPreview = (
       deliver,
       message,
       content !== undefined,
+      identity.expiresAt,
       review,
     );
   });
@@ -4749,7 +4754,7 @@ export const runSheetEdit = (
         state,
         save,
         candidate,
-        save ? consume : () => remember(server, result.next),
+        save ? consume : () => remember(server, resumeWithoutChoices(result.next)),
       );
       if (!save || stale)
         return yield* rememberPreview(

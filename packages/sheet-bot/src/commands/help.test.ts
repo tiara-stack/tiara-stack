@@ -127,6 +127,16 @@ it.live("links the opt-in announcement to the migration heading in TiaraDocs", (
         ),
       ),
     );
+    const monitor = yield* fs.readFileString(
+      fileURLToPath(
+        new URL(
+          "../../../sheet-web/content/docs/tiarabot/monitors/post-schedule.mdx",
+          import.meta.url,
+        ),
+      ),
+    );
+    expect(monitor).toContain("/fillers room:Room A start_hour:8 end_hour:12");
+    expect(monitor).not.toContain("room:<running-channel>");
     const migration = (guide: string) =>
       guide.split("## Command migration")[1]?.split("### Choose a destination")[0];
     expect(migration(quick)).toEqual(migration(source));
