@@ -5014,8 +5014,15 @@ const continueEdit =
       }
       const { previous, remember, consume } = request;
       const selected = previous?.choice ?? choice;
+      // Only a new edit without a server may prompt for a choice. A failed
+      // explicit selection or changed resume target must never fall back.
       const target = resolve(selected).pipe(
-        Effect.map((server) => (previous && previous.serverId !== server?.id ? undefined : server)),
+        Effect.filterOrFail((server) =>
+          previous
+            ? previous.serverId === server?.id
+            : selected === undefined || server !== undefined,
+        ),
+        Effect.mapError(() => new SheetCommandError({ message: denied })),
       );
       return yield* run(
         target,

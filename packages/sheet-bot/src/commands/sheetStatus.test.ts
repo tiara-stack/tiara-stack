@@ -7731,26 +7731,95 @@ it.effect("follows North's save prompt from writable South without changing Sout
   ),
 );
 
-for (const path of ["import", "history", "review", "export"] as const) {
+for (const path of [
+  "import",
+  "history",
+  "review",
+  "export",
+  "edit",
+  "check",
+  "connect",
+  "status",
+] as const) {
   it.effect(
     "rejects stale server choices on /sheet " + path + " without falling back to South",
     () =>
       Effect.gen(function* () {
-        const { invoke, h } = yield* sheetCommandHarness(path);
+        const { invoke, h, files, requests } = yield* sheetCommandHarness(path);
         const selected = choiceValue({ id: north, name: h.serverName });
         h.serverName = "Renamed";
         const reply = yield* invoke("250", [
           namedOption("server", selected),
+          ...(path === "connect" ? [namedOption("spreadsheet", "next-sheet")] : []),
           ...(path === "review" ? [namedOption("revision_id", "saved")] : []),
         ]);
-        expect(replyContent(reply)).toBe(
-          "I couldn’t access that selection. Check your selection or permissions.",
-        );
+        expect(replyContent(reply)).toBe(selectionDenied);
+        expect(files).toEqual([]);
+        expect(requests).toEqual([]);
         expect(h.reads).toEqual([]);
         expect(h.queued).toEqual([]);
       }).pipe(Effect.provide(transferLayer)),
   );
 }
+
+it.effect(
+  "denies unresolved edit choices without falling back to a writable invocation server",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, h, files, requests } = yield* sheetCommandHarness("edit");
+      const invalid = namedOption("server", "malformed");
+      expect(replyContent(yield* invoke("251", [invalid]))).toBe(selectionDenied);
+      const valid = namedOption("server", choiceValue({ id: north, name: h.serverName }));
+      h.revoke();
+      expect(replyContent(yield* invoke("252", [valid]))).toBe(selectionDenied);
+      expect(
+        replyContent(
+          yield* invoke("253", [invalid, { type: Kind.Boolean, name: "cancel", value: true }]),
+        ),
+      ).toBe("Cancelled. Nothing was saved.");
+      expect(h.reads).toEqual([]);
+      expect(requests).toEqual([]);
+      expect(files).toEqual([]);
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("pending", true, [north, south]))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+);
+
+it.effect("rechecks the server choice before resuming a private edit", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume, requests } = yield* sheetCommandHarness("edit");
+    const selected = namedOption("server", choiceValue({ id: north, name: h.serverName }));
+    const opening = yield* Effect.forkChild(
+      invoke("255", [selected, namedOption("group", "schedules")]),
+    );
+    yield* TestClock.adjust("1 second");
+    expect(yield* Fiber.join(opening)).toContain("resume:true");
+    const reads = [...h.reads];
+    const checks = [...requests];
+    h.serverName = "Renamed";
+    expect(replyContent(yield* invoke("256", [resume]))).toBe(selectionDenied);
+    expect(h.reads).toEqual(reads);
+    expect(requests).toEqual(checks);
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))),
+    Effect.provide(Unstorage.memoryLayer),
+  ),
+);
+
+it.effect("prompts for a missing edit server in DMs without reading any workspace", () =>
+  Effect.gen(function* () {
+    const { invoke, h } = yield* sheetCommandHarness("edit");
+    delete h.interaction.guild;
+    expect(replyContent(yield* invoke("254", []))).toBe(
+      "Choose an accessible server in /sheet edit.",
+    );
+    expect(h.reads).toEqual([]);
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(transferLayer)),
+);
 
 const connectLayer = ConfigProvider.layer(
   ConfigProvider.fromUnknown({ SHEET_WEB_BASE_URL: "https://example.org" }),
