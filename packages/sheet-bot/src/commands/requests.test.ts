@@ -1504,9 +1504,16 @@ for (const ambiguous of [false, true]) {
             Effect.provideService(Ix.Interaction, original),
           ),
         ).toMatchObject({ report: { failedMemberIds: ambiguous ? [] : ["900"] } });
-        expect(replies).toMatchObject([
-          { content: ambiguous ? expect.stringContaining("processing") : selectionDenied },
-        ]);
+        expect(replies[0]).toMatchObject({
+          content: expect.stringMatching(
+            /Starting lockdown cleanup.*unconfirmed.*North.*Running <#200>.*Role 700.*Request #123456789012345678 · Server 100/s,
+          ),
+          components: [
+            { components: [{ label: "Check status", custom_id: "request:" + original.id }] },
+          ],
+        });
+        if (ambiguous) expect(replies).toHaveLength(1);
+        else expect(replies.at(-1)).toEqual({ content: selectionDenied, components: [] });
       }).pipe(Effect.provide(Unstorage.memoryLayer)),
   );
 }
@@ -1680,7 +1687,10 @@ it.effect(
       );
       expect(spy).toHaveBeenCalledTimes(4);
       spy.mockRestore();
-      expect(replies).toMatchObject([{ content: expect.stringContaining("couldn't start") }]);
+      expect(replies.at(-1)).toMatchObject({
+        content: expect.stringContaining("couldn't start"),
+        components: [],
+      });
       const restart = Effect.gen(function* () {
         const load = loadKickRecovery(
           storage,

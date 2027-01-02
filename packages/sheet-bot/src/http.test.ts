@@ -463,6 +463,17 @@ class ConfirmationTranscript extends Context.Service<
   }
 >()("test/ConfirmationTranscript") {}
 
+const confirmationReceipt = (command: "kick" | "checkin", serverId: string) =>
+  [
+    command === "kick" ? "Starting lockdown cleanup." : "Starting check-in.",
+    "Submission unconfirmed. Check status before trying again.",
+    command === "kick"
+      ? "Room A · hour 3 · Running <#200> · Role 700"
+      : "Room A · hour 3 · Running <#200> · Check-in <#300>",
+    "Request #123456789012345679 · Server " + serverId,
+    "Use /requests with this number to check later.",
+  ].join("\n");
+
 for (const command of ["kick", "checkin"] as const)
   it.effect(
     `routes the ${command} receipt to the private confirmation in South for North’s room`,
@@ -608,11 +619,8 @@ for (const command of ["kick", "checkin"] as const)
           }),
           { flags: MessageFlags.Ephemeral },
           expect.objectContaining({
-            content: expect.stringContaining(
-              command === "kick"
-                ? "Submitting lockdown request #123456789012345679"
-                : "Request #123456789012345679",
-            ),
+            allowed_mentions: { parse: [] },
+            content: confirmationReceipt(command, server.id),
             components: [
               {
                 type: 1,

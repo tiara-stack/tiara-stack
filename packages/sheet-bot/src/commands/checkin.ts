@@ -14,7 +14,8 @@ import {
   requestKey,
   retryClaimKey,
   RetryClaim,
-  queuedReceipt,
+  roomSubmissionPending,
+  startingRoomReceipt,
 } from "../utils/requestReceipt";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { InteractionsRegistry } from "dfx/gateway";
@@ -54,7 +55,6 @@ type CheckinTestAutoWorkflowInput = Omit<CheckinsTestAutoInput, "responseReferen
 const checkinEnqueueRejectedMessage = "I couldn't start the check-in. Please try again.";
 const checkinTestAutoEnqueueRejectedMessage =
   "I couldn't start the auto check-in test. Please try again.";
-const checkinEnqueuePendingMessage = "Delivery unconfirmed. Check status on the original request.";
 const checkinTestAutoEnqueuePendingMessage =
   "The auto check-in test is still processing. I'll update this message when it finishes.";
 
@@ -106,7 +106,7 @@ export const enqueueCheckin = Effect.fn("checkin.enqueueWorkflow")(function* (
         });
     }
     // Publish before dispatch so a fast workflow summary always wins the edit race.
-    const receipt = yield* queuedReceipt(record, undefined, "starting");
+    const receipt = yield* startingRoomReceipt(record, input);
     if (!("components" in receipt))
       return yield* response.editReply({
         payload: { content: "Could not save the request. No check-in sent." },
@@ -125,14 +125,14 @@ export const enqueueCheckin = Effect.fn("checkin.enqueueWorkflow")(function* (
           return workflowClient.enqueueCheckinsOpen(request, { invocationId });
         }),
       report: (content) => {
-        if (content === checkinEnqueuePendingMessage) return Effect.void;
+        if (content === roomSubmissionPending) return Effect.void;
         dispatched = false;
         return response.editReply({ payload: { content, components: [] } });
       },
       clientOwnsInvocationId: true,
       rejectedMessage: checkinEnqueueRejectedMessage,
       unauthorizedMessage: denied,
-      pendingMessage: checkinEnqueuePendingMessage,
+      pendingMessage: roomSubmissionPending,
     });
   }).pipe(Effect.ensuring(cleanup));
 });

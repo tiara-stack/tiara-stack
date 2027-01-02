@@ -117,6 +117,7 @@ describe("feature flag command protected enqueue path", () => {
       ).pipe(Effect.provideService(Ix.Interaction, { ...original, id: number }));
       expect(messages).toEqual([expect.stringContaining("Request #123456789012345678")]);
       expect(messages[0]).toContain("couldn't confirm");
+      expect(messages[0]).toContain("Flag: team-submission-confirmations");
       expect(messages[0]).toContain("Announcement destination: <#123456789012345670>.");
       expect(attempts).toEqual([expect.any(String)]);
       const replies: unknown[] = [];

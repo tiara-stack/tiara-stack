@@ -19,6 +19,8 @@ Across all five edit groups, rejected private replies left no usable approval. S
 
 Import reviews showed the escaped upload name inline or in the private report. Changed names or bytes required a new preview. Failed attachment delivery, cancellation, replacement and expiry blocked submission. Activation and retry approvals stayed unavailable until delivery. A failed retry prompt preserved the saved revision receipt without granting activation. Connection, kick and check-in tests also covered undelivered reviews.
 
+Private check-in and kick receipts showed the request number, server, reviewed room, running channel, hour and Check status button. Check-ins named the delivery channel and kick showed the role. A lost acknowledgement left the status button available without a second dispatch. Kick retries kept the original request number. A failed index write preserved the warning and direct lookup. Feature receipts identified the flag and announcement destination.
+
 Check-in, kick and room order tests verified the private selection denial when access was missing or revoked. Review and enqueue failures prevented delivery. Verified callers still received guidance for changed destinations and missing configuration.
 
 Feature autocomplete verified the application owner before listing servers. Named choices returned explicit numeric IDs in servers and DMs. Submission and confirmation checked current ownership and the selected server again. Invalid IDs, stale selections and uncertain or revoked access failed privately without falling back to the invoking server.

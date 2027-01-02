@@ -27,7 +27,12 @@ import {
 
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { decodeWorkflowInvocationId, makeWorkflowInvocationId } from "sheet-workflow-http-client";
-import { queuedReceipt, RequestRecord, requestKey } from "../utils/requestReceipt";
+import {
+  roomSubmissionPending,
+  startingRoomReceipt,
+  RequestRecord,
+  requestKey,
+} from "../utils/requestReceipt";
 import { Effect, Layer, Option, Predicate, Schema } from "effect";
 
 import {
@@ -45,8 +50,6 @@ import { enqueueSheetWorkflow } from "../utils/sheetWorkflowMigration";
 import { registerGlobalAutocompleteLayer } from "../utils/registerGlobalCommandLayer";
 
 const kickEnqueueRejectedMessage = "I couldn't start member cleanup. Please try again.";
-const kickEnqueuePendingMessage =
-  "Member cleanup is still processing. I'll update this message when it finishes.";
 export const enqueueKick = Effect.fn("kick.enqueueWorkflow")(function* (
   response: Pick<CommandInteractionResponseContext, "editReply">,
   workflowClient: Pick<SheetWorkflowHttpClientShape, "enqueueMembersKick">,
@@ -64,20 +67,17 @@ export const enqueueKick = Effect.fn("kick.enqueueWorkflow")(function* (
     operation: "Lockdown cleanup",
     reference: { invocationId, contractIdentity: "members.kick", wireVersion: "1" },
   } as const;
-  if (!recovery) {
-    const receipt = yield* queuedReceipt(record);
-    if (!receipt.components)
-      return yield* response.editReply({
-        payload: { content: "Could not save the cleanup request. No roles removed." },
-      });
-    yield* response.editReply({
-      payload: {
-        ...receipt,
-        content:
-          "Submitting lockdown request #" + requestNumber + ". Check /requests for progress.",
-      },
+  const receipt = yield* startingRoomReceipt(record, input, recovery ? requestNumber : undefined);
+  if (!receipt.components)
+    return yield* response.editReply({
+      payload: { content: "Could not save the cleanup request. No roles removed." },
     });
-  }
+  const removeReceipt = recovery
+    ? Effect.void
+    : Effect.tryPromise(() =>
+        storage.compareAndRemoveItem(requestKey(owner.id, confirmation), record),
+      ).pipe(Effect.ignore({ log: true }));
+  yield* response.editReply({ payload: receipt }).pipe(Effect.onError(() => removeReceipt));
   yield* enqueueSheetWorkflow({
     response,
     operation: "member cleanup",
@@ -109,17 +109,14 @@ export const enqueueKick = Effect.fn("kick.enqueueWorkflow")(function* (
     },
     report: (content) =>
       Effect.gen(function* () {
-        if (content !== denied || recovery)
-          return yield* response.editReply({ payload: { content } });
-        yield* Effect.tryPromise(() =>
-          storage.compareAndRemoveItem(requestKey(owner.id, confirmation), record),
-        ).pipe(Effect.ignore({ log: true }));
+        if (content === roomSubmissionPending) return;
+        yield* removeReceipt;
         yield* response.editReply({ payload: { content, components: [] } });
       }),
     clientOwnsInvocationId: true,
     rejectedMessage: kickEnqueueRejectedMessage,
     unauthorizedMessage: denied,
-    pendingMessage: kickEnqueuePendingMessage + " Request #" + requestNumber,
+    pendingMessage: roomSubmissionPending,
   });
 });
 

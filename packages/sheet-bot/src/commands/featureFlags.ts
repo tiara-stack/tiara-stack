@@ -21,7 +21,7 @@ import {
 import { makeRoomConfirmation, reply, reviewButtons } from "./roomConfirmation";
 import { makeRoomPicker } from "./scheduleRooms";
 import { prefixedUnstorageLayer } from "../discord/cache";
-import { enqueueWithReceipt } from "../utils/requestReceipt";
+import { enqueueWithReceipt, receiptLabel } from "../utils/requestReceipt";
 import {
   ApplicationIntegrationType,
   InteractionContextType,
@@ -54,10 +54,14 @@ export const enqueueFeatureFlag = Effect.fn("featureFlag.enqueueWorkflow")(funct
     `Feature flag ${input.enabled ? "enable" : "disable"} request`,
     "workspaces.featureFlags.setAndDeliver",
     (options) => workflowClient.enqueueWorkspacesFeatureFlagsSetAndDeliver(input, options),
-    input.reviewedConversationId
-      ? "Announcement destination: <#" + input.reviewedConversationId + ">."
-      : "No sendable channel. No announcement will be sent.",
+    [
+      "Flag: " + receiptLabel(input.flagName),
+      input.reviewedConversationId
+        ? "Announcement destination: <#" + input.reviewedConversationId + ">."
+        : "No sendable channel. No announcement will be sent.",
+    ].join("\n"),
   ).pipe(
+    Effect.map((receipt) => ({ ...receipt, allowed_mentions: { parse: [] } })),
     Effect.catch((error) =>
       Effect.succeed({
         content: Predicate.isTagged("WorkflowInvocationUnauthorized")(error)

@@ -246,8 +246,10 @@ for (const action of ["enable", "disable"] as const) {
         },
       ]);
       expect(result.replies[1]).toEqual({
+        allowed_mentions: { parse: [] },
         content: [
           `Feature flag ${action} request queued.`,
+          "Flag: " + flag.value,
           "No sendable channel. No announcement will be sent.",
           `Request #123456789012345678 · Server ${targetGuildId}`,
           "Use /requests with this number to check later.",

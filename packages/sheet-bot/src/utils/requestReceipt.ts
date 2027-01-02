@@ -5,7 +5,7 @@ import { ButtonStyle, ComponentType } from "discord-api-types/v10";
 import { Effect, Predicate, Schema } from "effect";
 import { makeWorkflowInvocationId, type WorkflowInvocationId } from "sheet-workflow-http-client";
 import { SheetWorkflowHttpRequestContext } from "../services/sheetWorkflowHttp";
-import { WorkspaceId } from "sheet-workflow-contracts";
+import { type CheckinReview, type KickReview, WorkspaceId } from "sheet-workflow-contracts";
 
 export const requestPrefix = "request:";
 export const CheckinTarget = Schema.Struct({
@@ -63,11 +63,7 @@ export const statusButton = (number: string, retry = false) => [
   },
 ];
 
-export const queuedReceipt = (
-  record: typeof RequestRecord.Type,
-  details?: string,
-  state: "queued" | "starting" | "uncertain" = "queued",
-) =>
+const saveReceipt = (record: typeof RequestRecord.Type) =>
   Effect.gen(function* () {
     const storage = yield* Unstorage;
     const owner = yield* Interaction.user();
@@ -81,23 +77,84 @@ export const queuedReceipt = (
       (yield* Effect.tryPromise(() =>
         storage.addOrderedMember(requestIndexKey(owner.id), number.padStart(20, "0"), receiptTtl),
       ).pipe(Effect.isSuccess));
-    const heading = {
-      starting: "Starting check-in. Check status before sending again.",
-      queued: `${record.operation} queued.`,
-      uncertain: `I couldn't confirm whether ${record.operation} was queued. Check status before repeating this request.`,
-    }[state];
-    const content = [
-      heading,
+    return { number, saved, indexed };
+  });
+
+const receiptPayload = (
+  workspaceId: typeof WorkspaceId.Type,
+  { number, saved, indexed }: { number: string; saved: boolean; indexed?: boolean },
+  heading: string,
+  details?: string,
+) => {
+  const content = [
+    heading,
+    details,
+    `Request #${number} · Server ${workspaceId}`,
+    saved && indexed === false ? "This request may be missing from My requests." : undefined,
+    saved
+      ? "Use /requests with this number to check later."
+      : "Status lookup is unavailable. Do not repeat this request.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return saved ? { content, components: statusButton(number) } : { content };
+};
+
+export const queuedReceipt = (
+  record: typeof RequestRecord.Type,
+  details?: string,
+  state: "queued" | "uncertain" = "queued",
+) =>
+  Effect.map(saveReceipt(record), (receipt) =>
+    receiptPayload(
+      record.workspaceId,
+      receipt,
+      state === "queued"
+        ? `${record.operation} queued.`
+        : `I couldn't confirm whether ${record.operation} was queued. Check status before repeating this request.`,
       details,
-      `Request #${number} · Server ${record.workspaceId}`,
-      saved && !indexed ? "This request may be missing from My requests." : undefined,
-      saved
-        ? "Use /requests with this number to check later."
-        : "Status lookup is unavailable. Do not repeat this request.",
-    ]
-      .filter(Boolean)
-      .join("\n");
-    return saved ? { content, components: statusButton(number) } : { content };
+    ),
+  );
+
+// Keep unbounded names on one line. The verified channel ID remains
+// visible even if the label needs shortening.
+export const receiptLabel = (name: string) => {
+  const label = JSON.stringify(name.slice(0, 120))
+    .slice(1, -1)
+    .replaceAll(/[\\*_`~|[\]()<>]/gu, "\\$&")
+    .replaceAll(/[\u0085\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu, " ")
+    .replaceAll("@", "\\u0040");
+  return name.length > 120 ? label + "…" : label;
+};
+
+const roomDetails = (reviewed: CheckinReview | KickReview, running: string | undefined) => {
+  const room = receiptLabel(reviewed.room ?? "Room") + " · hour " + reviewed.hour;
+  if ("checkinConversationId" in reviewed)
+    return `${room} · Running <#${reviewed.runningConversationId}> · Check-in <#${reviewed.checkinConversationId}>`;
+  return [room, running && `Running <#${running}>`, reviewed.roleId && `Role ${reviewed.roleId}`]
+    .filter(Boolean)
+    .join(" · ");
+};
+
+export const roomSubmissionPending = "Submission unconfirmed. Check status before trying again.";
+
+// Publish before dispatch. A late enqueue acknowledgement must never replace
+// a workflow's final reply. A cleanup retry continues the original request.
+export const startingRoomReceipt = (
+  record: typeof RequestRecord.Type,
+  input: { reviewed?: CheckinReview | KickReview | undefined; conversationId?: string | undefined },
+  originalNumber?: string,
+) =>
+  Effect.gen(function* () {
+    const receipt = originalNumber
+      ? { number: originalNumber, saved: true }
+      : yield* saveReceipt(record);
+    const heading = `Starting ${record.operation.toLowerCase()}.\n${roomSubmissionPending}`;
+    const details = input.reviewed && roomDetails(input.reviewed, input.conversationId);
+    return {
+      ...receiptPayload(record.workspaceId, receipt, heading, details),
+      allowed_mentions: { parse: [] },
+    };
   });
 
 type Reference = typeof RequestRecord.Type.reference;
