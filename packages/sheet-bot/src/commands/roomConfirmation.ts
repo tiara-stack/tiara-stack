@@ -89,6 +89,7 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
   command: string;
   cancelled: string;
   retry: string;
+  denied?: string;
   resolve: (request: Request) => Effect.Effect<unknown, unknown, Ix.Interaction>;
   matchesLocation?: (input: Input, ix: typeof Ix.Interaction.Service) => boolean;
   send: (input: Input) => Effect.Effect<unknown, unknown, R>;
@@ -140,12 +141,15 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
         if (yield* Ref.getAndSet(entry.claimed, true)) return;
         return { entry, action: match.action };
       });
-    const stillCurrent = (entry: Pending) =>
+    const rejection = (entry: Pending) =>
       Effect.gen(function* () {
         const current = yield* options.resolve(entry.request);
-        return (
-          Equal.equals(current, entry.target) && (yield* Clock.currentTimeMillis) < entry.expires
-        );
+        if (current === undefined) return options.denied ?? options.retry;
+        if (
+          !Equal.equals(current, entry.target) ||
+          (yield* Clock.currentTimeMillis) >= entry.expires
+        )
+          return options.retry;
       });
     const select = Effect.gen(function* () {
       const response = yield* InteractionResponse;
@@ -155,7 +159,8 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
         return yield* reply(`This review is unavailable or expired. Run ${options.command} again.`);
       const { entry, action } = claimed;
       if (action === "cancel") return yield* reply(options.cancelled);
-      if (!(yield* stillCurrent(entry))) return yield* reply(options.retry);
+      const reason = yield* rejection(entry);
+      if (reason !== undefined) return yield* reply(reason);
       yield* options.send(entry.target.input);
     });
     return { deliver, select };

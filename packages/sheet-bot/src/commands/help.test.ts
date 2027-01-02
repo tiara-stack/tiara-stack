@@ -159,6 +159,10 @@ it.live("links the opt-in announcement to the migration heading in TiaraDocs", (
         "announcement channel privately before choosing **Confirm** within five minutes",
       );
       expect(instructions).toContain("the flag changes without an announcement");
+      expect(instructions).toContain("choose an owner-only server suggestion by name");
+      expect(instructions).toContain(
+        "Each suggestion supplies the displayed ID. There is no default server",
+      );
       expect(instructions).not.toContain("For `/slot list`, enter the target server’s Discord ID");
       expect(instructions).toContain("The acknowledgement and any denial stay private");
       expect(instructions).toContain("resume:true choice:2 field:encoding range:bold");

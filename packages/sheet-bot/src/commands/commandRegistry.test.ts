@@ -5,6 +5,8 @@ import { HttpClient } from "effect/unstable/http";
 import { ConfigProvider, Context, Effect, Layer, Match } from "effect";
 import { vi } from "vitest";
 import { commandLayers } from "./layers";
+import { interaction } from "./commandFixture";
+import { ApplicationCommandOptionType } from "discord-api-types/v10";
 
 vi.mock("dfx-discord-utils/discord", async (importOriginal) => {
   const actual = await importOriginal<typeof import("dfx-discord-utils/discord")>();
@@ -74,10 +76,11 @@ vi.mock("../services", async (importOriginal) => {
 const RegisteredCommands = Context.Service<{
   commands: Discord.ApplicationCommandCreateRequest[];
   featureButtons: string[];
+  featureSearches: boolean[];
 }>("test/registeredCommands");
 it.effect("registers the complete release vocabulary", () =>
   Effect.gen(function* () {
-    const { commands, featureButtons } = yield* RegisteredCommands;
+    const { commands, featureButtons, featureSearches } = yield* RegisteredCommands;
     const unexpected = () => Effect.die("Registration must be offline");
     const httpClient = HttpClient.make(unexpected);
     yield* Layer.build(Layer.mergeAll(...commandLayers)).pipe(
@@ -88,6 +91,18 @@ it.effect("registers the complete release vocabulary", () =>
               Match.value(d).pipe(
                 Match.tag("GlobalApplicationCommand", ({ command }) => {
                   commands.push(command);
+                }),
+                Match.tag("Autocomplete", ({ predicate }) => {
+                  const ix = interaction("100", "200", "feature");
+                  if (
+                    predicate(ix.data, {
+                      type: ApplicationCommandOptionType.String,
+                      name: "server",
+                      value: "",
+                      focused: true,
+                    })
+                  )
+                    featureSearches.push(true);
                 }),
                 Match.tag("MessageComponent", ({ predicate }) => {
                   for (const action of ["confirm", "cancel"]) {
@@ -118,6 +133,7 @@ it.effect("registers the complete release vocabulary", () =>
       ),
       Effect.scoped,
     );
+    expect(featureSearches).toEqual([true]);
     expect(featureButtons.sort()).toEqual(["cancel", "confirm"]);
     const actual: Record<string, string> = {};
     for (const command of commands) {
@@ -130,7 +146,13 @@ it.effect("registers the complete release vocabulary", () =>
     }
     expect(actual).toEqual(release);
   }).pipe(
-    Effect.provide(Layer.sync(RegisteredCommands, () => ({ commands: [], featureButtons: [] }))),
+    Effect.provide(
+      Layer.sync(RegisteredCommands, () => ({
+        commands: [],
+        featureButtons: [],
+        featureSearches: [],
+      })),
+    ),
   ),
 );
 
@@ -148,8 +170,8 @@ const release = {
   "room status": "server~ room~",
   "room set": "server~ room~ name channel~ checkin_channel~ role~",
   "room unset": "server~ room~ channel:boolean checkin_channel:boolean role:boolean",
-  "feature enable": "flag_name! server!",
-  "feature disable": "flag_name! server!",
+  "feature enable": "flag_name! server!~",
+  "feature disable": "flag_name! server!~",
   fillers: "start_hour!:integer end_hour!:integer room~ server~",
   kick: "server~ room~ retry hour:number",
   "dm checkin status": "platform=discord",

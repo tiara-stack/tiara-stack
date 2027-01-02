@@ -3,6 +3,9 @@ import { expect, it } from "@effect/vitest";
 import { TestClock } from "effect/testing";
 import { interaction as commandInteraction } from "./commandFixture";
 import { Ix } from "dfx";
+import { handlers } from "dfx/Interactions/handlers";
+import type { APIApplicationCommandAutocompleteInteraction } from "dfx/types";
+import { featureAccess, featureServerAutocomplete, type FeatureDirectory } from "./featureServers";
 import { CommandHelper } from "dfx/Interactions/commandHelper";
 import type { APIChatInputApplicationCommandInteraction } from "dfx/types";
 import {
@@ -23,6 +26,7 @@ import {
   Context,
   Data,
   Effect,
+  Fiber,
   ConfigProvider,
   Deferred,
   Layer,
@@ -43,6 +47,7 @@ import { makePreferenceCommand } from "./preference";
 class Unauthorized extends Data.TaggedError("WorkflowInvocationUnauthorized")<{
   message: string;
 }> {}
+const selectionDenied = "I couldn’t access that selection. Check your selection or permissions.";
 const guild = "123456789012345680";
 const otherUserId = "123456789012345684";
 const targetGuildId = "123456789012345682";
@@ -57,13 +62,21 @@ const unusedWorkflow = {
   list: () => Stream.die("Unexpected workflow list"),
 };
 
+const north = { id: targetGuildId, name: "North" };
+const south = { id: guild, name: "South" };
+const directory: FeatureDirectory = {
+  application: () => Effect.succeed({ id: "application-1", owner: { id: ownerUserId } }),
+  list: () => Effect.succeed([north, south]),
+  get: (id) =>
+    id === targetGuildId
+      ? Effect.succeed(north)
+      : Effect.die("Never fall back to the invocation server"),
+};
 const commands = {
-  feature: makeFeatureReview(() =>
-    Effect.gen(function* () {
-      const ix = yield* Ix.Interaction;
-      return ix.user?.id === ownerUserId ? null : undefined;
-    }),
-  ).pipe(Effect.flatMap((handler) => buildFeatureFlagCommand(handler.submit))),
+  feature: makeFeatureReview({
+    authorize: featureAccess(directory, () => Effect.succeed(true)),
+    destination: () => Effect.succeed(null),
+  }).pipe(Effect.flatMap((handler) => buildFeatureFlagCommand(handler.submit))),
   dm: makePreferenceCommand,
 };
 const makeHarness = (
@@ -73,10 +86,11 @@ const makeHarness = (
 ) => {
   const calls: unknown[] = [];
   const replies: unknown[] = [];
+  const enqueueAccess = { revoked: false };
   const capture = <const Identity extends string>(contractIdentity: Identity, input: unknown) =>
     Effect.gen(function* () {
       const actor = Option.getOrThrow(yield* Effect.serviceOption(SheetWorkflowHttpRequestContext));
-      if (name === "feature" && actor.discordUserId !== ownerUserId)
+      if (name === "feature" && (actor.discordUserId !== ownerUserId || enqueueAccess.revoked))
         return yield* Effect.fail(new Unauthorized({ message: "Owner required" }));
       calls.push({ actor, input, contractIdentity });
       if (name === "dm") yield* Deferred.succeed(done, undefined);
@@ -124,7 +138,7 @@ const makeHarness = (
     ),
   };
 
-  return { calls, replies, services, response };
+  return { calls, replies, services, response, enqueueAccess };
 };
 const Harness = Context.Service<ReturnType<typeof makeHarness>>("MessagingTestHarness");
 
@@ -206,7 +220,7 @@ it.effect("requires an explicit feature server even inside a guild", () =>
     ]);
     expect(result.calls).toEqual([]);
     expect(result.replies[1]).toEqual({
-      content: "Provide a valid server ID to change a feature flag.",
+      content: selectionDenied,
     });
   }),
 );
@@ -319,27 +333,56 @@ it.effect("shows the owner denial privately without accepting a feature change",
     ]);
     expect(result.calls).toEqual([]);
     expect(result.replies[1]).toEqual({
-      content: "Only the TiaraBot owner can change feature flags.",
+      content: selectionDenied,
     });
   }),
 );
 
 const featureFixture = Effect.gen(function* () {
-  const { services, calls, replies, response } = yield* Harness;
+  const { services, calls, replies, response, enqueueAccess } = yield* Harness;
   const state = {
     channel: "123456789012345690",
     allowed: true,
     failPreview: false,
     unavailable: false,
   };
-  const handler = yield* makeFeatureReview((id) =>
-    state.unavailable
-      ? Effect.fail(new Error("Cache unavailable"))
-      : Effect.sync(() => {
-          expect(id).toBe(targetGuildId);
-          return state.allowed ? { id: state.channel, name: "news" } : undefined;
-        }),
-  ).pipe(Effect.provide(services));
+  const reads: string[] = [];
+  const access = { owner: ownerUserId, unverified: false, stale: false, permissionError: false };
+  const liveDirectory: FeatureDirectory = {
+    ...directory,
+    application: () =>
+      Effect.gen(function* () {
+        reads.push("owner");
+        if (access.unverified) return yield* Effect.fail(new Error("Owner unavailable"));
+        return { id: "application-1", owner: { id: access.owner } };
+      }),
+    list: () =>
+      Effect.sync(() => {
+        reads.push("list");
+        return [north, south];
+      }),
+    get: (id) =>
+      Effect.sync(() => {
+        reads.push("server " + id);
+        return access.stale ? south : north;
+      }),
+  };
+  const handler = yield* makeFeatureReview({
+    authorize: featureAccess(liveDirectory, () =>
+      Effect.gen(function* () {
+        reads.push("capabilities");
+        if (access.permissionError) return yield* Effect.fail(new Error("Access unavailable"));
+        return state.allowed;
+      }),
+    ),
+    destination: (id) =>
+      Effect.gen(function* () {
+        reads.push("channels");
+        if (state.unavailable) return yield* Effect.fail(new Error("Cache unavailable"));
+        expect(id).toBe(targetGuildId);
+        return { id: state.channel, name: "news" };
+      }),
+  }).pipe(Effect.provide(services));
   const command = yield* buildFeatureFlagCommand(handler.submit);
   const invoke = (button?: string, user = ownerUserId, dm = false) => {
     const base = commandInteraction("123456789012345681", user, "feature");
@@ -378,7 +421,7 @@ const featureFixture = Effect.gen(function* () {
     );
   };
   const confirm = "feature-review:confirm:123456789012345678";
-  return { state, calls, replies, invoke, confirm };
+  return { state, calls, replies, invoke, confirm, reads, access, liveDirectory, enqueueAccess };
 }).pipe(
   Effect.provide(
     Layer.effect(
@@ -472,7 +515,8 @@ for (const scenario of ["changed", "revoked", "expired", "cancelled", "undeliver
       yield* invoke(confirm);
       expect(replies.at(-2)).toEqual({ flags: MessageFlags.Ephemeral });
       expect(replies.at(-1)).toMatchObject({
-        content: expect.stringMatching(/unavailable|changed/),
+        content:
+          scenario === "revoked" ? selectionDenied : expect.stringMatching(/unavailable|changed/),
       });
       state.channel = "123456789012345690";
       state.allowed = true;
@@ -481,3 +525,247 @@ for (const scenario of ["changed", "revoked", "expired", "cancelled", "undeliver
     }),
   );
 }
+
+for (const value of [
+  "",
+  "North",
+  " 123456789012345682",
+  "123",
+  "0".repeat(18),
+  "18446744073709551616",
+  "a".repeat(64),
+]) {
+  it.effect(
+    "rejects an invalid explicit feature ID without falling back: " + JSON.stringify(value),
+    () =>
+      Effect.gen(function* () {
+        const result = yield* run("feature", ownerUserId, [
+          { type: Type.Subcommand, name: "enable", options: [flag, { ...server, value }] },
+        ]);
+        expect(result).toEqual({
+          calls: [],
+          replies: [{ flags: MessageFlags.Ephemeral }, { content: selectionDenied }],
+        });
+      }),
+  );
+}
+
+const searchFeatures = (
+  source: FeatureDirectory,
+  user: string,
+  query: string,
+  action = "enable",
+  dm = true,
+) =>
+  Effect.gen(function* () {
+    const base = commandInteraction("123456789012345681", user, "feature");
+    const { guild_id: _guild, member, ...privateIx } = base;
+    const ix: APIApplicationCommandAutocompleteInteraction = {
+      ...(dm ? { ...privateIx, user: member!.user } : base),
+      type: InteractionType.ApplicationCommandAutocomplete,
+      data: {
+        id: base.data.id,
+        name: "feature",
+        type: ApplicationCommandType.ChatInput,
+        options: [
+          {
+            type: Type.Subcommand,
+            name: action,
+            options: [flag, { ...server, value: query, focused: true }],
+          },
+        ],
+      },
+    };
+    const replies: unknown[] = [];
+    const definitions = Ix.builder.add(featureServerAutocomplete(source));
+    const dispatch = handlers(definitions.definitions, (_, response) =>
+      Effect.sync(() => {
+        replies.push(response);
+      }),
+    );
+    yield* dispatch[InteractionType.ApplicationCommandAutocomplete](ix).pipe(
+      Effect.provideService(Ix.Interaction, ix),
+    );
+    expect(replies).toHaveLength(1);
+    return Schema.decodeUnknownSync(
+      Schema.Struct({
+        type: Schema.Literal(8),
+        data: Schema.Struct({
+          choices: Schema.Array(Schema.Struct({ name: Schema.String, value: Schema.String })),
+        }),
+      }),
+    )(replies[0]).data.choices;
+  });
+it.effect("shows owner-only feature suggestions as explicit IDs in DMs and guilds", () =>
+  Effect.gen(function* () {
+    const { liveDirectory, reads, calls } = yield* featureFixture;
+    for (const [action, dm] of [
+      ["enable", true],
+      ["disable", false],
+    ] as const) {
+      expect(yield* searchFeatures(liveDirectory, ownerUserId, "nOr", action, dm)).toEqual([
+        { name: "North · " + targetGuildId, value: targetGuildId },
+      ]);
+    }
+    expect(yield* searchFeatures(liveDirectory, ownerUserId, guild)).toEqual([
+      { name: "South · " + guild, value: guild },
+    ]);
+    expect(reads).toEqual(["owner", "list", "owner", "list", "owner", "list"]);
+    expect(calls).toEqual([]);
+  }),
+);
+it.effect("performs no feature discovery for foreign or uncertain ownership", () =>
+  Effect.gen(function* () {
+    const { liveDirectory, reads, access, invoke, calls, replies } = yield* featureFixture;
+    expect(yield* searchFeatures(liveDirectory, otherUserId, "")).toEqual([]);
+    yield* invoke(undefined, otherUserId);
+    access.unverified = true;
+    expect(yield* searchFeatures(liveDirectory, ownerUserId, "")).toEqual([]);
+    yield* invoke(undefined, ownerUserId, true);
+    expect(reads).toEqual(["owner", "owner", "owner", "owner"]);
+    const denial = [{ flags: MessageFlags.Ephemeral }, { content: selectionDenied }];
+    expect(replies).toEqual([...denial, ...denial]);
+    expect(calls).toEqual([]);
+  }),
+);
+for (const change of ["owner", "stale", "permissionError", "revoked"] as const) {
+  it.effect("revalidates a feature choice on submission after " + change, () =>
+    Effect.gen(function* () {
+      const { liveDirectory, access, state, reads, invoke, calls, replies } = yield* featureFixture;
+      expect(yield* searchFeatures(liveDirectory, ownerUserId, "North")).toHaveLength(1);
+      if (change === "owner") access.owner = otherUserId;
+      else if (change === "revoked") state.allowed = false;
+      else access[change] = true;
+      yield* invoke(undefined, ownerUserId, true);
+      expect(reads).not.toContain("channels");
+      expect(replies).toEqual([{ flags: MessageFlags.Ephemeral }, { content: selectionDenied }]);
+      expect(calls).toEqual([]);
+    }),
+  );
+}
+it.effect(
+  "does not send or expose a destination when feature ownership changes before confirmation",
+  () =>
+    Effect.gen(function* () {
+      const { access, invoke, confirm, replies, reads, calls } = yield* featureFixture;
+      yield* invoke();
+      access.owner = otherUserId;
+      yield* invoke(confirm);
+      expect(reads).toEqual([
+        "owner",
+        "server " + targetGuildId,
+        "capabilities",
+        "channels",
+        "owner",
+      ]);
+      expect(replies.at(-1)).toEqual({ content: selectionDenied });
+      expect(calls).toEqual([]);
+    }),
+);
+it.effect(
+  "keeps duplicate long server names distinct, bounds results and fails closed when listing fails",
+  () =>
+    Effect.gen(function* () {
+      const rows = Array.from({ length: 30 }, (_, i) => ({
+        id: String(BigInt(guild) + BigInt(i)),
+        name: "🚀".repeat(60),
+      }));
+      const choices = yield* searchFeatures(
+        { ...directory, list: () => Effect.succeed(rows) },
+        ownerUserId,
+        "",
+      );
+      expect(choices).toHaveLength(25);
+      expect(new Set(choices.map((c) => c.name)).size).toBe(25);
+      for (const choice of choices) {
+        expect(choice.name.length).toBeLessThanOrEqual(100);
+        expect(choice.name.endsWith(choice.value)).toBe(true);
+      }
+      expect(
+        yield* searchFeatures(
+          { ...directory, list: () => Effect.fail(new Error("No directory")) },
+          ownerUserId,
+          "",
+        ),
+      ).toEqual([]);
+    }),
+);
+
+it.effect("times out an uncertain feature owner without opening the server directory", () =>
+  Effect.gen(function* () {
+    const result = yield* searchFeatures(
+      {
+        ...directory,
+        application: () => Effect.never,
+        list: () => Effect.die("Unauthorized discovery"),
+      },
+      ownerUserId,
+      "",
+    ).pipe(Effect.forkChild);
+    yield* TestClock.adjust("2 seconds");
+    expect(yield* Fiber.join(result)).toEqual([]);
+  }),
+);
+
+it.effect(
+  "rejects missing, mismatched and conflicting application identity before feature discovery",
+  () =>
+    Effect.gen(function* () {
+      for (const app of [
+        { id: "application-1" },
+        { id: "another", owner: { id: ownerUserId } },
+        { id: "application-1", owner: { id: ownerUserId }, team: { owner_user_id: otherUserId } },
+      ]) {
+        expect(
+          yield* searchFeatures(
+            {
+              ...directory,
+              application: () => Effect.succeed(app),
+              list: () => Effect.die("Unexpected discovery"),
+            },
+            ownerUserId,
+            "",
+          ),
+        ).toEqual([]);
+      }
+    }),
+);
+
+it.effect("searches later owner pages and omits unavailable servers and partial failures", () =>
+  Effect.gen(function* () {
+    const page = Array.from({ length: 200 }, (_, i) => ({
+      id: String(200000000000000000n + BigInt(i)),
+      name: "Other",
+    }));
+    const list: FeatureDirectory["list"] = (after) =>
+      Effect.sync(() => {
+        if (!after) return page;
+        expect(after).toBe(page.at(-1)?.id);
+        return [{ ...south, name: "North", unavailable: true }, north];
+      });
+    expect(yield* searchFeatures({ ...directory, list }, ownerUserId, "north")).toEqual([
+      { name: "North · " + targetGuildId, value: targetGuildId },
+    ]);
+    const failing: FeatureDirectory["list"] = (after) =>
+      after
+        ? Effect.fail(new Error("Second page unavailable"))
+        : Effect.succeed([north, ...page.slice(1)]);
+    expect(yield* searchFeatures({ ...directory, list: failing }, ownerUserId, "north")).toEqual(
+      [],
+    );
+  }),
+);
+
+it.effect("keeps a feature enqueue denial private and consumes the rejected approval", () =>
+  Effect.gen(function* () {
+    const { invoke, confirm, enqueueAccess, replies, calls } = yield* featureFixture;
+    yield* invoke();
+    enqueueAccess.revoked = true;
+    yield* invoke(confirm);
+    expect(replies.at(-2)).toEqual({ flags: MessageFlags.Ephemeral });
+    expect(replies.at(-1)).toEqual({ content: selectionDenied });
+    enqueueAccess.revoked = false;
+    yield* invoke(confirm);
+    expect(calls).toEqual([]);
+  }),
+);
