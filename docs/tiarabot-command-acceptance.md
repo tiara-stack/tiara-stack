@@ -17,6 +17,8 @@ The ten TIA-375 journeys have simulation coverage. Each row combines focused cas
 
 Across all five edit groups, rejected private replies left no usable approval. Schedule tests rejected choices from failed and oversized lists, resumed with a fresh page and saved only the selected entry. Delayed replies could not override cancellation, expiry or a newer prompt.
 
+Import reviews showed the escaped upload name inline or in the private report. Changed names or bytes required a new preview. Failed attachment delivery, cancellation, replacement and expiry blocked submission. Activation and retry approvals stayed unavailable until delivery. A failed retry prompt preserved the saved revision receipt without granting activation. Connection, kick and check-in tests also covered undelivered reviews.
+
 The five-group parity check compared Discord commands with SheetWeb. Users removals covered notes, preferences and the paired monitor ranges through either monitor field. Only the confirmed mapping was removed. Required IDs, names and unrelated configuration survived. Schedule tests covered moves and removal by private choice. Teams retained mappings when labels were cleared or assigned. Private lists paged through 32 long labels within Discord’s limit. A last-page choice renamed only the selected unnamed team. Failed, superseded and expired replies granted no new choices or approvals. Existing tests cover runner intervals, copies, moves and removals, and local and UTC event starts.
 
 Run the focused suites from the workspace root.

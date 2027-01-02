@@ -137,7 +137,7 @@ export const makeFeatureReview = (destination: Destination) =>
         ),
       );
     const resolve = resolveChange(destination);
-    const { save, select } = yield* makeRoomConfirmation({
+    const { deliver, select } = yield* makeRoomConfirmation({
       prefix,
       command: "/feature",
       cancelled: "Cancelled. No feature change submitted.",
@@ -161,15 +161,19 @@ export const makeFeatureReview = (destination: Destination) =>
       if (content.length > 2000)
         return yield* reply("The flag name is too long to review. No change submitted.");
       const response = yield* InteractionResponse;
-      yield* response.editReply({
-        payload: {
-          content,
-          allowed_mentions: { parse: [] },
-          components: [reviewButtons(prefix, ix.id)],
-        },
-      });
-      // A failed Discord edit must never leave a usable approval.
-      yield* save(ix.id, owner, change, target);
+      yield* deliver(
+        ix.id,
+        owner,
+        change,
+        target,
+        response.editReply({
+          payload: {
+            content,
+            allowed_mentions: { parse: [] },
+            components: [reviewButtons(prefix, ix.id)],
+          },
+        }),
+      );
     });
     return { submit, select, prefix };
   });

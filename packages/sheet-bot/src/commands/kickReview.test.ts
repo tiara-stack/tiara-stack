@@ -25,6 +25,7 @@ const room = {
 const fixture = Effect.gen(function* () {
   const state = {
     allowed: true,
+    rejectDelivery: false,
     retry: undefined as string | undefined,
     requestedHour: undefined as number | undefined,
     deadlines: Array<number | undefined>(),
@@ -124,9 +125,11 @@ const fixture = Effect.gen(function* () {
         events.push(yield* Effect.promise(() => files[0]!.text()));
       }),
     editReply: ({ payload }) =>
-      Effect.sync(() => {
-        events.push(payload);
-      }),
+      state.rejectDelivery
+        ? Effect.fail(new Error("Discord rejected review"))
+        : Effect.sync(() => {
+            events.push(payload);
+          }),
   });
   const run = (button?: string, user = "400", local = false) =>
     (button
@@ -409,5 +412,18 @@ it.effect("rejects a different running room before recovering a retry", () =>
     expect(events).toEqual([ephemeral, { content: expect.stringContaining("/kick") }]);
     expect(state.deadlines).toEqual([]);
     expect(sends).toEqual([]);
+  }),
+);
+
+it.effect("does not accept a kick confirmation after failed preview delivery", () =>
+  Effect.gen(function* () {
+    const { state, run, events, sends, references } = yield* fixture;
+    state.rejectDelivery = true;
+    expect(yield* Effect.isFailure(run())).toBe(true);
+    state.rejectDelivery = false;
+    yield* run("kick-review:confirm:123456789012345678");
+    expect(events.at(-1)).toMatchObject({ content: expect.stringContaining("unavailable") });
+    expect(sends).toEqual([]);
+    expect(references).toEqual([]);
   }),
 );

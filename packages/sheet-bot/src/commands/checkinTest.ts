@@ -71,7 +71,7 @@ export const makeTestHandler = <R>(deps: Dependencies<R>) =>
         Effect.timeout("30 seconds"),
         Effect.catch(() => Effect.succeed(undefined)),
       );
-    const { save, select } = yield* makeRoomConfirmation({
+    const { deliver, select } = yield* makeRoomConfirmation({
       prefix,
       command: "/checkin test",
       cancelled: "Cancelled. No previews sent.",
@@ -94,16 +94,22 @@ export const makeTestHandler = <R>(deps: Dependencies<R>) =>
           content.length > 2000
             ? new File([content], "checkin-destinations.txt", { type: "text/plain" })
             : undefined;
-        yield* save(ix.id, user, hour, target);
+
         const payload: Parameters<typeof response.editReply>[0]["payload"] = {
           content: attachment
             ? "TEST RUN · Review checkin-destinations.txt and confirm within five minutes."
             : content,
           components: [reviewButtons(prefix, ix.id)],
         };
-        yield* attachment
-          ? response.editReplyWithFiles([attachment], { payload })
-          : response.editReply({ payload });
+        yield* deliver(
+          ix.id,
+          user,
+          hour,
+          target,
+          attachment
+            ? response.editReplyWithFiles([attachment], { payload })
+            : response.editReply({ payload }),
+        );
       });
     return { submit, select, prefix };
   });

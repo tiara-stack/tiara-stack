@@ -108,7 +108,7 @@ export const makeSendHandler = <R>(deps: Dependencies<R>) =>
       );
     const send = (input: NonNullable<Effect.Success<ReturnType<typeof resolve>>>["input"]) =>
       deps.send(input.workflow, input.target, input.retryNumber);
-    const { save, select } = yield* makeRoomConfirmation({
+    const { deliver, select } = yield* makeRoomConfirmation({
       prefix,
       command: "/checkin send",
       cancelled: "Cancelled. No check-in sent.",
@@ -123,13 +123,18 @@ export const makeSendHandler = <R>(deps: Dependencies<R>) =>
         const target = yield* resolve(request);
         if (!target) return yield* reply(retry);
         if (target.local && !request.retryNumber) return yield* send(target.input);
-        yield* save(ix.id, user, request, target);
-        yield* response.editReply({
-          payload: {
-            content: `Send check-in to ${target.label}? Confirm within five minutes.`,
-            components: [reviewButtons(prefix, ix.id)],
-          },
-        });
+        yield* deliver(
+          ix.id,
+          user,
+          request,
+          target,
+          response.editReply({
+            payload: {
+              content: `Send check-in to ${target.label}? Confirm within five minutes.`,
+              components: [reviewButtons(prefix, ix.id)],
+            },
+          }),
+        );
       });
     const submit = (command: {
       optionValueOptional: (name: Exclude<keyof Request, "retryNumber">) => Option.Option<unknown>;

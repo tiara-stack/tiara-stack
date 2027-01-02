@@ -99,6 +99,7 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
       request: Request;
       target: { readonly input: Input };
       claimed: Ref.Ref<boolean>;
+      delivered: boolean;
       expires: number;
     };
     const pending = yield* Cache.make<string, Pending>({
@@ -106,15 +107,26 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
       timeToLive: reviewLifetime,
       lookup: () => Effect.die("Unknown review"),
     });
-    const save = (id: string, user: string, request: Request, target: Pending["target"]) =>
+    const deliver = (
+      id: string,
+      user: string,
+      request: Request,
+      target: Pending["target"],
+      sendReview: Effect.Effect<unknown, unknown>,
+    ) =>
       Effect.gen(function* () {
-        yield* Cache.set(pending, id, {
+        const entry: Pending = {
           caller: user,
           request,
           target,
+          delivered: false,
           claimed: yield* Ref.make(false),
           expires: (yield* Clock.currentTimeMillis) + Duration.toMillis(reviewLifetime),
-        });
+        };
+        yield* Cache.set(pending, id, entry);
+        yield* sendReview;
+        // Eviction, expiry or replacement detaches this exact reservation.
+        entry.delivered = true;
       });
     const claim = (id: string) =>
       Effect.gen(function* () {
@@ -124,6 +136,7 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
         const ix = yield* Ix.Interaction;
         if (!entry || entry.caller !== caller(ix)) return;
         if (options.matchesLocation && !options.matchesLocation(entry.target.input, ix)) return;
+        if (!entry.delivered && match.action === "confirm") return;
         if (yield* Ref.getAndSet(entry.claimed, true)) return;
         return { entry, action: match.action };
       });
@@ -145,5 +158,5 @@ export const makeRoomConfirmation = <Request, Input, R>(options: {
       if (!(yield* stillCurrent(entry))) return yield* reply(options.retry);
       yield* options.send(entry.target.input);
     });
-    return { save, select };
+    return { deliver, select };
   });

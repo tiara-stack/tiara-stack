@@ -2,7 +2,7 @@ import { expect, it } from "@effect/vitest";
 import { Ix } from "dfx";
 import { InteractionResponse } from "dfx-discord-utils/utils";
 import { ComponentType, MessageFlags } from "discord-api-types/v10";
-import { Effect, Layer, Option, Schema } from "effect";
+import { Deferred, Effect, Fiber, Layer, Option, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { interaction } from "./commandFixture";
 import { choiceValue, roomValue } from "./context";
@@ -20,6 +20,7 @@ const room = {
 const fixture = Effect.gen(function* () {
   const state = {
     allowed: true,
+    delay: Effect.void,
     configured: true,
     missingChannel: "",
     reviewedDestination: Option.none<string>(),
@@ -78,9 +79,11 @@ const fixture = Effect.gen(function* () {
         return true;
       }),
     editReply: ({ payload }) =>
-      Effect.sync(() => {
-        events.push(payload);
-      }),
+      state.delay.pipe(
+        Effect.map(() => {
+          events.push(payload);
+        }),
+      ),
   });
   const run = (button?: string, user = "400", local = false) =>
     (button
@@ -232,5 +235,26 @@ it.effect("requires fresh confirmation even for a local Retry and rechecks monit
     yield* run(buttons()[0], "400", true);
     expect(events.at(-1)).toEqual({ content: expect.stringContaining("monitor access") });
     expect(sends).toEqual([]);
+  }),
+);
+
+it.effect("keeps remote check-in confirmation disabled until the private review arrives", () =>
+  Effect.gen(function* () {
+    const { state, run, sends } = yield* fixture;
+    const started = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    state.delay = Deferred.succeed(started, undefined).pipe(
+      Effect.andThen(Deferred.await(release)),
+    );
+    const pending = yield* run().pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    state.delay = Effect.void;
+    const confirm = "checkin-send:confirm:123456789012345678";
+    yield* run(confirm);
+    expect(sends).toEqual([]);
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(pending);
+    yield* run(confirm);
+    expect(sends).toHaveLength(1);
   }),
 );

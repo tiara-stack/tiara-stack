@@ -1811,7 +1811,13 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
       | "enqueueSheetConfigurationActivate"
     >
   > = {},
-  upload?: { text: string; size: number; status: number; onDownload?: () => void },
+  upload?: {
+    text: string;
+    size: number;
+    status: number;
+    filename?: string;
+    onDownload?: () => void;
+  },
 ) {
   const { requests, files, delivery } = yield* Effect.provide(
     CommandTranscript,
@@ -2030,6 +2036,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
       return options.some((o) => o.name === "revision_id") ? "activate" : approvalCommand;
     return approvalCommand === "review" ? "review" : subcommand;
   };
+  const uploadFilename = () => upload?.filename ?? "proposal.json";
   const invoke = (
     id: string,
     options: Array<
@@ -2058,7 +2065,7 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
             attachments: {
               "1": {
                 id: "1",
-                filename: "proposal.json",
+                filename: uploadFilename(),
                 size: upload?.size ?? 0,
                 url: "https://cdn.discordapp.com/attachments/1/proposal.json",
                 proxy_url: "",
@@ -2101,6 +2108,8 @@ const sheetCommandHarness = Effect.fnUntraced(function* (
         }),
       );
       yield* destination.response.awaitInitialResponse;
+      // Let the forked command finish publishing its delivered review.
+      yield* Effect.yieldNow;
       expect(destination.replies[0]).toEqual({ flags: MessageFlags.Ephemeral });
       return JSON.stringify(destination.replies.at(-1));
     }).pipe(Effect.provide(Layer.sync(Harness, () => makeHarness("correction", true, north))));
@@ -9794,3 +9803,237 @@ for (const [action, layer] of [
     );
   }
 }
+
+const importReviewHarness = (filename = "proposal.json") =>
+  sheetCommandHarness(
+    "import",
+    {},
+    {
+      text: JSON.stringify(portable),
+      size: 100,
+      status: 200,
+      filename,
+    },
+  );
+const importStart = [transferServer, transferFile];
+const largeFilename = "very-long-".repeat(260) + "end.json";
+for (const filename of [
+  "proposal.json",
+  "**report**<@123>@everyone\nCancel (action:cancel)\u202E.json",
+  largeFilename,
+]) {
+  it.effect("safely displays the upload name on private import review " + filename.length, () =>
+    Effect.gen(function* () {
+      const { invoke, h, files } = yield* importReviewHarness(filename);
+      const reply = yield* invoke("100", importStart);
+      const content = replyContent(reply);
+      expect(content.length).toBeLessThanOrEqual(2000);
+      expect(content).toContain("approval:100");
+      expect(reply).toContain('"allowed_mentions":{"parse":[]}');
+      const report = files[0] ? yield* Effect.promise(() => files[0]!.text()) : content;
+      expect(report).toContain("Uploaded file:");
+      if (filename === largeFilename) {
+        expect(files[0]?.name).toBe("import-preview.txt");
+        expect(report).toContain(filename);
+      } else if (filename === "proposal.json") expect(content).toContain(filename);
+      else {
+        expect(report).toContain("report");
+        expect(report).not.toMatch(
+          /@everyone|<@123>|\u202E|\nCancel \(action:cancel\)\.json|\*\*report\*\*/u,
+        );
+      }
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(transferLayer)),
+  );
+}
+type DeliveryOutcome = "failed" | "attachment" | "cancelled" | "replaced" | "late" | "success";
+const deliverReview = <E, R, F, S>(
+  { delivery, started, release }: Effect.Success<ReturnType<typeof sheetCommandHarness>>,
+  outcome: DeliveryOutcome,
+  submit: Effect.Effect<string, E, R>,
+  whilePending: Effect.Effect<unknown, F, S>,
+) =>
+  Effect.gen(function* () {
+    if (outcome === "failed" || outcome === "attachment") {
+      delivery.next = failedEditDelivery;
+      return yield* submit;
+    }
+    delivery.next = Deferred.succeed(started, undefined).pipe(
+      Effect.andThen(Deferred.await(release)),
+    );
+    const original = yield* submit.pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    yield* whilePending;
+    if (outcome === "late") yield* TestClock.adjust("60 seconds");
+    yield* Deferred.succeed(release, undefined);
+    const receipt = yield* Fiber.join(original);
+    if (outcome === "late") yield* TestClock.adjust("240 seconds");
+    return receipt;
+  });
+const expectedWrites = (outcome: DeliveryOutcome) =>
+  outcome === "success" || outcome === "replaced" ? 1 : 0;
+for (const outcome of [
+  "failed",
+  "attachment",
+  "cancelled",
+  "replaced",
+  "late",
+  "success",
+] as const) {
+  it.effect("binds import approval to delivered review " + outcome, () =>
+    Effect.gen(function* () {
+      const session = yield* importReviewHarness(
+        outcome === "attachment" ? largeFilename : undefined,
+      );
+      const { invoke, h, delivery } = session;
+      const submit = transferAction("replace", "100");
+      yield* deliverReview(
+        session,
+        outcome,
+        invoke("100", importStart),
+        Effect.gen(function* () {
+          expect(yield* invoke("101", submit)).toContain("Re-upload");
+          if (outcome === "cancelled")
+            expect(yield* invoke("102", transferAction("cancel", "100"))).toContain("cancelled");
+          if (outcome === "replaced")
+            expect(yield* invoke("103", importStart)).toContain("approval:103");
+        }),
+      );
+      if (outcome === "attachment") expect(delivery.attempts[0]).toBe("import-preview.txt");
+      expect(h.queued).toEqual([]);
+      const result = yield* invoke("104", submit);
+      expect(result).toContain(outcome === "success" ? "Saving" : "Re-upload");
+      if (outcome === "replaced")
+        expect(yield* invoke("105", transferAction("replace", "103"))).toContain("Saving");
+      expect(h.queued).toHaveLength(expectedWrites(outcome));
+    }).pipe(Effect.provide(transferLayer)),
+  );
+}
+for (const outcome of ["failed", "replaced", "late", "success"] as const) {
+  it.effect("binds activation approval to delivered review " + outcome, () =>
+    Effect.gen(function* () {
+      const session = yield* sheetCommandHarness("review");
+      const { invoke, h } = session;
+      yield* deliverReview(
+        session,
+        outcome,
+        invoke("9901", reviewedRevision),
+        Effect.gen(function* () {
+          expect(yield* invoke("9902", approval)).toContain("expired");
+          if (outcome === "replaced")
+            expect(yield* invoke("9903", reviewedRevision)).toContain("approval:9903");
+        }),
+      );
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("9904", approval)).toContain(
+        outcome === "success" ? "activation queued" : "expired",
+      );
+      if (outcome === "replaced")
+        expect(
+          yield* invoke("9905", [...reviewedRevision, namedOption("approval", "9903")]),
+        ).toContain("activation queued");
+      expect(h.queued).toHaveLength(expectedWrites(outcome));
+    }).pipe(Effect.provide(transferLayer)),
+  );
+
+  it.effect("binds activation retry to delivered review " + outcome, () =>
+    Effect.gen(function* () {
+      const session = yield* scheduleDelivery;
+      const { invoke, start, h } = session;
+      h.simulation.activation = "failed";
+      expect(yield* invoke("7001", [...start, fillOption, isolated])).toContain(
+        "apply_now approval:7001",
+      );
+      const review = () => [publicationServer, namedOption("revision_id", h.getRevision()!)];
+      const retry = (id: string) => [...review(), namedOption("approval", id)];
+      const receipt = yield* deliverReview(
+        session,
+        outcome,
+        invoke("7003", [applyNow], "original", "apply_now"),
+        Effect.gen(function* () {
+          expect(yield* invoke("7010", retry("7003"))).toContain("expired");
+          if (outcome === "replaced")
+            expect(yield* invoke("7011", review(), "original", "review")).toContain(
+              "approval:7011",
+            );
+        }),
+      );
+      if (outcome === "failed" || outcome === "replaced") {
+        expect(receipt).toContain("View changes");
+        expect(receipt).toContain(h.getRevision()!);
+        expect(receipt).not.toContain("approval:");
+      }
+      expect(h.queued).toHaveLength(3);
+      expect(yield* invoke("7012", retry("7003"))).toContain(
+        outcome === "success" ? "activation queued" : "expired",
+      );
+      if (outcome === "replaced")
+        expect(yield* invoke("7013", retry("7011"))).toContain("activation queued");
+      expect(h.queued).toHaveLength(3 + expectedWrites(outcome));
+    }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("never enables a connection mapping approval after a failed private review", () =>
+  Effect.gen(function* () {
+    const handoff = yield* GoogleHandoff;
+    const { invoke, h, delivery } = yield* sheetCommandHarness("connect", {
+      sheetsVerifyMetadata: handoff.metadata,
+    });
+    expect(yield* invoke("300", replacementInput("preview"))).toContain("approval:300");
+    handoff.authorize("preview");
+    delivery.next = failedEditDelivery;
+    expect(yield* invoke("301", replacementInput("resume", "300"))).toContain("couldn't complete");
+    expect(yield* invoke("302", replacementInput("replace", "301"))).toContain("expired");
+    expect(h.queued).toEqual([]);
+  }).pipe(
+    Effect.provide(replacementLayer()),
+    Effect.provide(transferLayer),
+    Effect.provide(connectLayer),
+  ),
+);
+
+it.effect(
+  "includes the reviewed filename in both the attachment and the private instructions",
+  () =>
+    Effect.gen(function* () {
+      const filename = "roster.json";
+      const text = JSON.stringify({
+        ...portable,
+        configuration: { ...live, teams: labelRoster(4) },
+      });
+      const { invoke, files, h } = yield* sheetCommandHarness(
+        "import",
+        {},
+        { text, size: text.length, status: 200, filename },
+      );
+      const preview = replyContent(yield* invoke("410", importStart));
+      expect(preview).toContain(filename);
+      expect(preview).toContain("approval:410");
+      expect(preview.length).toBeLessThanOrEqual(2000);
+      expect(files[0]?.name).toBe("import-preview.txt");
+      expect(yield* Effect.promise(() => files[0]!.text())).toContain(filename);
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("411", transferAction("replace", "410"))).toContain("Saving");
+      expect(h.queued).toHaveLength(1);
+    }).pipe(Effect.provide(transferLayer)),
+);
+it.effect("re-previews an explicitly renamed import even when the bytes are identical", () =>
+  Effect.gen(function* () {
+    const upload = {
+      text: JSON.stringify(portable),
+      size: 100,
+      status: 200,
+      filename: "first.json",
+    };
+    const { invoke, h } = yield* sheetCommandHarness("import", {}, upload);
+    expect(yield* invoke("420", importStart)).toContain("first.json");
+    upload.filename = "second.json";
+    const changed = yield* invoke("421", [...transferAction("replace", "420"), transferFile]);
+    expect(changed).toContain("second.json");
+    expect(changed).toContain("approval:421");
+    expect(h.queued).toEqual([]);
+    expect(yield* invoke("422", transferAction("replace", "421"))).toContain("Saving");
+    expect(h.queued).toHaveLength(1);
+  }).pipe(Effect.provide(transferLayer)),
+);

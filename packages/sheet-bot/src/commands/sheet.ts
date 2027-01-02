@@ -1060,6 +1060,85 @@ const makeExportSubCommand = Effect.gen(function* () {
   );
 });
 
+// Both the delivery reservation and its eventual approval use the same
+// deadline, including when a permission or metadata check delays consumption.
+const unexpiredSlot =
+  <A extends object>(cache: Cache.Cache<string, A>, deadline: (slot: A) => number | undefined) =>
+  (key: string) =>
+    Effect.gen(function* () {
+      const slot = Option.getOrUndefined(yield* Cache.getOption(cache, key));
+      if (!slot) return;
+      const expires = deadline(slot);
+      if (expires === undefined || (yield* Clock.currentTimeMillis) < expires) return slot;
+    });
+
+// A private review owns its slot while Discord is delivering it. Publication
+// fills that same slot without extending the original approval deadline.
+type ReviewOwner = string | symbol;
+type ReviewSlot<A> = { owner: ReviewOwner; expires: number; value?: A };
+const makeReviewedCheckpoints = <A extends object>() =>
+  Effect.gen(function* () {
+    const cache = yield* Cache.make<string, ReviewSlot<A>>({
+      capacity: 2048,
+      timeToLive: "5 minutes",
+      lookup: () => Effect.die("Unknown approval"),
+    });
+    const locked = (yield* Semaphore.make(1)).withPermits(1);
+    const current = unexpiredSlot(cache, (slot) => slot.expires);
+    const reserve = (key: string, owner: ReviewOwner) =>
+      Effect.gen(function* () {
+        yield* Cache.set(cache, key, {
+          owner,
+          expires: (yield* Clock.currentTimeMillis) + 300_000,
+        });
+      });
+    const pending = (key: string, owner: ReviewOwner) =>
+      current(key).pipe(
+        Effect.map((slot) => (slot?.owner === owner && !slot.value ? slot : undefined)),
+      );
+    const read = (
+      key: string,
+      matches: (value: A) => boolean,
+      action: "keep" | "consume" | { replaceWith: ReviewOwner },
+    ) =>
+      locked(
+        Effect.gen(function* () {
+          const slot = yield* current(key);
+          if (!slot?.value || !matches(slot.value)) return;
+          if (action === "consume") yield* Cache.invalidate(cache, key);
+          else if (action !== "keep") yield* reserve(key, action.replaceWith);
+          return { value: slot.value, expires: slot.expires };
+        }),
+      );
+    return {
+      read,
+      cancel: (key: string, owner?: ReviewOwner) =>
+        locked(
+          Effect.gen(function* () {
+            if (owner !== undefined && (yield* current(key))?.owner !== owner) return false;
+            yield* Cache.invalidate(cache, key);
+            return true;
+          }),
+        ),
+      reserve: (key: string, owner: ReviewOwner) => locked(reserve(key, owner)),
+      isReserved: (key: string, owner: ReviewOwner) =>
+        locked(pending(key, owner).pipe(Effect.map(Predicate.isNotUndefined))),
+      publish: (key: string, owner: ReviewOwner, value: A) =>
+        locked(
+          Effect.gen(function* () {
+            const slot = yield* pending(key, owner);
+            if (!slot) return false;
+            slot.value = value;
+            return true;
+          }),
+        ),
+      consume: (key: string, matches: (value: A) => boolean, expired: string) =>
+        read(key, matches, "consume").pipe(
+          Effect.flatMap((result) => (result ? Effect.void : publicationError(expired))),
+        ),
+    };
+  });
+
 type ImportReview = {
   id: string;
   attachment: ConfigurationAttachment;
@@ -1067,28 +1146,7 @@ type ImportReview = {
   checkpoint: string;
   expires: number;
 };
-export const makeImportReviews = Effect.gen(function* () {
-  const cache = yield* Cache.make<string, ImportReview>({
-    capacity: 2048,
-    timeToLive: "5 minutes",
-    lookup: () => Effect.die("Unknown import"),
-  });
-  const locked = (yield* Semaphore.make(1)).withPermits(1);
-  return {
-    remember: (key: string, review: ImportReview) => locked(Cache.set(cache, key, review)),
-    read: (key: string, id: string | undefined, keep: boolean) =>
-      locked(
-        Effect.gen(function* () {
-          const review = Option.getOrUndefined(yield* Cache.getOption(cache, key));
-          if (!review || review.id !== id || review.expires <= (yield* Clock.currentTimeMillis))
-            return;
-          if (!keep) yield* Cache.invalidate(cache, key);
-          return review;
-        }),
-      ),
-    clear: (key: string) => locked(Cache.invalidate(cache, key)),
-  };
-});
+export const makeImportReviews = makeReviewedCheckpoints<Omit<ImportReview, "expires">>();
 
 const importActions = Schema.Literals(["preview", "save", "replace", "cancel", "export"]);
 const reupload = (workspaceId: string) =>
@@ -1138,13 +1196,23 @@ const openImportReview = Effect.fn("sheet.openImportReview")(function* (
   action: typeof importActions.Type,
   approval: string | undefined,
 ) {
+  const id = (yield* Ix.Interaction).id;
   if (action === "preview") {
-    yield* reviews.clear(key);
+    yield* reviews.reserve(key, id);
     return undefined;
   }
-  const review = yield* reviews.read(key, approval, action === "export");
+  if (action === "cancel") {
+    if (!approval || !(yield* reviews.cancel(key, approval)))
+      return yield* publicationError(reupload(workspaceId));
+    return undefined;
+  }
+  const review = yield* reviews.read(
+    key,
+    (value) => value.id === approval,
+    action === "export" ? "keep" : { replaceWith: id },
+  );
   if (!review) return yield* publicationError(reupload(workspaceId));
-  return review;
+  return { ...review.value, expires: review.expires };
 });
 
 const readImportCheckpoint = Effect.fn("sheet.readImportCheckpoint")(function* (
@@ -1180,14 +1248,50 @@ const readImportCheckpoint = Effect.fn("sheet.readImportCheckpoint")(function* (
 const approvedImport = (
   review: ImportReview | undefined,
   digest: string,
+  filename: string,
   checkpoint: string,
   action: typeof importActions.Type,
   pending: boolean,
 ) =>
   review !== undefined &&
   review.digest === digest &&
+  review.attachment.filename === filename &&
   review.checkpoint === checkpoint &&
   action === (pending ? "replace" : "save");
+
+// Keep control characters, direction overrides and Discord mentions literal.
+// Quote before escaping so filenames containing a literal escape stay distinct.
+const importFilename = (filename: string) =>
+  literalDraftText(
+    JSON.stringify(filename).replace(
+      /[@\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+      (character) => "\\u{" + character.codePointAt(0)?.toString(16) + "}",
+    ),
+  );
+
+const sendImportPreview = (
+  response: Pick<CommandInteractionResponseContext, "editReply" | "editReplyWithFiles">,
+  filename: string,
+  instructions: string,
+  report: string,
+) => {
+  const file = "Uploaded file: " + importFilename(filename);
+  const findings = file + "\n" + report;
+  const content = instructions + "\n" + findings;
+  const allowed_mentions = { parse: [] };
+  if (content.length <= 2000) return response.editReply({ payload: { content, allowed_mentions } });
+  const notice = "Review the attached filename, findings and changes.";
+  const summary = [instructions, file, notice].join("\n");
+  return response.editReplyWithFiles(
+    [new File([findings], "import-preview.txt", { type: "text/plain" })],
+    {
+      payload: {
+        content: summary.length <= 2000 ? summary : instructions + "\n" + notice,
+        allowed_mentions,
+      },
+    },
+  );
+};
 
 export const runSheetImport = (
   server: Option.Option<string>,
@@ -1231,7 +1335,9 @@ export const runSheetImport = (
         return yield* reply(
           "Import rejected. Use valid UTF-8 Sheet Configuration JSON (version 1). Nothing was saved.",
         );
-      if (approvedImport(review, digest, checkpoint, action, !!draft)) {
+      const id = (yield* Ix.Interaction).id;
+      if (!(yield* reviews.isReserved(key, id))) return yield* reply(reupload(workspaceId));
+      if (approvedImport(review, digest, attachment.filename, checkpoint, action, !!draft)) {
         return yield* saveConfigurationImport({
           response,
           workflowClient,
@@ -1241,7 +1347,6 @@ export const runSheetImport = (
           diagnostics,
         });
       }
-      const id = (yield* Ix.Interaction).id;
       const report = previewReport(live, draft, configuration, diagnostics);
       const instructions = [
         review ? "File, action or workspace state changed. Review again." : "",
@@ -1254,19 +1359,9 @@ export const runSheetImport = (
       ]
         .filter(Boolean)
         .join("\n");
-      yield* reviews.remember(key, {
-        id,
-        attachment,
-        digest,
-        checkpoint,
-        expires: (yield* Clock.currentTimeMillis) + 300000,
-      });
-      const content = instructions + "\n" + report;
-      if (content.length <= 2000) return yield* reply(content);
-      return yield* response.editReplyWithFiles(
-        [new File([report], "import-preview.txt", { type: "text/plain" })],
-        { payload: { content: instructions + "\nReview the attached findings and changes." } },
-      );
+      yield* sendImportPreview(response, attachment.filename, instructions, report);
+      if (!(yield* reviews.publish(key, id, { id, attachment, digest, checkpoint })))
+        return yield* reply(reupload(workspaceId));
     }),
   );
 
@@ -1327,7 +1422,7 @@ const connectActions = Schema.Literals([
 ]);
 type ConnectTurn = { ticket: string; nonce?: string };
 const makeConnectTurns = Effect.gen(function* () {
-  const active = yield* Cache.make<string, ConnectTurn>({
+  const active = yield* Cache.make<string, { turn: ConnectTurn; delivered: boolean }>({
     capacity: 2048,
     timeToLive: "5 minutes",
     lookup: () => Effect.die("Unknown connection prompt"),
@@ -1340,7 +1435,12 @@ const makeConnectTurns = Effect.gen(function* () {
     lookup: () => Effect.die("Unknown connection deadline"),
   });
   const locked = (yield* Semaphore.make(1)).withPermits(1);
-  const get = (key: string) => Cache.getOption(active, key).pipe(Effect.map(Option.getOrUndefined));
+  const get = (key: string) =>
+    Cache.getOption(active, key).pipe(
+      Effect.map((slot) =>
+        Option.isSome(slot) && slot.value.delivered ? slot.value.turn : undefined,
+      ),
+    );
   return {
     get,
     expired: (key: string) =>
@@ -1348,20 +1448,28 @@ const makeConnectTurns = Effect.gen(function* () {
         const deadline = yield* Cache.getOption(deadlines, key);
         return Option.isSome(deadline) && deadline.value <= (yield* Clock.currentTimeMillis);
       }),
-    remember: (key: string, turn: ConnectTurn, parent: string | undefined) =>
+    reserve: (key: string, turn: ConnectTurn, parent: string | undefined) =>
       locked(
         Effect.gen(function* () {
           // A delayed resume must not recreate an alias after cancellation.
           if (parent && (yield* get(parent))?.ticket !== turn.ticket)
             return yield* publicationError("Connection review changed or expired.");
-          yield* Cache.set(active, key, turn);
+          const slot = { turn, delivered: false };
+          yield* Cache.set(active, key, slot);
           yield* Cache.set(deadlines, key, (yield* Clock.currentTimeMillis) + 300_000);
+          return locked(
+            Effect.gen(function* () {
+              if (Option.getOrUndefined(yield* Cache.getOption(active, key)) !== slot)
+                return yield* publicationError("Connection review changed or expired.");
+              slot.delivered = true;
+            }),
+          );
         }),
       ),
     close: (ticket: string) =>
       locked(
         Effect.gen(function* () {
-          for (const [key, turn] of yield* Cache.entries(active)) {
+          for (const [key, { turn }] of yield* Cache.entries(active)) {
             if (turn.ticket !== ticket) continue;
             yield* Cache.invalidate(active, key);
             yield* Cache.invalidate(deadlines, key);
@@ -1374,7 +1482,11 @@ type ConnectSession = {
   turns: Effect.Success<typeof makeConnectTurns>;
   approval: string | undefined;
 };
-const connectInstructions = (workspaceId: string, number: string, action: string) =>
+const connectInstructions = (
+  workspaceId: string,
+  number: string,
+  action: typeof connectActions.Type,
+) =>
   `/sheet connect server:${workspaceId} spreadsheet:<same ID> action:${action} approval:${number}`;
 const connectReview = (
   workspaceId: string,
@@ -1415,9 +1527,7 @@ const connectReview = (
     else lines.push(`Run /sheet check server:${workspaceId}.`);
   }
   const content = lines.join("\n");
-  return content.length <= 2000
-    ? content
-    : "Review too long for Discord. Use the private SheetWeb link to review the mappings.";
+  return content.length <= 2000 ? content : undefined;
 };
 type MetadataReader = SheetWorkflowHttpClientShape["sheetsVerifyMetadata"];
 const loadMetadata = SheetWorkflowHttpRequestContext.asInteractionUser(
@@ -1506,8 +1616,6 @@ const connectionTurn = Effect.fn("sheet.connectionTurn")(function* (
   return { ...turn, action };
 });
 const connectionReply = Effect.fn("sheet.connectionReply")(function* ({
-  session,
-  prefix,
   workspaceId,
   id,
   number,
@@ -1515,8 +1623,6 @@ const connectionReply = Effect.fn("sheet.connectionReply")(function* ({
   selected,
   preview,
 }: {
-  session: ConnectSession | undefined;
-  prefix: string;
   workspaceId: string;
   id: string;
   number: string;
@@ -1524,15 +1630,6 @@ const connectionReply = Effect.fn("sheet.connectionReply")(function* ({
   selected: typeof connectActions.Type;
   preview: typeof SheetConnectPreview.Type | undefined;
 }) {
-  if (session)
-    yield* session.turns.remember(
-      prefix + number,
-      {
-        ticket,
-        ...(preview ? { nonce: preview.nonce } : {}),
-      },
-      selected === "preview" ? undefined : prefix + session.approval,
-    );
   if (preview) return connectReview(workspaceId, id, preview, number);
   const url = new URL("/dashboard/?connect=google", yield* config.sheetWebBaseUrl);
   url.hash = ticket;
@@ -1616,6 +1713,11 @@ const cancelConnectPrompt = Effect.fn("sheet.cancelConnectPrompt")(function* (
   return cancelReplies[outcome] + " " + status;
 });
 
+const connectHandle = (
+  ticket: string,
+  preview: typeof SheetConnectPreview.Type | undefined,
+): ConnectTurn => (preview ? { ticket, nonce: preview.nonce } : { ticket });
+
 export const runSheetConnect = (
   server: Option.Option<string>,
   input: string,
@@ -1661,18 +1763,26 @@ export const runSheetConnect = (
         return yield* reply(
           `This spreadsheet is already verified and pending. Nothing changed. Resume with /sheet status server:${workspaceId}.`,
         );
-      return yield* reply(
-        yield* connectionReply({
-          session,
-          prefix,
-          workspaceId,
-          id,
-          number,
-          ticket: result.ticket,
-          selected,
-          preview: result.preview,
-        }),
+      const content = yield* connectionReply({
+        workspaceId,
+        id,
+        number,
+        ticket: result.ticket,
+        selected,
+        preview: result.preview,
+      });
+      if (!content)
+        return yield* reply(
+          "Review too long for Discord. Use the private SheetWeb link to review the mappings.",
+        );
+      if (!session) return yield* reply(content);
+      const publish = yield* session.turns.reserve(
+        prefix + number,
+        connectHandle(result.ticket, result.preview),
+        selected === "preview" ? undefined : prefix + session.approval,
       );
+      yield* reply(content);
+      yield* publish;
     }),
   );
 
@@ -2484,62 +2594,42 @@ const tabChange = (reviewed: Tabs, current: Tabs) => {
 };
 type Approval = { id: string; revisionId: string; version: number; live: string | null };
 const makeApprovals = Effect.gen(function* () {
-  const cache = yield* Cache.make<string, { approval: Approval; tabs?: Tabs | undefined }>({
-    capacity: 2048,
-    timeToLive: "5 minutes",
-    lookup: () => Effect.die("Unknown approval"),
-  });
-  // Track the in-flight correction separately. Even a review that has since
-  // been consumed must prevent an older activation from issuing a retry.
-  const retryOwners = yield* Cache.make<string, string>({
-    capacity: 2048,
-    timeToLive: "5 minutes",
-    lookup: () => Effect.die("Unknown correction"),
-  });
-  const locked = (yield* Semaphore.make(1)).withPermits(1);
+  const slots = yield* makeReviewedCheckpoints<{ approval: Approval; tabs?: Tabs | undefined }>();
   return {
-    beginCorrection: (key: string, id: string) => locked(Cache.set(retryOwners, key, id)),
-    remember: (key: string, approval: Approval, tabs?: Tabs) =>
-      locked(
-        Effect.gen(function* () {
-          if (tabs) {
-            const owner = yield* Cache.getOption(retryOwners, key);
-            if (Option.isNone(owner) || owner.value !== approval.id) return false;
-          }
-          yield* Cache.invalidate(retryOwners, key);
-          yield* Cache.set(cache, key, { approval, tabs });
-          return true;
-        }),
-      ),
-    // Re-read under the lock so a late failure cannot remove a newer review.
+    beginCorrection: slots.reserve,
+    reserve: slots.reserve,
+    isReserved: slots.isReserved,
+    publish: (key: string, approval: Approval, tabs?: Tabs) =>
+      slots.publish(key, approval.id, { approval, tabs }),
     invalidateRetry: (key: string, id: string, revisionId: string) =>
-      locked(
-        Effect.gen(function* () {
-          const current = yield* Cache.getOption(cache, key);
-          if (Option.isNone(current) || !current.value.tabs) return;
-          const approval = current.value.approval;
-          if (approval.id === id && approval.revisionId === revisionId)
-            yield* Cache.invalidate(cache, key);
-        }),
-      ),
+      slots
+        .read(
+          key,
+          ({ approval, tabs }) =>
+            !!tabs && approval.id === id && approval.revisionId === revisionId,
+          "consume",
+        )
+        .pipe(Effect.asVoid),
     check: (key: string, workspaceId: string, value: Approval, tabs?: Tabs) =>
-      locked(
-        Effect.gen(function* () {
-          const current = yield* Cache.getOption(cache, key);
-          if (Option.isNone(current) || !Equal.equals(current.value.approval, value))
-            return yield* publicationError(
-              `Review changed or expired. Run /sheet review server:${workspaceId} revision_id:${historyRevisionArgument(value.revisionId)} again.`,
-            );
-          if (tabs === undefined) return current.value.tabs !== undefined;
-          yield* Cache.invalidate(cache, key);
-          const change = current.value.tabs ? tabChange(current.value.tabs, tabs) : "same";
-          if (change === "changed")
-            return yield* publicationError(
-              `Spreadsheet changed. Run /sheet review server:${workspaceId} revision_id:${historyRevisionArgument(value.revisionId)} again.`,
-            );
-          return change === "renamed";
-        }),
-      ),
+      Effect.gen(function* () {
+        const current = yield* slots.read(
+          key,
+          (item) => Equal.equals(item.approval, value),
+          tabs === undefined ? "keep" : "consume",
+        );
+        if (!current)
+          return yield* publicationError(
+            `Review changed or expired. Run /sheet review server:${workspaceId} revision_id:${historyRevisionArgument(value.revisionId)} again.`,
+          );
+        const previous = current.value.tabs;
+        if (tabs === undefined) return previous !== undefined;
+        const change = previous ? tabChange(previous, tabs) : "same";
+        if (change === "changed")
+          return yield* publicationError(
+            `Spreadsheet changed. Run /sheet review server:${workspaceId} revision_id:${historyRevisionArgument(value.revisionId)} again.`,
+          );
+        return change === "renamed";
+      }),
   };
 });
 type Approvals = Effect.Success<typeof makeApprovals>;
@@ -2680,6 +2770,9 @@ const makeReviewSubCommand = (approvals: Approvals, edit: ReturnType<typeof cont
                 client,
                 workflow,
                 Effect.fn("sheet.review")(function* ({ workspaceId, state }, response) {
+                  const id = (yield* Ix.Interaction).id;
+                  const key = (yield* promptKey) + workspaceId;
+                  yield* approvals.reserve(key, id);
                   const { candidate, live } = yield* matchingRevision(
                     client,
                     workspaceId,
@@ -2691,14 +2784,7 @@ const makeReviewSubCommand = (approvals: Approvals, edit: ReturnType<typeof cont
                     client.observeAuthorizationLoadWorkspaceCapabilities,
                     workspaceId,
                   );
-                  const id = (yield* Ix.Interaction).id;
-                  yield* approvals.remember((yield* promptKey) + workspaceId, {
-                    id,
-                    revisionId,
-                    version: state.draftVersion,
-                    live: state.source.revisionId,
-                  });
-                  return yield* response.editReply({
+                  yield* response.editReply({
                     payload: {
                       allowed_mentions: { parse: [] },
                       content: activationInstructions(
@@ -2715,6 +2801,17 @@ const makeReviewSubCommand = (approvals: Approvals, edit: ReturnType<typeof cont
                       ),
                     },
                   });
+                  if (
+                    !(yield* approvals.publish(key, {
+                      id,
+                      revisionId,
+                      version: state.draftVersion,
+                      live: state.source.revisionId,
+                    }))
+                  )
+                    return yield* publicationError(
+                      "Activation review replaced or expired. Review the revision again.",
+                    );
                 }),
                 "publication",
               ),
@@ -2921,46 +3018,6 @@ type DiscardApproval = {
   live: string | null;
   baseline: string | null;
 };
-const makeReviewedCheckpoints = <A extends object>() =>
-  Effect.gen(function* () {
-    const cache = yield* Cache.make<string, A | symbol>({
-      capacity: 2048,
-      timeToLive: "5 minutes",
-      lookup: () => Effect.die("Unknown approval"),
-    });
-    const locked = (yield* Semaphore.make(1)).withPermits(1);
-    const owns = (key: string, owner: symbol) =>
-      Cache.getOption(cache, key).pipe(
-        Effect.map((current) => Option.isSome(current) && current.value === owner),
-      );
-    return {
-      cancel: (key: string) => locked(Cache.invalidate(cache, key)),
-      reserve: (key: string, owner: symbol) => locked(Cache.set(cache, key, owner)),
-      isReserved: (key: string, owner: symbol) => locked(owns(key, owner)),
-      publish: (key: string, owner: symbol, value: A) =>
-        locked(
-          Effect.gen(function* () {
-            if (!(yield* owns(key, owner))) return false;
-            yield* Cache.set(cache, key, value);
-            return true;
-          }),
-        ),
-      consume: (key: string, matches: (current: A) => boolean, expired: string) =>
-        locked(
-          Effect.gen(function* () {
-            const current = yield* Cache.getOption(cache, key);
-            if (
-              Option.isNone(current) ||
-              typeof current.value === "symbol" ||
-              !matches(current.value)
-            )
-              return yield* publicationError(expired);
-            yield* Cache.invalidate(cache, key);
-          }),
-        ),
-    };
-  });
-
 // Reauthorize before exposing either the state or a state-specific read error.
 const loadReviewedState = Effect.fn("sheet.loadReviewedState")(function* (
   client: StatusClient,
@@ -4491,21 +4548,46 @@ const activateCorrection = Effect.fn("sheet.activateCorrection")(function* (
   if (Result.isFailure(match)) return yield* reply(partial + " " + failure);
   const stopped = yield* eligible;
   if (stopped) return yield* reply(partial + " " + failure + " " + stopped);
-  const approval = (yield* Ix.Interaction).id;
-  const stored = yield* approvals.remember(
-    (yield* promptKey) + workspaceId,
-    { id: approval, revisionId, version: current.draftVersion, live: current.source.revisionId },
+  return yield* deliverActivationRetry(
+    reply,
+    approvals,
+    workspaceId,
+    current,
+    revisionId,
     correction.tabs,
+    partial + " " + failure,
   );
-  if (!stored) return yield* reply(partial + " " + failure);
-  return yield* reply(
+});
+
+const deliverActivationRetry = Effect.fn("sheet.deliverActivationRetry")(function* (
+  reply: (content: string) => Effect.Effect<unknown, unknown>,
+  approvals: Approvals,
+  workspaceId: string,
+  current: OwnedSheetConfigurationState,
+  revisionId: string,
+  tabs: Tabs,
+  summary: string,
+) {
+  const approval = (yield* Ix.Interaction).id;
+  const key = (yield* promptKey) + workspaceId;
+  if (!(yield* approvals.isReserved(key, approval))) return yield* reply(summary);
+  const delivered = yield* reply(
     activationInstructions(
-      partial + " " + failure + " Retry activation within five minutes:",
+      summary + " Retry activation within five minutes:",
       revisionId,
       approval,
       workspaceId,
     ),
-  );
+  ).pipe(Effect.isSuccess);
+  if (
+    !delivered ||
+    !(yield* approvals.publish(
+      key,
+      { id: approval, revisionId, version: current.draftVersion, live: current.source.revisionId },
+      tabs,
+    ))
+  )
+    return yield* reply(summary);
 });
 
 const reauthorizePublication = Effect.fn("sheet.reauthorizePublication")(function* (
@@ -4815,13 +4897,7 @@ const makePrompts = Effect.gen(function* () {
   const locked = (yield* Semaphore.make(1)).withPermits(1);
   // Check the original deadline under the ownership lock on both lookup
   // and consumption. Metadata verification can outlive an approval.
-  const current = (key: string) =>
-    Effect.gen(function* () {
-      const slot = Option.getOrUndefined(yield* Cache.getOption(prompts, key));
-      const deadline = slot?.prompt?.expiresAt;
-      if (deadline !== undefined && (yield* Clock.currentTimeMillis) >= deadline) return;
-      return slot;
-    });
+  const current = unexpiredSlot(prompts, (slot) => slot.prompt?.expiresAt);
   return (
     key: string,
     resume: boolean,

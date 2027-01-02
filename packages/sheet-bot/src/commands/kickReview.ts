@@ -208,7 +208,7 @@ const parseRequest = (command: Command): Request | undefined => {
 export const makeKickHandler = <R>(deps: Dependencies<R>) =>
   Effect.gen(function* () {
     const resolve = resolveCleanup(deps);
-    const { save, select } = yield* makeRoomConfirmation({
+    const { deliver, select } = yield* makeRoomConfirmation({
       prefix,
       command: "/kick",
       cancelled: "Cancelled. No roles removed.",
@@ -235,7 +235,7 @@ export const makeKickHandler = <R>(deps: Dependencies<R>) =>
         content.length > 2000
           ? new File([ids.join("\n")], "lockdown-members.txt", { type: "text/plain" })
           : undefined;
-      yield* save(ix.id, user, request.retry ? { ...request, previewIds: ids } : request, target);
+
       const payload: Parameters<typeof response.editReply>[0]["payload"] = {
         content: attachment
           ? `Remove lockdown role? ${target.label} · Review ${ids.length} members in lockdown-members.txt. Confirm within five minutes.`
@@ -261,9 +261,15 @@ export const makeKickHandler = <R>(deps: Dependencies<R>) =>
           },
         ],
       };
-      yield* attachment
-        ? response.editReplyWithFiles([attachment], { payload })
-        : response.editReply({ payload });
+      yield* deliver(
+        ix.id,
+        user,
+        request.retry ? { ...request, previewIds: ids } : request,
+        target,
+        attachment
+          ? response.editReplyWithFiles([attachment], { payload })
+          : response.editReply({ payload }),
+      );
     });
     return { submit, select, prefix };
   });
