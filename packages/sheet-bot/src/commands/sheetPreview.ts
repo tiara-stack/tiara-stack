@@ -402,10 +402,9 @@ const gridTarget = (
 
 const userDisplay = (tabs: Tabs, range?: Users["userIds"]) => {
   if (!range) return "none";
-  const tab = tabs.find((t) => t.sheetId === range.sheetId);
-  return tab
-    ? literalDraftText(formatSheetRangeOption(tab.title, range) ?? "invalid")
-    : "missing tab";
+  const title =
+    tabs.find((t) => t.sheetId === range.sheetId)?.title ?? "Missing tab " + range.sheetId;
+  return literalDraftText(formatSheetRangeOption(title, range) ?? "invalid");
 };
 const userColumnHeight = (range: Users["userIds"] | undefined, tabs: Tabs) => {
   const tab = tabs.find((t) => t.sheetId === range?.sheetId);
@@ -461,6 +460,62 @@ const mergeUserInput = (input: EditInput, previous?: EditInput): EditInput => {
   };
 };
 
+const monitorPair = {
+  key: "monitors",
+  label: "monitor IDs and names together",
+  fields: ["monitor_ids", "monitor_names"],
+} as const;
+const optionalUsers = {
+  ids: undefined,
+  names: undefined,
+  notes: { key: "userNotes", label: "user notes", fields: ["notes"] },
+  oshis: { key: "oshis", label: "preference values", fields: ["oshis"] },
+  monitor_ids: monitorPair,
+  monitor_names: monitorPair,
+} as const;
+
+const removalHint = (field: typeof userFields.Type) => {
+  const mapping = optionalUsers[field];
+  return mapping ? ["To remove " + mapping.label + ", use range:unset."] : [];
+};
+
+const userRemoval = (
+  next: EditInput,
+  field: typeof userFields.Type,
+  source: WebSheetConfiguration,
+  draft: WebSheetConfiguration | null,
+  live: WebSheetConfiguration | null,
+  tabs: Tabs,
+  liveTabs: Tabs,
+): ReturnType<typeof import("./sheetEntries").entryPreview> => {
+  const mapping = optionalUsers[field];
+  if (!mapping)
+    return { next, preview: "User IDs and names are required. Enter a tab-qualified range." };
+  const { key, label, fields: removed } = mapping;
+  const { [key]: previous, ...users } = source.users;
+  if (previous === undefined)
+    return { next, preview: "Users · " + label + " already unset. Nothing to remove." };
+  const lines = removed.map((name) =>
+    [
+      name,
+      "Live: " + userDisplay(liveTabs, live ? userRanges(live.users)[name] : undefined),
+      "Pending: " + userDisplay(tabs, draft ? userRanges(draft.users)[name] : undefined),
+      "Proposed: unset",
+    ].join(" · "),
+  );
+  return {
+    next,
+    preview: [
+      "Users · workspace-wide · Remove " + label + "?",
+      ...lines,
+      "Activation stops using these mappings across the workspace. Spreadsheet data remains unchanged. Schedule Hours will not move.",
+    ].join("\n"),
+    configuration: { ...source, users },
+    sheetId: undefined,
+    warning: "",
+  };
+};
+
 const usersPreview = (
   workspaceId: string,
   input: EditInput,
@@ -470,7 +525,7 @@ const usersPreview = (
   tabs: Tabs,
   liveTabs: Tabs,
   previous?: EditInput,
-) => {
+): ReturnType<typeof reviewUserRange | typeof userRemoval> => {
   const next = mergeUserInput(input, previous);
   const { field } = next;
   const prompt = (preview: string) => ({ next, preview });
@@ -482,6 +537,8 @@ const usersPreview = (
     )
   )
     return prompt("Omit schedule filters for Users.");
+  if (next.range?.trim() === "unset")
+    return userRemoval(next, field, source, draft, live, tabs, liveTabs);
   const ranges = userRanges(source.users);
   const dependency = userDependency(field, ranges, tabs);
   const lines = [
@@ -494,6 +551,7 @@ const usersPreview = (
     "Proposed: " +
       literalDraftText(next.range?.trim() || "Enter a tab-qualified range, e.g. Users!C8:C."),
     "Dependencies: " + dependency.guidance,
+    ...removalHint(field),
     workspaceCheck(workspaceId),
   ];
   const preview = lines.join("\n");
@@ -582,7 +640,9 @@ const lostSelection = (input: EditInput, count: number) =>
 export const scheduleSettings = Schema.Literals(["encoding", "room", "day", "tab"]);
 const resetFields = Schema.Literals(["monitor", "screenshot", "note"]);
 type Setting = typeof scheduleSettings.Type | typeof resetFields.Type | "break";
-const scheduleSetting = ({ field, range }: EditInput): Setting | undefined => {
+const isScheduleOrderAction = Schema.is(Schema.Literals(["move", "remove"]));
+const scheduleSetting = ({ field, range }: EditInput): Setting | "move" | "remove" | undefined => {
+  if (isScheduleOrderAction(field)) return field;
   if (Schema.is(scheduleSettings)(field)) return field;
   if (field === "break" && range?.trim() === "auto") return field;
   if (Schema.is(resetFields)(field) && range?.trim() === "unset") return field;
@@ -599,12 +659,7 @@ const settingValue = (tabs: Tabs, row: SheetScheduleConfiguration | undefined, f
   );
 };
 
-const changeSetting = (
-  row: SheetScheduleConfiguration,
-  tabs: Tabs,
-  field: Setting,
-  value: string,
-) =>
+const changeSetting = (row: SheetScheduleConfiguration, tabs: Tabs, field: Setting, value = "") =>
   Match.value(field).pipe(
     Match.when("encoding", () =>
       Schema.is(ScheduleEncoding)(value) ? { ...row, encoding: value } : encodingHelp,
@@ -642,19 +697,21 @@ const settingPreview = (
   tabs: Tabs,
   liveTabs: Tabs,
   row: SheetScheduleConfiguration,
-  label: string,
-  field: Setting,
+  label: (row: SheetScheduleConfiguration) => string,
+  notice: string,
+  field: Setting | "move" | "remove",
 ): ReturnType<typeof import("./sheetEntries").entryPreview> => {
+  if (isScheduleOrderAction(field)) return scheduleOrderPreview(next, source, tabs, row, label);
   const current = live?.schedules.find((r) => r.entryId === row.entryId);
   const lines = [
-    label + " · " + field,
+    notice + label(row) + " · " + field,
     "Live: " + literalDraftText(settingValue(liveTabs, current, field)),
     "Pending: " + literalDraftText(settingValue(tabs, draft ? row : undefined, field)),
   ];
   const prompt = (message: string) => ({ next, preview: [...lines, message].join("\n") });
   if (field !== "tab" && !tabTitle(tabs, row))
     return prompt("Schedule tab unavailable. Use field:tab to review a new binding.");
-  const change = changeSetting(row, tabs, field, next.range ?? "");
+  const change = changeSetting(row, tabs, field, next.range);
   if (typeof change === "string") return prompt(change);
   if (!Schema.is(SheetScheduleConfiguration)(change)) return prompt("Invalid schedule value.");
   if (Equal.equals(change, row)) return prompt("No changes. Enter a different value with range.");
@@ -687,6 +744,62 @@ const scheduleLabels = (source: WebSheetConfiguration, tabs: Tabs) => {
   const label = (r: SheetScheduleConfiguration) =>
     `${context(r)} · hours ${literalDraftText(display(tabs, r, "hourRange"))}`;
   return { context, label };
+};
+
+const scheduleOrderPreview = (
+  next: EditInput,
+  source: WebSheetConfiguration,
+  tabs: Tabs,
+  row: SheetScheduleConfiguration,
+  label: (row: SheetScheduleConfiguration) => string,
+): ReturnType<typeof import("./sheetEntries").entryPreview> => {
+  const prompt = (preview: string) => ({ next, preview });
+  if (next.group !== "schedules")
+    return prompt("Choose group:schedules to move or remove a schedule.");
+  const schedules = [...source.schedules];
+  const index = schedules.indexOf(row);
+  const result = (preview: string) => ({
+    next,
+    preview,
+    configuration: { ...source, schedules },
+    sheetId: row.sheetId,
+    warning: "",
+  });
+  if (next.field === "remove") {
+    if (next.range !== undefined) return prompt("Omit range to remove a schedule.");
+    if (!tabTitle(tabs, row))
+      return prompt("Replace the missing tab before removing this schedule.");
+    schedules.splice(index, 1);
+    return result(
+      [
+        "Remove schedule: " + label(row),
+        "Encoding: " + row.encoding,
+        ...fields.literals.map(
+          (f) => f + ": " + literalDraftText(display(tabs, row, schedulePaths[f])),
+        ),
+        "These mappings will be lost. Spreadsheet data remains unchanged.",
+      ].join("\n"),
+    );
+  }
+  const direction = next.range;
+  if (direction !== "up" && direction !== "down")
+    return prompt("Move this schedule with range:up or range:down.");
+  const to = direction === "up" ? index - 1 : index + 1;
+  const neighbor = schedules[to];
+  if (!neighbor) return prompt("This schedule cannot move further " + direction + ".");
+  schedules[index] = neighbor;
+  schedules[to] = row;
+  const first = Math.min(index, to);
+  const order = schedules
+    .slice(first, first + 2)
+    .map((r, i) => String(first + i + 1) + ". " + label(r));
+  return result(
+    [
+      "Move " + label(row) + " " + direction + ". Resulting order:",
+      ...order,
+      "Other entries, mappings and Schedule Hours remain unchanged.",
+    ].join("\n"),
+  );
 };
 
 const schedulePreview = (
@@ -738,17 +851,7 @@ const schedulePreview = (
   );
   const setting = scheduleSetting(input);
   if (setting)
-    return settingPreview(
-      input,
-      source,
-      live,
-      draft,
-      tabs,
-      liveTabs,
-      row,
-      notice + label(row),
-      setting,
-    );
+    return settingPreview(input, source, live, draft, tabs, liveTabs, row, label, notice, setting);
   const result = renderSchedule(workspaceId, row, label(row), input, draft, live, tabs, liveTabs);
   return {
     ...result,

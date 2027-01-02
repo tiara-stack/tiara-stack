@@ -10,7 +10,7 @@ import {
 import { createHash } from "node:crypto";
 import { inlineCode } from "@discordjs/formatters";
 import { combinedDraft, draftChanges, literalDraftText } from "./sheetChanges";
-import { entryPreview, namedActions, sharedCells } from "./sheetEntries";
+import { entryPreview, namedActions, sharedCells, teamLabelPreview } from "./sheetEntries";
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { Ix } from "dfx";
 import {
@@ -3868,6 +3868,12 @@ const namedPreviewInput = (
 };
 const needsEntryTabs = (next: EditInput) =>
   next.group === "teams" || next.retainedEdit?.group === "teams";
+const editingTeamLabel = (group: string, input: EditInput, previous?: EditInput) =>
+  group === "teams" && (input.field ?? previous?.field) === "label";
+
+const conflictingNamedOptions = (input: EditInput) =>
+  hasEventOptions(input) ||
+  [input.room, input.choice, input.page, input.day].some(Predicate.isNotUndefined);
 const previewNamedGroup = (
   group: string,
   input: EditInput,
@@ -3876,10 +3882,9 @@ const previewNamedGroup = (
   describe: () => Effect.Effect<Tabs, unknown, Ix.Interaction>,
 ) =>
   Effect.gen(function* () {
-    if (
-      hasEventOptions(input) ||
-      [input.room, input.choice, input.page, input.day].some(Predicate.isNotUndefined)
-    )
+    if (editingTeamLabel(group, input, previous))
+      return teamLabelPreview(input, previous, source, yield* describe());
+    if (conflictingNamedOptions(input))
       return { next: previous ?? {}, preview: "Choose one configuration group." };
     const key = previous?.entryKey ?? (yield* Random.nextUUIDv4);
     const next = namedPreviewInput(group, input, previous, key);
@@ -4991,7 +4996,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
               .setName("choice")
               .setMinValue(1)
               .setDescription(
-                "Schedule number from your latest private list. Use with resume:true",
+                "Schedule or team label number from your latest private list. Use with resume:true",
               ),
           )
           .addStringOption((o) =>
@@ -5017,7 +5022,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
             o
               .setName("field")
               .setDescription(
-                "Users or schedule field, add a schedule, or before/after/remove for teams and runners",
+                "Users or schedule field, add/move/remove schedules, team label or named entry actions",
               )
               .addChoices(
                 ...[
@@ -5026,6 +5031,8 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
                   ...userFields.literals,
                   ...namedActions.literals,
                   "add",
+                  "move",
+                  "label",
                 ].map((value) => ({
                   name: value,
                   value,

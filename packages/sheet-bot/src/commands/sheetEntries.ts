@@ -482,3 +482,115 @@ export const entryPreview = (
     sheetId: edit.sheetId ?? removal.sheetId,
   };
 };
+
+// Optional team labels cannot be used as the identity of an unnamed team.
+// Bind private numbers to the exact displayed entry and reject stale choices.
+const teamLabelKey = (source: WebSheetConfiguration, team: SheetTeamConfiguration) =>
+  JSON.stringify([source.spreadsheetId, team]);
+const listTeamLabels = (source: WebSheetConfiguration, tabs: Tabs) => {
+  const choices = new Map<number, string>();
+  if (!source.teams.length)
+    return {
+      next: { group: "teams", field: "label" },
+      preview: "No teams yet. Start /sheet edit group:teams with a name and mappings.",
+    };
+  const labels = source.teams.map((team, index) => {
+    choices.set(index + 1, teamLabelKey(source, team));
+    return (
+      "choice:" +
+      (index + 1) +
+      " · " +
+      displayName(team) +
+      " · " +
+      (a1(team, team.userNames, tabs) ?? "invalid")
+    );
+  });
+  return {
+    next: { group: "teams", field: "label", choices },
+    preview: [
+      "Choose a team with resume:true and choice. Use rename for a new label or range:unset to clear it.",
+      ...labels,
+    ].join("\n"),
+  };
+};
+
+const labelOptions = new Set(["group", "field", "choice", "range", "rename"]);
+export const teamLabelPreview = (
+  input: EditInput,
+  previous: EditInput | undefined,
+  source: WebSheetConfiguration,
+  tabs: Tabs,
+): ReturnType<typeof entryPreview> => {
+  const prior = previous?.field === "label" && previous.group === "teams" ? previous : undefined;
+  const choice = input.choice ?? prior?.choice;
+  if (Object.entries(input).some(([key, value]) => value !== undefined && !labelOptions.has(key)))
+    return { next: prior ?? {}, preview: "Use only a team choice with rename or range:unset." };
+  if (choice === undefined) return listTeamLabels(source, tabs);
+  const key = prior?.choices?.get(choice);
+  const matches = source.teams.filter((team) => teamLabelKey(source, team) === key);
+  const selected = matches[0];
+  if (!selected || matches.length !== 1)
+    return {
+      next: {},
+      preview: "This choice is unavailable. Start /sheet edit group:teams field:label again.",
+    };
+  const editing =
+    input.choice !== undefined || input.rename !== undefined || input.range !== undefined;
+  const next: EditInput = editing
+    ? {
+        group: "teams",
+        field: "label",
+        choices: prior?.choices,
+        choice,
+        rename: input.rename,
+        range: input.range,
+      }
+    : (prior ?? {});
+  return reviewTeamLabel(next, source, tabs, selected);
+};
+const validLabel = (
+  next: EditInput,
+  teams: WebSheetConfiguration["teams"],
+  selected: SheetTeamConfiguration,
+) => {
+  if (next.range !== undefined) return next.range === "unset" && next.rename === undefined;
+  const name = next.rename?.trim();
+  return name && !hasName(teams, name, selected);
+};
+const reviewTeamLabel = (
+  next: EditInput,
+  source: WebSheetConfiguration,
+  tabs: Tabs,
+  selected: SheetTeamConfiguration,
+): ReturnType<typeof entryPreview> => {
+  const fail = (preview: string) => ({ next, preview });
+  if (!tabs.some((t) => t.sheetId === selected.sheetId))
+    return fail("Cannot verify the team tab. Nothing was changed.");
+  const name = next.rename?.trim();
+  if (!validLabel(next, source.teams, selected))
+    return fail("Choose a unique rename or range:unset.");
+  const { name: old, ...mapping } = selected;
+  if (old === name) return fail("No changes. Choose a different team label.");
+  const updated = name ? { ...mapping, name } : mapping;
+  if (!Schema.is(SheetTeamConfiguration)(updated))
+    return fail("Enter a valid team label of at most 256 characters.");
+  const teams = replace(source.teams, updated, selected);
+  const report = overlapReport(warningTeams(teams), tabs);
+  if (!report.complete) return fail(report.text);
+  const preview = [
+    name ? "Rename team" : "Clear team label",
+    describeTeam(selected, tabs),
+    "Proposed: " + describeTeam(updated, tabs),
+    "Mappings remain unchanged.",
+    report.text,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return {
+    next,
+    preview,
+    configuration: { ...source, teams },
+    sheetId: selected.sheetId,
+    warning: report.text,
+  };
+};

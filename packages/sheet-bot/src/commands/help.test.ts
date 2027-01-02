@@ -147,6 +147,11 @@ it.live("links the opt-in announcement to the migration heading in TiaraDocs", (
       expect(instructions).toContain("The acknowledgement and any denial stay private");
       expect(instructions).toContain("resume:true choice:2 field:encoding range:bold");
       expect(instructions).toContain("`none`, `regex`, `bold` and `underline`");
+      expect(instructions).toContain("group:users field:notes range:unset");
+      expect(instructions).toContain("field:oshis range:unset");
+      expect(instructions).toContain("removes monitor IDs and names together");
+      expect(instructions).toContain("group:teams field:label");
+      expect(instructions).toContain("field:move range:up");
       expect(instructions).toContain("/sheet history");
       expect(instructions).toContain("`room_key`");
       expect(instructions).toContain("leave `room` empty");

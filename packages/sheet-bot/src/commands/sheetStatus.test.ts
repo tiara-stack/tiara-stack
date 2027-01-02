@@ -116,6 +116,16 @@ const live = {
   runners: [],
   event: { startTimeEpochMs: 0 },
 };
+const optionalUsers = {
+  userIds: range,
+  userSheetNames: { ...range, startColumn: 2, endColumn: 3 },
+  userNotes: { ...range, startColumn: 3, endColumn: 4 },
+  monitors: {
+    ids: { ...range, startColumn: 4, endColumn: 5 },
+    names: { ...range, startColumn: 5, endColumn: 6 },
+  },
+  oshis: { ...range, startColumn: 6, endColumn: 7 },
+};
 const twelveHours = { ...localRange, startRow: 3, endRow: 15 };
 const twelveHourSchedule = {
   ...schedule,
@@ -226,6 +236,7 @@ type Mode =
   | "competition"
   | "correction"
   | "users"
+  | "optional-users"
   | "candidate"
   | "initial"
   | "pending"
@@ -703,12 +714,15 @@ const makeHarness = (
                       hourRange: index === 0 ? { ...localRange, endColumn: 1 } : localRange,
                     })),
                   })),
-                  Match.when("users", () => ({
+                  Match.whenOr("users", "optional-users", (kind) => ({
                     ...live,
-                    users: {
-                      ...userColumns,
-                      ...(monitorColumns ? { monitors: monitorColumns } : {}),
-                    },
+                    users:
+                      kind === "optional-users"
+                        ? optionalUsers
+                        : {
+                            ...userColumns,
+                            ...(monitorColumns ? { monitors: monitorColumns } : {}),
+                          },
                   })),
                   Match.when("competition", () => {
                     const drafts = staging.restoresLive
@@ -9225,6 +9239,189 @@ it.effect("does not confirm an encoding after a same-title tab replacement", () 
     expect(preview).toContain("save_to_draft:7001");
     h.tabId = 42;
     expect(yield* invoke("7002", [savePreview])).not.toContain("queued");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+const optionalUsersLayer = Layer.sync(Harness, () => makeHarness("optional-users", true, north));
+const removeUserMapping = (field: string) => [
+  usersGroup,
+  namedOption("field", field),
+  namedOption("range", "unset"),
+];
+for (const [field, key, ranges] of [
+  ["notes", "userNotes", ["D8:D"]],
+  ["monitor_ids", "monitors", ["E8:E", "F8:F"]],
+  ["monitor_names", "monitors", ["E8:E", "F8:F"]],
+  ["oshis", "oshis", ["G8:G"]],
+] as const) {
+  it.effect("privately previews and removes only Users " + field + " after confirmation", () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      const preview = yield* invoke("7001", [resume, ...removeUserMapping(field)]);
+      expect(preview).toContain("workspace-wide");
+      expect(preview).toContain("Spreadsheet data remains unchanged");
+      expect(preview).toContain("Schedule Hours will not move");
+      for (const a1 of ranges) expect(preview).toContain("'Day Two'!" + a1);
+      expect(preview).toContain("save_to_draft:7001");
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("7002", [savePreview], "caller")).not.toContain("queued");
+      expect(yield* invoke("7003", [savePreview])).toContain("Save to draft queued");
+      yield* invoke("7004", [savePreview]);
+      expect(h.queued).toHaveLength(1);
+      const { [key]: _removed, ...users } = optionalUsers;
+      expect(h.queued).toMatchObject([
+        { workspaceId: north, expectedDraftVersion: 4, configuration: { ...live, users } },
+      ]);
+      expect(h.queued[0]).not.toHaveProperty("configuration.users." + key);
+    }).pipe(Effect.provide(optionalUsersLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+it.effect("does not offer to remove required or already absent Users mappings", () =>
+  Effect.gen(function* () {
+    const { invoke, start, h } = yield* editCommandHarness;
+    for (const field of ["ids", "names", "notes", "monitor_ids", "monitor_names", "oshis"]) {
+      const preview = yield* invoke("7001", [start[0]!, ...removeUserMapping(field)]);
+      expect(preview).toContain(
+        field === "ids" || field === "names" ? "required" : "already unset",
+      );
+      expect(preview).not.toContain("save_to_draft:");
+    }
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const scenario of ["changed", "cancelled", "revoked", "expired"] as const) {
+  it.effect("blocks a " + scenario + " Users removal confirmation", () =>
+    Effect.gen(function* () {
+      const { invoke, resume, h } = yield* editCommandHarness;
+      const preview = yield* invoke("7001", [resume, ...removeUserMapping("monitor_names")]);
+      expect(preview).toContain("save_to_draft:7001");
+      if (scenario === "changed") h.advanceDraft();
+      if (scenario === "cancelled")
+        yield* invoke("7002", [{ type: Kind.Boolean, name: "cancel", value: true }]);
+      if (scenario === "revoked") h.revoke();
+      if (scenario === "expired") yield* TestClock.adjust("5 minutes");
+      const result = yield* invoke("7003", [savePreview]);
+      expect(result).not.toContain("queued");
+      if (scenario === "revoked") expect(result).not.toMatch(/Day Two|North|E8:E|F8:F/);
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(optionalUsersLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+for (const [field, value, choice, expected] of [
+  ["move", "up", 2, ["second", "schedule"]],
+  ["move", "down", 1, ["second", "schedule"]],
+  ["remove", undefined, 1, ["second"]],
+] as const) {
+  it.effect("reviews schedule " + (value ?? field) + " by exact private choice", () =>
+    Effect.gen(function* () {
+      const { invoke, h, resume, prompt } = yield* editCommandHarness;
+      expect(prompt).toContain("choice:2");
+      const preview = yield* invoke("7001", [
+        resume,
+        { type: Kind.Integer, name: "choice", value: choice },
+        namedOption("field", field),
+        ...(value ? [namedOption("range", value)] : []),
+      ]);
+      expect(preview).toContain(value ? "Resulting order" : "Spreadsheet data remains unchanged");
+      expect(preview).toContain("'Day Two'!B8:B");
+      if (value) expect(preview).toContain("Evening!B8:B");
+      expect(preview).toContain("save_to_draft:7001");
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("7002", [savePreview])).toContain("Save to draft queued");
+      expect(h.queued).toMatchObject([
+        {
+          configuration: {
+            schedules: expected.map((entryId) =>
+              entryId === "second" ? { ...schedule, entryId, sheetId: 1 } : schedule,
+            ),
+          },
+        },
+      ]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("multiple", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+
+for (const clear of [true, false]) {
+  it.effect((clear ? "clears" : "assigns") + " a team label without changing its mappings", () =>
+    Effect.gen(function* () {
+      const { invoke, start, h, resume } = yield* editCommandHarness;
+      const list = yield* invoke("7000", [
+        start[0]!,
+        namedOption("group", "teams"),
+        namedOption("field", "label"),
+      ]);
+      expect(list).toContain("choice:1");
+      expect(list).toContain("choice:2");
+      expect(list).not.toMatch(/save_to_draft|private-same-tab/);
+      const preview = yield* invoke("7001", [
+        resume,
+        { type: Kind.Integer, name: "choice", value: clear ? 1 : 2 },
+        clear ? namedOption("range", "unset") : namedOption("rename", "Sky"),
+      ]);
+      expect(preview).toContain("Blue");
+      expect(preview).toContain(clear ? "Clear team label" : "Sky");
+      expect(preview).toContain("share cells");
+      expect(preview).toContain("save_to_draft:7001");
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("7002", [savePreview])).toContain("Save to draft queued");
+      expect(h.queued).toMatchObject([
+        {
+          configuration: {
+            teams: [
+              clear ? team : { ...team, name: "Blue" },
+              { ...team, entryId: "private-same-tab", ...(clear ? {} : { name: "Sky" }) },
+              { ...team, entryId: "private-other-tab", sheetId: 1 },
+            ],
+          },
+        },
+      ]);
+      expect(h.queued[0]).not.toHaveProperty(
+        "configuration.teams[" + (clear ? "0" : "2") + "].name",
+      );
+    }).pipe(Effect.provide(unnamedTeamsLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("rejects unlisted, conflicting and invalid team labels without staging", () =>
+  Effect.gen(function* () {
+    const { invoke, start, h, resume } = yield* editCommandHarness;
+    const label = [start[0]!, namedOption("group", "teams"), namedOption("field", "label")];
+    const choose = { type: Kind.Integer as const, name: "choice", value: 2 };
+    const unset = namedOption("range", "unset");
+    const rename = namedOption("rename", "Sky");
+    expect(yield* invoke("7000", [...label, choose, rename])).not.toContain("save_to_draft:");
+    for (const inputs of [
+      [rename, unset],
+      [namedOption("rename", "Blue")],
+      [namedOption("rename", "x".repeat(257))],
+      [unset],
+    ]) {
+      yield* invoke("7001", label);
+      expect(yield* invoke("7002", [resume, choose, ...inputs])).not.toContain("save_to_draft:");
+    }
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(unnamedTeamsLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("rejects an invalid schedule move or combined removal and rechecks authorization", () =>
+  Effect.gen(function* () {
+    const { invoke, start, h } = yield* editCommandHarness;
+    expect(
+      yield* invoke("6999", [...start, namedOption("field", "move"), namedOption("range", "up")]),
+    ).not.toContain("save_to_draft:");
+    const remove = [...start, namedOption("field", "remove")];
+    expect(yield* invoke("7000", [...remove, namedOption("range", "down")])).not.toContain(
+      "save_to_draft:",
+    );
+    expect(yield* invoke("7001", remove)).toContain("save_to_draft:7001");
+    h.revoke();
+    expect(yield* invoke("7002", [savePreview])).not.toMatch(/queued|Day Two|Room A/);
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
 );

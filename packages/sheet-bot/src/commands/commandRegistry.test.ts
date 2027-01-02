@@ -2,7 +2,7 @@ import { expect, it } from "@effect/vitest";
 import { type Discord, DiscordREST } from "dfx";
 import { InteractionsRegistry } from "dfx/gateway";
 import { HttpClient } from "effect/unstable/http";
-import { ConfigProvider, Context, Effect, Layer } from "effect";
+import { ConfigProvider, Context, Effect, Layer, Match } from "effect";
 import { vi } from "vitest";
 import { commandLayers } from "./layers";
 
@@ -85,12 +85,17 @@ it.effect("registers the complete release vocabulary", () =>
         register: (builder) =>
           Effect.sync(() => {
             for (const [d] of builder.definitions) {
-              if (d._tag === "GlobalApplicationCommand") commands.push(d.command);
-              if (d._tag === "MessageComponent") {
-                for (const action of ["confirm", "cancel"]) {
-                  if (d.predicate("feature-review:" + action + ":123")) featureButtons.push(action);
-                }
-              }
+              Match.value(d).pipe(
+                Match.tag("GlobalApplicationCommand", ({ command }) => {
+                  commands.push(command);
+                }),
+                Match.tag("MessageComponent", ({ predicate }) => {
+                  for (const action of ["confirm", "cancel"]) {
+                    if (predicate("feature-review:" + action + ":123")) featureButtons.push(action);
+                  }
+                }),
+                Match.orElse(() => undefined),
+              );
             }
           }),
       }),
@@ -168,7 +173,7 @@ const release = {
     "action=save,activate,discard,apply_now,apply_all revision_id approval confirm cancel:boolean server~",
   "sheet history": "revision_id revision_json action=compare,copy,replace,restore approval server~",
   "sheet edit":
-    "server~ group=schedules,event,users,teams,runners name copy_from rename users team_name isv tags tags_json oshi resume:boolean page:integer choice:integer local_start time_zone current_zone room day:integer tab hours field=fill,hours,break,monitor,overfill,standby,screenshot,note,visible,encoding,room,day,tab,ids,names,notes,monitor_ids,monitor_names,oshis,before,after,remove,add range save_to_draft cancel:boolean",
+    "server~ group=schedules,event,users,teams,runners name copy_from rename users team_name isv tags tags_json oshi resume:boolean page:integer choice:integer local_start time_zone current_zone room day:integer tab hours field=fill,hours,break,monitor,overfill,standby,screenshot,note,visible,encoding,room,day,tab,ids,names,notes,monitor_ids,monitor_names,oshis,before,after,remove,add,move,label range save_to_draft cancel:boolean",
   requests: "number",
   "server status": "server~",
   "server monitor add": "role!:role server~",
@@ -201,6 +206,7 @@ const collect = (actual: Record<string, string>, path: string, options: Options)
       max_length: 64,
     });
   }
+  expect(options.length).toBeLessThanOrEqual(25);
   const inputs: string[] = [];
   for (const option of options) {
     if (option.type === 1 || option.type === 2) {
@@ -218,9 +224,8 @@ const collect = (actual: Record<string, string>, path: string, options: Options)
 const describeInput = (option: Exclude<Options[number], { type: 1 | 2 }>) => {
   const required = option.required ? "!" : "";
   const search = "autocomplete" in option && option.autocomplete ? "~" : "";
-  const choices =
-    "choices" in option && option.choices?.length
-      ? "=" + option.choices.map((c) => c.value).join(",")
-      : "";
+  const values = "choices" in option ? (option.choices ?? []) : [];
+  expect(values.length).toBeLessThanOrEqual(25);
+  const choices = values.length ? "=" + values.map((c) => c.value).join(",") : "";
   return option.name + required + search + types[option.type] + choices;
 };
