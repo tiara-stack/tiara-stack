@@ -151,6 +151,8 @@ it.live("links the opt-in announcement to the migration heading in TiaraDocs", (
       expect(instructions).toContain("field:oshis range:unset");
       expect(instructions).toContain("removes monitor IDs and names together");
       expect(instructions).toContain("group:teams field:label");
+      expect(instructions).toContain("/sheet edit resume:true page:2");
+      expect(instructions).toContain("Only numbers on the latest private page work");
       expect(instructions).toContain("field:move range:up");
       expect(instructions).toContain("/sheet history");
       expect(instructions).toContain("`room_key`");

@@ -221,6 +221,8 @@ type Mode =
   | "live-only"
   | "named"
   | "shared-teams"
+  | "all-long-labels"
+  | "label-pages"
   | "unnamed-teams"
   | "overflow-teams"
   | "check-overflow"
@@ -268,6 +270,20 @@ const draftDiagnostics = (mode: Mode, incomplete: boolean) => {
   }
   return diagnostics;
 };
+const labelRoster = (version: number, allNamed = false) =>
+  Array.from({ length: 32 }, (_, index) => {
+    const cells = { ...localRange, startRow: index + 1, endRow: index + 2 };
+    return {
+      ...team,
+      entryId: "private-label-" + index + "-" + version,
+      userNames: cells,
+      isv: { kind: "combined" as const, range: cells },
+      ...(index === 31 && !allNamed
+        ? {}
+        : { name: "Team " + (index + 1) + " " + "_*🚀".repeat(48) }),
+    };
+  });
+
 const makeHarness = (
   mode: Mode,
   manage: boolean,
@@ -486,13 +502,16 @@ const makeHarness = (
                       },
                     ],
                   })),
-                  Match.when("unnamed-teams", () => ({
+                  Match.whenOr("unnamed-teams", "label-pages", "all-long-labels", (kind) => ({
                     ...live,
-                    teams: [
-                      { ...team, name: "Blue" },
-                      { ...team, entryId: "private-same-tab" },
-                      { ...team, entryId: "private-other-tab", sheetId: 1 },
-                    ],
+                    teams:
+                      kind !== "unnamed-teams"
+                        ? labelRoster(draftVersion, kind === "all-long-labels")
+                        : [
+                            { ...team, name: "Blue" },
+                            { ...team, entryId: "private-same-tab" },
+                            { ...team, entryId: "private-other-tab", sheetId: 1 },
+                          ],
                   })),
                   Match.when("check-room", () => ({
                     ...retryConfiguration,
@@ -9424,4 +9443,146 @@ it.effect("rejects an invalid schedule move or combined removal and rechecks aut
     expect(yield* invoke("7002", [savePreview])).not.toMatch(/queued|Day Two|Room A/);
     expect(h.queued).toEqual([]);
   }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+const labelPagesLayer = Layer.sync(Harness, () => makeHarness("label-pages", true, north, []));
+const labelPage = (value: number) => ({ type: Kind.Integer as const, name: "page", value });
+const chooseLabel = (value: number) => ({ type: Kind.Integer as const, name: "choice", value });
+const labelPicker = Effect.gen(function* () {
+  const session = yield* sheetCommandHarness("edit");
+  session.h.metadata.observations = 1;
+  session.h.serverName = "North" + "*".repeat(80);
+  session.h.tabName = "Day Two_" + "*".repeat(24);
+  const list = [session.start[0]!, namedOption("group", "teams"), namedOption("field", "label")];
+  return { ...session, list };
+});
+const pageTotal = (content: string) => Number(/Page 1 of (\d+)/.exec(content)?.[1]);
+it.effect("pages 32 escaped team labels privately and stages only the unnamed last entry", () =>
+  Effect.gen(function* () {
+    const { invoke, list, resume, h } = yield* labelPicker;
+    const first = replyContent(yield* invoke("6100", list));
+    const total = pageTotal(first);
+    expect(total).toBeGreaterThan(1);
+    expect(first).toContain("page:");
+    expect(first).toContain("\\_\\*🚀");
+    const seen: number[] = [];
+    for (let page = 1; page <= total; page++) {
+      const content =
+        page === 1
+          ? first
+          : replyContent(yield* invoke(String(6100 + page), [resume, labelPage(page)]));
+      expect(content.length).toBeLessThanOrEqual(2000);
+      expect(content).toContain("Page " + page + " of " + total);
+      expect(content).not.toMatch(/private-label|save_to_draft:|Preview too long/);
+      expect(content).toContain("Day Two\\_");
+      seen.push(...Array.from(content.matchAll(/choice:(\d+)/g), (match) => Number(match[1])));
+    }
+    expect(seen).toEqual(Array.from({ length: 32 }, (_, i) => i + 1));
+    const preview = yield* invoke("7001", [resume, chooseLabel(32), namedOption("rename", "Last")]);
+    expect(preview).toContain("save_to_draft:7001");
+    expect(preview).not.toContain("private-label");
+    expect(h.queued).toEqual([]);
+    yield* invoke("7002", [savePreview]);
+    const expected = labelRoster(4).map((row, i) => (i === 31 ? { ...row, name: "Last" } : row));
+    expect(h.queued).toMatchObject([{ configuration: { teams: expected } }]);
+  }).pipe(Effect.provide(labelPagesLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+const rejectLabelDelivery = Effect.fail(new Error("Discord rejected private delivery"));
+const labelChoiceAfterNavigation = Effect.fnUntraced(function* (
+  session: Effect.Success<typeof labelPicker>,
+  scenario: string,
+) {
+  const { invoke, resume, list, delivery } = session;
+  if (scenario === "failed list") delivery.next = rejectLabelDelivery;
+  const first = replyContent(yield* invoke("6100", list));
+  if (scenario === "unseen") return 32;
+  if (scenario === "out of range") return 33;
+  if (scenario === "old page" || scenario === "failed page") {
+    if (scenario === "failed page") delivery.next = rejectLabelDelivery;
+    yield* invoke("6101", [resume, labelPage(pageTotal(first))]);
+    if (scenario === "failed page") return 32;
+  }
+  return 1;
+});
+for (const scenario of [
+  "unseen",
+  "out of range",
+  "old page",
+  "stale",
+  "invalid page",
+  "expired",
+  "failed list",
+  "failed page",
+  "failed preview",
+] as const) {
+  it.effect("rejects " + scenario + " team label choices and approvals", () =>
+    Effect.gen(function* () {
+      const session = yield* labelPicker;
+      const { invoke, resume, h, delivery } = session;
+      const choice = yield* labelChoiceAfterNavigation(session, scenario);
+      if (scenario === "invalid page")
+        expect(yield* invoke("6102", [resume, labelPage(99)])).not.toContain("choice:");
+      if (scenario === "stale") h.advanceDraft();
+      if (scenario === "expired") yield* TestClock.adjust("5 minutes");
+      if (scenario === "failed preview") delivery.next = rejectLabelDelivery;
+      expect(
+        yield* invoke("7001", [resume, chooseLabel(choice), namedOption("rename", "Changed")]),
+      ).not.toContain("save_to_draft:");
+      expect(yield* invoke("7002", [savePreview])).not.toContain("queued");
+      expect(h.queued).toEqual([]);
+    }).pipe(Effect.provide(labelPagesLayer), Effect.provide(Unstorage.memoryLayer)),
+  );
+}
+
+it.effect("a delayed team label page cannot replace newer choices", () =>
+  Effect.gen(function* () {
+    const { invoke, list, resume, h, delivery, started, release } = yield* labelPicker;
+    const total = pageTotal(replyContent(yield* invoke("6000", list)));
+    delivery.next = Deferred.succeed(started, undefined).pipe(
+      Effect.andThen(Deferred.await(release)),
+    );
+    const delayed = yield* invoke("6001", [resume, labelPage(total)]).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    expect(
+      yield* invoke("6002", [resume, chooseLabel(32), namedOption("rename", "Early")]),
+    ).not.toContain("save_to_draft:");
+    const newer = yield* invoke("6003", [resume, labelPage(1)]);
+    expect(newer).toContain("choice:1");
+    yield* Deferred.succeed(release, undefined);
+    expect(yield* Fiber.join(delayed)).toContain("replaced");
+    expect(
+      yield* invoke("7001", [resume, chooseLabel(1), namedOption("rename", "First")]),
+    ).toContain("save_to_draft:7001");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(labelPagesLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect(
+  "navigates back across 32 long team labels and rejects a page switch combined with selection",
+  () =>
+    Effect.gen(function* () {
+      const { invoke, list, resume, h } = yield* labelPicker;
+      const first = replyContent(yield* invoke("6100", list));
+      const total = pageTotal(first);
+      expect(total).toBeGreaterThan(1);
+      const last = replyContent(yield* invoke("6101", [resume, labelPage(total)]));
+      expect(last.length).toBeLessThanOrEqual(2000);
+      expect(last).toContain("choice:32 · Team 32");
+      expect(replyContent(yield* invoke("6102", [resume]))).toBe(last);
+      expect(replyContent(yield* invoke("6103", [resume, labelPage(1)]))).toBe(first);
+      expect(
+        yield* invoke("7001", [
+          resume,
+          labelPage(total),
+          chooseLabel(32),
+          namedOption("rename", "Wrong"),
+        ]),
+      ).not.toContain("save_to_draft:");
+      expect(yield* invoke("7002", [savePreview])).not.toContain("queued");
+      expect(h.queued).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("all-long-labels", true, north, []))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
 );

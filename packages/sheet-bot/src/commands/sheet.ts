@@ -3614,6 +3614,9 @@ const sheetWebHandoff = "Review all changes in SheetWeb before publishing.";
 const resumeInstructions =
   "Use /sheet edit resume:true within five minutes here to continue your latest preview, or cancel:true to clear it.";
 
+const previewBudget = (heading: string, actions = resumeInstructions) =>
+  2000 - heading.length - actions.length - 2;
+
 const formatPrivatePreview = (
   heading: string,
   result: EditPreview,
@@ -3627,7 +3630,7 @@ const formatPrivatePreview = (
       : "") +
     save +
     resumeInstructions;
-  const budget = 2000 - heading.length - actions.length - 2;
+  const budget = previewBudget(heading, actions);
   // Drop whole optional details before sacrificing a link. Never slice a URL, A1 value or command.
   const variants =
     !review?.correction && "compact" in result
@@ -3688,6 +3691,29 @@ const fitPreview = (heading: string, result: EditPreview, link: string, review?:
   return content;
 };
 
+const deliverPreview = Effect.fn("sheet.deliverPreview")(function* (
+  server: EditServer,
+  next: EditInput,
+  remember: RememberEdit,
+  deliver: (content: string) => Effect.Effect<unknown, unknown>,
+  message: string,
+  fits: boolean,
+  review?: ReviewedEdit,
+) {
+  const replaced = "This prompt was cancelled, replaced or expired. Nothing was saved.";
+  if (next.group === "teams" && next.field === "label") {
+    // Reserve the prompt without choices or approval while Discord delivers
+    // this page. A cancelled or superseded delivery cannot publish its keys.
+    if (!(yield* remember(server, { group: "teams", field: "label" })))
+      return yield* deliver(replaced);
+    yield* deliver(message);
+    if (fits && !(yield* remember(server, next, review))) return yield* deliver(replaced);
+    return;
+  }
+  if (!(yield* remember(server, next, fits ? review : undefined))) return yield* deliver(replaced);
+  return yield* deliver(message);
+});
+
 const rememberPreview = (
   server: EditServer,
   state: OwnedSheetConfigurationState,
@@ -3695,6 +3721,7 @@ const rememberPreview = (
   draft: SheetConfigurationState["configuration"],
   result: EditPreview,
   remember: RememberEdit,
+  deliver: (content: string) => Effect.Effect<unknown, unknown>,
   stale: boolean,
   correction?: Correction,
 ) =>
@@ -3724,12 +3751,18 @@ const rememberPreview = (
       review && draft && formatted
         ? sharedReview(formatted, review, live, draft, result)
         : formatted?.content;
-    if (!(yield* remember(server, next, content ? review : undefined)))
-      return "This prompt was cancelled, replaced or expired. Nothing was saved.";
-    return (
+    const message =
       content ??
       "Preview too long. Nothing was saved. Use /sheet edit resume:true to narrow your selection or cancel:true to clear it." +
-        (draft ? "\n" + sheetWebHandoff : "")
+        (draft ? "\n" + sheetWebHandoff : "");
+    return yield* deliverPreview(
+      server,
+      next,
+      remember,
+      deliver,
+      message,
+      content !== undefined,
+      review,
     );
   });
 
@@ -3880,10 +3913,11 @@ const previewNamedGroup = (
   previous: EditInput | undefined,
   source: typeof WebSheetConfiguration.Type,
   describe: () => Effect.Effect<Tabs, unknown, Ix.Interaction>,
+  budget: number,
 ) =>
   Effect.gen(function* () {
     if (editingTeamLabel(group, input, previous))
-      return teamLabelPreview(input, previous, source, yield* describe());
+      return teamLabelPreview(input, previous, source, yield* describe(), budget);
     if (conflictingNamedOptions(input))
       return { next: previous ?? {}, preview: "Choose one configuration group." };
     const key = previous?.entryKey ?? (yield* Random.nextUUIDv4);
@@ -4683,7 +4717,14 @@ export const runSheetEdit = (
       const result = yield* Effect.gen(function* () {
         const group = input.group ?? previous?.group;
         if (isNamedGroup(group))
-          return yield* previewNamedGroup(group, input, previous, source, () => read);
+          return yield* previewNamedGroup(
+            group,
+            input,
+            previous,
+            source,
+            () => read,
+            previewBudget(previewHeading(server, draft !== null, stale)),
+          );
         const conflict = editConflict(input, previous);
         if (conflict) return conflict;
         if (isEventEdit(input, previous))
@@ -4711,20 +4752,16 @@ export const runSheetEdit = (
         save ? consume : () => remember(server, result.next),
       );
       if (!save || stale)
-        return yield* reply(
-          optionalCheckFeedback(
-            yield* rememberPreview(
-              server,
-              state,
-              live,
-              draft,
-              result,
-              remember,
-              stale,
-              availableCorrection(correction),
-            ),
-            candidate === "unavailable",
-          ),
+        return yield* rememberPreview(
+          server,
+          state,
+          live,
+          draft,
+          result,
+          remember,
+          (content) => reply(optionalCheckFeedback(content, candidate === "unavailable")),
+          stale,
+          availableCorrection(correction),
         );
       return yield* confirmEdit(
         response,
@@ -4989,7 +5026,10 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
               .setDescription("Continue your latest private edit prompt in this channel"),
           )
           .addIntegerOption((o) =>
-            o.setName("page").setMinValue(1).setDescription("Page of matching schedules"),
+            o
+              .setName("page")
+              .setMinValue(1)
+              .setDescription("Page of matching schedules or team labels"),
           )
           .addIntegerOption((o) =>
             o
