@@ -139,6 +139,10 @@ it.live("links the opt-in announcement to the migration heading in TiaraDocs", (
       expect(instructions).toContain(
         "Owner-only `/feature` commands always require an explicit server ID",
       );
+      expect(instructions).toContain(
+        "announcement channel privately before choosing **Confirm** within five minutes",
+      );
+      expect(instructions).toContain("the flag changes without an announcement");
       expect(instructions).not.toContain("For `/slot list`, enter the target server’s Discord ID");
       expect(instructions).toContain("/sheet history");
       expect(instructions).toContain("`room_key`");

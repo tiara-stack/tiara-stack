@@ -43,6 +43,8 @@ Pasting a Discord server ID alone won’t select it.
 For `/schedule`, `/team`, `/slot`, `/server`, `/screenshot`, `/fillers` and `/sheet`, select a server suggestion by name or use its ID. Follow the server ID included in private save and recovery instructions.
 Suggestions depend on the selected user and action. Use the target server itself for public slot lists, slot buttons, and Discord role or channel selections. In DMs you can inspect server settings, change automatic check-in or request private lookups with an explicit server.
 Owner-only `/feature` commands always require an explicit server ID.
+Review the flag, action, server and announcement channel privately before choosing **Confirm** within five minutes.
+If no channel is sendable, the flag changes without an announcement.
 An explicit server wins. After switching servers, select the room again. A room suggestion from another server won’t work.
 Only a unique running-channel match supplies a room. In a check-in channel or an unmapped
 channel, choose a room when prompted. Selecting it completes a pending private lookup.
@@ -285,8 +287,12 @@ member of the target server.
 | `/feature enable`  | TiaraBot owner only | `flag_name`, `server` | None                |
 | `/feature disable` | TiaraBot owner only | `flag_name`, `server` | None                |
 
-After the workflow commits the change, TiaraBot posts an enabled or disabled announcement in the
-target server's first available sendable channel.
+TiaraBot prefers a sendable `#general`, then the first sendable text or announcement channel by position.
+Check the channel ID shown in the private review, including when you start in a DM or another server.
+**Cancel** drops the proposal. Only the owner who requested the review can confirm it, once.
+If the destination changes before the update, start a fresh review. After the update, TiaraBot sends
+only to the reviewed channel. If it becomes unavailable, the flag stays changed and no other channel receives the announcement.
+Use **Check status** or `/requests` with the request number to verify the outcome before repeating an uncertain request.
 
 ## Running-channel settings
 

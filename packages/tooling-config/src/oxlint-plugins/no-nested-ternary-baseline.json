@@ -3,7 +3,7 @@
     "base": "416a69d554f4fab5926c768b1d3537e94ab9adca",
     "rule": "Oxlint AST ConditionalExpression with structural path, enclosing named AST anchors, and normalized expression; generated from master source by vp lint baseline mode",
     "scope": ["packages/**/*", "deploy/**/*", ".github/**/*", "root vite.config.ts"],
-    "siteCount": 199,
+    "siteCount": 198,
     "customPolicySiteCount": 0,
     "builtinBaselineLines": 739,
     "builtinBaselineCounts": {
@@ -819,9 +819,6 @@
   "packages/sheet-auth/src/client.test.ts": [
     "Program.body/ExpressionStatement.expression/CallExpression.arguments[1]/ArrowFunctionExpression.body/BlockStatement.body[1]/ExpressionStatement.expression/CallExpression.arguments[1]/ArrowFunctionExpression.body/CallExpression.arguments[0]/FunctionExpression.body/BlockStatement.body[7]/VariableDeclaration.declarations[0]/VariableDeclarator.init::[\"variable:requestUrl\"]::url instanceof URL ? url.href : url instanceof Request ? url.url : url",
     "Program.body/ExpressionStatement.expression/CallExpression.arguments[1]/ArrowFunctionExpression.body/BlockStatement.body[2]/ExpressionStatement.expression/CallExpression.arguments[1]/ArrowFunctionExpression.body/CallExpression.arguments[0]/FunctionExpression.body/BlockStatement.body[4]/VariableDeclaration.declarations[0]/VariableDeclarator.init::[\"variable:requestUrl\"]::url instanceof URL ? url.href : url instanceof Request ? url.url : url"
-  ],
-  "packages/sheet-workflows/src/workflows/workspaces/conversationSelection.ts": [
-    "Program.body/VariableDeclaration.declarations[0]/VariableDeclarator.init/ArrowFunctionExpression.body/BlockStatement.body[2]/ReturnStatement.argument::[\"variable:byPositionThenId\"]::left.id < right.id ? -1 : left.id > right.id ? 1 : 0"
   ],
   "packages/sheet-auth/src/oauth-resource-authorization.ts": [
     "Program.body/VariableDeclaration.declarations[0]/VariableDeclarator.init/ArrowFunctionExpression.body::[\"variable:payloadClientId\"]::typeof payload.azp === \"string\" ? payload.azp : typeof payload.client_id === \"string\" ? payload.client_id : undefined"

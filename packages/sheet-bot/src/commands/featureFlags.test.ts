@@ -61,6 +61,7 @@ describe("feature flag command protected enqueue path", () => {
       yield* enqueueFeatureFlag(makeResponse(messages), workflowClient, {
         workspaceId,
         flagName: "team-submission-confirmations",
+        reviewedConversationId: null,
         enabled: true,
       }).pipe(
         Effect.provide(Unstorage.memoryLayer),
@@ -75,6 +76,7 @@ describe("feature flag command protected enqueue path", () => {
           input: {
             workspaceId,
             flagName: "team-submission-confirmations",
+            reviewedConversationId: null,
             enabled: true,
           },
           clientSuppliedInvocationId: expect.any(String),
@@ -106,13 +108,16 @@ describe("feature flag command protected enqueue path", () => {
             );
           },
         },
-        { workspaceId, flagName: "team-submission-confirmations", enabled: false },
+        {
+          workspaceId,
+          flagName: "team-submission-confirmations",
+          enabled: false,
+          reviewedConversationId: "123456789012345670",
+        },
       ).pipe(Effect.provideService(Ix.Interaction, { ...original, id: number }));
       expect(messages).toEqual([expect.stringContaining("Request #123456789012345678")]);
       expect(messages[0]).toContain("couldn't confirm");
-      expect(messages[0]).toContain(
-        "Announcement destination: a sendable channel in the target server, if available.",
-      );
+      expect(messages[0]).toContain("Announcement destination: <#123456789012345670>.");
       expect(attempts).toEqual([expect.any(String)]);
       const replies: unknown[] = [];
       const handlers = yield* requestHandlers({

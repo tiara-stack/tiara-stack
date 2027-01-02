@@ -1,5 +1,10 @@
 import { Effect, Layer, Predicate } from "effect";
-import { type BotConversation, type ConversationRef, conversationRefFrom } from "sheet-bot-api";
+import {
+  type BotConversation,
+  type ConversationRef,
+  selectWorkspaceConversation,
+  conversationRefFrom,
+} from "sheet-bot-api";
 import { config } from "@/config";
 import { SheetBotCacheClient } from "@/services/sheetBotCacheClient";
 import { SheetBotDeliveryClient } from "@/services/sheetBotDeliveryClient";
@@ -9,7 +14,7 @@ import {
   interactiveResourceNotFound,
   mapDeliveryFailure,
 } from "../shared/interactive";
-import { loadWorkspaceConversations, selectWorkspaceConversation } from "./conversationSelection";
+import { loadWorkspaceConversations } from "./conversationSelection";
 import {
   WorkspaceWelcomeWorkflowOperations,
   WorkspaceWelcomeWorkflowOperationsError,

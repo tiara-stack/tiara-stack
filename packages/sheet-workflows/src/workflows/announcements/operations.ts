@@ -1,6 +1,6 @@
 import { Cause, Clock, Effect, Layer, Match, Option, Predicate, Schema } from "effect";
 import type { ConversationRef } from "sheet-bot-api";
-import { conversationRefFrom, messageRefFrom } from "sheet-bot-api";
+import { selectWorkspaceConversation, conversationRefFrom, messageRefFrom } from "sheet-bot-api";
 import type { AutonomousDeclaredFailure } from "sheet-workflow-contracts";
 import { AnnouncementsDeliverUpdate } from "sheet-workflow-contracts";
 import type { AnnouncementsDeliverUpdateInput } from "sheet-workflow-contracts/values";
@@ -17,10 +17,7 @@ import {
   interactiveInvalidRequest,
   interactiveResourceNotFound,
 } from "../shared/interactive";
-import {
-  loadWorkspaceConversations,
-  selectWorkspaceConversation,
-} from "../workspaces/conversationSelection";
+import { loadWorkspaceConversations } from "../workspaces/conversationSelection";
 import { makeUpdateAnnouncementDeliveryKey, makeUpdateAnnouncementSerializationKey } from "./keys";
 import type { UpdateAnnouncementClaim, UpdateAnnouncementCommit } from "./schema";
 import { UpdateAnnouncementExecution } from "./schema";

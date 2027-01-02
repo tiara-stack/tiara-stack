@@ -1,5 +1,7 @@
 import { Unstorage } from "dfx-discord-utils/discord/cache";
 import { expect, it } from "@effect/vitest";
+import { TestClock } from "effect/testing";
+import { interaction as commandInteraction } from "./commandFixture";
 import { Ix } from "dfx";
 import { CommandHelper } from "dfx/Interactions/commandHelper";
 import type { APIChatInputApplicationCommandInteraction } from "dfx/types";
@@ -12,6 +14,7 @@ import {
   ApplicationCommandOptionType as Type,
   ApplicationCommandType,
   ChannelType,
+  ComponentType,
   InteractionType,
   Locale,
   MessageFlags,
@@ -34,7 +37,7 @@ import {
   SheetWorkflowHttpClient,
   SheetWorkflowHttpRequestContext,
 } from "../services";
-import { makeFeatureFlagCommand } from "./featureFlags";
+import { buildFeatureFlagCommand, makeFeatureReview } from "./featureFlags";
 import { makePreferenceCommand } from "./preference";
 
 class Unauthorized extends Data.TaggedError("WorkflowInvocationUnauthorized")<{
@@ -54,7 +57,15 @@ const unusedWorkflow = {
   list: () => Stream.die("Unexpected workflow list"),
 };
 
-const commands = { feature: makeFeatureFlagCommand, dm: makePreferenceCommand };
+const commands = {
+  feature: makeFeatureReview(() =>
+    Effect.gen(function* () {
+      const ix = yield* Ix.Interaction;
+      return ix.user?.id === ownerUserId ? null : undefined;
+    }),
+  ).pipe(Effect.flatMap((handler) => buildFeatureFlagCommand(handler.submit))),
+  dm: makePreferenceCommand,
+};
 const makeHarness = (
   name: keyof typeof commands,
   userId: string,
@@ -212,13 +223,18 @@ for (const action of ["enable", "disable"] as const) {
         {
           actor: { discordUserId: ownerUserId },
           contractIdentity: "workspaces.featureFlags.setAndDeliver",
-          input: { workspaceId: targetGuildId, flagName: flag.value, enabled: action === "enable" },
+          input: {
+            workspaceId: targetGuildId,
+            flagName: flag.value,
+            enabled: action === "enable",
+            reviewedConversationId: null,
+          },
         },
       ]);
       expect(result.replies[1]).toEqual({
         content: [
           `Feature flag ${action} request queued.`,
-          "Announcement destination: a sendable channel in the target server, if available.",
+          "No sendable channel. No announcement will be sent.",
           `Request #123456789012345678 · Server ${targetGuildId}`,
           "Use /requests with this number to check later.",
         ].join("\n"),
@@ -307,3 +323,161 @@ it.effect("shows the owner denial privately without accepting a feature change",
     });
   }),
 );
+
+const featureFixture = Effect.gen(function* () {
+  const { services, calls, replies, response } = yield* Harness;
+  const state = {
+    channel: "123456789012345690",
+    allowed: true,
+    failPreview: false,
+    unavailable: false,
+  };
+  const handler = yield* makeFeatureReview((id) =>
+    state.unavailable
+      ? Effect.fail(new Error("Cache unavailable"))
+      : Effect.sync(() => {
+          expect(id).toBe(targetGuildId);
+          return state.allowed ? { id: state.channel, name: "news" } : undefined;
+        }),
+  ).pipe(Effect.provide(services));
+  const command = yield* buildFeatureFlagCommand(handler.submit);
+  const invoke = (button?: string, user = ownerUserId, dm = false) => {
+    const base = commandInteraction("123456789012345681", user, "feature");
+    const { guild_id: _guild, member, ...privateIx } = base;
+    const ix: APIChatInputApplicationCommandInteraction = {
+      ...(dm ? { ...privateIx, user: member!.user } : base),
+      id: button ? "123456789012345679" : base.id,
+      data: {
+        ...base.data,
+        options: [{ type: Type.Subcommand, name: "disable", options: [flag, server] }],
+      },
+    };
+    const action = button
+      ? handler.select.pipe(
+          Effect.provideService(Ix.MessageComponentData, {
+            component_type: ComponentType.Button,
+            custom_id: button,
+          }),
+        )
+      : command.handler(new CommandHelper(ix));
+    return action.pipe(
+      Effect.provideService(Ix.Interaction, ix),
+      Effect.provideService(InteractionResponse, {
+        ...response,
+        editReply: (args) =>
+          state.failPreview
+            ? Effect.fail(new Error("Preview unavailable"))
+            : response.editReply(args),
+      }),
+      Effect.provide(
+        InteractionToken.testLayer({ applicationId: ix.application_id, token: ix.token }),
+      ),
+      Effect.provide(
+        ConfigProvider.layer(ConfigProvider.fromUnknown({ SHEET_BOT_CLIENT_ID: "discord-main" })),
+      ),
+    );
+  };
+  const confirm = "feature-review:confirm:123456789012345678";
+  return { state, calls, replies, invoke, confirm };
+}).pipe(
+  Effect.provide(
+    Layer.effect(
+      Harness,
+      Effect.map(Deferred.make<void>(), (done) => makeHarness("feature", ownerUserId, done)),
+    ),
+  ),
+);
+
+it.effect(
+  "previews the precise remote announcement privately in DMs and consumes approval once",
+  () =>
+    Effect.gen(function* () {
+      const { state, calls, replies, invoke, confirm } = yield* featureFixture;
+      yield* invoke(undefined, ownerUserId, true);
+      expect(replies).toEqual([
+        { flags: MessageFlags.Ephemeral },
+        expect.objectContaining({
+          content: expect.stringContaining(
+            'Disable "team-submission-confirmations" on server ' +
+              targetGuildId +
+              "? Announce in #news <#" +
+              state.channel +
+              ">",
+          ),
+          allowed_mentions: { parse: [] },
+          components: [
+            expect.objectContaining({
+              components: [
+                expect.objectContaining({ custom_id: confirm }),
+                expect.objectContaining({ label: "Cancel" }),
+              ],
+            }),
+          ],
+        }),
+      ]);
+      yield* invoke(confirm, otherUserId, true);
+      expect(replies.at(-1)).toMatchObject({ content: expect.stringContaining("unavailable") });
+      expect(calls).toEqual([]);
+      yield* Effect.all([invoke(confirm, ownerUserId, true), invoke(confirm, ownerUserId, true)], {
+        concurrency: 2,
+      });
+      expect(calls).toEqual([
+        {
+          actor: { discordUserId: ownerUserId },
+          contractIdentity: "workspaces.featureFlags.setAndDeliver",
+          input: {
+            workspaceId: targetGuildId,
+            flagName: flag.value,
+            enabled: false,
+            reviewedConversationId: state.channel,
+          },
+        },
+      ]);
+      expect(replies).toContainEqual(
+        expect.objectContaining({
+          content: expect.stringContaining("Announcement destination: <#" + state.channel + ">."),
+        }),
+      );
+    }),
+);
+
+it.effect("does not mistake a failed destination check for a flag-only change", () =>
+  Effect.gen(function* () {
+    const { state, calls, replies, invoke, confirm } = yield* featureFixture;
+    state.unavailable = true;
+    yield* invoke();
+    expect(replies).toEqual([
+      { flags: MessageFlags.Ephemeral },
+      { content: expect.stringContaining("No change submitted") },
+    ]);
+    state.unavailable = false;
+    yield* invoke(confirm);
+    expect(calls).toEqual([]);
+  }),
+);
+
+for (const scenario of ["changed", "revoked", "expired", "cancelled", "undelivered"] as const) {
+  it.effect("never submits a " + scenario + " feature approval", () =>
+    Effect.gen(function* () {
+      const { state, calls, replies, invoke, confirm } = yield* featureFixture;
+      if (scenario === "undelivered") {
+        state.failPreview = true;
+        yield* Effect.exit(invoke());
+        state.failPreview = false;
+      } else yield* invoke();
+      if (scenario === "changed") state.channel = "123456789012345699";
+      if (scenario === "revoked") state.allowed = false;
+      if (scenario === "expired") yield* TestClock.adjust("5 minutes");
+      if (scenario === "cancelled") yield* invoke(confirm.replace("confirm", "cancel"));
+      yield* invoke(confirm);
+      expect(replies.at(-2)).toEqual({ flags: MessageFlags.Ephemeral });
+      expect(replies.at(-1)).toMatchObject({
+        content: expect.stringMatching(/unavailable|changed/),
+      });
+      state.channel = "123456789012345690";
+      state.allowed = true;
+      yield* invoke(confirm);
+      expect(calls).toEqual([]);
+    }),
+  );
+}

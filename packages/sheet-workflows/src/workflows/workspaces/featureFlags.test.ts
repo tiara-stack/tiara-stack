@@ -89,6 +89,7 @@ const announcementInput = Schema.decodeUnknownSync(WorkspacesFeatureFlagsSetAndD
   workspaceId: "workspace-1",
   flagName: "feature`one\\two",
   enabled: true,
+  reviewedConversationId: "system-conversation",
   systemConversationId: "system-conversation",
 });
 const responseInput = Schema.decodeUnknownSync(WorkspacesFeatureFlagsSetAndDeliver.input)({
@@ -214,6 +215,8 @@ const makeBot = (overrides: BotOverrides = {}): SheetBotHttpClient =>
     },
   }) as unknown /* oxlint-disable typescript/no-unsafe-type-assertion -- inherited master site */ as SheetBotHttpClient /* oxlint-enable typescript/no-unsafe-type-assertion -- inherited master site */;
 
+const listReviewedChannel = () =>
+  Effect.succeed({ items: [{ id: "system-conversation", type: 0, canSendMessages: true }] });
 const basePersistence = () => makeTrustedSheetPersistenceMock() as TrustedSheetPersistenceShape;
 
 const makeOperations = (
@@ -534,7 +537,10 @@ describe("workspace feature-flag Workflow Definition slice", () => {
             current = Option.none();
           }),
       };
-      const operations = yield* makeOperations(workspaces, makeBot());
+      const operations = yield* makeOperations(
+        workspaces,
+        makeBot({ listConversations: listReviewedChannel }),
+      );
       expect(yield* operations.setDesiredState(announcementInput)).toEqual(state);
       expect(yield* operations.setDesiredState(announcementInput)).toEqual(state);
       expect(mutations).toEqual(["enable"]);
@@ -554,6 +560,91 @@ describe("workspace feature-flag Workflow Definition slice", () => {
       expect(yield* operations.setDesiredState(announcementInput)).toEqual(state);
       expect(mutations).toEqual(["enable", "disable", "enable"]);
     }),
+  );
+
+  it.effect(
+    "rejects a changed announcement before mutation and never redirects a committed change",
+    () =>
+      Effect.gen(function* () {
+        const operations = yield* makeOperations(
+          basePersistence().workspaces,
+          makeBot({
+            listConversations: () =>
+              Effect.succeed({ items: [{ id: "other", type: 0, canSendMessages: true }] }),
+          }),
+        );
+        const policy = WorkspacesFeatureFlagsSetAndDeliver.authorizationPolicy.policy;
+        expect(yield* Effect.flip(operations.setDesiredState(announcementInput))).toMatchObject({
+          _tag: "InvalidRequest",
+          code: "FeatureDestinationChanged",
+        });
+        expect(
+          yield* operations.selectAnnouncementConversation(announcementInput, state, policy),
+        ).toBeNull();
+      }),
+  );
+
+  it.effect("never discovers a new destination for a flag-only or legacy execution", () =>
+    Effect.gen(function* () {
+      const operations = yield* makeOperations(basePersistence().workspaces, makeBot());
+      const policy = WorkspacesFeatureFlagsSetAndDeliver.authorizationPolicy.policy;
+      const { reviewedConversationId: _reviewed, ...legacy } = announcementInput;
+      for (const input of [legacy, { ...legacy, reviewedConversationId: null }]) {
+        expect(yield* operations.selectAnnouncementConversation(input, state, policy)).toBeNull();
+        expect(
+          yield* operations.announce(
+            input,
+            state,
+            conversation,
+            makeWorkspaceFeatureFlagMessage(state.flagName, state.enabled),
+            announcementDeliveryKey,
+            policy,
+          ),
+        ).toBeNull();
+      }
+    }),
+  );
+
+  it.effect(
+    "honors the reviewed general channel and suppresses delivery if it loses send permission",
+    () =>
+      Effect.gen(function* () {
+        const { systemConversationId: _system, ...input } = announcementInput;
+        let sendable = true;
+        const operations = yield* makeOperations(
+          basePersistence().workspaces,
+          makeBot({
+            listConversations: () =>
+              Effect.succeed({
+                items: [
+                  { id: "first", type: 0, position: 0, canSendMessages: true },
+                  {
+                    id: conversation.conversationId,
+                    type: 5,
+                    name: "General",
+                    position: 1,
+                    canSendMessages: sendable,
+                  },
+                ],
+              }),
+          }),
+        );
+        const policy = WorkspacesFeatureFlagsSetAndDeliver.authorizationPolicy.policy;
+        expect(yield* operations.selectAnnouncementConversation(input, state, policy)).toEqual(
+          conversation,
+        );
+        sendable = false;
+        expect(
+          yield* operations.announce(
+            input,
+            state,
+            conversation,
+            makeWorkspaceFeatureFlagMessage(state.flagName, state.enabled),
+            announcementDeliveryKey,
+            policy,
+          ),
+        ).toBeNull();
+      }),
   );
 
   it.effect("selects deterministically through bounded pages and treats no target as absence", () =>
@@ -674,6 +765,7 @@ describe("workspace feature-flag Workflow Definition slice", () => {
       const announcing = yield* makeOperations(
         basePersistence().workspaces,
         makeBot({
+          listConversations: listReviewedChannel,
           sendMessage: ({ payload }) => {
             announcementKeys.push(payload.deliveryKey);
             announcementAttempt += 1;
@@ -714,6 +806,7 @@ describe("workspace feature-flag Workflow Definition slice", () => {
       const bestEffort = yield* makeOperations(
         basePersistence().workspaces,
         makeBot({
+          listConversations: listReviewedChannel,
           sendMessage: () => Effect.fail(new BotRequestRejected({ message: "no commit" })),
         }),
       );

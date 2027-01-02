@@ -30,10 +30,16 @@ vi.mock("../discord/application", async () => ({
 }));
 vi.mock("../discord/cache", async () => {
   const { Layer } = await import("effect");
-  const { GuildsCache, Unstorage } = await import("dfx-discord-utils/discord/cache");
+  const { GuildsCache, Unstorage, MembersCache, ChannelsCache, RolesCache } =
+    await import("dfx-discord-utils/discord/cache");
   return {
     prefixedUnstorageLayer: Unstorage.memoryLayer,
-    cachesLayer: Layer.mock(GuildsCache, {}),
+    cachesLayer: Layer.mergeAll(
+      Layer.mock(GuildsCache, {}),
+      Layer.mock(MembersCache, {}),
+      Layer.mock(ChannelsCache, {}),
+      Layer.mock(RolesCache, {}),
+    ),
   };
 });
 vi.mock("../services", async (importOriginal) => {
@@ -65,19 +71,27 @@ vi.mock("../services", async (importOriginal) => {
   };
 });
 
-const RegisteredCommands =
-  Context.Service<Discord.ApplicationCommandCreateRequest[]>("test/registeredCommands");
+const RegisteredCommands = Context.Service<{
+  commands: Discord.ApplicationCommandCreateRequest[];
+  featureButtons: string[];
+}>("test/registeredCommands");
 it.effect("registers the complete release vocabulary", () =>
   Effect.gen(function* () {
-    const commands = yield* RegisteredCommands;
+    const { commands, featureButtons } = yield* RegisteredCommands;
     const unexpected = () => Effect.die("Registration must be offline");
     const httpClient = HttpClient.make(unexpected);
     yield* Layer.build(Layer.mergeAll(...commandLayers)).pipe(
       Effect.provideService(InteractionsRegistry, {
         register: (builder) =>
           Effect.sync(() => {
-            for (const [d] of builder.definitions)
+            for (const [d] of builder.definitions) {
               if (d._tag === "GlobalApplicationCommand") commands.push(d.command);
+              if (d._tag === "MessageComponent") {
+                for (const action of ["confirm", "cancel"]) {
+                  if (d.predicate("feature-review:" + action + ":123")) featureButtons.push(action);
+                }
+              }
+            }
           }),
       }),
       Effect.provide(
@@ -99,6 +113,7 @@ it.effect("registers the complete release vocabulary", () =>
       ),
       Effect.scoped,
     );
+    expect(featureButtons.sort()).toEqual(["cancel", "confirm"]);
     const actual: Record<string, string> = {};
     for (const command of commands) {
       expect(command.type).toBe(1);
@@ -109,7 +124,9 @@ it.effect("registers the complete release vocabulary", () =>
       collect(actual, command.name, command.options ?? []);
     }
     expect(actual).toEqual(release);
-  }).pipe(Effect.provide(Layer.sync(RegisteredCommands, () => []))),
+  }).pipe(
+    Effect.provide(Layer.sync(RegisteredCommands, () => ({ commands: [], featureButtons: [] }))),
+  ),
 );
 
 // Discord exposes all paths in guilds and private conversations. The interaction

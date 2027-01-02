@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Effect, Predicate, Schema } from "effect";
 
 export const BotApplication = Schema.Struct({ ownerId: Schema.String });
 export type BotApplication = Schema.Schema.Type<typeof BotApplication>;
@@ -87,3 +87,38 @@ export type BotRoles = Schema.Schema.Type<typeof BotRoles>;
 /** @deprecated Use BotMemberPage for bounded collection reads. */
 export const BotMembers = Schema.Array(BotMember);
 export type BotMembers = Schema.Schema.Type<typeof BotMembers>;
+
+const discordGuildTextConversationType = 0;
+const discordGuildAnnouncementConversationType = 5;
+
+const isSendableConversation = ({ type, canSendMessages }: BotConversation): boolean =>
+  canSendMessages &&
+  (type === discordGuildTextConversationType || type === discordGuildAnnouncementConversationType);
+
+const conversationPosition = ({ position }: BotConversation): number =>
+  Predicate.isNumber(position) ? position : Number.MAX_SAFE_INTEGER;
+
+const byPositionThenId = (left: BotConversation, right: BotConversation): number => {
+  const positionDifference = conversationPosition(left) - conversationPosition(right);
+  if (positionDifference !== 0) return positionDifference;
+  if (left.id === right.id) return 0;
+  return left.id < right.id ? -1 : 1;
+};
+
+export const selectWorkspaceConversation = (
+  conversations: ReadonlyArray<BotConversation>,
+  systemConversationId: string | undefined,
+  configuredConversationId?: string | null,
+): BotConversation | undefined => {
+  const sendable = conversations.filter(isSendableConversation).sort(byPositionThenId);
+  if (Predicate.isString(configuredConversationId)) {
+    return sendable.find(({ id }) => id === configuredConversationId);
+  }
+  if (Predicate.isNotUndefined(systemConversationId)) {
+    const systemConversation = sendable.find(({ id }) => id === systemConversationId);
+    if (Predicate.isNotUndefined(systemConversation)) return systemConversation;
+  }
+  const general = sendable.find(({ name }) => name?.toLowerCase() === "general");
+  if (Predicate.isNotUndefined(general)) return general;
+  return sendable[0];
+};

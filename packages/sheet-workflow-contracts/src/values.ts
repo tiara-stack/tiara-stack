@@ -1211,6 +1211,8 @@ export const WorkspacesFeatureFlagsSetAndDeliverInput = Schema.Struct({
   responseReference: Schema.optional(ResponseReference),
   flagName: FeatureFlagName,
   enabled: Schema.Boolean,
+  // Null means no sendable channel. Legacy executions without a review also fail closed.
+  reviewedConversationId: Schema.optional(Schema.NullOr(Identifier)),
   systemConversationId: Schema.optional(Schema.String),
 });
 export type WorkspacesFeatureFlagsSetAndDeliverInput = Schema.Schema.Type<
