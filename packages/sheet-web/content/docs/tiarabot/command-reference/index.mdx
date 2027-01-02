@@ -51,7 +51,7 @@ channel, choose a room when prompted. Selecting it completes a pending private l
 
 Try `/schedule day:2` for your own server-wide schedule or `/screenshot day:2` in the running channel.
 Schedule, fillers and screenshot results are private. Only `/slot list` accepts `visibility`.
-It defaults to private. Monitors can share slots with `/slot list day:2 visibility:public` in the same server. Slot posts stay in the invoking channel and tests stay in this server.
+It defaults to private. Monitors can share slots with `/slot list day:2 visibility:public` in the same server. Only the successful list appears publicly in the invoking channel. The acknowledgement and any denial stay private. Slot posts stay in the invoking channel and tests stay in this server.
 Review the destination before sending a remote check-in. Only the selected room’s check-in
 channel receives the post. Use `/kick` to review affected members before confirming lockdown role removal. Kick results and action receipts stay private.
 Use `/requests` or `/requests number:123` to recover your own interrupted work.
@@ -63,7 +63,9 @@ Use `/sheet status` to compare live and pending work. To connect a file, enter i
 - To stop a pending connection, use `/sheet connect` with the same server and spreadsheet, `action:cancel` and the `approval` number from the private reply in the same channel. A confirmed cancellation closes every prompt and Google link for that ticket. It leaves any completed work intact. If cancellation is unconfirmed, leave the link unopened and check `/sheet status` for the same server.
 - For a new file, check the title, ID suffix and tabs. Choose `action:stage` with the new approval number and authorize Google again. The draft starts with no schedules.
 - For replacement, compare IDs even if titles match. Choose `action:replace` to stage without approving any ranges. Resume after Google authorization. Inspect the displayed mapping, choose `action:approve` for just that range, authorize and resume. Repeat for each match. Repair missing mappings before publication. An expired link requires fresh verification.
-- To add a schedule intentionally, use `/sheet edit group:schedules field:add room:Room A day:2 tab:Day Two range:A8:A,D8:D,E8:E,F8:F,G8`. Enter the five ranges on the selected tab in order — hours, fill, overfill, standby and one visibility cell. Preview and save the entry, then edit individual fields as needed. A failed lookup creates nothing.
+- To add a schedule intentionally, use `/sheet edit group:schedules field:add room:Room A day:2 tab:Day Two range:A8:A,D8:D,E8:E,F8:F,G8`. Enter the five ranges on the selected tab in order — hours, fill, overfill, standby and one visibility cell. Preview and save the entry, then edit individual fields as needed. A failed lookup creates nothing. The default encoding is `none`. To start with another encoding, append it after the visibility cell, for example `A8:A,D8:D,E8:E,F8:F,G8,bold`.
+- To change schedule encoding, use `/sheet edit group:schedules room:Room A day:2 field:encoding range:bold`. The choices are `none`, `regex`, `bold` and `underline`. If several entries match, check the tab and hours, then use `/sheet edit resume:true choice:2 field:encoding range:bold` with the number shown for your entry. Compare live, pending and proposed values before saving.
+- To change the selected schedule’s room, day or tab, use `field:room`, `field:day` or `field:tab` and put the new value in `range`. Check every mapping when changing tabs. Use `field:break range:auto` for automatic breaks or `range:unset` to clear the selected `monitor`, `note` or `screenshot` range.
 
 Use `group:users` to set the ID and name ranges, `group:event` for the local start and time zone, and `group:teams` and `group:runners` for named entries. Run `/sheet check` after staging all five groups.
 

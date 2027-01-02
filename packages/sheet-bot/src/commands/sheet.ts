@@ -17,6 +17,7 @@ import {
   eventPreview,
   rangePreview,
   addSchedulePreview,
+  scheduleSettings,
   type Tabs,
   type EditInput,
 } from "./sheetPreview";
@@ -5021,6 +5022,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
               .addChoices(
                 ...[
                   ...fields.literals,
+                  ...scheduleSettings.literals,
                   ...userFields.literals,
                   ...namedActions.literals,
                   "add",
@@ -5034,7 +5036,7 @@ const makeEditSubCommand = (resolve: (value: string | undefined) => Target) =>
             o
               .setName("range")
               .setDescription(
-                "Proposed range, e.g. 'Day Two'!D3:F5, or the other name for before/after",
+                "A1 range, encoding (none, regex, bold, underline), new field value or name for before/after",
               ),
           )
           .addStringOption((o) =>

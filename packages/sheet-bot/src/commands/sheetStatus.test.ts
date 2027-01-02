@@ -203,6 +203,8 @@ type Mode =
   | "middle-rooms"
   | "long-rooms"
   | "paged"
+  | "optional-schedule"
+  | "encoded"
   | "multiple"
   | "historical"
   | "historical-only"
@@ -645,9 +647,28 @@ const makeHarness = (
                       day: index + 1,
                     })),
                   })),
-                  Match.when("multiple", () => ({
+                  Match.whenOr("encoded", "multiple", "optional-schedule", (kind) => ({
                     ...live,
-                    schedules: [schedule, { ...schedule, entryId: "second", sheetId: 1 }],
+                    schedules:
+                      kind === "optional-schedule"
+                        ? [
+                            {
+                              ...schedule,
+                              breakRange: localRange,
+                              monitorRange: localRange,
+                              noteRange: localRange,
+                              screenshotRange: localRange,
+                            },
+                          ]
+                        : [
+                            schedule,
+                            {
+                              ...schedule,
+                              entryId: "second",
+                              sheetId: 1,
+                              encoding: kind === "encoded" ? "bold" : "none",
+                            },
+                          ],
                   })),
                   Match.when("long-preview", () => ({
                     ...live,
@@ -858,7 +879,7 @@ const makeHarness = (
     serverName: "North",
     tabName: "Day Two",
     metadataFetchedAtEpochMs: 1,
-    includeEveningTab: mode === "multiple",
+    includeEveningTab: mode === "multiple" || mode === "encoded",
     unverified: false,
     additionalTabs:
       mode === "unnamed-teams"
@@ -9066,4 +9087,144 @@ it.effect("expires an activation retry if a different tab takes the original tit
     expect(yield* invoke("7004", retry)).toContain("expired");
     expect(h.queued).toHaveLength(3);
   }).pipe(Effect.provide(isolatedLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const encoding of ["none", "regex", "bold", "underline"]) {
+  it.effect("previews and confirms only the selected repeated schedule encoding " + encoding, () =>
+    Effect.gen(function* () {
+      const { invoke, h, resume, prompt } = yield* editCommandHarness;
+      expect(prompt).toContain("choice:2");
+      const preview = yield* invoke("7001", [
+        resume,
+        { type: Kind.Integer, name: "choice", value: 2 },
+        namedOption("field", "encoding"),
+        namedOption("range", encoding),
+      ]);
+      expect(preview).toContain("Evening!B8:B");
+      expect(preview).toContain("Pending: " + (encoding === "none" ? "bold" : "none"));
+      expect(preview).toContain("Proposed: " + encoding);
+      expect(preview).toContain("save_to_draft:7001");
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("7002", [savePreview])).toContain("Save to draft queued");
+      expect(h.queued).toMatchObject([
+        {
+          configuration: {
+            schedules: [schedule, { ...schedule, entryId: "second", sheetId: 1, encoding }],
+          },
+        },
+      ]);
+      yield* invoke("7003", [savePreview]);
+      expect(h.queued).toHaveLength(1);
+    }).pipe(
+      Effect.provide(
+        Layer.sync(Harness, () =>
+          makeHarness(encoding === "none" ? "encoded" : "multiple", true, north),
+        ),
+      ),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+it.effect("rejects invalid schedule encodings and offers a private correction", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    const invalid = yield* invoke("7000", [
+      resume,
+      namedOption("field", "encoding"),
+      namedOption("range", "italic"),
+    ]);
+    expect(invalid).toContain("none, regex, bold, underline");
+    expect(invalid).not.toContain("save_to_draft:");
+    const fixed = yield* invoke("7001", [resume, namedOption("range", "regex")]);
+    expect(fixed).toContain("Proposed: regex");
+    expect(yield* invoke("7002", [savePreview], "caller")).not.toContain("queued");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+for (const [field, value, change] of [
+  ["room", "Room B", { channel: "Room B" }],
+  ["day", "3", { day: 3 }],
+  ["tab", "Evening", { sheetId: 1 }],
+  ["break", "auto", { breakRange: "auto" }],
+  ["monitor", "unset", { monitorRange: undefined }],
+  ["note", "unset", { noteRange: undefined }],
+  ["screenshot", "unset", { screenshotRange: undefined }],
+] as const) {
+  it.effect("confirms a schedule " + field + " change without replacing the entry", () =>
+    Effect.gen(function* () {
+      const { invoke, h, resume } = yield* editCommandHarness;
+      h.includeEveningTab = true;
+      const preview = yield* invoke("7001", [
+        resume,
+        namedOption("field", field),
+        namedOption("range", value),
+      ]);
+      expect(preview).toContain("Proposed: " + value);
+      if (field === "tab") expect(preview).toContain("fill: Evening!B8:B");
+      expect(preview).toContain("save_to_draft:7001");
+      expect(h.queued).toEqual([]);
+      expect(yield* invoke("7002", [savePreview])).toContain("Save to draft queued");
+      const expected = {
+        ...schedule,
+        breakRange: localRange,
+        monitorRange: localRange,
+        noteRange: localRange,
+        screenshotRange: localRange,
+        ...change,
+      };
+      const saved = Schema.decodeUnknownSync(
+        Schema.Struct({
+          configuration: Schema.Struct({ schedules: Schema.Array(Schema.Unknown) }),
+        }),
+      )(h.queued[0]);
+      expect(saved.configuration.schedules).toEqual([expected]);
+    }).pipe(
+      Effect.provide(Layer.sync(Harness, () => makeHarness("optional-schedule", true, north))),
+      Effect.provide(Unstorage.memoryLayer),
+    ),
+  );
+}
+it.effect("validates optional encoding during schedule creation", () =>
+  Effect.gen(function* () {
+    const { invoke, h, start } = yield* sheetCommandHarness("edit");
+    h.metadata.observations = 1;
+    const add = [
+      ...start,
+      roomOption("Room B"),
+      dayOption(3),
+      namedOption("field", "add"),
+      namedOption("tab", "Day Two"),
+    ];
+    const range = "A8:A,D8:D,E8:E,F8:F,G8,";
+    expect(yield* invoke("7000", [...add, namedOption("range", range + "italic")])).not.toContain(
+      "save_to_draft:",
+    );
+    const preview = yield* invoke("7001", [...add, namedOption("range", range + "underline")]);
+    expect(preview).toContain("Encoding: underline");
+    expect(preview).toContain("save_to_draft:7001");
+    expect(yield* invoke("7002", [savePreview])).toContain("Save to draft queued");
+    expect(h.queued).toMatchObject([
+      {
+        configuration: {
+          schedules: [expect.anything(), { channel: "Room B", day: 3, encoding: "underline" }],
+        },
+      },
+    ]);
+  }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
+);
+
+it.effect("does not confirm an encoding after a same-title tab replacement", () =>
+  Effect.gen(function* () {
+    const { invoke, h, resume } = yield* editCommandHarness;
+    const preview = yield* invoke("7001", [
+      resume,
+      namedOption("field", "encoding"),
+      namedOption("range", "bold"),
+    ]);
+    expect(preview).toContain("save_to_draft:7001");
+    h.tabId = 42;
+    expect(yield* invoke("7002", [savePreview])).not.toContain("queued");
+    expect(h.queued).toEqual([]);
+  }).pipe(Effect.provide(correctionLayer), Effect.provide(Unstorage.memoryLayer)),
 );

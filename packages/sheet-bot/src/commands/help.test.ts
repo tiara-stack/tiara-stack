@@ -144,6 +144,9 @@ it.live("links the opt-in announcement to the migration heading in TiaraDocs", (
       );
       expect(instructions).toContain("the flag changes without an announcement");
       expect(instructions).not.toContain("For `/slot list`, enter the target server’s Discord ID");
+      expect(instructions).toContain("The acknowledgement and any denial stay private");
+      expect(instructions).toContain("resume:true choice:2 field:encoding range:bold");
+      expect(instructions).toContain("`none`, `regex`, `bold` and `underline`");
       expect(instructions).toContain("/sheet history");
       expect(instructions).toContain("`room_key`");
       expect(instructions).toContain("leave `room` empty");

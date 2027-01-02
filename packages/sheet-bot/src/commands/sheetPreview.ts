@@ -17,8 +17,9 @@ import {
   sheetRangeCoordinatesFrom,
   type WebSheetConfiguration,
   SheetScheduleConfiguration,
+  ScheduleEncoding,
 } from "sheet-domain";
-import { DateTime, Option, Schema, Equal, Predicate } from "effect";
+import { DateTime, Option, Schema, Equal, Predicate, Match } from "effect";
 
 type EditChoices = ReadonlyMap<number, string>;
 export type EditInput = {
@@ -300,14 +301,15 @@ const renderSchedule = (
       missingTab: true,
       preview:
         label +
-        "\nSchedule tab unavailable. Replace the missing tab binding in SheetWeb even if a new tab has the same title. " +
+        "\nSchedule tab unavailable. Replace the missing tab with field:tab and range:<new tab title> or in SheetWeb, even if the title is unchanged. " +
         workspaceCheck(workspaceId),
     };
   const title = tab.title;
   if (!Schema.is(fields)(input.field)) {
     const { report, repair, summaries } = focusedCheck(workspaceId, row, tab);
     return {
-      preview: label + "\n" + report + "\nChoose a field in /sheet edit, for example fill.",
+      preview:
+        label + "\n" + report + "\nChoose a field in /sheet edit, for example fill or encoding.",
       repair,
       summaries,
     };
@@ -362,7 +364,8 @@ const renderSchedule = (
 
 const restoreRange = (previous: EditInput, sheetId: number, title: string | undefined) => {
   const oldTitle = previous.target?.title;
-  if (!oldTitle || !title || oldTitle === title) return previous.range;
+  if (!Schema.is(fields)(previous.field) || !oldTitle || !title || oldTitle === title)
+    return previous.range;
   const prior = proposedRange(previous, oldTitle, sheetId);
   return typeof prior === "string" ? previous.range : formatSheetRange(title, prior.parsed);
 };
@@ -382,7 +385,7 @@ const bindTarget = (
   if (same && input.field !== undefined && input.field === previous.field)
     input.range = range ?? restoreRange(previous, row.sheetId, title);
   input.target = { key, title, room: row.channel, day: row.day };
-  return same && tabRenamed(oldTitle, title);
+  return same && tabRenamed(oldTitle, title) ? "Tab renamed. Same tab ID.\n" : "";
 };
 
 const gridTarget = (
@@ -574,6 +577,118 @@ export const rangePreview = (
 const lostSelection = (input: EditInput, count: number) =>
   (input.target !== undefined || input.choice !== undefined) && count !== 1;
 
+// Discord already has 25 options on /sheet edit. Keep room/day/tab as
+// selectors and take the replacement value from range, just like named moves.
+export const scheduleSettings = Schema.Literals(["encoding", "room", "day", "tab"]);
+const resetFields = Schema.Literals(["monitor", "screenshot", "note"]);
+type Setting = typeof scheduleSettings.Type | typeof resetFields.Type | "break";
+const scheduleSetting = ({ field, range }: EditInput): Setting | undefined => {
+  if (Schema.is(scheduleSettings)(field)) return field;
+  if (field === "break" && range?.trim() === "auto") return field;
+  if (Schema.is(resetFields)(field) && range?.trim() === "unset") return field;
+};
+const encodingHelp = "Choose an encoding with range: " + ScheduleEncoding.literals.join(", ") + ".";
+const settingValue = (tabs: Tabs, row: SheetScheduleConfiguration | undefined, field: Setting) => {
+  if (!row) return "—";
+  return Match.value(field).pipe(
+    Match.when("encoding", () => row.encoding),
+    Match.when("room", () => row.channel),
+    Match.when("day", () => String(row.day)),
+    Match.when("tab", () => (tabTitle(tabs, row) ?? "Unavailable") + " (tab " + row.sheetId + ")"),
+    Match.orElse((name) => display(tabs, row, schedulePaths[name])),
+  );
+};
+
+const changeSetting = (
+  row: SheetScheduleConfiguration,
+  tabs: Tabs,
+  field: Setting,
+  value: string,
+) =>
+  Match.value(field).pipe(
+    Match.when("encoding", () =>
+      Schema.is(ScheduleEncoding)(value) ? { ...row, encoding: value } : encodingHelp,
+    ),
+    Match.when("room", () =>
+      value ? { ...row, channel: value } : "Enter the new room name with range.",
+    ),
+    Match.when("day", () =>
+      /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value))
+        ? { ...row, day: Number(value) }
+        : "Enter a positive whole day with range.",
+    ),
+    Match.when("tab", () => {
+      const tab = tabs.find((t) => t.title === value);
+      if (!tab) return "Enter the new tab title with range.";
+      return (
+        fields.literals.map((name) => fieldError(row, tab, name)).find(Boolean) ?? {
+          ...row,
+          sheetId: tab.sheetId,
+        }
+      );
+    }),
+    Match.when("break", () => ({ ...row, breakRange: "auto" as const })),
+    Match.orElse((name) => {
+      const { [schedulePaths[name]]: _cleared, ...rest } = row;
+      return rest;
+    }),
+  );
+
+const settingPreview = (
+  next: EditInput,
+  source: WebSheetConfiguration,
+  live: WebSheetConfiguration | null,
+  draft: WebSheetConfiguration | null,
+  tabs: Tabs,
+  liveTabs: Tabs,
+  row: SheetScheduleConfiguration,
+  label: string,
+  field: Setting,
+): ReturnType<typeof import("./sheetEntries").entryPreview> => {
+  const current = live?.schedules.find((r) => r.entryId === row.entryId);
+  const lines = [
+    label + " · " + field,
+    "Live: " + literalDraftText(settingValue(liveTabs, current, field)),
+    "Pending: " + literalDraftText(settingValue(tabs, draft ? row : undefined, field)),
+  ];
+  const prompt = (message: string) => ({ next, preview: [...lines, message].join("\n") });
+  if (field !== "tab" && !tabTitle(tabs, row))
+    return prompt("Schedule tab unavailable. Use field:tab to review a new binding.");
+  const change = changeSetting(row, tabs, field, next.range ?? "");
+  if (typeof change === "string") return prompt(change);
+  if (!Schema.is(SheetScheduleConfiguration)(change)) return prompt("Invalid schedule value.");
+  if (Equal.equals(change, row)) return prompt("No changes. Enter a different value with range.");
+  if (field === "tab") {
+    lines.push("All mappings move to the new tab with these coordinates:");
+    lines.push(
+      ...fields.literals.map(
+        (f) => f + ": " + literalDraftText(display(tabs, change, schedulePaths[f])),
+      ),
+    );
+  }
+  lines.push("Proposed: " + literalDraftText(settingValue(tabs, change, field)));
+  return {
+    next,
+    preview: lines.join("\n"),
+    sheetId: change.sheetId,
+    warning: "",
+    configuration: { ...source, schedules: source.schedules.map((r) => (r === row ? change : r)) },
+  };
+};
+
+const scheduleLabels = (source: WebSheetConfiguration, tabs: Tabs) => {
+  // Reserve space for five tab-qualified ranges, navigation and the resume hint.
+  const labelForRoom = roomLabels(
+    source.schedules.map((row) => row.channel),
+    56,
+  );
+  const context = (r: SheetScheduleConfiguration) =>
+    `${literalDraftText(labelForRoom(r.channel))} · Day ${r.day}`;
+  const label = (r: SheetScheduleConfiguration) =>
+    `${context(r)} · hours ${literalDraftText(display(tabs, r, "hourRange"))}`;
+  return { context, label };
+};
+
 const schedulePreview = (
   workspaceId: string,
   supplied: EditInput,
@@ -602,15 +717,7 @@ const schedulePreview = (
     return prompt(
       "No match. Correct the room, day, tab or hours in /sheet edit. Nothing was created. Use field:add to create a schedule.",
     );
-  // Reserve space for five tab-qualified ranges, navigation and the resume hint.
-  const labelForRoom = roomLabels(
-    source.schedules.map((row) => row.channel),
-    56,
-  );
-  const context = (r: SheetScheduleConfiguration) =>
-    `${literalDraftText(labelForRoom(r.channel))} · Day ${r.day}`;
-  const label = (r: SheetScheduleConfiguration) =>
-    `${context(r)} · hours ${literalDraftText(display(tabs, r, "hourRange"))}`;
+  const { context, label } = scheduleLabels(source, tabs);
   if (needsSelection) {
     const choices = new Map<number, string>();
     input.choices = choices;
@@ -621,7 +728,7 @@ const schedulePreview = (
     );
   }
   if (input.choice === undefined) input.choices = undefined;
-  const renamed = bindTarget(
+  const notice = bindTarget(
     input,
     previous,
     supplied.range,
@@ -629,8 +736,20 @@ const schedulePreview = (
     choiceKey(source, row),
     tabTitle(tabs, row),
   );
+  const setting = scheduleSetting(input);
+  if (setting)
+    return settingPreview(
+      input,
+      source,
+      live,
+      draft,
+      tabs,
+      liveTabs,
+      row,
+      notice + label(row),
+      setting,
+    );
   const result = renderSchedule(workspaceId, row, label(row), input, draft, live, tabs, liveTabs);
-  const notice = renamed ? "Tab renamed. Same tab ID.\n" : "";
   return {
     ...result,
     grid: gridTarget(source, row, result.repair),
@@ -742,9 +861,12 @@ export const addSchedulePreview = (
     return prompt("Omit lookup filters when adding a schedule.");
   if (!room || !next.day || !tab || !next.range)
     return prompt(
-      "Add a schedule with room, day, tab and five comma-separated ranges for hours, fill, overfill, standby and visibility. Example: B8:B,C8:C,D8:D,E8:E,F8.",
+      "Add a schedule with room, day, tab and five comma-separated ranges for hours, fill, overfill, standby and visibility. Example: B8:B,C8:C,D8:D,E8:E,F8. Optionally append an encoding: none, regex, bold, underline.",
     );
-  const parts = next.range.split(",").map((value) => {
+  const values = next.range.split(",");
+  const encoding = values.length === 6 ? values.pop()?.trim() : "none";
+  if (!Schema.is(ScheduleEncoding)(encoding)) return prompt(encodingHelp);
+  const parts = values.map((value) => {
     const r = parseSheetRange(
       "'" + tab.title.replaceAll("'", "''") + "'!" + value.trim(),
       tab.sheetId,
@@ -762,7 +884,7 @@ export const addSchedulePreview = (
     overfillRange,
     standbyRange,
     visibleCell,
-    encoding: "none",
+    encoding,
     breakRange: "auto",
   };
   if (parts.length !== 5 || !Schema.is(SheetScheduleConfiguration)(row))
@@ -777,7 +899,7 @@ export const addSchedulePreview = (
     sheetId: tab.sheetId,
     warning: "",
     preview: `Add ${literalDraftText(room)} · Day ${row.day} · ${literalDraftText(tab.title)} (tab ${tab.sheetId})
-Hours, fill, overfill, standby, visibility: ${literalDraftText(next.range)}
-Breaks: auto. Encoding: none.`,
+Hours, fill, overfill, standby, visibility: ${literalDraftText(values.join(","))}
+Breaks: auto. Encoding: ${encoding}.`,
   };
 };

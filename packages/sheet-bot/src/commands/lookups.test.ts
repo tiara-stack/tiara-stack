@@ -272,8 +272,8 @@ const run = (
     const services = Layer.mergeAll(
       Layer.mock(GuildsCache, {}),
       Layer.mock(BotCapabilityStore, {
-        issueResponseReference: ({ workspaceId }) => {
-          calls.push(workspaceId);
+        issueResponseReference: ({ workspaceId, publicFollowUp }) => {
+          calls.push(publicFollowUp ? { workspaceId, publicFollowUp } : workspaceId);
           return Effect.succeed(responseReference);
         },
       }),
@@ -473,6 +473,18 @@ it.effect("looks up self and an explicit user privately across the selected serv
     }
   }),
 );
+const publicSlotStart = {
+  content: "Checking slots. The list will appear in this channel if authorized.",
+};
+const publicSlotReference = { workspaceId: guildId, publicFollowUp: true };
+it.effect("keeps a revoked public slot enqueue private and never submits a public result", () =>
+  Effect.gen(function* () {
+    expect(yield* run("slot", list(share), "denied")).toEqual({
+      replies: [privateReply, publicSlotStart, { content: denied }],
+      calls: [publicSlotReference],
+    });
+  }),
+);
 it.effect("keeps slots private by default and shares only for a local monitor", () =>
   Effect.gen(function* () {
     expect(yield* run("slot", list(server))).toEqual({
@@ -483,9 +495,9 @@ it.effect("keeps slots private by default and shares only for a local monitor", 
       ],
     });
     expect(yield* run("slot", list(share), "monitor")).toEqual({
-      replies: [{}],
+      replies: [privateReply, publicSlotStart],
       calls: [
-        guildId,
+        publicSlotReference,
         { workspaceId: guildId, day: 2, messageType: "persistent", responseReference },
       ],
     });
@@ -740,9 +752,9 @@ it.effect("limits slot discovery and selection to compatible private and public 
       expect(yield* searchServers("slot", options, "monitor", true)).toEqual([]);
     }
     const shared = yield* run("slot", list(southChoice, share), "monitor");
-    expect(shared.replies).toEqual([{}]);
+    expect(shared.replies).toEqual([privateReply, publicSlotStart]);
     expect(shared.calls).toMatchObject([
-      guildId,
+      publicSlotReference,
       { workspaceId: guildId, messageType: "persistent" },
     ]);
   }),

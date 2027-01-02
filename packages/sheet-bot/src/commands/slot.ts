@@ -40,7 +40,6 @@ type SlotPublishButtonWorkflowInput = Omit<SlotsPublishButtonInput, "responseRef
 type SlotRemoveButtonWorkflowInput = Omit<SlotsRemoveButtonInput, "responseReference">;
 
 const slotListEnqueueRejectedMessage = "I couldn't start the slot list. Please try again.";
-const slotListEnqueueUnauthorizedMessage = "You aren't allowed to view slots in that workspace.";
 const slotPublishButtonEnqueueRejectedMessage =
   "I couldn't publish the slot button. Please try again.";
 const slotPublishButtonEnqueueUnauthorizedMessage =
@@ -60,16 +59,28 @@ export const enqueueSlotList = Effect.fn("slot.enqueueListWorkflow")(function* (
   capabilityStore: Pick<BotCapabilityStoreShape, "issueResponseReference">,
   input: SlotListWorkflowInput,
 ) {
+  const shared = input.messageType === "persistent";
+  // Complete the private defer first. Discord can otherwise treat the first
+  // follow-up as an edit and inherit its private visibility.
+  if (shared)
+    yield* response.editReply({
+      payload: { content: "Checking slots. The list will appear in this channel if authorized." },
+    });
   yield* enqueueSheetWorkflow({
     response,
     operation: "slot list",
     workspaceId: input.workspaceId,
-    capabilityStore,
+    capabilityStore: shared
+      ? {
+          issueResponseReference: (details) =>
+            capabilityStore.issueResponseReference({ ...details, publicFollowUp: true }),
+        }
+      : capabilityStore,
     makeInput: (responseReference) => ({ ...input, responseReference }),
     enqueue: workflowClient.enqueueSlotsDeliverList,
     clientOwnsInvocationId: true,
     rejectedMessage: slotListEnqueueRejectedMessage,
-    unauthorizedMessage: slotListEnqueueUnauthorizedMessage,
+    unauthorizedMessage: denied,
     pendingMessage: slotEnqueuePendingMessage,
   });
 });
@@ -129,7 +140,7 @@ const listTarget = Effect.fn("slot.listTarget")(function* (
 ) {
   const response = yield* InteractionResponse;
   const shared = visibility === "public";
-  if (!shared) yield* response.deferReply({ flags: MessageFlags.Ephemeral });
+  if (!(yield* response.deferReply({ flags: MessageFlags.Ephemeral }))) return;
   const lookup = resolve(server, shared ? "monitor" : "member").pipe(
     Effect.catch(() => Effect.succeed(undefined)),
   );
@@ -139,12 +150,10 @@ const listTarget = Effect.fn("slot.listTarget")(function* (
       )
     : lookup;
   if (!workspaceId || (shared && invocationGuildId(yield* Ix.Interaction) !== workspaceId)) {
-    if (shared) yield* response.deferReply({ flags: MessageFlags.Ephemeral });
     const content = listDenial(workspaceId === null);
     yield* response.editReply({ payload: { content } });
     return;
   }
-  if (shared) yield* response.deferReply({});
   return { response, workspaceId };
 });
 
